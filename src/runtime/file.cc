@@ -224,13 +224,17 @@ result<file_system_space> file_system_space::make(
   byte_count capacity,
   byte_count free,
   byte_count available,
-  bool read_only) noexcept {
+  bool read_only,
+  std::uint64_t inodes,
+  std::uint64_t free_inodes) noexcept {
     const auto sentinel = std::numeric_limits<std::uint64_t>::max();
     if (
       capacity.value() == sentinel || free.value() == sentinel
-      || available.value() == sentinel || available > free || free > capacity)
+      || available.value() == sentinel || available > free || free > capacity
+      || inodes == sentinel || free_inodes > inodes)
         return failure(file_error(errc::invalid_argument));
-    return file_system_space{capacity, free, available, read_only};
+    return file_system_space{
+      capacity, free, available, read_only, inodes, free_inodes};
 }
 
 result<file_system_space> file_system_space::from_blocks(
@@ -238,7 +242,9 @@ result<file_system_space> file_system_space::from_blocks(
   std::uint64_t blocks,
   std::uint64_t free_blocks,
   std::uint64_t available_blocks,
-  bool read_only) noexcept {
+  bool read_only,
+  std::uint64_t inodes,
+  std::uint64_t free_inodes) noexcept {
     const auto maximum = std::numeric_limits<std::uint64_t>::max();
     if (
       fragment_bytes == 0 || fragment_bytes == maximum || blocks == maximum
@@ -251,7 +257,9 @@ result<file_system_space> file_system_space::from_blocks(
       byte_count{blocks * fragment_bytes},
       byte_count{free_blocks * fragment_bytes},
       byte_count{available_blocks * fragment_bytes},
-      read_only);
+      read_only,
+      inodes,
+      free_inodes);
 }
 
 class file::writer final {

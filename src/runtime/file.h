@@ -161,23 +161,34 @@ private:
 };
 
 // Advisory filesystem-wide sample; neither a reservation nor write permission.
+// Inodes are the filesystem's count and what an unprivileged process may still
+// make of them (statvfs f_files and f_favail); zero when it does not say, as
+// a filesystem with no fixed count may not.
 class file_system_space final {
 public:
     [[nodiscard]] static result<file_system_space> make(
       byte_count capacity,
       byte_count free,
       byte_count available,
-      bool read_only) noexcept;
+      bool read_only,
+      std::uint64_t inodes,
+      std::uint64_t free_inodes) noexcept;
     [[nodiscard]] static result<file_system_space> from_blocks(
       std::uint64_t fragment_bytes,
       std::uint64_t blocks,
       std::uint64_t free_blocks,
       std::uint64_t available_blocks,
-      bool read_only) noexcept;
+      bool read_only,
+      std::uint64_t inodes,
+      std::uint64_t free_inodes) noexcept;
     [[nodiscard]] byte_count capacity() const noexcept { return capacity_; }
     [[nodiscard]] byte_count free() const noexcept { return free_; }
     [[nodiscard]] byte_count available() const noexcept { return available_; }
     [[nodiscard]] bool read_only() const noexcept { return read_only_; }
+    [[nodiscard]] std::uint64_t inodes() const noexcept { return inodes_; }
+    [[nodiscard]] std::uint64_t free_inodes() const noexcept {
+        return free_inodes_;
+    }
     bool operator==(const file_system_space&) const = default;
 
 private:
@@ -185,13 +196,18 @@ private:
       byte_count capacity,
       byte_count free,
       byte_count available,
-      bool read_only) noexcept
+      bool read_only,
+      std::uint64_t inodes,
+      std::uint64_t free_inodes) noexcept
       : capacity_(capacity)
       , free_(free)
       , available_(available)
-      , read_only_(read_only) {}
+      , read_only_(read_only)
+      , inodes_(inodes)
+      , free_inodes_(free_inodes) {}
     byte_count capacity_, free_, available_;
     bool read_only_;
+    std::uint64_t inodes_, free_inodes_;
 };
 
 struct directory_listing_limits final {

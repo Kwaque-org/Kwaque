@@ -444,7 +444,9 @@ seastar::future<result<file_system_space>> file_system::space(file_path path) {
           native.f_blocks,
           native.f_bfree,
           native.f_bavail,
-          (native.f_flag & ST_RDONLY) != 0);
+          (native.f_flag & ST_RDONLY) != 0,
+          native.f_files,
+          native.f_favail);
     } catch (const std::bad_alloc&) {
         throw;
     } catch (...) {

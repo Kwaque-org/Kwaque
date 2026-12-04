@@ -111,6 +111,7 @@ kwaque_cc_library(
         ":cleanup",
         "//src/base",
         "//src/bytes:fragmented_buffer_builder",
+        "//src/runtime:abort_subscription",
         "//src/runtime:network",
         "@seastar",
     ],
@@ -136,6 +137,7 @@ kwaque_cc_library(
     hdrs = ["contract_backends.h"],
     visibility = ["//src/runtime/tests:__pkg__"],
     deps = [
+        ":hand_alarm",
         "//src/base:invariant",
         "//src/bytes:fragmented_buffer",
         "//src/runtime:alarm",
@@ -145,6 +147,20 @@ kwaque_cc_library(
         "//src/runtime:fault",
         "//src/runtime:shard_identity",
         "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "hand_alarm",
+    testonly = True,
+    hdrs = ["hand_alarm.h"],
+    visibility = [
+        "//src/runtime/tests:__pkg__",
+        "//src/storage/tests:__pkg__",
+    ],
+    deps = [
+        "//src/runtime:alarm",
+        "//src/runtime:time",
     ],
 )
 
@@ -170,5 +186,39 @@ kwaque_cc_library(
     deps = [
         "//src/runtime:error",
         "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "shard_timer",
+    testonly = True,
+    hdrs = ["shard_timer.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/simulation/tests:__pkg__",
+        "//src/storage/tests:__pkg__",
+    ],
+    deps = [
+        "//src/runtime:error",
+        "//src/runtime:time",
+        "//src/runtime:timer",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "native_shard_timer",
+    testonly = True,
+    hdrs = ["native_shard_timer.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/storage/tests:__pkg__",
+    ],
+    deps = [
+        ":shard_timer",
+        "//src/runtime:deadlines",
+        "//src/runtime/production:alarm",
+        "//src/runtime/production:clocks",
+        "//src/runtime/production:timer",
     ],
 )

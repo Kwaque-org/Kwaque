@@ -1,6 +1,7 @@
 #include "src/runtime/production/timer.h"
 
 #include "src/base/invariant.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/production/clocks.h"
 
 #include <seastar/core/coroutine.hh>
@@ -97,7 +98,8 @@ seastar::future<result<void>> timer::sleep_until(
     [[maybe_unused]] auto metric = statistics_->accept();
 
     seastar::abort_source sleep_abort;
-    auto caller_subscription = caller_abort.subscribe(
+    auto caller_subscription = runtime::subscribe(
+      caller_abort,
       [&sleep_abort](
         const std::optional<std::exception_ptr>& exception) noexcept {
           if (exception) {
@@ -106,7 +108,8 @@ seastar::future<result<void>> timer::sleep_until(
               sleep_abort.request_abort();
           }
       });
-    auto owner_subscription = owner_abort_.subscribe(
+    auto owner_subscription = runtime::subscribe(
+      owner_abort_,
       [&sleep_abort](
         const std::optional<std::exception_ptr>& exception) noexcept {
           if (exception) {

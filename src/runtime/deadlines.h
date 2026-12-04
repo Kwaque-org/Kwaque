@@ -123,4 +123,49 @@ private:
     std::optional<monotonic_time> armed_;
 };
 
+// A shard's deadlines as an owner keeps them without naming their alarm's and
+// clock's types: entries are armed through it and cancelled through
+// themselves. It refers to the deadlines, which outlive every entry armed
+// through it; copying it copies the reference.
+class deadlines_handle final {
+public:
+    template<alarm_service Alarm, monotonic_clock Clock>
+    explicit deadlines_handle(basic_deadlines<Alarm, Clock>& deadlines) noexcept
+      : deadlines_(&deadlines)
+      , arm_(&arm_on<Alarm, Clock>)
+      , now_(&now_of<Clock>) {}
+
+    // As basic_deadlines::arm.
+    [[nodiscard]] deadline_wheel::insertion arm(
+      wheel_entry& entry,
+      monotonic_time deadline,
+      deadline_wheel::precision kind) const noexcept {
+        return arm_(deadlines_, entry, deadline, kind);
+    }
+    // The clock the deadlines are kept by.
+    [[nodiscard]] monotonic_time now() const noexcept { return now_(); }
+
+private:
+    using arm_fn = deadline_wheel::insertion (*)(
+      void*, wheel_entry&, monotonic_time, deadline_wheel::precision) noexcept;
+
+    template<alarm_service Alarm, monotonic_clock Clock>
+    static deadline_wheel::insertion arm_on(
+      void* deadlines,
+      wheel_entry& entry,
+      monotonic_time deadline,
+      deadline_wheel::precision kind) noexcept {
+        return static_cast<basic_deadlines<Alarm, Clock>*>(deadlines)->arm(
+          entry, deadline, kind);
+    }
+    template<monotonic_clock Clock>
+    static monotonic_time now_of() noexcept {
+        return Clock::now();
+    }
+
+    void* deadlines_;
+    arm_fn arm_;
+    monotonic_time (*now_)() noexcept;
+};
+
 } // namespace kwaque::runtime
