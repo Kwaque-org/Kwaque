@@ -373,6 +373,9 @@ TEST(SealedExpectationTest, DecodeRefusesEveryFieldOutOfItsBounds) {
     expect_refused(with(224, 3, 8), errc::malformed_data, 200);
     expect_refused(with(232, 6144, 8), errc::malformed_data, 200);
     expect_refused(with(240, 12288, 8), errc::malformed_data, 200);
+    // A root of more pages than an object holds, refused as the root's own
+    // reader refuses it.
+    expect_refused(with(296 + 24, 257, 4), errc::resource_exhausted, 296 + 24);
     // A root kind no sealed publication holds, the roots out of kind order,
     // and a second sealed-retry root.
     expect_refused(with(296, 3, 2), errc::malformed_data, 296);
@@ -399,7 +402,7 @@ TEST(SealedExpectationTest, DecodeRefusesEveryFieldOutOfItsBounds) {
 }
 
 // The corpus the fuzzer starts from: the two encodings a seal makes, and
-// three refused ones, each the two-root encoding with one change. A layout
+// four refused ones, each the two-root encoding with one change. A layout
 // change that leaves a seed stale fails here, not in the replay, which
 // requires nothing of an input's outcome.
 TEST(SealedExpectationTest, EverySeedIsWhatItsNameSays) {
@@ -418,6 +421,11 @@ TEST(SealedExpectationTest, EverySeedIsWhatItsNameSays) {
     trailing.push_back(0);
     EXPECT_EQ(seed("trailing_byte"), trailing);
     expect_refused(seed("trailing_byte"), errc::malformed_data, 416);
+    auto pages = two;
+    put(pages, 296 + 24, 257, 4);
+    EXPECT_EQ(seed("root_pages_past_limit"), pages);
+    expect_refused(
+      seed("root_pages_past_limit"), errc::resource_exhausted, 296 + 24);
 }
 
 // What a start makes from what it read is refused before it is encoded

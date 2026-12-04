@@ -107,8 +107,10 @@ private:
 
 // Decodes exactly one encoded expectation, the whole of `bytes`, and derives
 // what it does not store. Every field is checked as its own record's reader
-// checks it, and a version above 1 is unsupported_format; any other field out
-// of its bounds, a byte missing or one more, a root kind no sealed
+// checks it, and a version above 1 is unsupported_format; a root whose page
+// count is past what an object holds is resource_exhausted, as the root's own
+// reader refuses it; any other field out of its bounds, a byte missing or one
+// more, a root kind no sealed
 // publication holds, roots out of kind order, a boundary or file end that is
 // not the sealed-retry root's, a data start or extent the segment's own
 // readers would refuse, and a file longer than its descriptor allows are

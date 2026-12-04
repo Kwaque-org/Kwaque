@@ -6,9 +6,10 @@
 #include <cstdlib>
 #include <span>
 
-// Any bytes decode or are refused as data, never otherwise; whatever decodes
-// encodes again to exactly those bytes, since nothing the encoding stores is
-// lost and nothing it derives is stored.
+// Any bytes decode or are refused as data, never otherwise: malformed,
+// unsupported, or a root refused as its own reader refuses it, past what an
+// object holds; whatever decodes encodes again to exactly those bytes, since
+// nothing the encoding stores is lost and nothing it derives is stored.
 extern "C" int
 LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
     namespace storage = kwaque::storage;
@@ -21,7 +22,8 @@ LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
         const auto code = decoded.error().code();
         if (
           code != kwaque::errc::malformed_data
-          && code != kwaque::errc::unsupported_format)
+          && code != kwaque::errc::unsupported_format
+          && code != kwaque::errc::resource_exhausted)
             std::abort();
         return 0;
     }
