@@ -3,6 +3,7 @@
 #include "src/base/allocation.h"
 #include "src/base/invariant.h"
 #include "src/bytes/fragmented_buffer_builder.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/random.h"
 #include "src/runtime/shard_identity.h"
 #include "src/simulation/deterministic_random.h"
@@ -3111,8 +3112,10 @@ seastar::future<runtime::result<fake_connection>> fake_network::connect(
         auto* inserted = impl_->find_operation(operation_id);
         auto& connect_state = std::get<impl::connect_operation>(
           inserted->payload);
-        connect_state.abort_subscription = caller_abort.subscribe(
-          [this, operation_id] noexcept {
+        connect_state.abort_subscription = runtime::subscribe(
+          caller_abort,
+          [this,
+           operation_id](const std::optional<std::exception_ptr>&) noexcept {
               impl_->abort_connect(operation_id);
           });
         if (!connect_state.abort_subscription) {
@@ -5017,8 +5020,12 @@ seastar::future<runtime::result<void>> fake_network::write(
         }
         auto* inserted = impl_->find_operation(operation_id);
         auto& write_state = std::get<impl::write_operation>(inserted->payload);
-        write_state.abort_subscription = caller_abort.subscribe(
-          [this, operation_id] noexcept { impl_->abort_write(operation_id); });
+        write_state.abort_subscription = runtime::subscribe(
+          caller_abort,
+          [this,
+           operation_id](const std::optional<std::exception_ptr>&) noexcept {
+              impl_->abort_write(operation_id);
+          });
         if (!write_state.abort_subscription) {
             impl_->operations.erase(operation_id);
             if (inserted_link) {

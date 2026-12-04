@@ -715,8 +715,11 @@ public:
     flush(fake_file_system& filesystem, const canonical_fake_path& path) {
         return filesystem.flush(path);
     }
+    // Loses at once what no flush or directory sync made durable, and
+    // leaves the device down until power_on(), as a crash does.
     static void crash(fake_file_system& filesystem) {
         filesystem.restore_durable_state();
+        filesystem.down_ = true;
     }
     // Operations applied so far that may have changed the device: a write,
     // a flush, a truncation, a creation, a removal, a rename, a directory
@@ -727,11 +730,10 @@ public:
         filesystem.assert_current();
         return filesystem.device_changes_;
     }
-    // Takes the device down, or brings it back. While it is down every
-    // submission is refused as unavailable. A test takes it down once a
-    // crash has returned and brings it back for the start that follows, so
-    // that the owners the crash left running, which a test must still stop,
-    // change nothing the start then reads.
+    // Takes the device down, or brings it back, with no crash: for the tests
+    // of the down state itself. While it is down every submission but a
+    // crash is refused as unavailable. A crash takes the device down on its
+    // own, and power_on() brings it back.
     static void set_down(fake_file_system& filesystem, bool down) noexcept {
         filesystem.assert_current();
         filesystem.down_ = down;

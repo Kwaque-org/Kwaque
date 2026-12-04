@@ -1,6 +1,7 @@
 #include "src/simulation/timer.h"
 
 #include "src/base/invariant.h"
+#include "src/runtime/abort_subscription.h"
 
 #include <algorithm>
 #include <exception>
@@ -88,7 +89,8 @@ seastar::future<runtime::result<void>> timer::sleep_until(
     wait.position = position;
     auto waiting = wait.completion.get_future();
 
-    auto subscription = caller_abort.subscribe(
+    auto subscription = runtime::subscribe(
+      caller_abort,
       [this, state = &wait](const std::optional<std::exception_ptr>&) noexcept {
           schedule_abort(*state, errc::aborted);
       });

@@ -513,6 +513,7 @@ BYTE_COPIES = {
         "std::as_writable_bytes(std::span{io->destination, static_cast<std::size_t>(length)})",
         "std::as_bytes(std::span{source, static_cast<std::size_t>(length)})",
         "reinterpret_cast<std::uint8_t*>(io->snapshot.get_write())",
+        "std::memcpy(laid.data() + (from - base), write.bytes.get() + (from - write.position), static_cast<std::size_t>(to - from));",
     ),
     "src/simulation/fake_file_test_support.h": (
         "std::memcpy(destination.data() + offset, state.bytes->data(), count);",
@@ -570,12 +571,27 @@ ALLOWANCES += (
         """for (auto current = file.durable_pages.begin(); current != file.durable_pages.end();) {
                   const auto visible = file.visible_pages.find(current->first);
                   if (current->first >= *file.cleared_from_page
-                      && visible == file.visible_pages.end()) {
+                      && (visible == file.visible_pages.end()
+                          || lost(visible->first, visible->second))) {
                       current = file.durable_pages.erase(current);
                   } else { ++current; }
               }""",
         1,
         "Flush deletes cleared pages commutatively; the ordered volatile map determines publishing order.",
+    ),
+    Allowance(
+        "src/simulation/fake_file.cc",
+        "unordered-iteration",
+        """for (auto current = file.durable_pages.begin(); current != file.durable_pages.end();) {
+                  const auto page = cover.pages.find(current->first);
+                  if (current->first >= *cover.cleared_from_page
+                      && current->second.stamp <= cover.changes
+                      && (page == cover.pages.end() || !covered(page->second))) {
+                      current = file.durable_pages.erase(current);
+                  } else { ++current; }
+              }""",
+        1,
+        "A covered flush deletes cleared pages commutatively, each by its own stamp; the ordered cover determines publishing order.",
     ),
     Allowance(
         "src/simulation/fake_file.cc",
@@ -864,12 +880,12 @@ ALLOWANCES += (
     Allowance(
         "src/simulation/fake_file.cc",
         "unordered-iteration",
-        """for (const auto& [page_index, visible] : file.visible_pages) {
-            if (file.durable_pages.contains(page_index)) {
+        """for (const auto& [page_index, page] : pages) {
+            if (
+              skip(page_index, page) || file.durable_pages.contains(page_index))
                 continue;
-            }
             const auto [position, inserted] = file.durable_pages.try_emplace(
-              page_index, page_state{.bytes = visible.bytes});
+              page_index, page);
             static_cast<void>(position);
             KWAQUE_INVARIANT(
               fake_storage_transaction_invariant,
@@ -883,16 +899,46 @@ ALLOWANCES += (
             }
         }""",
         1,
+        "The pages staged are the volatile overrides, a flush cover's copy of them, or a range of the overrides: std::map nodes traversed in ascending page order.",
+    ),
+    Allowance(
+        "src/simulation/fake_file.cc",
+        "unordered-iteration",
+        """for (auto visible = file.visible_pages.begin();
+         visible != file.visible_pages.end();) {
+        if (lost(visible->first, visible->second)) {
+            ++visible;
+            continue;
+        }
+        file.durable_pages.find(visible->first)->second = visible->second;
+        visible = file.visible_pages.erase(visible);
+    }""",
+        1,
         "Volatile overrides are std::map nodes traversed in ascending page order.",
     ),
     Allowance(
         "src/simulation/fake_file.cc",
         "unordered-iteration",
-        """for (const auto& [page_index, visible] : file.visible_pages) {
-        file.durable_pages.find(page_index)->second.bytes = visible.bytes;
+        """for (auto at = file.visible_pages.begin();
+         at != file.visible_pages.end();) {
+        if (forgotten(file, at->second))
+            at = file.visible_pages.erase(at);
+        else
+            ++at;
     }""",
         1,
-        "Volatile overrides are std::map nodes traversed in ascending page order.",
+        "A reverted flush erases forgotten std::map nodes, each by its own stamp, with no event per page.",
+    ),
+    Allowance(
+        "src/simulation/fake_file.cc",
+        "unordered-iteration",
+        """for (const auto& [page_index, page] : cover.pages) {
+        if (!covered(page)) continue;
+        auto& durable = file.durable_pages.find(page_index)->second;
+        if (durable.stamp <= page.stamp) durable = page;
+    }""",
+        1,
+        "A flush cover's pages are a std::map traversed in ascending page order.",
     ),
 )
 
@@ -902,7 +948,7 @@ ALLOWANCES += (
     Allowance(
         "src/simulation/fake_file.cc",
         "unordered-iteration",
-        "for (auto& change : state.pages) {\n            auto& file = std::get<regular_file_state>(\n              find_inode(change.object)->state);\n            if (change.replacement)\n                file.durable_pages.find(change.index)->second.bytes = std::move(\n                  change.replacement);\n            else\n                file.durable_pages.erase(change.index);\n            if (pause()) co_await crash_pause{*this};\n        }",
+        "for (auto& change : state.pages) {\n            auto& file = std::get<regular_file_state>(\n              find_inode(change.object)->state);\n            if (change.replacement) {\n                auto& durable = file.durable_pages.find(change.index)->second;\n                durable.bytes = std::move(change.replacement);\n                durable.stamp = file.changes;\n            } else\n                file.durable_pages.erase(change.index);\n            if (pause()) co_await crash_pause{*this};\n        }",
         1,
         "The staged changes are a chunked_vector in canonical page order; hash maps are accessed only by the recorded index.",
     ),
