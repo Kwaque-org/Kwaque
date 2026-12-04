@@ -306,7 +306,6 @@ kwaque_cc_library(
     implementation_deps = [
         ":batch_wire",
         ":checkpoint_wire",
-        "//src/codec:xxh3",
     ],
     visibility = [
         "//src/model/tests:__pkg__",
@@ -323,6 +322,7 @@ kwaque_cc_library(
         "//src/codec:cooperative",
         "//src/codec:digest",
         "//src/codec:error",
+        "//src/codec:xxh3",
         "@seastar",
     ],
 )
@@ -388,10 +388,12 @@ kwaque_cc_library(
     srcs = [
         "batch_codec.cc",
         "batch_decode.cc",
+        "batch_envelope.cc",
     ],
     hdrs = [
         "batch_codec.h",
         "batch_decode_body.h",
+        "batch_envelope.h",
     ],
     implementation_deps = [
         ":batch_context",
@@ -404,7 +406,9 @@ kwaque_cc_library(
         ":record_codec",
         "//src/base:error",
         "//src/base:invariant",
+        "//src/bytes:fragmented_buffer_builder",
         "//src/bytes:fragmented_buffer_parser",
+        "//src/codec:crc32c",
         "//src/codec:staging_cooperative",
         "//src/runtime:time",
     ],

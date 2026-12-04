@@ -11,6 +11,10 @@
 
 namespace kwaque::model::detail {
 
+// Where a fixed body, submitted or assigned, states its record region's
+// encoded length.
+inline constexpr std::size_t encoded_record_bytes_offset = 160;
+
 // Fixed inline encoding used by the body and semantic projection. Offsets are
 // compile-time extents; no native struct representation reaches the wire.
 template<std::size_t Offset, codec::fixed_width_integer T, std::size_t N>

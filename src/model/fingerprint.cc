@@ -14,6 +14,22 @@
 
 namespace kwaque::model {
 
+submitted_fingerprint_hasher::submitted_fingerprint_hasher(
+  submitted_batch_context context) noexcept {
+    std::array<char, 127> prefix{};
+    const auto identity = detail::encode_original_identity(context);
+    std::copy(
+      codec::semantic_batch_domain.begin(),
+      codec::semantic_batch_domain.end(),
+      prefix.begin());
+    std::copy(identity.begin(), identity.end(), prefix.begin() + 11);
+    detail::batch_store<115>(
+      prefix, context.original_timestamp_base().unix_nanoseconds());
+    detail::batch_store<123>(
+      prefix, static_cast<std::uint32_t>(context.original_count().value()));
+    hasher_.update(prefix.data(), prefix.size());
+}
+
 seastar::future<codec::result<codec::semantic_batch_digest>>
 compute_submitted_fingerprint(
   submitted_batch_context context,
@@ -61,19 +77,7 @@ compute_submitted_fingerprint(
         co_return codec::failure(ready.error());
     std::optional<codec::semantic_batch_digest> digest;
     {
-        std::array<char, 127> prefix{};
-        const auto identity = detail::encode_original_identity(context);
-        std::copy(
-          codec::semantic_batch_domain.begin(),
-          codec::semantic_batch_domain.end(),
-          prefix.begin());
-        std::copy(identity.begin(), identity.end(), prefix.begin() + 11);
-        detail::batch_store<115>(
-          prefix, context.original_timestamp_base().unix_nanoseconds());
-        detail::batch_store<123>(
-          prefix, static_cast<std::uint32_t>(context.original_count().value()));
-        codec::xxh3_128_hasher hasher;
-        hasher.update(prefix.data(), prefix.size());
+        submitted_fingerprint_hasher hasher{context};
         for (const auto fragment : records) {
             for (std::size_t offset = 0; offset < fragment.size();) {
                 const auto size = std::min(
@@ -86,7 +90,7 @@ compute_submitted_fingerprint(
                     co_return codec::failure(ready.error());
                 if (auto ready = work.poll(anchor); !ready)
                     co_return codec::failure(ready.error());
-                hasher.update(fragment.data() + offset, size);
+                hasher.update({fragment.data() + offset, size});
                 offset += size;
             }
         }

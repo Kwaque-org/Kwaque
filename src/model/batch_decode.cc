@@ -71,29 +71,17 @@ codec::result<Id> read_id(
 template<bool Assigned>
 using decoded_type = std::
   conditional_t<Assigned, decoded_assigned_batch, decoded_submitted_batch>;
-template<bool Assigned>
-using context_type = std::
-  conditional_t<Assigned, assigned_batch_context, submitted_batch_context>;
+using detail::fixed_fields;
+} // namespace
 
+namespace detail {
 template<bool Assigned>
-struct fixed_fields final {
-    context_type<Assigned> context;
-    codec::semantic_batch_digest digest;
-    item_count headers;
-    byte_count encoded_records;
-    byte_count expanded_records;
-    compression::codec_id encoding;
-    // Set by the record walk, over the records it walked.
-    runtime::wall_time max_record_time{};
-};
-
-template<bool Assigned, std::size_t N>
 codec::result<fixed_fields<Assigned>> parse_fixed(
-  const std::array<char, N>& fixed,
+  const fixed_body<Assigned>& fixed,
   batch_decode_expectation expected,
   const codec::limits& policy,
   codec::field_context context) {
-    using detail::batch_load;
+    constexpr auto N = fixed_body_bytes<Assigned>.value();
     // Profile is checked before interpreting its identity/count/record grammar.
     const auto encoding = compression::parse_codec_id(
       batch_load<156, std::uint8_t>(fixed),
@@ -224,7 +212,8 @@ codec::result<fixed_fields<Assigned>> parse_fixed(
       || headers > retained * config.max_record_headers.value())
         return codec::failure(at(
           errc::resource_exhausted, context, batch_field::header_count, 152));
-    const auto encoded = batch_load<160, std::uint32_t>(fixed);
+    const auto encoded = batch_load<encoded_record_bytes_offset, std::uint32_t>(
+      fixed);
     const auto expanded = batch_load<164, std::uint32_t>(fixed);
     const auto encoded_limit = config.max_encoded_body_bytes.checked_sub(
       byte_count{N});
@@ -234,7 +223,7 @@ codec::result<fixed_fields<Assigned>> parse_fixed(
           errc::resource_exhausted,
           context,
           batch_field::encoded_record_bytes,
-          160));
+          encoded_record_bytes_offset));
     if (expanded > config.max_expanded_batch_bytes.value())
         return codec::failure(at(
           errc::resource_exhausted,
@@ -286,6 +275,19 @@ codec::result<fixed_fields<Assigned>> parse_fixed(
     }
 }
 
+template codec::result<fixed_fields<false>> parse_fixed<false>(
+  const fixed_body<false>&,
+  batch_decode_expectation,
+  const codec::limits&,
+  codec::field_context);
+template codec::result<fixed_fields<true>> parse_fixed<true>(
+  const fixed_body<true>&,
+  batch_decode_expectation,
+  const codec::limits&,
+  codec::field_context);
+} // namespace detail
+
+namespace {
 template<bool Assigned>
 seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
   fragmented_buffer_parser& input,
@@ -346,7 +348,7 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
         co_return codec::failure(ready.error());
     if (auto ready = work.poll(anchor); !ready)
         co_return codec::failure(ready.error());
-    auto fields = parse_fixed<Assigned>(
+    auto fields = detail::parse_fixed<Assigned>(
       fixed, expected, work.policy(), context);
     if (!fields) co_return codec::failure(fields.error());
     const auto submitted = [&] {
@@ -366,7 +368,7 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
           errc::malformed_data,
           context,
           batch_field::encoded_record_bytes,
-          160));
+          detail::encoded_record_bytes_offset));
     if (retained.value() > fields->expanded_records.value() / 7U) {
         const bool raw = fields->encoding == compression::codec_id::none;
         co_return codec::failure(at(
@@ -374,7 +376,7 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
           context,
           raw ? batch_field::encoded_record_bytes
               : batch_field::expanded_record_bytes,
-          raw ? 160U : 164U));
+          raw ? detail::encoded_record_bytes_offset : 164U));
     }
     if (auto ready = co_await work.checkpoint(anchor); !ready)
         co_return codec::failure(ready.error());
@@ -480,10 +482,7 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
           ? codec::
               field_context{0, context.family, static_cast<std::uint16_t>(batch_field::records)}
           : context;
-    std::uint64_t headers = 0;
-    std::int64_t latest = 0;
-    std::optional<range_logical_count> previous;
-    const bool dense = retained.value() == submitted.original_count().value();
+    detail::record_walk walk{submitted, retained, fields->headers};
     for (std::uint64_t index = 0; index < retained.value(); ++index) {
         if (
           auto ready = co_await work.admit(
@@ -496,8 +495,7 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
           scan,
           {submitted.original_timestamp_base(),
            submitted.original_count(),
-           item_count{
-             work.policy().config().max_batch_headers.value() - headers}},
+           walk.headers_left(work.policy())},
           *remaining,
           work,
           scan_context);
@@ -511,20 +509,17 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
                          : record.error());
         if (auto ready = work.poll(anchor); !ready)
             co_return codec::failure(ready.error());
-        const auto delta = record->fields.logical_delta;
-        if (
-          (previous && delta <= *previous)
-          || (dense && (delta.value() != index || (index == 0 && record->fields.timestamp_delta != 0))))
+        const auto refused = walk.add(
+          record->fields.logical_delta,
+          record->fields.timestamp_delta,
+          record->headers().size());
+        if (refused == detail::record_walk::refusal::order)
             co_return codec::failure(at(
               errc::malformed_data,
               context,
               batch_field::records,
               compressed ? fixed.size() : record->encoded.offset.value()));
-        previous = delta;
-        if (index == 0 || record->fields.timestamp_delta > latest)
-            latest = record->fields.timestamp_delta;
-        headers += record->headers().size();
-        if (headers > fields->headers.value())
+        if (refused == detail::record_walk::refusal::headers)
             co_return codec::failure(at(
               errc::malformed_data, context, batch_field::header_count, 152));
     }
@@ -534,18 +529,17 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
           context,
           batch_field::records,
           compressed ? fixed.size() : scan.bytes_consumed().value()));
-    if (headers != fields->headers.value())
+    if (!walk.headers_complete())
         co_return codec::failure(
           at(errc::malformed_data, context, batch_field::header_count, 152));
     // Each record's time was checked representable when it was walked.
-    const auto latest_time = checked_timestamp_from_delta(
-      submitted.original_timestamp_base(), latest);
+    const auto latest_time = walk.max_record_time();
     KWAQUE_INVARIANT(
       invariant_id{"KQ-BATCH-DECODE-RECORD-TIME"},
       latest_time.has_value(),
       "a walked record time is not representable");
     fields->max_record_time = *latest_time;
-    if (dense) {
+    if (walk.dense()) {
         const auto fingerprint_anchor = at(
           errc::success, context, batch_field::fingerprint, 104);
         const auto computed = co_await compute_submitted_fingerprint(
