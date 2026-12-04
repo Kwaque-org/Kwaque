@@ -7,12 +7,14 @@
 #include "src/runtime/first_failure.h"
 #include "src/runtime/production/timer.h"
 #include "src/runtime/testing/test_directory.h"
+#include "src/storage/footer_format.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_engine.h"
 #include "src/storage/local_metadata.h"
 #include "src/storage/local_store_config.h"
 #include "src/storage/local_types.h"
 #include "src/storage/placement_statistics.h"
+#include "src/storage/retained_wal.h"
 #include "src/storage/retention.h"
 #include "src/storage/segment_lifecycle.h"
 #include "src/storage/segment_writer.h"
@@ -324,7 +326,7 @@ struct plan final {
           "KWAQUE_LOCAL_APPEND_ALIGNMENT",
           segment_writer_contract::descriptor().alignment.bytes().value(),
           4_KiB,
-          64_KiB);
+          maximum_segment_alignment_bytes.value());
         require(
           storage_alignment::make(byte_count{result.alignment}).has_value(),
           "KWAQUE_LOCAL_APPEND_ALIGNMENT must be a power of two");
@@ -424,6 +426,8 @@ configuration(const case_shape& chosen, const plan& planned) {
         config.wal.synchronous_write_bytes = byte_count{
           planned.synchronous_write};
     if (planned.synchronized) config.wal.preallocation_bytes = wal_whole_file;
+    // Every request in one file: the fewest kept.
+    config.wal.retained_files = minimum_retained_wal_files;
     config.append.maximum_segments = std::max(
       config.append.maximum_segments, writable);
     config.placement.stale_nanoseconds = 86'400'000'000'000ULL;
@@ -1606,7 +1610,7 @@ struct engine_append {
         co_await stores::with_bench_resources(
           [&](
             resource::resource_manager& manager,
-            runtime::production::timer& timer) -> seastar::future<> {
+            stores::native_timer& timer) -> seastar::future<> {
               co_await with_directories(
                 templates(chosen, planned),
                 [&](std::span<const std::filesystem::path> roots)

@@ -1258,7 +1258,8 @@ SEGMENT_CASE(
   .groups = 1,
   .blocks = 1)
 SEGMENT_CASE(a8192, .payload_bytes = 128_KiB, .alignment = 8192)
-SEGMENT_CASE(a65536, .payload_bytes = 128_KiB, .alignment = 65536)
+// The largest segment alignment, at which every footer still fits its cap.
+SEGMENT_CASE(a32768, .payload_bytes = 128_KiB, .alignment = 32768)
 SEGMENT_CASE(singleton, .payload_bytes = 128_KiB, .groups = 8, .blocks = 1)
 SEGMENT_CASE(final_flush, .groups = 1, .blocks = 8)
 SEGMENT_CASE(footers32, .groups = 32, .blocks = 1, .window = 4)

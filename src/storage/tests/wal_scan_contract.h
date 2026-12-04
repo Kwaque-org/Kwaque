@@ -196,7 +196,8 @@ seastar::future<> seed_targets(
             targets[i].second,
             budget,
             limits(),
-            work));
+            work,
+            {}));
         take(published.failure.outcome());
         const local_segment_name name{
           targets[i].first.segment.segment(),
@@ -978,6 +979,29 @@ seastar::future<> packed_writes(
             && out.prepares.empty() && out.files.size() == 1
             && out.files[0].stop == wal_scan_stop::torn,
           "zeros inside a write after a cutoff were not a tear");
+        // A head shorter than the cutoff inside it lost certified bytes: a
+        // durable cutoff is never past the WAL's durable end. It is refused
+        // before anything is read, never ended as a tear.
+        const auto beyond = take(
+          local_wal_cursor::make(wal(1), runtime::file_position{a2_at}));
+        co_await put_wal(files, spec, wal(1), header + a1, drive);
+        auto short_head = co_await scan(
+          files,
+          owner,
+          spec,
+          budget,
+          head_control(),
+          *catalog,
+          out,
+          drive,
+          beyond);
+        require(
+          !short_head && short_head.error().code() == errc::wrong_context
+            && out.prepares.empty() && out.files.empty(),
+          "a head shorter than its cutoff was read, or ended as a tear");
+        require(
+          (co_await read_bytes(files, path, drive)) == header + a1,
+          "a refused head was changed");
     } catch (...) {
         failed.observe(std::current_exception());
     }
@@ -1155,7 +1179,8 @@ seastar::future<> rotated_chain(
     auto rejected = co_await scan(
       files, owner, spec, budget, chain_control(), targets, out, drive);
     require(
-      !rejected && out.prepares.empty(),
+      !rejected && rejected.error().code() == errc::wrong_context
+        && out.prepares.empty() && out.files.empty(),
       "a rotated file shorter than its sealed end was accepted");
 }
 

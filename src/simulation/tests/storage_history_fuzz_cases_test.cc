@@ -21,7 +21,9 @@ using namespace kwaque::simulation::testing;
 using kwaque::storage::testing::decode_history;
 using kwaque::storage::testing::encode_history;
 
-constexpr std::array<std::string_view, 8> seeds{
+// `crashed_damaged` crashes with the requests it offered still being
+// written, each write the device takes laid with one bit flipped.
+constexpr std::array<std::string_view, 9> seeds{
   "appended",
   "rolled",
   "removed",
@@ -29,7 +31,8 @@ constexpr std::array<std::string_view, 8> seeds{
   "crashed",
   "rolled_crash_all",
   "removed_names",
-  "appended_half"};
+  "appended_half",
+  "crashed_damaged"};
 
 // A seed of the target's corpus, as the fuzzing engine is handed it.
 std::vector<std::uint8_t> seed(std::string_view name) {

@@ -1,27 +1,55 @@
 #pragma once
 
+#include "src/runtime/file_error.h"
 #include "src/storage/local_metadata_layout.h"
 #include "src/storage/recovery_inventory.h"
 #include "src/storage/recovery_plan.h"
 #include "src/storage/recovery_publication.h"
 #include "src/storage/recovery_seal.h"
 #include "src/storage/retry_lookup.h"
+#include "src/storage/segment_leaf.h"
 #include "src/storage/sparse_index.h"
 #include "src/storage/tests/retry_test_support.h"
+#include "src/storage/tests/seeded_stream.h"
 #include "src/storage/tests/segment_scan_contract.h"
 #include "src/storage/tests/wal_test_support.h"
 
+#include <seastar/core/chunked_vector.hh>
 #include <seastar/util/alloc_failure_injector.hh>
+#include <seastar/util/defer.hh>
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <limits>
+#include <map>
+#include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
+
+namespace kwaque::storage {
+// What a contract asks of a decision log that no caller may: a decision
+// published and held as it is given, whatever would prove it, in the log's
+// one operation at a time.
+class recovery_decision_log_test_access final {
+public:
+    template<typename Log>
+    static seastar::future<runtime::result<recovery_decision_outcome>> persist(
+      Log& log,
+      local_recovery_decision value,
+      storage_alignment alignment,
+      codec::cooperative_work& work) {
+        auto entered = co_await log.enter(work, nullptr);
+        if (!entered) co_return runtime::failure(entered.error());
+        const auto taken = std::move(*entered);
+        co_return co_await log.persist(value, alignment, work);
+    }
+};
+} // namespace kwaque::storage
 
 namespace kwaque::storage::testing::recovery_contract {
 using installation_contract::descriptor;
@@ -70,13 +98,18 @@ inline recovery_target target_b() {
       local_publication_generation::make(1).value(),
       std::nullopt};
 }
+// The fixtures' scan limits, and a tail pass's window that holds every
+// PREPARE these stores keep.
 inline recovery_merge_limits merge_limits(std::uint32_t cursors = 2) {
     return {
       scan_contract::scan_limits(),
       segment_scan_contract::scan_limits(),
       cursors,
       16,
-      8};
+      8,
+      byte_count{storage::detail::recovery_write_bytes},
+      256,
+      byte_count{1_MiB}};
 }
 inline std::string segment_b_bytes() {
     return local_fixture::read("data_header_b")
@@ -189,6 +222,16 @@ inline std::string describe(const recovery_item& item) {
                      + " suf=" + number(value.suffix)
                      + " conf=" + number(value.conflicts)
                      + " unres=" + number(value.unresolved);
+          } else if constexpr (std::is_same_v<T, recovery_run_report>) {
+              return "run " + name(value.segment) + " "
+                     + number(value.begin.value()) + "-"
+                     + number(value.end.value())
+                     + " sat=" + number(value.satisfied)
+                     + " mat=" + number(value.materialize)
+                     + " cand=" + number(value.candidates)
+                     + " conf=" + number(value.conflicts)
+                     + " fo=" + number(value.footer_only)
+                     + " suf=" + number(value.suffix);
           } else {
               return "obligation " + name(value.segment)
                      + " sat=" + number(value.satisfied)
@@ -201,6 +244,16 @@ inline std::string describe(const recovery_item& item) {
       },
       item);
 }
+
+// Keeps every item a merge delivers.
+struct kept_items final {
+    std::vector<recovery_item>* out;
+    seastar::future<runtime::result<bool>>
+    operator()(const recovery_item& item) const {
+        out->push_back(item);
+        return seastar::make_ready_future<runtime::result<bool>>(true);
+    }
+};
 
 // Records every item, observes it in a planner when one is supplied, and
 // stops after `stop_after` items.
@@ -236,7 +289,8 @@ seastar::future<runtime::result<recovery_merge_result>> merge(
   std::size_t stop_after = std::numeric_limits<std::size_t>::max(),
   const local_shard_control& control = head_control(),
   recovery_planner* planner = nullptr,
-  recovery_tails* tails = nullptr) {
+  recovery_tails* tails = nullptr,
+  recovery_writes writes = recovery_writes::none) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     const std::array specs{spec};
@@ -254,12 +308,90 @@ seastar::future<runtime::result<recovery_merge_result>> merge(
       merge_limits(cursors),
       work,
       record{&out, planner, stop_after, &seen},
+      writes,
       resume,
       tails));
 }
 
-// A3's PREPARE, with the later fixtures.
+// Writes `tail` as a start's writing pass writes it, its PREPAREs read again
+// from the WAL on `spec` (detail::run_recovery_tail_pass(),
+// recovery_writes::rewrite): it must reach the boundary its proving pass
+// found, or the bytes changed under recovery (wrong_context).
+template<typename Backend, typename Owner>
+seastar::future<runtime::result<void>> write_tail(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const recovery_tails& tails,
+  const recovery_tail& tail,
+  workload_budget& budget,
+  codec::cooperative_work& work) {
+    using member = detail::recovery_tail_member;
+    struct writing final {
+        const recovery_tail* tail;
+        std::optional<runtime::operation_error> failure{};
+        bool reached{false};
+        static seastar::future<runtime::result<bool>> told() {
+            return seastar::make_ready_future<runtime::result<bool>>(true);
+        }
+        auto slot(const member&, const detail::recovery_tail_slot&) {
+            return told();
+        }
+        auto wait(const member&, const detail::recovery_tail_slot&) {
+            return told();
+        }
+        auto cover(const member&, bool, bool) { return told(); }
+        auto uncover(const member&) { return told(); }
+        auto region(const member&, const detail::recovery_tail_region&) {
+            return told();
+        }
+        auto prepare(const member&, const recovery_tail_prepare&) {
+            return told();
+        }
+        auto
+        finished(const member&, const detail::recovery_tail_outcome& walked) {
+            const auto& kept = tail->boundary;
+            reached = walked.boundary.has_value() == kept.has_value()
+                      && (!kept || walked.boundary->footer == kept->footer);
+            return told();
+        }
+        bool failed(const member&, const runtime::operation_error& why) {
+            failure = why;
+            return false;
+        }
+    } handler{&tail};
+    const auto& history = tail.history;
+    const std::array members{member{
+      0,
+      &tail.span,
+      wal_target{
+        history.segment,
+        history.alignment,
+        history.data_start,
+        history.profile,
+        tail.device},
+      &tail,
+      &spec}};
+    auto passed = co_await detail::run_recovery_tail_pass(
+      files,
+      owner,
+      spec,
+      0,
+      tails,
+      table_view<member>{members},
+      recovery_writes::rewrite,
+      budget,
+      work,
+      handler);
+    if (!passed) co_return runtime::failure(passed.error());
+    if (!handler.reached)
+        co_return runtime::failure(detail::path_error(errc::wrong_context));
+    co_return runtime::result<void>{};
+}
+
+// A3's and A4's PREPAREs, with the later fixtures.
 inline std::string prepare_a3();
+inline std::string prepare_a4(std::uint64_t physical = 3);
 
 // The store merge_pass reads: segments A and B interleaved in one head.
 template<typename Backend, typename Owner, typename Driver>
@@ -446,7 +578,8 @@ seastar::future<> merge_pass(
                            &out,
                            nullptr,
                            std::numeric_limits<std::size_t>::max(),
-                           &seen})))
+                           &seen},
+                         recovery_writes::none)))
                        .reloads;
     }
     require(
@@ -545,10 +678,10 @@ seastar::future<> merge_cases(
         interleaved(),
         std::nullopt,
         local_object_state::active,
-        {"region A 4096-4495 @content",
-         "slot A 4096 @adopt w4096",
+        {"slot A 4096 @adopt w4096",
          "slot A 4495 @materialize w12288",
          "region A 4495-8192 @materialized",
+         "region A 4096-4495 @content",
          "segment A boundary=4894 end clean sat=0 fo=0 mat=2 cand=0 suf=0 "
          "conf=0 unres=0"},
         "a block before damage and a lost one were not published"},
@@ -564,10 +697,10 @@ seastar::future<> merge_cases(
           + local_fixture::read("prepare_b1"),
         std::nullopt,
         local_object_state::active,
-        {"region A 4096-4495 @content",
-         "slot A 4495 @candidate w4096",
+        {"slot A 4495 @candidate w4096",
          "slot A 4096 @suffix_unsourced",
          "region A 4495-8192 @uncertified_tail",
+         "region A 4096-4495 @content",
          "segment A boundary=- unwritten tail sat=0 fo=0 mat=0 cand=1 suf=1 "
          "conf=0 unres=0"},
         "a PREPARE after a block without its own was filled"},
@@ -583,10 +716,10 @@ seastar::future<> merge_cases(
           + prepare_at(data_child(102), 12288, segment(), 2, 8192, 2),
         std::nullopt,
         local_object_state::active,
-        {"region A 4096-4495 @content",
-         "slot A 4096 @adopt w4096",
+        {"slot A 4096 @adopt w4096",
          "slot A 8192 @candidate w12288",
          "region A 4495-8192 @materialized",
+         "region A 4096-4495 @content",
          "segment A boundary=4495 end clean sat=0 fo=0 mat=1 cand=1 suf=0 "
          "conf=0 unres=0"},
         "a run before a lost group was not closed, or a slot after it filled"},
@@ -602,10 +735,10 @@ seastar::future<> merge_cases(
           + local_fixture::read("prepare_b1"),
         std::nullopt,
         local_object_state::active,
-        {"region A 4096-4495 @content",
-         "slot A 8192 @candidate w4096",
+        {"slot A 8192 @candidate w4096",
          "slot A 4096 @suffix_unsourced",
          "region A 4495-12288 @corruption",
+         "region A 4096-4495 @content",
          "segment A boundary=- unwritten corrupt sat=0 fo=0 mat=0 cand=1 "
          "suf=1 conf=0 unres=0"},
         "certified damage a later stamp proves was not corruption"},
@@ -642,6 +775,69 @@ seastar::future<> merge_cases(
           (co_await read_bytes(files, a, drive)) == test.segment_a,
           "merging changed segment bytes");
     }
+    // A sealed extent whose seal ended it below PREPAREs the WAL still
+    // holds, as a crash leaves it before a cut passes them: A3's slot is
+    // the sealed root's own position and A4's lies after the root. The seal
+    // left both out and its decision discarded them, so neither is a
+    // conflict and neither pins its WAL file, and the plan keeps the
+    // segment as it is.
+    {
+        const auto sealed = active_a() + local_fixture::read("sealed_a");
+        co_await write_bytes(files, a, sealed, drive);
+        co_await put_wal(
+          files,
+          spec,
+          wal(1),
+          interleaved() + prepare_a3() + prepare_a4(),
+          drive);
+        const std::array targets{
+          target_a(sealed_boundary(), local_object_state::sealed), target_b()};
+        auto planner = take(recovery_planner::make(targets, budget));
+        std::vector<std::string> out;
+        const auto merged = take(
+          co_await merge(
+            files,
+            owner,
+            spec,
+            budget,
+            targets,
+            out,
+            drive,
+            2,
+            std::nullopt,
+            std::numeric_limits<std::size_t>::max(),
+            head_control(),
+            &planner));
+        take(planner.finish(merged));
+        std::vector<std::string> a_items;
+        for (const auto& line : out)
+            if (
+              line.starts_with("slot A") || line.starts_with("region A")
+              || line.starts_with("segment A")
+              || line.starts_with("obligation A"))
+                a_items.push_back(line);
+        const std::vector<std::string> expected{
+          "slot A 4096 @satisfied_pinned w4096",
+          "slot A 4495 @satisfied_pinned w12288",
+          "slot A 8192 @excluded w16384",
+          "slot A 12288 @excluded w20480",
+          "segment A boundary=- cold clean sat=2 fo=0 mat=0 cand=0 suf=0 "
+          "conf=0 unres=0",
+          "obligation A sat=4 pinned=0"};
+        require(
+          a_items == expected,
+          "PREPAREs a sealed root left out were a conflict or pinned their "
+          "WAL file");
+        require(
+          planner.segments()[0].action == recovery_plan_action::retain
+            && planner.segments()[0].discarded == 2
+            && planner.segments()[0].candidates == 0 && planner.ready(),
+          "a sealed segment with PREPAREs its seal left out was not kept "
+          "as it is");
+        require(
+          (co_await read_bytes(files, a, drive)) == sealed,
+          "merging changed a sealed extent");
+    }
     // The same request encoded differently at A2's slot, under the footer
     // that names it there: the merge compares the two copies' exact children
     // and reports them differing.
@@ -669,9 +865,114 @@ seastar::future<> merge_cases(
       std::ranges::find(out, "slot A 4495 @differing_copies w12288")
         != out.end(),
       "differing copies of one slot were not compared");
+    // The merge keeps only the digest of a PREPARE it compares, and reads
+    // the PREPARE again from the WAL to name the field the copies differ
+    // in: the compressed child's length.
+    {
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        const std::array specs{spec};
+        std::vector<recovery_item> items;
+        take(
+          co_await drive.lifecycle(reconcile_local_recovery(
+            files,
+            owner,
+            std::span<const local_device_spec>{specs},
+            spec,
+            0,
+            head_control(),
+            std::nullopt,
+            targets,
+            budget,
+            merge_limits(),
+            work,
+            kept_items{&items},
+            recovery_writes::none)));
+        const auto differing = std::ranges::find_if(
+          items, [](const recovery_item& item) {
+              const auto* found = std::get_if<recovery_slot_report>(&item);
+              return found && found->position.value() == 4495
+                     && found->matched->classification
+                          == recovery_classification::conflict;
+          });
+        require(
+          differing != items.end()
+            && std::get<recovery_slot_report>(*differing).difference
+                 == recovery_copy_difference::length
+            && budget.snapshot().bytes == 0,
+          "differing copies were not named by their PREPARE read again");
+    }
+    // A run that holds a block differing from its PREPARE is never written
+    // again, so none of its slots counts as written again: not the
+    // identical one before it either.
+    {
+        auto planner = take(recovery_planner::make(targets, budget));
+        std::vector<std::string> planned;
+        const auto merged = take(
+          co_await merge(
+            files,
+            owner,
+            spec,
+            budget,
+            targets,
+            planned,
+            drive,
+            2,
+            std::nullopt,
+            std::numeric_limits<std::size_t>::max(),
+            head_control(),
+            &planner));
+        take(planner.finish(merged));
+        require(
+          planner.segments()[0].rewritten == 0,
+          "a slot of a run holding a differing block counted as written "
+          "again");
+    }
+    // One segment named twice is refused by the merge and by the planner,
+    // each on the canonical order it keeps.
+    {
+        const std::array twice{target_a(), target_b(), target_a()};
+        std::vector<std::string> refused;
+        const auto merged = co_await merge(
+          files, owner, spec, budget, twice, refused, drive);
+        require(
+          !merged && merged.error().code() == errc::invalid_argument
+            && refused.empty(),
+          "a merge took one segment twice");
+        const auto planner = recovery_planner::make(twice, budget);
+        require(
+          !planner && planner.error().code() == errc::invalid_argument,
+          "a planner took one segment twice");
+        // So is a catalog that lists one segment twice, before the inventory
+        // reads anything or holds any of the budget.
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        const std::array specs{spec};
+        const std::array listed{
+          recovery_catalog_entry{descriptor(), segment_head(), origin()},
+          recovery_catalog_entry{descriptor_b(), segment_head_b(), origin_b()},
+          recovery_catalog_entry{descriptor(), segment_head(), origin()}};
+        const auto found = co_await drive.lifecycle(open_recovery_inventory(
+          files,
+          owner,
+          std::span<const local_device_spec>{specs},
+          0,
+          listed,
+          {},
+          budget,
+          limits(),
+          work));
+        require(
+          !found && found.error().code() == errc::invalid_argument
+            && budget.snapshot().bytes == 0,
+          "an inventory took one segment twice");
+    }
 }
 
 // With `tails`, what the plan's publication writes first is kept there.
+// With recovery_writes::rewrite, the merge writes again the runs before each
+// recovered boundary that the WAL holds, as a start's does; without, it
+// classifies the store and changes nothing.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<recovery_planner> plan(
   Backend& files,
@@ -681,7 +982,8 @@ seastar::future<recovery_planner> plan(
   table_view<recovery_target> targets,
   Driver drive,
   const local_shard_control& control = head_control(),
-  recovery_tails* tails = nullptr) {
+  recovery_tails* tails = nullptr,
+  recovery_writes writes = recovery_writes::none) {
     auto planner = take(recovery_planner::make(targets, budget));
     std::vector<std::string> out;
     auto merged = take(
@@ -698,7 +1000,8 @@ seastar::future<recovery_planner> plan(
         std::numeric_limits<std::size_t>::max(),
         control,
         &planner,
-        tails));
+        tails,
+        writes));
     take(planner.finish(merged));
     co_return std::move(planner);
 }
@@ -726,10 +1029,11 @@ seastar::future<> plan_cases(
     const auto a = data_path(spec, segment());
     const auto wal_path = take(
       take(local_paths::make(spec.root)).wal(0, wal(1)));
-    // Planning writes nothing. Its WAL scan reads the head's first envelope
-    // in one bounded read and what follows the header twice (a first pass
-    // finds the last whole write), and its proving walk reads each PREPARE
-    // it substitutes once: no WAL byte is read more than once a pass.
+    // A plan made without writes changes nothing. Its WAL scan and its
+    // proving tail pass each read the head's first envelope in one bounded
+    // read; the scan reads what follows the header twice (a first pass finds
+    // the last whole write), and the pass the span of the tails' PREPAREs
+    // once: no WAL byte past the header is read more than once a pass.
     const auto wal_header = local_fixture::read("wal_header").size();
     const auto counted_plan =
       [&](auto&&... args) -> seastar::future<recovery_planner> {
@@ -750,7 +1054,7 @@ seastar::future<> plan_cases(
                store_contract::limits().operation_bytes.value()});
             require(
               *read_after - *read_before
-                <= first + 3 * (size > wal_header ? size - wal_header : 0),
+                <= 2 * first + 3 * (size > wal_header ? size - wal_header : 0),
               "planning read a WAL byte more than once a pass");
         }
         co_return planned;
@@ -1152,7 +1456,7 @@ inline std::string footer_a4() {
 inline std::string prepare_a3() {
     return prepare_at(data_child(102), 16384, segment(), 2, 8192, 2);
 }
-inline std::string prepare_a4(std::uint64_t physical = 3) {
+inline std::string prepare_a4(std::uint64_t physical) {
     return prepare_at(data_child(103), 20480, segment(), physical, 12288, 2);
 }
 
@@ -1207,6 +1511,20 @@ inline codec::content_digest suffix_identity(
     }
     le(entries.size());
     return exact_digest(framed);
+}
+// The plan a seal at `end` names over `entries`, the segment's PREPAREs:
+// the empty plan when the footer its publication pins already ends at or
+// after `end`, since nothing then comes from the WAL.
+inline codec::content_digest seal_plan(
+  std::uint64_t end,
+  const local_footer_reference& pin,
+  const std::vector<planned_prepare>& entries) {
+    return suffix_identity(
+      segment(),
+      end,
+      end <= pin.position().value() + pin.bytes().value()
+        ? std::vector<planned_prepare>{}
+        : entries);
 }
 
 // A decision record for segment A, encoded by the production codec as an
@@ -1719,6 +2037,318 @@ seastar::future<> decision_log_allocations(
     take(failed.outcome());
 }
 
+// The segment of generation `generation` beside segment(), and its
+// descriptor.
+inline segment_context decided_segment(std::uint64_t generation) {
+    return segment_context::make(
+             id<model::cluster_id>(0x11),
+             id<model::topic_id>(0x10),
+             id<model::range_id>(0x20),
+             id<model::segment_id>(0x30),
+             model::segment_generation::make(generation).value())
+      .value();
+}
+inline local_segment_descriptor decided_descriptor(std::uint64_t generation) {
+    auto value = descriptor();
+    value.segment = decided_segment(generation);
+    return value;
+}
+// A seal decision for that segment, as a failure seal makes one.
+inline local_recovery_decision decided_seal(std::uint64_t generation) {
+    return {
+      cursor(16384),
+      codec::immutable_object_digest{exact_digest(number(generation))},
+      decided_segment(generation),
+      runtime::file_position{8192},
+      local_recovery_action::seal_at,
+      generation};
+}
+
+// A log holds more decisions than one 128 KiB array holds (about 780) in
+// fragments that each stay one allocation: 1,024 seal decisions, one for
+// each segment of a failed device, are published and held, and none is
+// refused for room. A restart's discovery reads every one back into a
+// table of the same fragments. Retired, each file is unlinked and its
+// record leaves the log, with no directory sync; retired again, from a log
+// that holds it no more, it is answered gone. On a backend that can crash,
+// `crash` brings every unlinked one back, and the next life's discovery
+// reads them all again, within the bound: each was live at the last sync.
+// That life's log, made afresh, holds none of them, and unlinks each all
+// the same; the directory sync that begins a discovery makes the unlinks
+// durable. Once a segment's decision is retired, the log answers nothing
+// for it. crash() returns future<bool>: false where the backend cannot
+// crash, and otherwise powers the device on again.
+template<typename Backend, typename Owner, typename Driver, typename Crash>
+seastar::future<> decision_collection(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Crash crash) {
+    using control_type = local_control_owner<Backend, Owner>;
+    using allocator_type = local_id_allocator<Backend, Owner>;
+    using log_type = recovery_decision_log<Backend, Owner>;
+    using access = recovery_decision_log_test_access;
+    constexpr std::uint32_t count = 1024;
+    constexpr std::uint32_t room = 1100;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await seed_targets(files, owner, spec, budget, drive);
+    co_await put_wal(files, spec, wal(1), interleaved(), drive);
+    const auto paths = take(local_paths::make(spec.root));
+    // The WAL's directory is entered durably too, so that a crash leaves
+    // the store the next life opens.
+    {
+        const auto made = take(paths.wal(0, wal(1))).value();
+        const auto directory = made.substr(0, made.rfind('/'));
+        take(
+          co_await drive.lifecycle(files.sync_directory(take(
+            runtime::file_path::make(
+              directory.substr(0, directory.rfind('/')))))));
+    }
+    co_await write_bytes(
+      files,
+      take(paths.control(0)),
+      local_fixture::read("control_head"),
+      drive);
+    const auto record_path = [&](std::uint64_t sequence) {
+        return take(
+          paths.sequence_file(0, local_sequence_file::decision, sequence));
+    };
+    auto control = take(
+      co_await drive.lifecycle(
+        control_type::open(
+          files, owner, spec, 0, true, budget, limits(), work)));
+    std::unique_ptr<allocator_type> ids;
+    std::unique_ptr<log_type> log;
+    runtime::first_failure failed;
+    std::vector<recovery_decision_pin> pins;
+    bool crashed = false;
+    try {
+        ids = take(allocator_type::make(*control, budget, count));
+        log = take(
+          log_type::make(
+            files, owner, spec, 0, *ids, budget, {limits(), room}));
+        pins.reserve(count);
+        for (std::uint64_t generation = 1; generation <= count; ++generation) {
+            const auto made = take(
+              co_await drive.lifecycle(
+                access::persist(
+                  *log, decided_seal(generation), alignment(4096), work)));
+            require(
+              made.status == recovery_decision_status::created
+                && made.record.value == decided_seal(generation),
+              "a decision past one array's room was not held");
+            pins.push_back(made.record.pin);
+        }
+        require(
+          log->decisions().size() == count
+            && log->decisions().capacity() == room
+            && log->decisions()[count - 1].pin == pins.back(),
+          "the log does not hold every decision it made");
+
+        // A restart reads them all back, in fragments of at most 128 KiB.
+        std::vector<local_segment_descriptor> listed;
+        listed.reserve(count);
+        for (std::uint64_t generation = 1; generation <= count; ++generation)
+            listed.push_back(decided_descriptor(generation));
+        auto fields = take(control->snapshot()).fields;
+        const auto rediscover =
+          [&]() -> seastar::future<std::pair<
+                  recovery_decision_discovery,
+                  seastar::chunked_vector<recovery_decision_record>>> {
+            static_assert(
+              seastar::chunked_vector<
+                recovery_decision_record>::max_frag_bytes()
+              <= maximum_contiguous_allocation_bytes - 32);
+            seastar::chunked_vector<recovery_decision_record> found;
+            found.reserve(room);
+            std::uint32_t unmatched = 0;
+            auto discovered = take(
+              co_await drive.lifecycle(discover_recovery_decisions(
+                files,
+                owner,
+                spec,
+                0,
+                fields,
+                table_view<local_segment_descriptor>{listed},
+                budget,
+                {limits(), room},
+                work,
+                [&found](const recovery_decision_record& value) {
+                    found.push_back(value);
+                    return seastar::make_ready_future<runtime::result<bool>>(
+                      true);
+                },
+                [&unmatched](local_decision_sequence) noexcept {
+                    ++unmatched;
+                })));
+            require(
+              discovered.complete && unmatched == discovered.unmatched,
+              "a discovery did not read every record");
+            co_return std::pair{discovered, std::move(found)};
+        };
+        {
+            const auto [discovered, found] = co_await rediscover();
+            // Each published pin is read back once: sequences are distinct.
+            bool same = found.size() == count;
+            for (std::uint32_t at = 0; same && at != count; ++at)
+                same = std::ranges::count(pins, found[at].pin) == 1
+                       && found[at].value
+                            == decided_seal(found[at].value.owner_decision_id);
+            require(
+              discovered.decisions == count && discovered.unmatched == 0
+                && same,
+              "a restart did not read back every decision held");
+        }
+
+        // Retired, half of them leave the log and their files go.
+        for (std::uint32_t at = 0; at < count; at += 2)
+            require(
+              co_await drive.lifecycle(log->retire(pins[at].sequence)),
+              "a decision was not retired");
+        bool gone = log->decisions().size() == count / 2;
+        for (std::uint32_t at = 0; gone && at != count; ++at)
+            gone = (co_await present(
+                     files, record_path(pins[at].sequence.value()), drive))
+                   == (at % 2 == 1);
+        require(gone, "a retired decision stayed, or a held one went");
+        require(
+          !log->settled({decided_segment(1), runtime::file_position{8192}, 1})
+            && log->settled(
+              {decided_segment(2), runtime::file_position{8192}, 2}),
+          "a retired decision still answered, or a held one did not");
+        // Retired again: the log holds them no more and their files are
+        // gone, which it answers.
+        for (std::uint32_t at = 0; at < count; at += 2)
+            require(
+              co_await drive.lifecycle(log->retire(pins[at].sequence)),
+              "a decision retired twice was not answered gone");
+        require(
+          log->decisions().size() == count / 2,
+          "a second retirement changed what the log holds");
+
+        // Nothing synced the directory since: a crash brings every one
+        // back. The next life's owners are made afresh, its discovery reads
+        // them all again, and its log, which holds none of them, unlinks
+        // them all the same.
+        if (co_await crash()) {
+            bool back = true;
+            for (const auto& pin : pins)
+                back = back
+                       && co_await present(
+                         files, record_path(pin.sequence.value()), drive);
+            require(back, "a crash did not bring back an unsynced unlink");
+            // The dead process's owners let go of what they held, whatever
+            // their closes answer.
+            static_cast<void>(co_await drive.lifecycle(log->close()));
+            log.reset();
+            static_cast<void>(co_await drive.lifecycle(ids->close()));
+            ids.reset();
+            static_cast<void>(co_await drive.lifecycle(control->close()));
+            control.reset();
+            control = take(
+              co_await drive.lifecycle(
+                control_type::open(
+                  files, owner, spec, 0, true, budget, limits(), work)));
+            ids = take(allocator_type::make(*control, budget, count));
+            log = take(
+              log_type::make(
+                files, owner, spec, 0, *ids, budget, {limits(), room}));
+            fields = take(control->snapshot()).fields;
+            const auto [again, found] = co_await rediscover();
+            require(
+              again.decisions == count && found.size() == count,
+              "the decisions a crash brought back were not read");
+            for (std::uint32_t at = 0; at < count; at += 2)
+                require(
+                  co_await drive.lifecycle(log->retire(pins[at].sequence)),
+                  "a decision the log did not hold was not unlinked");
+            require(
+              log->decisions().size() == 0,
+              "a log made afresh held a decision it only unlinked");
+            bool unlinked = true;
+            for (std::uint32_t at = 0; unlinked && at != count; ++at)
+                unlinked
+                  = (co_await present(
+                      files, record_path(pins[at].sequence.value()), drive))
+                    == (at % 2 == 1);
+            require(unlinked, "the next life's log did not unlink them");
+        }
+        // The directory sync a discovery begins with makes the unlinks
+        // durable: a crash after it brings none back.
+        {
+            const auto [kept, found] = co_await rediscover();
+            require(
+              kept.decisions == count / 2 && found.size() == count / 2,
+              "a discovery did not read exactly the decisions left");
+        }
+        // A record naming no listed segment is never held nor counted
+        // against the limit: a catalog of the first quarter, under a limit
+        // of exactly the decisions it explains, reads the rest as unmatched.
+        {
+            const std::vector<local_segment_descriptor> quarter(
+              listed.begin(), listed.begin() + count / 4);
+            std::uint32_t held = 0;
+            std::vector<local_decision_sequence> unmatched;
+            unmatched.reserve(count);
+            const auto narrow = take(
+              co_await drive.lifecycle(discover_recovery_decisions(
+                files,
+                owner,
+                spec,
+                0,
+                fields,
+                table_view<local_segment_descriptor>{quarter},
+                budget,
+                {limits(), count / 8},
+                work,
+                [&held](const recovery_decision_record&) {
+                    ++held;
+                    return seastar::make_ready_future<runtime::result<bool>>(
+                      true);
+                },
+                [&unmatched](local_decision_sequence sequence) noexcept {
+                    unmatched.push_back(sequence);
+                })));
+            require(
+              narrow.complete && narrow.decisions == count / 8
+                && held == count / 8 && narrow.unmatched == 3 * count / 8
+                && unmatched.size() == 3 * count / 8,
+              "a record naming no listed segment was held or counted");
+        }
+        if (co_await crash()) {
+            crashed = true;
+            const auto [kept, found] = co_await rediscover();
+            require(
+              kept.decisions == count / 2 && found.size() == count / 2,
+              "an unlink a discovery made durable came back");
+        }
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    // What closes after a crash may fail; it lets go of what it held all
+    // the same.
+    runtime::first_failure closing;
+    if (log) closing.observe(co_await drive.lifecycle(log->close()));
+    log.reset();
+    if (ids) closing.observe(co_await drive.lifecycle(ids->close()));
+    ids.reset();
+    if (control) closing.observe(co_await drive.lifecycle(control->close()));
+    control.reset();
+    if (!crashed) take(closing.outcome());
+    take(failed.outcome());
+}
+
+// How many reads a file has had, where a backend can tell.
+struct uncounted_reads final {
+    std::optional<std::uint64_t>
+    operator()(const runtime::file_path&) const noexcept {
+        return std::nullopt;
+    }
+};
+
 // A segment tail leaves only inside a recovered seal that executes a durable
 // decision whose suffix plan the WAL still classifies: decision, sealed root,
 // truncation, flush, then the sealed publication. Every refusal changes
@@ -1728,13 +2358,15 @@ template<
   runtime::monotonic_clock Clock,
   typename Backend,
   typename Owner,
-  typename Driver>
+  typename Driver,
+  typename Reads = uncounted_reads>
 seastar::future<> recovered_seal(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
   workload_budget& budget,
-  Driver drive) {
+  Driver drive,
+  Reads reads = {}) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await seed_targets(files, owner, spec, budget, drive);
@@ -1767,7 +2399,7 @@ seastar::future<> recovered_seal(
           message);
     };
     const auto plan = [](std::uint64_t end) {
-        return suffix_identity(segment(), end, planned_a(2));
+        return seal_plan(end, active_boundary(), planned_a(2));
     };
     const auto suffix = active_a() + segment_scan_contract::block_a3()
                         + std::string(4096, '\0');
@@ -1889,6 +2521,17 @@ seastar::future<> recovered_seal(
         && index[1].logical_anchor().value() == 101
         && index[1].block_position().value() == 4495,
       "the recovered seal's walk did not index the extent it sealed");
+    // Its times are the walk's, which its root carries, and its leaf is the
+    // one A1's and A2's batches fold as a live seal of them would.
+    segment_content_leaf leaf;
+    for (const auto& child : children_a(2)) {
+        const auto fact = fact_of(child);
+        leaf.fold(fact.returned_span(), fact.submitted_digest());
+    }
+    require(
+      sealed.seal.times == std::optional{segment_scan_contract::times_a()}
+        && sealed.seal.leaf == std::optional{leaf},
+      "the recovered seal did not report its blocks' times and leaf");
     co_await expect_sealed("the recovered seal left a tail or wrong root");
     {
         // The sealed publication names that index, and its root opens.
@@ -1935,12 +2578,20 @@ seastar::future<> recovered_seal(
         drive))
         == retry_bundle_a(8192, children_a(2)),
       "the recovered seal's summary is not the facts of the blocks it kept");
-    // Repeating the decision finds it done, with the index it named.
+    // Repeating the decision finds it done, with the index it named and the
+    // times its sealed root carries: of the data file it reads the header
+    // its load checks, as it always did, and the sealed root once. Of its
+    // batches it saw none, so it has no leaf.
+    const auto before = reads(data);
     sealed = take(co_await execute(at_footer, 51));
+    const auto after = reads(data);
     require(
       sealed.already_sealed && sealed.seal.index
-        && sealed.seal.index->sequence().value() == 90,
-      "a completed seal ran again, or lost the index it named");
+        && sealed.seal.index->sequence().value() == 90
+        && sealed.seal.times == std::optional{segment_scan_contract::times_a()}
+        && !sealed.seal.leaf && (!before || !after || *after == *before + 2),
+      "a completed seal ran again, lost the index it named, or did not read "
+      "its root's times once");
     co_await expect_sealed("a completed seal changed bytes");
 
     // A crash after the root but before truncation, or after truncation but
@@ -2025,11 +2676,13 @@ seastar::future<> recovered_seal(
             require(
               ordinary.failure.failed() && !ordinary.boundary,
               "an ordinary seal ran on a recovered segment");
+            // Refused before what it is said to hold is looked at.
             auto written = co_await drive.lifecycle(writer->write_recovered(
               runtime::file_position{8192},
               co_await installation_contract::buffer_async(
                 segment_scan_contract::block_a3()),
-              work));
+              work,
+              recovered_write_staged{}));
             require(
               !written && written.error().code() == errc::closed,
               "a recovered segment was written outside a decided seal");
@@ -2072,6 +2725,123 @@ seastar::future<> recovered_seal(
       "a recovering segment did not seal at its decision");
 }
 
+// A recovered seal's write takes its staging from what its caller holds
+// only when that is a reservation of the writer's own budget, holding at
+// least the staging recovered_write_staging() priced, for a write that price
+// covers. A reservation of `other`, a budget the writer does not admit from,
+// is refused wrong_context; one holding less than the price, or a write
+// longer than the price covers, is refused invalid_argument. Each refusal
+// fails the owner and writes nothing; the price held, for a write it covers,
+// writes.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver>
+seastar::future<> recovered_write_staging_held(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  workload_budget& other) {
+    using writer_type = segment_writer<Backend, Owner, Clock>;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await seed_targets(files, owner, spec, budget, drive);
+    const auto data = data_path(spec, segment());
+    co_await write_bytes(files, data, active_a(), drive);
+    co_await put_publication(
+      files, spec, local_object_state::active, active_boundary(), 1, drive);
+    constexpr std::uint64_t unit = 4096;
+    const runtime::file_position at{active_a().size()};
+    enum class held_as : std::uint8_t {
+        foreign,
+        short_of_price,
+        longer,
+        price
+    };
+    struct attempt final {
+        held_as held;
+        std::optional<errc> refused;
+        const char* message;
+    };
+    for (const auto& each : std::array{
+           attempt{
+             held_as::foreign,
+             errc::wrong_context,
+             "a recovered write took its staging from another budget"},
+           attempt{
+             held_as::short_of_price,
+             errc::invalid_argument,
+             "a recovered write took its staging from a reservation holding "
+             "less than its price"},
+           attempt{
+             held_as::longer,
+             errc::invalid_argument,
+             "a recovered write longer than its staging's price was taken"},
+           attempt{
+             held_as::price,
+             std::nullopt,
+             "a recovered write its held staging covers was refused"}}) {
+        auto writer = take(
+          co_await drive.lifecycle(
+            writer_type::open_recovered_seal(
+              files,
+              owner,
+              spec,
+              0,
+              descriptor(),
+              origin(),
+              budget,
+              seal_config(70),
+              work)));
+        runtime::first_failure failed;
+        try {
+            const auto priced = take(
+              co_await drive.lifecycle(
+                writer->recovered_write_staging(byte_count{unit}, work)));
+            auto held = take(
+              each.held == held_as::foreign
+                ? other.try_reserve(priced)
+                : budget.try_reserve(
+                    each.held == held_as::short_of_price
+                      ? byte_count{priced.value() - 1}
+                      : priced));
+            const auto length = each.held == held_as::longer ? 2 * unit : unit;
+            auto written = co_await drive.lifecycle(writer->write_recovered(
+              at,
+              co_await installation_contract::buffer_async(
+                std::string(length, 'w'), unit),
+              work,
+              recovered_write_staged{&held, priced}));
+            if (each.refused)
+                require(
+                  !written && written.error().code() == *each.refused,
+                  each.message);
+            else
+                require(written.has_value(), each.message);
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        // A refusal failed the owner: its close reports it.
+        auto closed = co_await drive.lifecycle(writer->close());
+        if (each.refused && !failed.failed())
+            require(
+              !closed && closed.error().code() == *each.refused,
+              "a refused recovered write did not fail its owner");
+        else
+            failed.observe(closed);
+        take(failed.outcome());
+        const auto bytes = co_await read_bytes(files, data, drive);
+        require(
+          each.refused ? bytes == active_a()
+                       : bytes == active_a() + std::string(unit, 'w'),
+          each.refused ? "a refused recovered write changed bytes"
+                       : "a recovered write did not place its bytes");
+    }
+}
+
 // A completed recovered seal is durable as a whole: one flush of the data
 // file covers the root and the truncation before the sealed publication, so
 // a crash just after it keeps exactly the sealed extent and publication.
@@ -2108,7 +2878,7 @@ seastar::future<> crash_after_seal(
       64,
       local_recovery_action::seal_at,
       8192,
-      suffix_identity(segment(), 8192, planned_a(2)),
+      seal_plan(8192, active_boundary(), planned_a(2)),
       16384,
       drive);
     const auto root = sealed_root(
@@ -2200,7 +2970,7 @@ seastar::future<> reconstruction(
           sequence++,
           local_recovery_action::seal_at,
           end,
-          suffix_identity(segment(), end, planned_a(planned)),
+          seal_plan(end, active_boundary(), planned_a(planned)),
           content_end,
           drive);
         auto outcome = co_await execute_seal<Clock>(
@@ -2377,7 +3147,7 @@ seastar::future<> reconstruction(
           sequence++,
           local_recovery_action::seal_at,
           test.end,
-          suffix_identity(segment(), test.end, plan),
+          seal_plan(test.end, active_boundary(), plan),
           test.content_end,
           drive);
         auto outcome = take(
@@ -2502,7 +3272,7 @@ seastar::future<> reconstruction_residues(
           sequence++,
           local_recovery_action::seal_at,
           end,
-          suffix_identity(segment(), end, plan),
+          seal_plan(end, active_boundary(), plan),
           16384 + prepare.size(),
           drive);
         const auto done = take(
@@ -2526,17 +3296,19 @@ inline runtime::file_path parent_of(const runtime::file_path& path) {
       runtime::file_path::make(
         path.value().substr(0, path.value().rfind('/'))));
 }
-// A publication temporary of `path`, as the publisher names its first
-// attempt at `generation`.
-inline runtime::file_path
-temporary_of(const runtime::file_path& path, std::uint64_t generation) {
+// A publication temporary of `path`, as the publisher names its `attempt`
+// at `generation`.
+inline runtime::file_path temporary_of(
+  const runtime::file_path& path,
+  std::uint64_t generation,
+  std::uint8_t attempt = 0) {
     const auto split = path.value().rfind('/');
     return take(local_child_path(
       parent_of(path),
       take(local_temporary_name(
         take(runtime::file_name::make(path.value().substr(split + 1))),
         take(local_publication_generation::make(generation)),
-        0))));
+        attempt))));
 }
 struct decisions_seen final {
     std::vector<recovery_decision_record>* out;
@@ -2667,7 +3439,7 @@ seastar::future<> interruptions(
       65,
       local_recovery_action::seal_at,
       8192,
-      suffix_identity(segment(), 8192, planned_a(2)),
+      seal_plan(8192, pin_a3(), planned_a(2)),
       16384,
       drive);
     const auto root = sealed_root(
@@ -3084,7 +3856,8 @@ seastar::future<> device_gate(
             segment_head(),
             budget,
             limits(),
-            work)))
+            work,
+            {})))
            .failure.outcome());
     const auto temporary = temporary_of(
       take(data_paths.segment_file(
@@ -3677,23 +4450,6 @@ seastar::future<> source_cases(
     co_await put_wal(files, spec, wal(1), interleaved(), drive);
 }
 
-// A seeded stream of damage choices, so one seed replays one image exactly.
-class damage_random final {
-public:
-    explicit damage_random(std::uint64_t seed) noexcept
-      : state_(seed) {}
-    // Uniform in [0, bound).
-    std::uint64_t uniform(std::uint64_t bound) noexcept {
-        state_ += 0x9e3779b97f4a7c15ULL;
-        auto z = state_;
-        z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-        z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
-        return (z ^ (z >> 31U)) % bound;
-    }
-
-private:
-    std::uint64_t state_;
-};
 // The worst a crash may do to one 4-KiB page of a write no barrier covered.
 enum class page_damage : std::uint8_t { none, drop, corrupt };
 
@@ -3712,7 +4468,7 @@ inline std::string torn(
   std::size_t offset,
   std::uint64_t seed,
   page_damage most = page_damage::corrupt) {
-    damage_random random{seed};
+    seeded_stream random{seed};
     std::string image{before};
     if (image.size() < offset + written.size())
         image.resize(offset + written.size(), '\0');
@@ -3851,7 +4607,7 @@ seastar::future<> torn_seals(
           sequence++,
           local_recovery_action::seal_at,
           end,
-          suffix_identity(segment(), end, planned_a(planned)),
+          seal_plan(end, pin, planned_a(planned)),
           content_end,
           drive);
         auto outcome = co_await execute_seal<Clock>(
@@ -3919,11 +4675,14 @@ seastar::future<> torn_seals(
 // flushed footer and never loses a PREPARE: each stays satisfied, a sourced
 // suffix or a candidate. A torn WAL tail never ends the head before its
 // certified prefix.
-// Restart writes what its WAL fills before it publishes it. The store it
-// leaves is byte for byte the one the writer leaves with no crash, whatever
-// a crash during that write kept of it, and the next restart finds the
-// written objects intact and publishes nothing new. Planning writes nothing,
-// and a scope that stops writes nothing either.
+// Restart writes what its WAL fills before it publishes it, and writes again
+// what the WAL holds that it finds intact: the merge what lies before the
+// recovered boundary as it verifies it, the publication what lies after.
+// The store it leaves is byte for byte the one the writer leaves with no
+// crash, whatever a crash during that write kept of it, and the next restart
+// finds the written objects pinned and publishes nothing new. A plan made
+// without writes changes nothing, and a scope that stops writes nothing
+// either.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3984,6 +4743,7 @@ seastar::future<> materialization(
                  == recovery_plan_action::publish_recovering
             && planned.segments()[0].boundary == active_boundary()
             && planned.segments()[0].materialized == 2
+            && planned.segments()[0].rewritten == 0
             && (co_await read_bytes(files, data, drive)) == header_a,
           "the restart did not plan the WAL's suffix, or planning wrote it");
         auto outcome = take(
@@ -4024,42 +4784,60 @@ seastar::future<> materialization(
           again.targets[0].pin == active_boundary() && planned.ready()
             && planned.segments()[0].action == recovery_plan_action::retain
             && planned.segments()[0].materialized == 0
-            && tails.segments.empty(),
+            && planned.segments()[0].rewritten == 0 && tails.segments.empty(),
           "the next restart did not find the written suffix published");
     }
 
     // A crash during that write keeps any part of it: every image converges
-    // on the same boundary and bytes. What survived whole is taken, and an
-    // image that kept everything has nothing to write.
+    // on the same boundary and bytes. What survived whole is written again
+    // from the WAL with what did not, so each of A1 and A2 is filled or
+    // written again, and an image that kept everything is written again
+    // whole, by the merge that verifies its footer: that footer, found
+    // intact, was never proven durable by a flush of the restart's own. The
+    // merge writes only the bytes it found, so the image it leaves is the
+    // one it was given.
     for (std::uint64_t seed = 1; seed <= 16; ++seed) {
         const auto image = torn(header_a, active_a().substr(4096), 4096, seed);
         co_await write_bytes(files, data, image, drive);
         const std::array targets{target_a(), target_b()};
         recovery_tails tails;
         auto planned = co_await plan(
-          files, owner, spec, budget, targets, drive, head_control(), &tails);
+          files,
+          owner,
+          spec,
+          budget,
+          targets,
+          drive,
+          head_control(),
+          &tails,
+          recovery_writes::rewrite);
         const auto* tail = tails.find(0);
+        const auto rewritten = planned.segments()[0].rewritten;
         require(
           planned.ready() && planned.segments()[0].boundary == active_boundary()
-            && (tail || image == active_a())
-            && (!tail || (tail->boundary && tail->boundary->footer == active_boundary()))
+            && tails.failures.empty()
+            && (image == active_a()
+                  ? !tail && rewritten == 2
+                  : tail && tail->boundary
+                      && tail->boundary->footer == active_boundary()
+                      && tail->blocks + tail->rewritten == 2
+                      && rewritten == tail->rewritten)
             && (co_await read_bytes(files, data, drive)) == image,
-          "a torn suffix did not plan the same boundary");
+          "a torn suffix did not plan the same boundary, or to write every "
+          "slot the WAL holds");
         if (!tail) continue;
         seastar::abort_source abort;
         codec::cooperative_work work{codec::limits::defaults(), abort};
         take(
           co_await drive.lifecycle(
-            detail::materialize_recovery_tail(
-              files, owner, spec, spec, 0, tails, *tail, budget, work)));
+            write_tail(files, owner, spec, tails, *tail, budget, work)));
         require(
           (co_await read_bytes(files, data, drive)) == active_a(),
           "a torn suffix was not written back to the writer's bytes");
         // Written again over its own bytes, it changes nothing.
         take(
           co_await drive.lifecycle(
-            detail::materialize_recovery_tail(
-              files, owner, spec, spec, 0, tails, *tail, budget, work)));
+            write_tail(files, owner, spec, tails, *tail, budget, work)));
         require(
           (co_await read_bytes(files, data, drive)) == active_a(),
           "a second write of the suffix changed it");
@@ -4084,6 +4862,127 @@ seastar::future<> materialization(
             && (co_await read_bytes(files, published, drive)) == before,
           "an intact differing block was written over or published");
     }
+}
+
+// A write of what the merge writes again is refused for admission: the
+// merge keeps the refusal as that segment's write failure, and the
+// publications neither try the segment nor try it again, since nothing they
+// do redoes the merge's write. It keeps its publication as it was and the
+// restart is incomplete, while the segment before it, whose publication
+// then runs alone, is published. `ready` is told the second segment's data file
+// before the merge and answers whether its caller's environment refuses
+// that file's next write for admission; unrefused, both are published.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Ready>
+seastar::future<> merge_write_refused(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Ready ready) {
+    co_await seed_targets(files, owner, spec, budget, drive);
+    co_await put_wal(files, spec, wal(1), interleaved(), drive);
+    const auto paths = take(local_paths::make(spec.root));
+    const auto data = data_path(spec, segment());
+    co_await write_bytes(files, data, active_a(), drive);
+    co_await write_bytes(
+      files, data_path(spec, segment_b()), segment_b_bytes(), drive);
+    co_await put_publication(
+      files, spec, local_object_state::active, std::nullopt, 1, drive);
+    co_await put_publication(
+      files,
+      spec,
+      local_object_state::active,
+      std::nullopt,
+      1,
+      drive,
+      segment_b());
+    const auto published = take(paths.segment_file(
+      0,
+      {segment().segment(), segment().generation()},
+      local_segment_file::published));
+    const auto before = co_await read_bytes(files, published, drive);
+    // Segment B is listed before segment A, whose publication would then
+    // run beside the other.
+    const std::array catalog{
+      recovery_catalog_entry{descriptor_b(), segment_head_b(), origin_b()},
+      recovery_catalog_entry{descriptor(), segment_head(), origin()}};
+    auto found = take(
+      co_await inventory(
+        files,
+        owner,
+        spec,
+        budget,
+        catalog,
+        std::span<const recovery_decision_record>{},
+        drive));
+    const bool armed = ready(data);
+    recovery_tails tails;
+    auto planned = co_await plan(
+      files,
+      owner,
+      spec,
+      budget,
+      found.targets,
+      drive,
+      head_control(),
+      &tails,
+      recovery_writes::rewrite);
+    // A run whose write was refused is not counted as written again.
+    const auto segments = planned.segments();
+    require(
+      planned.ready() && segments.size() == 2
+        && segments[0].action == recovery_plan_action::publish_recovering
+        && segments[1].action == recovery_plan_action::publish_recovering
+        && segments[0].rewritten != 0 && (segments[1].rewritten == 0) == armed,
+      "the restart did not plan to write both segments' runs again, or "
+      "counted a refused one as written");
+    const auto* refused = tails.failure(1);
+    require(
+      armed == (refused != nullptr)
+        && (!refused || detail::recovery_admission_refused(*refused)),
+      "the merge's refused write was not kept as its segment's failure");
+    const auto outcome = take(
+      co_await publish<Clock>(
+        files,
+        owner,
+        spec,
+        budget,
+        planned,
+        found,
+        tails,
+        std::span<const recovery_visibility>{},
+        80,
+        drive));
+    require(
+      outcome.segments.size() == 2 && outcome.segments[0].published,
+      "the segment before was not published");
+    if (!armed) {
+        require(
+          outcome.complete && outcome.segments[1].published,
+          "an unrefused merge left a segment unpublished");
+        co_return;
+    }
+    // Only the first segment's publication runs, alone: none is refused
+    // beside another, so none is tried again.
+    const auto& failed = outcome.segments[1];
+    require(
+      outcome.retried == 0,
+      "a segment whose merge write was refused was tried beside another, "
+      "and again");
+    require(
+      !outcome.complete && !failed.published && failed.failure
+        && failed.failure->code() == refused->code()
+        && runtime::file_detail(*failed.failure)
+             == runtime::file_detail(*refused)
+        && (co_await read_bytes(files, published, drive)) == before,
+      "a segment whose merge write was refused was published, or its "
+      "failure is not the merge's");
 }
 
 // A write or flush of what restart writes back fails: the publication does
@@ -4143,14 +5042,21 @@ seastar::future<> materialization_failure(
           found.targets,
           drive,
           head_control(),
-          &tails);
+          &tails,
+          recovery_writes::rewrite);
+        // Lost, both are filled after the recovered boundary; found under
+        // the footer an earlier attempt wrote, the merge writes them again.
+        const auto* tail = tails.find(0);
         require(
           planned.ready()
             && planned.segments()[0].action
                  == recovery_plan_action::publish_recovering
             && planned.segments()[0].boundary == active_boundary()
-            && (attempt != 0 || planned.segments()[0].materialized == 2),
-          "the restart did not plan the WAL's suffix");
+            && (attempt != 0 || planned.segments()[0].materialized == 2)
+            && tails.failures.empty()
+            && (tail ? tail->blocks + tail->rewritten == 2
+                     : planned.segments()[0].rewritten == 2),
+          "the restart did not plan the WAL's suffix, found or not");
         const bool armed = attempt == 0 && ready(data);
         auto outcome = take(
           co_await publish<Clock>(
@@ -4313,15 +5219,118 @@ struct observed_merge final {
     }
 };
 
-// Keeps every item a merge delivers.
-struct kept_items final {
-    std::vector<recovery_item>* out;
-    seastar::future<runtime::result<bool>>
-    operator()(const recovery_item& item) const {
-        out->push_back(item);
-        return seastar::make_ready_future<runtime::result<bool>>(true);
+// A walk another suspends writes what it assembled through its last whole
+// unit only: never the unit the object after it may share. Segment A holds
+// A1, A2 and footer_a in one unit, and only A1's PREPARE survives, so A2 is a
+// block no PREPARE names, with one copy. With one walk open and a queue of
+// one, the walk of segment A takes A1 when the next PREPARE naming A runs
+// its queue; the walk of segment B then opens and suspends it after A1; it
+// resumes with what the file holds of that unit, finds A2, and lets its run
+// go. No write of the file of segment A reaches A2, and the file is as it
+// was. `watch(path)` begins watching the backend's writes to `path` and
+// returns a callable that answers whether any reached [begin, end), where
+// the backend can tell.
+template<typename Backend, typename Owner, typename Driver, typename Watch>
+seastar::future<> suspension_pieces(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Watch watch) {
+    co_await seed_targets(files, owner, spec, budget, drive);
+    const auto a = data_path(spec, segment());
+    co_await write_bytes(files, a, active_a(), drive);
+    co_await write_bytes(
+      files, data_path(spec, segment_b()), segment_b_bytes(), drive);
+    co_await put_wal(
+      files,
+      spec,
+      wal(1),
+      local_fixture::read("wal_header") + local_fixture::read("prepare_a1")
+        + local_fixture::read("prepare_b1")
+        + prepare_at(data_child(102), 12288, segment(), 2, 8192, 2),
+      drive);
+    const std::array specs{spec};
+    const std::array targets{target_b(), target_a()};
+    auto limits = merge_limits(1);
+    limits.pending = 1;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    std::vector<std::string> out;
+    std::size_t seen = 0;
+    recovery_tails tails;
+    const auto reached = watch(a);
+    const auto merged = take(
+      co_await drive.lifecycle(reconcile_local_recovery(
+        files,
+        owner,
+        std::span<const local_device_spec>{specs},
+        spec,
+        0,
+        head_control(),
+        std::nullopt,
+        targets,
+        budget,
+        limits,
+        work,
+        record{&out, nullptr, std::numeric_limits<std::size_t>::max(), &seen},
+        recovery_writes::rewrite,
+        std::nullopt,
+        &tails)));
+    const auto a2 = segment_scan_contract::a2_at();
+    const auto touched = reached(a2, segment_scan_contract::footer_a_at());
+    require(
+      merged.reloads == 1 && (!touched || !*touched)
+        && std::ranges::find(out, "slot A 4096 @satisfied w4096") != out.end()
+        && std::ranges::find(out, "slot A 4495 @footer_only") != out.end(),
+      "a suspended walk wrote a unit a block no PREPARE names shares");
+    require(
+      (co_await read_bytes(files, a, drive)) == active_a(),
+      "a suspended walk changed its segment");
+}
+
+// How many slots of each case each segment's items cover, slot and run
+// items alike, beside every other item as it is: what a record pool that
+// counts runs must keep of an enumeration.
+inline std::map<std::string, std::uint64_t>
+classified_slots(const std::vector<std::string>& lines) {
+    std::map<std::string, std::uint64_t> counts;
+    const auto classified = [](recovery_classification value) {
+        return std::to_string(static_cast<unsigned>(value));
+    };
+    for (const auto& line : lines) {
+        std::istringstream in{line};
+        std::string kind, segment, at;
+        in >> kind >> segment >> at;
+        if (kind == "slot") {
+            std::string label;
+            in >> label;
+            for (const auto& known : recovery_cases())
+                if (known.label == label)
+                    ++counts[segment + " " + classified(known.classification)];
+            continue;
+        }
+        if (kind != "run") {
+            ++counts[line];
+            continue;
+        }
+        const std::array named{
+          std::pair{"sat=", recovery_classification::satisfied},
+          std::pair{"mat=", recovery_classification::materialize},
+          std::pair{"cand=", recovery_classification::candidate},
+          std::pair{"conf=", recovery_classification::conflict},
+          std::pair{"fo=", recovery_classification::footer_only},
+          std::pair{"suf=", recovery_classification::suffix}};
+        for (std::string field; in >> field;)
+            for (const auto& [prefix, value] : named)
+                if (field.starts_with(prefix))
+                    counts[segment + " " + classified(value)] += std::stoul(
+                      field.substr(std::string_view{prefix}.size()));
     }
-};
+    std::erase_if(counts, [](const auto& entry) { return entry.second == 0; });
+    return counts;
+}
 
 // Scans stay bounded and give way to other work. Cancellation after any
 // delivered item, or from another task while the merge runs, ends it as
@@ -4379,7 +5388,8 @@ seastar::future<> bounded_scanning(
           budget,
           limits,
           work,
-          visit));
+          visit,
+          recovery_writes::none));
     };
     const auto prefix = [](
                           const std::vector<std::string>& part,
@@ -4546,6 +5556,34 @@ seastar::future<> bounded_scanning(
         }
         co_await unchanged("a bounded merge kept a charge");
     }
+    // A record pool of every size up to one that never fills. This store
+    // keeps at most three records at once, its three PREPAREs, queued until
+    // the scan ends: from three on, the enumeration is the one above. A
+    // smaller pool runs every queue when it fills, and counts the open runs
+    // while more than half of it still waits: its run items and the slots
+    // it kept cover as many slots of each case, in each segment, as the
+    // unconstrained merge reports, beside the same regions, segment reports
+    // and obligation rows.
+    bool counted = false;
+    for (std::uint32_t records = 1; records <= 8; ++records) {
+        auto pooled = merge_limits();
+        pooled.records = records;
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        std::vector<std::string> out;
+        std::uint64_t peak = 0;
+        take(co_await run(work, pooled, observed_merge{&out, &budget, &peak}));
+        const bool runs = std::ranges::any_of(
+          out, [](const auto& line) { return line.starts_with("run "); });
+        counted = counted || runs;
+        require(
+          (records < 3 || out == expected)
+            && classified_slots(out) == classified_slots(expected),
+          "a record pool changed what the merge classifies, or one that "
+          "never fills its enumeration");
+        co_await unchanged("a merge on a small record pool kept a charge");
+    }
+    require(counted, "no record pool counted a run");
 #if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION) && !defined(SEASTAR_DEBUG)
     // Planning, the merge's synchronous consumer, failing at its at-th
     // allocation: it throws, nothing stays charged, and once no failure is
@@ -4567,7 +5605,8 @@ seastar::future<> bounded_scanning(
             budget,
             merge_limits(),
             work,
-            kept_items{&items})));
+            kept_items{&items},
+            recovery_writes::none)));
         auto& injector = seastar::memory::local_failure_injector();
         bool reached = false;
         for (std::size_t at = 0; at != 1024; ++at) {
@@ -4594,6 +5633,434 @@ seastar::future<> bounded_scanning(
         require(reached, "planning allocations were never all passed");
     }
 #endif
+}
+
+// A run a full record pool counts, then a stop: segment A holds A1, A2 and
+// a third block packed from its data start, with no footer after them and
+// zeros to the end of their unit, and only A2's PREPARE survives, so A1 and
+// the third are blocks no PREPARE names, on both sides of a slot the WAL
+// names. A pool of one record counts A1 and A2, and the walk stops at the
+// zeros with A2's PREPARE handed to the segment's tail and the third block
+// waiting. Each run item names the slots it counts: no slot item of its
+// segment lies inside the range it names. And the items cover as many slots
+// of each case as a pool that never fills reports.
+template<typename Backend, typename Owner, typename Driver>
+seastar::future<> folded_stop(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive) {
+    co_await seed_targets(files, owner, spec, budget, drive);
+    const auto third_at = segment_scan_contract::footer_a_at();
+    co_await write_bytes(
+      files,
+      data_path(spec, segment()),
+      local_fixture::read("data_header_a") + local_fixture::read("block_a1")
+        + local_fixture::read("block_a2")
+        + segment_scan_contract::block_a(102, 2, third_at, false, 2)
+        + std::string(
+          8192 - third_at
+            - segment_scan_contract::block_a(102, 2, third_at, false, 2).size(),
+          '\0'),
+      drive);
+    co_await put_wal(
+      files,
+      spec,
+      wal(1),
+      local_fixture::read("wal_header")
+        + prepare_at(
+          local_fixture::read("child_a2"),
+          4096,
+          segment(),
+          1,
+          segment_scan_contract::a2_at(),
+          2),
+      drive);
+    const std::array specs{spec};
+    const std::array targets{target_a()};
+    const auto enumerated =
+      [&](std::uint32_t records) -> seastar::future<std::vector<std::string>> {
+        auto limits = merge_limits();
+        limits.records = records;
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        std::vector<std::string> out;
+        std::size_t seen = 0;
+        take(
+          co_await drive.lifecycle(reconcile_local_recovery(
+            files,
+            owner,
+            std::span<const local_device_spec>{specs},
+            spec,
+            0,
+            head_control(),
+            std::nullopt,
+            targets,
+            budget,
+            limits,
+            work,
+            record{
+              &out, nullptr, std::numeric_limits<std::size_t>::max(), &seen},
+            recovery_writes::none)));
+        co_return out;
+    };
+    const auto whole = co_await enumerated(256);
+    bool counted = false;
+    for (std::uint32_t records = 1; records <= 4; ++records) {
+        const auto out = co_await enumerated(records);
+        for (const auto& line : out) {
+            std::istringstream run{line};
+            std::string kind, segment, range;
+            run >> kind >> segment >> range;
+            if (kind != "run") continue;
+            counted = true;
+            const auto dash = range.find('-');
+            const auto begin = std::stoull(range.substr(0, dash));
+            const auto end = std::stoull(range.substr(dash + 1));
+            for (const auto& other : out) {
+                std::istringstream slot{other};
+                std::string named, of, at;
+                slot >> named >> of >> at;
+                require(
+                  named != "slot" || of != segment || std::stoull(at) < begin
+                    || std::stoull(at) > end,
+                  "a run item named a range that holds a slot delivered "
+                  "apart");
+            }
+        }
+        require(
+          classified_slots(out) == classified_slots(whole),
+          "a record pool that counted a run before a stop changed what the "
+          "merge classifies");
+    }
+    require(counted, "no record pool counted a run");
+}
+
+// A tail walk suspended between serves of its pass resumes where it stood,
+// reading nothing again. Segment A's first block, A1, is zeroed and A2 and
+// footer_a follow intact; the WAL holds A1's PREPARE, B1's and A2's, in that
+// order. A1 is the first damage, so every PREPARE of A after it is A's tail.
+// A window that holds every PREPARE serves A once; the least window holds
+// none, so the pass serves A from the scan's hands at each PREPARE of it: A1
+// is filled, the walk suspended before A2 and resumed for it, where it finds
+// A2 intact and footer_a covering both. Each pass delivers the same items,
+// writes nothing, and the second resumes A's walk once. B has no tail: its
+// items come before the pass, and its obligation row, made first, before
+// A's.
+template<typename Backend, typename Owner, typename Driver>
+seastar::future<> tail_pass_serves(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive) {
+    co_await seed_targets(files, owner, spec, budget, drive);
+    const auto a = data_path(spec, segment());
+    auto damaged = active_a();
+    std::fill(
+      damaged.begin() + 4096,
+      damaged.begin()
+        + static_cast<std::ptrdiff_t>(segment_scan_contract::a2_at()),
+      '\0');
+    co_await write_bytes(files, a, damaged, drive);
+    co_await write_bytes(
+      files, data_path(spec, segment_b()), segment_b_bytes(), drive);
+    co_await put_wal(files, spec, wal(1), interleaved(), drive);
+    const std::array specs{spec};
+    const std::array targets{target_a(), target_b()};
+    const auto passed = [&](byte_count window)
+      -> seastar::future<std::pair<std::vector<std::string>, std::uint32_t>> {
+        auto limits = merge_limits();
+        limits.tail_window = window;
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        std::vector<std::string> out;
+        std::size_t seen = 0;
+        const auto merged = take(
+          co_await drive.lifecycle(reconcile_local_recovery(
+            files,
+            owner,
+            std::span<const local_device_spec>{specs},
+            spec,
+            0,
+            head_control(),
+            std::nullopt,
+            targets,
+            budget,
+            limits,
+            work,
+            record{
+              &out, nullptr, std::numeric_limits<std::size_t>::max(), &seen},
+            recovery_writes::none)));
+        co_return std::pair{std::move(out), merged.tail_resumptions};
+    };
+    const std::vector<std::string> expected{
+      "region wal1 4096-16384 @content",
+      "slot B 4096 @satisfied w8192",
+      "region B 4096-8192 @content",
+      "segment B boundary=4535 end clean sat=1 fo=0 mat=0 cand=0 suf=0 "
+      "conf=0 unres=0",
+      "region A 4096-4495 @materialized",
+      "slot A 4096 @materialize w4096",
+      "slot A 4495 @satisfied w12288",
+      "segment A boundary=4894 end clean sat=1 fo=0 mat=1 cand=0 suf=0 "
+      "conf=0 unres=0",
+      "obligation B sat=1 pinned=0",
+      "obligation A sat=2 pinned=0"};
+    const auto [whole, once] = co_await passed(byte_count{1_MiB});
+    const auto [served, resumed] = co_await passed(
+      minimum_recovery_tail_window);
+    require(
+      whole == expected && once == 0 && served == expected && resumed == 1,
+      "a tail walk resumed by a later serve of its pass changed the merge, or "
+      "was not suspended");
+    require(
+      (co_await read_bytes(files, a, drive)) == damaged,
+      "a proving tail pass changed its segment");
+}
+
+// Sealed target `index` of sealed_catalog(): a segment of its own, with a
+// sealed root.
+inline recovery_target sealed_target(std::uint32_t index) {
+    std::array<std::uint8_t, 16> bytes{};
+    bytes.fill(0x40);
+    bytes[14] = static_cast<std::uint8_t>(index >> 8U);
+    bytes[15] = static_cast<std::uint8_t>(index);
+    const auto context = take(
+      segment_context::make(
+        id<model::cluster_id>(0x11),
+        id<model::topic_id>(0x10),
+        id<model::range_id>(0x22),
+        take(model::segment_id::make(bytes)),
+        take(model::segment_generation::make(1))));
+    auto described = descriptor();
+    described.segment = context;
+    return {
+      described,
+      take(segment_header::make(context, alignment(4096))),
+      origin(),
+      local_object_state::sealed,
+      take(local_publication_generation::make(1)),
+      sealed_boundary()};
+}
+// A merge over a restart's catalog of `sealed` sealed segments, none of
+// which the WAL names, beside A and B, with only `room` of the budget free.
+// A sealed target is never walked: the merge keeps its state and its
+// catalog entry, and the walks it opens, at most `cursors` at once, keep
+// their file, scanner and write in that many cursors, not one for each
+// target. The merge delivers A's and B's items as a merge over them alone
+// does, and one report for each sealed target, in target order. Over 510
+// and 1,022 sealed targets (512 and 1,024 in all) it needs 2,826,240 and
+// 4,079,616 bytes, 2,448 a target, and runs by default in 1 MiB more than
+// it needs over 1,022. A merge that kept a cursor for every target needed
+// 3,866,624 and 6,172,672, 4,504 a target: a cursor is 1,104 bytes, and 64
+// of them, a table's fragment, are 70,656, which the test charge prices at
+// 128 KiB.
+template<typename Backend, typename Owner, typename Driver>
+seastar::future<> sealed_catalog(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  std::uint32_t sealed = 1022,
+  byte_count room = byte_count{4_MiB + 912_KiB}) {
+    co_await seed_targets(files, owner, spec, budget, drive);
+    co_await write_bytes(files, data_path(spec, segment()), active_a(), drive);
+    co_await write_bytes(
+      files, data_path(spec, segment_b()), segment_b_bytes(), drive);
+    co_await put_wal(files, spec, wal(1), interleaved(), drive);
+    std::vector<recovery_target> targets{target_a(), target_b()};
+    std::vector<std::string> alone;
+    take(co_await merge(files, owner, spec, budget, targets, alone, drive));
+    targets.reserve(targets.size() + sealed);
+    for (std::uint32_t i = 0; i < sealed; ++i)
+        targets.push_back(sealed_target(i));
+    const auto limit = budget.limits().bytes;
+    std::optional<workload_reservation> held;
+    if (room < limit)
+        held = take(
+          budget.try_reserve(byte_count{limit.value() - room.value()}));
+    std::vector<std::string> out;
+    const auto merged = co_await merge(
+      files, owner, spec, budget, targets, out, drive);
+    held.reset();
+    if (!merged)
+        throw std::runtime_error(
+          "a merge over " + std::to_string(sealed)
+          + " sealed targets beside two it walks was refused with "
+          + std::to_string(room.value())
+          + " bytes free: " + merged.error().render());
+    const std::string cold{
+      "segment ? boundary=- cold clean sat=0 fo=0 mat=0 cand=0 suf=0 conf=0 "
+      "unres=0"};
+    std::vector<std::string> walked;
+    std::uint32_t reported = 0;
+    for (const auto& line : out)
+        if (line == cold)
+            ++reported;
+        else
+            walked.push_back(line);
+    require(
+      walked == alone && reported == sealed,
+      "a merge over sealed targets beside two it walks delivered other items "
+      "for those two, or not one report for each sealed target");
+}
+
+// What watched_owner throws when it is told to.
+struct thrown_find final : std::runtime_error {
+    thrown_find()
+      : std::runtime_error{"a find threw"} {}
+};
+// The owner of the segment directories a find reaches: it notes what
+// `budget` holds the first time it is asked, then answers as `owner` does,
+// or throws thrown_find when `throws`.
+template<typename Owner>
+struct watched_owner final {
+    Owner& owner;
+    const workload_budget& budget;
+    bool throws{false};
+    std::optional<workload_budget_snapshot> seen{};
+
+    seastar::future<runtime::result<void>>
+    validate(const local_device_spec& spec) {
+        if (!seen) seen = budget.snapshot();
+        if (throws)
+            return seastar::make_exception_future<runtime::result<void>>(
+              thrown_find{});
+        return owner.validate(spec);
+    }
+};
+// An inventory over a catalog of A, active, and `gone` segments of their
+// own (sealed_target()'s) that their owner says expire and no device holds.
+// While it lives the inventory holds the charge of its entries and its
+// targets, one of each for every catalog segment, and nothing more. Its
+// table of finds, one for every catalog segment, is charged apart while the
+// finds run, and that charge goes with the table when the inventory
+// returns, as it does when a find fails or throws. An inventory that kept
+// the finds' charge with its own held 2,048 bytes more for every catalog
+// segment, the test charge's price of a 1,120-byte find 64 to a fragment,
+// through the merge and the publications.
+template<typename Backend, typename Owner, typename Driver>
+seastar::future<> inventory_charge(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  std::uint32_t gone = 1023) {
+    co_await seed_targets(files, owner, spec, budget, drive);
+    co_await write_bytes(files, data_path(spec, segment()), active_a(), drive);
+    co_await put_publication(
+      files, spec, local_object_state::active, std::nullopt, 1, drive);
+    // What an inventory over `count` catalog segments keeps of the budget.
+    const auto kept = [&budget](std::size_t count) {
+        const auto entries = take(
+          chunked_allocation_charge(budget, count, sizeof(recovery_entry)));
+        const auto targets = take(
+          chunked_allocation_charge(budget, count, sizeof(recovery_target)));
+        return take(budget.reservation_charge(
+                      byte_count{entries.value() + targets.value()}))
+          .value();
+    };
+    // The catalog entry of sealed_target(index), which no device holds.
+    const auto nowhere = [](std::uint32_t index) {
+        const auto other = sealed_target(index);
+        return recovery_catalog_entry{other.descriptor, other.header, origin()};
+    };
+    std::vector<recovery_catalog_entry> catalog{
+      recovery_catalog_entry{descriptor(), segment_head(), origin()}};
+    catalog.reserve(std::size_t{1} + gone);
+    const auto base = budget.snapshot();
+    const auto unchanged = [&budget, &base] {
+        const auto now = budget.snapshot();
+        return now.bytes == base.bytes && now.tasks == base.tasks;
+    };
+    for (const std::size_t listed : {std::size_t{1}, std::size_t{1} + gone}) {
+        while (catalog.size() < listed) {
+            auto expiring = nowhere(
+              static_cast<std::uint32_t>(catalog.size() - 1));
+            expiring.expiring = deletion_authorization{
+              expiring.descriptor.segment, std::nullopt};
+            catalog.push_back(std::move(expiring));
+        }
+        watched_owner<Owner> watched{owner, budget};
+        workload_budget_snapshot held;
+        {
+            const auto found = take(
+              co_await inventory(
+                files,
+                watched,
+                spec,
+                budget,
+                catalog,
+                std::span<const recovery_decision_record>{},
+                drive));
+            held = budget.snapshot();
+            const auto last = listed == 1 ? recovery_entry_state::target
+                                          : recovery_entry_state::gone;
+            require(
+              found.entries.size() == listed && found.targets.size() == 1
+                && found.entries.front().state == recovery_entry_state::target
+                && found.entries.back().state == last
+                && found.held.bytes().value() == held.bytes - base.bytes,
+              "an inventory did not find A, or a segment no device holds "
+              "that its owner says expires was not gone");
+        }
+        if (
+          held.bytes - base.bytes != kept(listed)
+          || held.tasks != base.tasks + 1)
+            throw std::runtime_error(
+              "an inventory over a catalog of " + std::to_string(listed)
+              + " kept " + std::to_string(held.bytes - base.bytes)
+              + " bytes of the budget, where its entries and its targets "
+                "are charged "
+              + std::to_string(kept(listed)));
+        require(
+          watched.seen && watched.seen->bytes > held.bytes
+            && watched.seen->tasks == held.tasks + 1,
+          "an inventory's table of finds was not charged apart while its "
+          "finds ran");
+        require(unchanged(), "an inventory left the budget charged when gone");
+    }
+    // A find that fails: a segment no device holds and its owner does not
+    // say expires is lost. What the finds' table was charged goes with it.
+    {
+        auto listed = catalog;
+        listed.back() = nowhere(gone - 1);
+        const auto refused = co_await inventory(
+          files,
+          owner,
+          spec,
+          budget,
+          listed,
+          std::span<const recovery_decision_record>{},
+          drive);
+        require(
+          !refused && refused.error().code() == errc::not_found && unchanged(),
+          "an inventory whose find failed left the budget charged");
+    }
+    // A find that throws: the one that reaches A's directory.
+    {
+        watched_owner<Owner> watched{owner, budget, true};
+        bool thrown = false;
+        try {
+            static_cast<void>(co_await inventory(
+              files,
+              watched,
+              spec,
+              budget,
+              catalog,
+              std::span<const recovery_decision_record>{},
+              drive));
+        } catch (const thrown_find&) {
+            thrown = true;
+        }
+        require(
+          thrown && watched.seen && unchanged(),
+          "an inventory whose find threw left the budget charged");
+    }
 }
 
 } // namespace kwaque::storage::testing::recovery_contract

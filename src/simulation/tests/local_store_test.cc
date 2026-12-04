@@ -157,6 +157,7 @@ SEASTAR_TEST_CASE(local_store_checks_all_devices_before_mutating_any) {
               files.exists(take(data_paths.control(0)))));
           BOOST_CHECK(!data_control);
           take(co_await drive.lifecycle(files.crash()));
+          files.power_on();
           {
               auto result = co_await drive.lifecycle(initialize_local_stores(
                 files,
@@ -384,7 +385,12 @@ SEASTAR_TEST_CASE(local_store_knows_a_segment_being_removed_by_its_name) {
 SEASTAR_TEST_CASE(local_store_access_failure_is_not_pristine) {
     co_await with_store_environment(
       config(
-        runtime::builtin_fault_point::file_stat, runtime::fault_action::error),
+        {.faults = {fault_at(
+           1,
+           runtime::builtin_fault_point::file_stat,
+           std::nullopt,
+           1,
+           runtime::fault_action::error)}}),
       [](auto& env, auto& budget, auto drive) -> seastar::future<> {
           auto& files = env.file_system();
           const auto root = take(runtime::file_path::make("/kwaque/store"));
@@ -416,11 +422,11 @@ SEASTAR_TEST_CASE(local_control_uncertain_publication_fences_further_updates) {
         for (const auto action :
              {runtime::fault_action::file_failure_before_effect,
               runtime::fault_action::file_failure_after_effect}) {
+            const std::uint64_t nth
+              = point == runtime::builtin_fault_point::directory_sync ? 2 : 1;
             co_await with_store_environment(
               config(
-                point,
-                action,
-                point == runtime::builtin_fault_point::directory_sync ? 2 : 1),
+                {.faults = {fault_at(1, point, std::nullopt, nth, action)}}),
               [](auto& env, auto& budget, auto drive) -> seastar::future<> {
                   auto& files = env.file_system();
                   const auto spec = specification(
@@ -755,10 +761,12 @@ SEASTAR_TEST_CASE(
           runtime::fault_action::file_failure_after_effect}) {
         co_await with_store_environment(
           config(
-            runtime::builtin_fault_point::file_rename,
-            action,
-            1,
-            runtime::fault_object_key::from_u64(first_temporary)),
+            {.faults = {fault_at(
+               1,
+               runtime::builtin_fault_point::file_rename,
+               runtime::fault_object_key::from_u64(first_temporary),
+               1,
+               action)}}),
           [first_temporary](
             auto& env, auto& budget, auto drive) -> seastar::future<> {
               auto& files = env.file_system();
@@ -847,14 +855,17 @@ SEASTAR_TEST_CASE(local_allocator_drains_refill_and_burns_block_after_crash) {
               control_type::open(
                 files, owner, spec, 0, false, budget, limits(), work)));
           auto allocator = take(allocator_type::make(*control, budget, 4));
+          // An overlapping allocation joins the refill in flight with a
+          // work account of its own; the close that begins meanwhile lets
+          // the refill finish and turns the joiner away when it asks again.
+          seastar::abort_source other;
+          codec::cooperative_work apart{codec::limits::defaults(), other};
           auto pending = allocator->allocate_object(work);
-          auto overlap = co_await allocator->allocate_object(work);
+          auto overlap = allocator->allocate_object(apart);
+          const bool joined = !overlap.available();
           auto closing = allocator->close();
           runtime::first_failure failed;
           try {
-              require(
-                !overlap && overlap.error().code() == errc::queue_full,
-                "overlapping refill queued");
               require(
                 take(control->snapshot()).fields.object_high.value() == 0,
                 "reservation installed before I/O");
@@ -863,14 +874,24 @@ SEASTAR_TEST_CASE(local_allocator_drains_refill_and_burns_block_after_crash) {
           }
           auto first = co_await drive.lifecycle(std::move(pending));
           take(co_await drive.lifecycle(std::move(closing)));
+          // The close joined the joiner: it was answered before the close
+          // returned, so nothing of it runs once the allocator is gone.
+          const bool left_first = overlap.available();
+          const auto turned_away = co_await drive.lifecycle(std::move(overlap));
           allocator.reset();
           take(co_await drive.lifecycle(control->close()));
           control.reset();
           take(failed.outcome());
           require(
+            joined && left_first && !turned_away
+              && turned_away.error().code() == errc::closed,
+            "an overlapping allocation did not join the refill, was served "
+            "after the close began, or outlived the close");
+          require(
             first && first->value() == 1,
             "close abandoned accepted allocation");
           take(co_await drive.lifecycle(files.crash()));
+          files.power_on();
           control = take(
             co_await drive.lifecycle(
               control_type::open(
@@ -908,7 +929,7 @@ SEASTAR_TEST_CASE(local_bundle_failure_cuts_never_release_a_root_reference) {
       std::pair{fault_point::directory_cursor_close, fault_action::error}};
     for (const auto& [point, action] : faults) {
         co_await with_store_environment(
-          config(point, action),
+          config({.faults = {fault_at(1, point, std::nullopt, 1, action)}}),
           [point,
            action](auto& env, auto& budget, auto drive) -> seastar::future<> {
               auto& files = env.file_system();
@@ -939,7 +960,8 @@ SEASTAR_TEST_CASE(local_bundle_failure_cuts_never_release_a_root_reference) {
                 fixture_pages{pages},
                 ready_dependencies{},
                 budget,
-                work));
+                work,
+                {}));
               require(
                 outcome.publication.failure.failed() && !outcome.reference,
                 "failed bundle exposed reference");
@@ -1056,7 +1078,13 @@ SEASTAR_TEST_CASE(
          {runtime::builtin_fault_point::file_read,
           runtime::builtin_fault_point::file_close}) {
         co_await with_store_environment(
-          config(point, runtime::fault_action::file_failure_before_effect),
+          config(
+            {.faults = {fault_at(
+               1,
+               point,
+               std::nullopt,
+               1,
+               runtime::fault_action::file_failure_before_effect)}}),
           [point](auto& env, auto& budget, auto drive) -> seastar::future<> {
               auto& files = env.file_system();
               const auto spec = specification(
@@ -1116,7 +1144,9 @@ SEASTAR_TEST_CASE(
           runtime::builtin_fault_point::directory_cursor_next,
           runtime::builtin_fault_point::directory_cursor_close}) {
         co_await with_store_environment(
-          config(point, runtime::fault_action::error),
+          config(
+            {.faults = {fault_at(
+               1, point, std::nullopt, 1, runtime::fault_action::error)}}),
           [](auto& env, auto& budget, auto drive) -> seastar::future<> {
               auto& files = env.file_system();
               const auto spec = specification(
@@ -1413,10 +1443,10 @@ seastar::future<std::size_t> publication_history(
     failed.observe(co_await drive.lifecycle(publisher.close()));
     take(failed.outcome());
     storage::testing::qualification_contract::released(budget);
-    // A crashed process issues nothing more, but this stale publisher kept
-    // running: resumed after the crash, it can rename without its directory
-    // sync. Crash again so restart sees only what survived.
-    take(co_await drive.lifecycle(files.crash()));
+    // The device stayed down from the crash while this stale publisher was
+    // joined and closed, so it changed nothing, and restart sees only what
+    // survived.
+    files.power_on();
     const auto recovered = co_await read_bytes(files, path, drive);
     require(
       publication_image_allowed(recovered, old, candidate, require_new),
@@ -1426,6 +1456,7 @@ seastar::future<std::size_t> publication_history(
           recovered == (*selected_candidate ? candidate : old),
           "fault history produced an impossible publication image");
     take(co_await drive.lifecycle(files.crash()));
+    files.power_on();
     require(
       (co_await read_bytes(files, path, drive)) == recovered,
       "second crash changed the recovered control image");
@@ -1469,7 +1500,7 @@ SEASTAR_TEST_CASE(local_publication_crashes_at_each_scheduled_boundary) {
           .eof_percent = static_cast<std::uint8_t>((mask & 4U) ? 100 : 0)};
         std::size_t count = 0;
         co_await with_store_environment(
-          config({}, runtime::fault_action::error, 1, {}, policy),
+          config({.crash = policy}),
           [&](auto& env, auto& budget, auto drive) -> seastar::future<> {
               count = co_await publication_history(env, budget, drive, {});
           });
@@ -1477,7 +1508,7 @@ SEASTAR_TEST_CASE(local_publication_crashes_at_each_scheduled_boundary) {
         for (std::size_t cut = 0; cut <= count; ++cut) {
             BOOST_TEST_CONTEXT("survival=" << mask << " cut=" << cut) {
                 co_await with_store_environment(
-                  config({}, runtime::fault_action::error, 1, {}, policy),
+                  config({.crash = policy}),
                   [cut](
                     auto& env, auto& budget, auto drive) -> seastar::future<> {
                       static_cast<void>(
@@ -1530,7 +1561,10 @@ SEASTAR_TEST_CASE(
               "survival=" << mask << " point=" << static_cast<unsigned>(fault)
                           << " effect=" << static_cast<unsigned>(effect)) {
                 co_await with_store_environment(
-                  config(fault, effect, 1, objects.select(fault), policy),
+                  config(
+                    {.faults = {fault_at(
+                       1, fault, objects.select(fault), 1, effect)},
+                     .crash = policy}),
                   [fault, effect, mask](
                     auto& env, auto& budget, auto drive) -> seastar::future<> {
                       const bool synced
@@ -1564,14 +1598,16 @@ SEASTAR_TEST_CASE(
         runtime::fault_occurrence::first(),
         fault_selector::once(),
         runtime::fault_decision::make_error()));
+    auto failing = fault_at(
+      1,
+      runtime::builtin_fault_point::file_write,
+      objects.select(runtime::builtin_fault_point::file_write),
+      1,
+      runtime::fault_action::file_failure_before_effect);
     co_await with_store_environment(
       config(
-        runtime::builtin_fault_point::file_write,
-        runtime::fault_action::file_failure_before_effect,
-        1,
-        objects.select(runtime::builtin_fault_point::file_write),
-        fake_crash_policy{.namespace_percent = 100},
-        cleanup),
+        {.faults = {std::move(failing), cleanup},
+         .crash = fake_crash_policy{.namespace_percent = 100}}),
       [](auto& env, auto& budget, auto drive) -> seastar::future<> {
           static_cast<void>(co_await publication_history(
             env, budget, drive, {}, false, false, true, false));
@@ -1594,11 +1630,8 @@ SEASTAR_TEST_CASE(local_parent_creation_requires_its_own_namespace_barrier) {
         for (const auto [fault, effect] : cases) {
             co_await with_store_environment(
               config(
-                fault,
-                effect,
-                1,
-                {},
-                fake_crash_policy{.namespace_percent = survival}),
+                {.faults = {fault_at(1, fault, std::nullopt, 1, effect)},
+                 .crash = fake_crash_policy{.namespace_percent = survival}}),
               [fault, effect, survival](
                 auto& env, auto&, auto drive) -> seastar::future<> {
                   auto& files = env.file_system();
@@ -1616,8 +1649,9 @@ SEASTAR_TEST_CASE(local_parent_creation_requires_its_own_namespace_barrier) {
                     codec::limits::defaults(), abort};
                   const auto name = take(runtime::file_name::make("shards"));
                   const auto path = take(local_child_path(spec.root, name));
+                  // As the bootstrap, which shares no latch.
                   auto pending = storage::detail::ensure_local_directory(
-                    files, spec, spec.root, name, work);
+                    files, spec, spec.root, name, work, {});
                   history_boundary boundary = history_boundary::stepped;
                   for (unsigned steps = 0; steps != 128; ++steps) {
                       boundary = co_await history_step(
@@ -1629,6 +1663,7 @@ SEASTAR_TEST_CASE(local_parent_creation_requires_its_own_namespace_barrier) {
                   take(co_await drive.lifecycle(files.crash()));
                   const auto result = co_await drive.lifecycle(
                     std::move(pending));
+                  files.power_on();
                   require(
                     !result, "selected parent barrier failure was ignored");
                   require(
@@ -1647,8 +1682,10 @@ SEASTAR_TEST_CASE(local_parent_creation_requires_its_own_namespace_barrier) {
                           == expected,
                         "parent directory durability was inferred from child "
                         "creation");
-                      if (restart == 0)
+                      if (restart == 0) {
                           take(co_await drive.lifecycle(files.crash()));
+                          files.power_on();
+                      }
                   }
               });
         }
@@ -1664,11 +1701,13 @@ SEASTAR_TEST_CASE(
               runtime::fault_action::file_failure_after_effect}) {
             co_await with_store_environment(
               config(
-                runtime::builtin_fault_point::file_rename,
-                effect,
-                1,
-                objects.select(runtime::builtin_fault_point::file_rename),
-                fake_crash_policy{.namespace_percent = survival}),
+                {.faults = {fault_at(
+                   1,
+                   runtime::builtin_fault_point::file_rename,
+                   objects.select(runtime::builtin_fault_point::file_rename),
+                   1,
+                   effect)},
+                 .crash = fake_crash_policy{.namespace_percent = survival}}),
               [effect, survival](
                 auto& env, auto& budget, auto drive) -> seastar::future<> {
                   auto& files = env.file_system();
@@ -1728,6 +1767,7 @@ SEASTAR_TEST_CASE(
                     take(local_paths::make(spec.root)).control(0));
                   for (unsigned restart = 0; restart != 2; ++restart) {
                       take(co_await drive.lifecycle(files.crash()));
+                      files.power_on();
                       require(
                         (co_await read_bytes(files, path, drive)) == expected,
                         "control crash image violated the independent rename "
@@ -1782,12 +1822,7 @@ SEASTAR_TEST_CASE(local_metadata_fake_failed_replacement_keeps_old_pin) {
 SEASTAR_TEST_CASE(local_immutable_collision_survives_repeated_crash) {
     for (const auto survival : {std::uint8_t{0}, std::uint8_t{100}}) {
         co_await with_store_environment(
-          config(
-            {},
-            runtime::fault_action::error,
-            1,
-            {},
-            fake_crash_policy{.namespace_percent = survival}),
+          config({.crash = fake_crash_policy{.namespace_percent = survival}}),
           [](auto& env, auto& budget, auto drive) -> seastar::future<> {
               auto& files = env.file_system();
               const auto spec = specification(
@@ -1835,6 +1870,7 @@ SEASTAR_TEST_CASE(local_immutable_collision_survives_repeated_crash) {
               take(failed.outcome());
               for (unsigned restart = 0; restart != 2; ++restart) {
                   take(co_await drive.lifecycle(files.crash()));
+                  files.power_on();
                   require(
                     (co_await read_bytes(files, path, drive))
                       == storage::testing::local_fixture::read("store"),
@@ -1848,11 +1884,13 @@ SEASTAR_TEST_CASE(local_discovery_crash_is_an_error_then_reopens_complete) {
     const auto objects = co_await publication_targets();
     co_await with_store_environment(
       config(
-        runtime::builtin_fault_point::directory_cursor_next,
-        runtime::fault_action::drop_completion,
-        1,
-        runtime::fault_object_key::from_u64(objects.root),
-        fake_crash_policy{}),
+        {.faults = {fault_at(
+           1,
+           runtime::builtin_fault_point::directory_cursor_next,
+           runtime::fault_object_key::from_u64(objects.root),
+           1,
+           runtime::fault_action::drop_completion)},
+         .crash = fake_crash_policy{}}),
       [](auto& env, auto& budget, auto drive) -> seastar::future<> {
           auto& files = env.file_system();
           const auto spec = specification(
@@ -1876,6 +1914,7 @@ SEASTAR_TEST_CASE(local_discovery_crash_is_an_error_then_reopens_complete) {
           }
           take(co_await drive.lifecycle(files.crash()));
           const auto interrupted = co_await drive.lifecycle(std::move(pending));
+          files.power_on();
           require(
             boundary == history_boundary::parked && !interrupted,
             "crashed directory cursor fabricated successful inventory");
@@ -1888,7 +1927,10 @@ SEASTAR_TEST_CASE(local_discovery_crash_is_an_error_then_reopens_complete) {
               require(
                 inventory.complete && controls == 2,
                 "reopened discovery lost durable controls");
-              if (restart == 0) take(co_await drive.lifecycle(files.crash()));
+              if (restart == 0) {
+                  take(co_await drive.lifecycle(files.crash()));
+                  files.power_on();
+              }
           }
       });
 }

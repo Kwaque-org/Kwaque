@@ -232,13 +232,7 @@ SEASTAR_TEST_CASE(
             fault_selector::once(),
             decisions[i]));
         co_await with_store_environment(
-          config(
-            std::nullopt,
-            runtime::fault_action::file_failure_before_effect,
-            1,
-            std::nullopt,
-            std::nullopt,
-            rule),
+          config({.faults = {rule}}),
           [i](auto& env, auto& budget, auto drive) -> seastar::future<> {
               static_cast<void>(co_await segment_write_history(
                 env, budget, drive, i != 0, false));
@@ -472,10 +466,12 @@ SEASTAR_TEST_CASE(
           runtime::fault_action::file_failure_after_effect}) {
         co_await with_store_environment(
           config(
-            runtime::builtin_fault_point::file_flush,
-            action,
-            targets.flush,
-            runtime::fault_object_key::from_u64(targets.object)),
+            {.faults = {fault_at(
+               1,
+               runtime::builtin_fault_point::file_flush,
+               runtime::fault_object_key::from_u64(targets.object),
+               targets.flush,
+               action)}}),
           [](auto& env, auto& budget, auto drive) -> seastar::future<> {
               static_cast<void>(co_await segment_barrier_history(
                 env, budget, drive, false, true));
@@ -486,10 +482,12 @@ SEASTAR_TEST_CASE(
     }
     co_await with_store_environment(
       config(
-        runtime::builtin_fault_point::file_write,
-        runtime::fault_action::file_failure_after_prefix,
-        targets.write,
-        runtime::fault_object_key::from_u64(targets.object)),
+        {.faults = {fault_at(
+           1,
+           runtime::builtin_fault_point::file_write,
+           runtime::fault_object_key::from_u64(targets.object),
+           targets.write,
+           runtime::fault_action::file_failure_after_prefix)}}),
       [](auto& env, auto& budget, auto drive) -> seastar::future<> {
           static_cast<void>(
             co_await segment_barrier_history(env, budget, drive, true));
@@ -721,6 +719,7 @@ seastar::future<std::vector<segment_seal_fault>> segment_seal_failure_history(
       "seal failure skipped an owned checked close");
     const auto visible = co_await read_bytes(files, pointer_path, drive);
     take(co_await drive.lifecycle(files.crash()));
+    files.power_on();
     const auto survived = co_await read_bytes(files, pointer_path, drive);
     require(
       survived == old_pointer || survived == visible,
@@ -739,12 +738,15 @@ seastar::future<std::vector<segment_seal_fault>> segment_seal_failure_history(
           data == expected_data && pages == expected_pages,
           "sealed pointer survived without exact durable dependencies");
         take(co_await drive.lifecycle(files.crash()));
+        files.power_on();
         require(
           (co_await read_bytes(files, data_path, drive)) == data
             && (co_await read_bytes(files, pages_path, drive)) == pages,
           "sealed dependency changed on the second crash");
-    } else
+    } else {
         take(co_await drive.lifecycle(files.crash()));
+        files.power_on();
+    }
     require(
       (co_await read_bytes(files, pointer_path, drive)) == survived,
       "second crash changed the selected seal publication");
@@ -777,10 +779,12 @@ SEASTAR_TEST_CASE(segment_writer_fake_seal_failure_cuts_and_joined_close) {
                 continue;
             co_await with_store_environment(
               config(
-                target.point,
-                effect,
-                target.occurrence,
-                runtime::fault_object_key::from_u64(target.object)),
+                {.faults = {fault_at(
+                   1,
+                   target.point,
+                   runtime::fault_object_key::from_u64(target.object),
+                   target.occurrence,
+                   effect)}}),
               [](auto& env, auto& budget, auto drive) -> seastar::future<> {
                   static_cast<void>(co_await segment_seal_failure_history(
                     env, budget, drive, true));
@@ -1021,7 +1025,7 @@ SEASTAR_TEST_CASE(
   segment_writer_fake_reordered_dma_failed_successors_and_timeout) {
     segment_write_fault_target target;
     co_await with_store_environment(
-      config({}, runtime::fault_action::error, 1, {}, {}, {}, 4096),
+      config({.native_max_length = 4096}),
       [&](auto& env, auto& budget, auto drive) -> seastar::future<> {
           target = co_await segment_ordering_history(env, budget, drive);
       },
@@ -1041,7 +1045,7 @@ SEASTAR_TEST_CASE(
               runtime::monotonic_duration{10000})));
     };
     co_await with_store_environment(
-      config({}, runtime::fault_action::error, 1, {}, {}, delay(), 4096),
+      config({.faults = {delay()}, .native_max_length = 4096}),
       [](auto& env, auto& budget, auto drive) -> seastar::future<> {
           static_cast<void>(
             co_await segment_ordering_history(env, budget, drive, true));
@@ -1053,15 +1057,16 @@ SEASTAR_TEST_CASE(
          {runtime::fault_action::file_failure_before_effect,
           runtime::fault_action::file_failure_after_effect,
           runtime::fault_action::file_failure_after_prefix}) {
+        auto failing = fault_at(
+          1,
+          runtime::builtin_fault_point::file_write,
+          runtime::fault_object_key::from_u64(target.object),
+          target.occurrence + 1,
+          effect);
         co_await with_store_environment(
           config(
-            runtime::builtin_fault_point::file_write,
-            effect,
-            target.occurrence + 1,
-            runtime::fault_object_key::from_u64(target.object),
-            {},
-            delay(),
-            4096),
+            {.faults = {std::move(failing), delay()},
+             .native_max_length = 4096}),
           [](auto& env, auto& budget, auto drive) -> seastar::future<> {
               static_cast<void>(co_await segment_ordering_history(
                 env, budget, drive, true, true));
@@ -1071,7 +1076,7 @@ SEASTAR_TEST_CASE(
           64);
     }
     co_await with_store_environment(
-      config({}, runtime::fault_action::error, 1, {}, {}, delay(), 4096),
+      config({.faults = {delay()}, .native_max_length = 4096}),
       [](auto& env, auto& budget, auto drive) -> seastar::future<> {
           static_cast<void>(co_await segment_ordering_history(
             env, budget, drive, true, false, true));
@@ -1113,8 +1118,11 @@ std::string segment_sealed_pointer(
 }
 
 // A crashed process cannot issue new path operations against the recovered
-// filesystem. Existing file/cursor handles are invalidated by the device crash;
-// this session also fences continuations that have not opened a handle yet.
+// filesystem. The session refuses them from the cut, once stopped, before the
+// crash is asked for: what the process's close starts between the cut and the
+// crash's effect would otherwise change the device after the cut. From the
+// crash's effect the device itself refuses every operation until it is
+// powered on, and invalidates the existing file and cursor handles.
 class crash_file_session final {
 public:
     using directory_cursor_type = fake_file_system::directory_cursor_type;
@@ -1374,6 +1382,8 @@ seastar::future<std::size_t> segment_crash_history(
     }
     static_cast<void>(co_await drive.lifecycle(writer->close()));
     writer.reset();
+    // The old process is joined and closed: what follows is the next life's.
+    files.power_on();
     take(failed.outcome());
     auto image = [&](const runtime::file_path& path)
       -> seastar::future<std::optional<std::string>> {
@@ -1466,6 +1476,7 @@ seastar::future<std::size_t> segment_crash_history(
         take(checked.outcome());
     }
     take(co_await drive.lifecycle(files.crash()));
+    files.power_on();
     require(
       co_await image(pointer_path) == pointer
         && co_await image(data_path) == data
@@ -1484,7 +1495,7 @@ SEASTAR_TEST_CASE(
           .eof_percent = static_cast<std::uint8_t>((mask & 4U) ? 100 : 0)};
         std::size_t count = 0;
         co_await with_store_environment(
-          config({}, runtime::fault_action::error, 1, {}, survival),
+          config({.crash = survival}),
           [&](auto& env, auto& budget, auto drive) -> seastar::future<> {
               count = co_await segment_crash_history(env, budget, drive, {});
           },
@@ -1495,7 +1506,7 @@ SEASTAR_TEST_CASE(
         for (std::size_t cut = 0; cut <= count; ++cut) {
             BOOST_TEST_CONTEXT("survival=" << mask << " cut=" << cut) {
                 co_await with_store_environment(
-                  config({}, runtime::fault_action::error, 1, {}, survival),
+                  config({.crash = survival}),
                   [cut](
                     auto& env, auto& budget, auto drive) -> seastar::future<> {
                       static_cast<void>(co_await segment_crash_history(
@@ -1686,6 +1697,8 @@ seastar::future<index_history_steps> index_crash_history(
     }
     static_cast<void>(co_await drive.lifecycle(writer->close()));
     writer.reset();
+    // The old process is joined and closed: what follows is the next life's.
+    files.power_on();
     take(failed.outcome());
 
     // All a restart has is what the device holds now.
@@ -1824,6 +1837,7 @@ seastar::future<index_history_steps> index_crash_history(
       take(co_await drive.lifecycle(files.exists(bundle))) == indexed,
       "an index bundle that nothing names was left, or a named one removed");
     take(co_await drive.lifecycle(files.crash()));
+    files.power_on();
     auto again = co_await reopen();
     require(again.has_value(), "a second crash left nothing that opens");
     const bool same = again->publication == publication
@@ -1841,7 +1855,7 @@ seastar::future<> index_crash_histories(bool late) {
           .eof_percent = static_cast<std::uint8_t>((mask & 4U) ? 100 : 0)};
         index_history_steps whole;
         co_await with_store_environment(
-          config({}, runtime::fault_action::error, 1, {}, survival),
+          config({.crash = survival}),
           [&](auto& env, auto& budget, auto drive) -> seastar::future<> {
               whole = co_await index_crash_history(
                 env, budget, drive, {}, late);
@@ -1855,7 +1869,7 @@ seastar::future<> index_crash_histories(bool late) {
         for (std::size_t cut = whole.began; cut <= whole.total; ++cut) {
             BOOST_TEST_CONTEXT("survival=" << mask << " cut=" << cut) {
                 co_await with_store_environment(
-                  config({}, runtime::fault_action::error, 1, {}, survival),
+                  config({.crash = survival}),
                   [cut, late](
                     auto& env, auto& budget, auto drive) -> seastar::future<> {
                       static_cast<void>(co_await index_crash_history(

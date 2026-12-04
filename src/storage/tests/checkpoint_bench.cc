@@ -85,8 +85,9 @@ struct store_shape final {
     // WAL file capacity in aligned units of the WAL's 8 KiB, its header
     // included; zero is one file that holds every request.
     std::uint32_t file_units{0};
-    // The most WAL files the shard may hold; zero does not bound them.
-    std::uint32_t retained_files{0};
+    // The most WAL files the shard may hold: by default the most a shard
+    // can hold.
+    std::uint32_t retained_files{maximum_retained_wal_files};
     [[nodiscard]] std::uint32_t requests() const noexcept {
         return segments * rounds;
     }
@@ -192,6 +193,27 @@ seastar::future<> open_stack(
       writing,
       segment_writer_contract::configuration(),
       {.segments = selected.segments, .reserved = other_handles}));
+    local_append_config placed;
+    placed.maximum_segments = selected.segments;
+    placed.maximum_requests = 128;
+    placed.policy = work.policy();
+    // Every group in the WAL, whose checkpoints this measures, and written
+    // at once: the store's layout is the one its runs measure.
+    placed.segment_placement_bytes = byte_count{
+      std::numeric_limits<std::uint64_t>::max()};
+    placed.held_run_bytes = byte_count{};
+    s.refused.reserve(16);
+    s.append = take(
+      append_type::make(
+        writing,
+        *s.commit,
+        *s.writer,
+        placed,
+        {},
+        [&s](const local_retention_pressure& report) noexcept {
+            if (s.refused.size() != s.refused.capacity())
+                s.refused.push_back(report);
+        }));
     const auto handles_before = writing.snapshot().handles;
     s.segments.reserve(selected.segments);
     for (std::uint32_t f = 0; f < selected.segments; ++f) {
@@ -199,6 +221,10 @@ seastar::future<> open_stack(
         config.retry_object = local_object_sequence::make(45 + f).value();
         config.policy = work.policy();
         config.admission.working_bytes = byte_count{1_MiB};
+        // Made with its device's latch from the append owner it is attached
+        // to.
+        config.device_latch = take(
+          s.append->device_latch_of(spec.owner.device()));
         s.segments.push_back(take(
           segment_type::make_new(
             files,
@@ -220,27 +246,6 @@ seastar::future<> open_stack(
         == std::uint64_t{selected.segments}
              * segment_writer_handles(segment_writer_contract::configuration()),
       "open segments do not hold the handle credits the start check counts");
-    local_append_config config;
-    config.maximum_segments = selected.segments;
-    config.maximum_requests = 128;
-    config.policy = work.policy();
-    // Every group in the WAL, whose checkpoints this measures, and written
-    // at once: the store's layout is the one its runs measure.
-    config.segment_placement_bytes = byte_count{
-      std::numeric_limits<std::uint64_t>::max()};
-    config.held_run_bytes = byte_count{};
-    s.refused.reserve(16);
-    s.append = take(
-      append_type::make(
-        writing,
-        *s.commit,
-        *s.writer,
-        config,
-        {},
-        [&s](const local_retention_pressure& report) noexcept {
-            if (s.refused.size() != s.refused.capacity())
-                s.refused.push_back(report);
-        }));
     s.targets.reserve(selected.segments);
     for (auto& segment : s.segments)
         s.targets.push_back(take(s.append->attach(*segment)));
@@ -562,6 +567,7 @@ seastar::future<> run_restart(
         merge_limits(),
         work,
         plan_view{&planner},
+        recovery_writes::rewrite,
         std::nullopt,
         &tails));
     take(planner.finish(merged));

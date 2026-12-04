@@ -32,7 +32,11 @@ enum class history_survival : std::uint8_t {
     // The names the header's mask says, of those pending when the crash
     // comes, the oldest at its lowest bit; no data.
     names,
+    // Everything, and each write the device is still taking laid with one
+    // bit flipped.
+    damaged,
 };
+inline constexpr std::uint8_t history_survival_count = 5;
 // Its first byte is the survival; the seven after it are the mask of names,
 // the lowest byte first.
 struct history_header final {
@@ -91,7 +95,8 @@ decode_history(std::span<const std::uint8_t> bytes) {
     const auto at = [&bytes](std::size_t index) {
         return index < bytes.size() ? bytes[index] : std::uint8_t{0};
     };
-    decoded.header.survival = static_cast<history_survival>(at(0) % 4U);
+    decoded.header.survival = static_cast<history_survival>(
+      at(0) % history_survival_count);
     for (std::size_t i = 1; i != history_header_bytes; ++i)
         decoded.header.names |= std::uint64_t{at(i)} << ((i - 1) * 8U);
     const auto whole = bytes.size() > history_header_bytes

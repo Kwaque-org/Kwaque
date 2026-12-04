@@ -307,28 +307,40 @@ TEST(FileContractTest, SpaceSamplesCheckUnitsSentinelsAndOrdering) {
     static_assert(
       !std::is_default_constructible_v<kwaque::runtime::file_geometry>);
     const auto sample = file_system_space::from_blocks(
-      4096, 256, 128, 64, true);
+      4096, 256, 128, 64, true, 0, 0);
     ASSERT_TRUE(sample.has_value());
     EXPECT_EQ(sample->capacity(), byte_count{1_MiB});
     EXPECT_EQ(sample->free(), byte_count{512_KiB});
     EXPECT_EQ(sample->available(), byte_count{256_KiB});
     EXPECT_TRUE(sample->read_only());
-    EXPECT_TRUE(file_system_space::from_blocks(4096, 256, 0, 0, false));
-    EXPECT_TRUE(file_system_space::make({}, {}, {}, true));
+    EXPECT_TRUE(file_system_space::from_blocks(4096, 256, 0, 0, false, 0, 0));
+    EXPECT_TRUE(file_system_space::make({}, {}, {}, true, 0, 0));
     const auto maximum = std::numeric_limits<std::uint64_t>::max();
-    EXPECT_FALSE(file_system_space::from_blocks(0, 1, 1, 1, false));
-    EXPECT_FALSE(file_system_space::from_blocks(maximum, 0, 0, 0, false));
-    EXPECT_FALSE(file_system_space::from_blocks(1, maximum, 0, 0, false));
-    EXPECT_FALSE(file_system_space::from_blocks(1, 1, maximum, 0, false));
-    EXPECT_FALSE(file_system_space::from_blocks(1, 1, 1, maximum, false));
-    EXPECT_FALSE(file_system_space::from_blocks(4096, 1, 2, 0, false));
-    EXPECT_FALSE(file_system_space::from_blocks(4096, 2, 1, 2, false));
+    EXPECT_FALSE(file_system_space::from_blocks(0, 1, 1, 1, false, 0, 0));
+    EXPECT_FALSE(file_system_space::from_blocks(maximum, 0, 0, 0, false, 0, 0));
+    EXPECT_FALSE(file_system_space::from_blocks(1, maximum, 0, 0, false, 0, 0));
+    EXPECT_FALSE(file_system_space::from_blocks(1, 1, maximum, 0, false, 0, 0));
+    EXPECT_FALSE(file_system_space::from_blocks(1, 1, 1, maximum, false, 0, 0));
+    EXPECT_FALSE(file_system_space::from_blocks(4096, 1, 2, 0, false, 0, 0));
+    EXPECT_FALSE(file_system_space::from_blocks(4096, 2, 1, 2, false, 0, 0));
     const auto overflow = file_system_space::from_blocks(
-      4096, maximum / 4096 + 1, 0, 0, false);
+      4096, maximum / 4096 + 1, 0, 0, false, 0, 0);
     ASSERT_FALSE(overflow);
     EXPECT_EQ(overflow.error().code(), kwaque::errc::out_of_range);
-    EXPECT_TRUE(file_system_space::from_blocks(1, maximum - 1, 0, 0, false));
-    EXPECT_FALSE(file_system_space::make(byte_count{maximum}, {}, {}, false));
+    EXPECT_TRUE(
+      file_system_space::from_blocks(1, maximum - 1, 0, 0, false, 0, 0));
+    EXPECT_FALSE(
+      file_system_space::make(byte_count{maximum}, {}, {}, false, 0, 0));
+    // Inodes: the count and what is left of it, zero when it says nothing.
+    EXPECT_EQ(sample->inodes(), 0U);
+    EXPECT_EQ(sample->free_inodes(), 0U);
+    const auto counted = file_system_space::from_blocks(
+      4096, 256, 128, 64, false, 1000, 10);
+    ASSERT_TRUE(counted.has_value());
+    EXPECT_EQ(counted->inodes(), 1000U);
+    EXPECT_EQ(counted->free_inodes(), 10U);
+    EXPECT_FALSE(file_system_space::make({}, {}, {}, false, 1, 2));
+    EXPECT_FALSE(file_system_space::make({}, {}, {}, false, maximum, 0));
 }
 
 TEST(FileContractTest, FileFailureDetailsPreserveRealCausesWithoutGuessing) {
@@ -368,6 +380,48 @@ TEST(FileContractTest, FileFailureDetailsPreserveRealCausesWithoutGuessing) {
         std::error_code{EDQUOT, std::system_category()},
         kwaque::errc::resource_exhausted,
         file_failure_detail::quota},
+      // What the block layer answers a dispatched write or flush for a
+      // device that timed out, a medium, target, transport or protection
+      // error, a reservation conflict or a command past its duration limit,
+      // and what a file system answers when it finds itself damaged: the
+      // device failed. A named detail fixes the code, as a failure injected
+      // with it carries it.
+      sample{
+        std::error_code{ETIMEDOUT, std::system_category()},
+        kwaque::errc::io_failure,
+        file_failure_detail::device_io},
+      sample{
+        std::error_code{ENODATA, std::system_category()},
+        kwaque::errc::io_failure,
+        file_failure_detail::device_io},
+      sample{
+        std::error_code{EREMOTEIO, std::system_category()},
+        kwaque::errc::io_failure,
+        file_failure_detail::device_io},
+      sample{
+        std::error_code{ENOLINK, std::system_category()},
+        kwaque::errc::io_failure,
+        file_failure_detail::device_io},
+      sample{
+        std::error_code{EILSEQ, std::system_category()},
+        kwaque::errc::io_failure,
+        file_failure_detail::device_io},
+      sample{
+        std::error_code{EBADE, std::system_category()},
+        kwaque::errc::io_failure,
+        file_failure_detail::device_io},
+      sample{
+        std::error_code{ETIME, std::system_category()},
+        kwaque::errc::io_failure,
+        file_failure_detail::device_io},
+      sample{
+        std::error_code{EUCLEAN, std::system_category()},
+        kwaque::errc::io_failure,
+        file_failure_detail::device_io},
+      sample{
+        std::error_code{EBADMSG, std::system_category()},
+        kwaque::errc::io_failure,
+        file_failure_detail::device_io},
       sample{
         std::error_code{123456, std::generic_category()},
         kwaque::errc::io_failure,
@@ -378,6 +432,10 @@ TEST(FileContractTest, FileFailureDetailsPreserveRealCausesWithoutGuessing) {
         const auto detail = kwaque::runtime::file_detail(mapped);
         ASSERT_TRUE(detail.has_value());
         EXPECT_EQ(*detail, value.detail);
+        // One fault, one error: what the fake injects for the detail.
+        if (*detail != file_failure_detail::unknown)
+            EXPECT_EQ(
+              mapped.code(), kwaque::runtime::file_failure_code(*detail));
     }
     const auto absent = kwaque::runtime::file_detail(
       kwaque::runtime::operation_error{

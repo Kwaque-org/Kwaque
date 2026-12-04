@@ -11,7 +11,9 @@ SEASTAR_TEST_CASE(stop_signal_requests_abort_once) {
     kwaque::runtime::stop_signal signal(false);
     unsigned callbacks = 0;
     auto subscription = signal.abort_source().subscribe(
-      [&callbacks] noexcept { ++callbacks; });
+      [&callbacks](const std::optional<std::exception_ptr>&) noexcept {
+          ++callbacks;
+      });
 
     signal.request_stop();
     signal.request_stop();
@@ -26,7 +28,9 @@ SEASTAR_TEST_CASE(stop_signal_destructor_requests_abort) {
     auto signal = std::make_unique<kwaque::runtime::stop_signal>(false);
     unsigned callbacks = 0;
     auto subscription = signal->abort_source().subscribe(
-      [&callbacks] noexcept { ++callbacks; });
+      [&callbacks](const std::optional<std::exception_ptr>&) noexcept {
+          ++callbacks;
+      });
 
     signal.reset();
 

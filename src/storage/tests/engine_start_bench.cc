@@ -45,7 +45,11 @@
 // the engine's construction until the shard is ready, over a table of stores
 // that differ in what the owner of segments' catalog lists: sealed segments,
 // segments left writable at the stop, and sealed segments the store retains
-// that the catalog does not list.
+// that the catalog does not list. The engine is the tests' configuration
+// (engines::configuration()): its WAL zero-writes no file whole and holds no
+// spare and no control reserve, so the timed start leaves out the spares'
+// turn and the reserve's check and making that the product's default WAL
+// does at every start.
 namespace kwaque::storage::testing::engine_start_bench_support {
 namespace {
 namespace bench = engine_bench_support;
@@ -261,16 +265,17 @@ void verify(
         && engine.state() == engine_state::ready,
       "the start did not leave the shard ready");
     require(
-      began.recovered == shape.unsealed && began.unadopted == 0
+      began.recovered == shape.unsealed && began.adoptable == 0
         && began.resumed == 0 && began.marked_retained == 0 && began.gone == 0
         && began.owed == 0 && began.refused == 0 && began.sealing == 0
         && began.unresolved == 0 && began.wal_files != 0,
       "the start found another store than the one written");
-    // A clean stop synced every run its segments held: nothing is left for
-    // the start to write back from the WAL.
+    // A clean stop synced every run its segments held and its checkpoint
+    // passed their PREPAREs: nothing is left for the start to write back
+    // from the WAL, nor to write again.
     require(
       began.materialized == 0 && began.repaired == 0 && began.candidates == 0
-        && began.uncertified_tails == 0,
+        && began.uncertified_tails == 0 && began.rewritten == 0,
       "a start after a clean stop had something to write back");
     for (std::uint32_t generation = shape.sealed + shape.unlisted + 1;
          generation <= shape.written();
@@ -344,7 +349,7 @@ void print_measurement(
       state_name(began.state),
       began.restarted ? "true" : "false");
     number("recovered", began.recovered);
-    number("unadopted", began.unadopted);
+    number("adoptable", began.adoptable);
     number("resumed", began.resumed);
     number("marked_retained", began.marked_retained);
     number("gone", began.gone);
@@ -353,6 +358,7 @@ void print_measurement(
     number("sealing", began.sealing);
     number("unresolved", began.unresolved);
     number("materialized", began.materialized);
+    number("rewritten", began.rewritten);
     number("repaired", began.repaired);
     number("candidates", began.candidates);
     number("uncertified_tails", began.uncertified_tails);
@@ -407,7 +413,7 @@ void print_measurement(
 seastar::future<> run_in(
   const case_shape& shape,
   resource::resource_manager& manager,
-  runtime::production::timer& timer,
+  bench::native_timer& timer,
   const std::filesystem::path& directory) {
     const auto affinity = seastar::get_current_cpuset();
     const auto root = directory / "store";
@@ -499,7 +505,7 @@ struct engine_start_bench {
         co_await bench::with_bench_resources(
           [&](
             resource::resource_manager& manager,
-            runtime::production::timer& timer) -> seastar::future<> {
+            bench::native_timer& timer) -> seastar::future<> {
               co_await seastar::tmp_dir::do_with(
                 runtime::testing::test_directory_template(),
                 seastar::coroutine::lambda(

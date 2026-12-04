@@ -510,6 +510,10 @@ seastar::future<> ready_successor(
               require(
                 co_await drive.lifecycle(writer.successor_made()),
                 "no successor was made ahead of its rotation");
+              // Each made of a spare the first start made whole.
+              require(
+                writer.statistics().spares_taken == rotated,
+                "a successor made ahead was not made of a spare");
               auto group = co_await submit_one(
                 writer, budget, spec.owner.cluster(), work);
               auto done = co_await drive.lifecycle(std::move(group.written));
@@ -520,7 +524,7 @@ seastar::future<> ready_successor(
               const auto stats = writer.statistics();
               require(
                 stats.rotations == rotated && stats.ahead_rotations == rotated
-                  && stats.flush_calls == 0 && stats.spares_taken == 0,
+                  && stats.flush_calls == 0,
                 "a rotation did not take the successor made ahead, or "
                 "flushed");
               const auto next = *writer.prepared_head();
@@ -540,10 +544,11 @@ seastar::future<> ready_successor(
       });
 }
 
-// A successor whose making ahead fails is let go, and the rotation makes
-// its successor itself, as with none made ahead: a file holding its exact
-// header and zeros, which the next group is written to. `ready(spec)` is
-// asked once the making ahead is over, and says whether it was set to fail.
+// A successor whose making ahead fails for a cause that is not its
+// device's, such as space, is let go, and the rotation makes its successor
+// itself, as with none made ahead: a file holding its exact header and
+// zeros, which the next group is written to. `ready(spec)` is asked once
+// the making ahead is over, and says whether it was set to fail.
 template<typename Backend, typename Owner, typename Driver, typename Ready>
 seastar::future<> failed_body_falls_back(
   Backend& files,
@@ -552,7 +557,12 @@ seastar::future<> failed_body_falls_back(
   workload_budget& budget,
   Driver drive,
   Ready ready) {
-    const auto config = wal_writer_contract::with_defaults();
+    // Every file zero-written whole past its header, but not held: with no
+    // spare, the successor made ahead is a fresh file, whose first write is
+    // what this case fails.
+    auto config = wal_writer_contract::with_defaults();
+    config.preallocation_bytes = byte_count{
+      config.capacity_bytes.value() - config.alignment.bytes().value()};
     co_await append::with_writer(
       files,
       ownership,
@@ -600,23 +610,54 @@ seastar::future<> failed_body_falls_back(
       });
 }
 
-// A file the checkpoint reclaims is kept as a spare while the WAL's spares
-// have room, and unlinked otherwise; the next file is made of the spare.
-// The spare is the reclaimed file under a new name, its bytes unchanged,
-// and the file made of it is that file again: its header written over the
-// old one and everything after it the old file's, never read, with its
-// groups synchronized writes over blocks written already.
-template<typename Backend, typename Owner, typename Driver>
+// A device filled but for `keep` bytes, where the backend can make one,
+// and its free bytes after: nothing is, and none are known.
+struct unfilled final {
+    template<typename Backend, typename Driver>
+    seastar::future<std::optional<std::uint64_t>>
+    operator()(Backend&, Driver, std::optional<std::uint64_t>) const {
+        co_return std::nullopt;
+    }
+};
+
+// A WAL that zero-writes its files whole holds retained_files of them on its
+// device from its first start: the head and spares made whole, each its
+// capacity. Each rotation, with none made ahead, makes its successor of a
+// spare, and a file the checkpoint reclaims is kept as a spare: with the
+// chain at its head alone and none made ahead, the spares hold every file
+// but the head, so a bound one lower would unlink one. The spare is the
+// reclaimed file under a new name, its bytes unchanged, and the file made
+// of it is that file again: its header written over the old one and
+// everything after it the old file's, never read, with its groups
+// synchronized writes over blocks written already. The files and their
+// bytes stay the same across every rotation. Beside them the writer keeps
+// the control reserve, zero-written whole. On a device `fill` leaves with no
+// free byte, a rotation still makes its successor: the one write of it that
+// is no WAL file's, the control record's publication (a new record beside
+// the old until its rename), is refused for want of space with nothing of it
+// visible, the reserve is given up for it, and it publishes; what is left
+// free is the reserve's bytes, and nothing else was taken.
+template<
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Fill = unfilled>
 seastar::future<> recycled_files(
   Backend& files,
   Owner& ownership,
   const local_device_spec& spec,
   workload_budget& budget,
-  Driver drive) {
+  Driver drive,
+  Fill fill = {}) {
     auto config = wal_writer_contract::with_defaults();
-    // Each successor is made at its rotation, which takes the spare.
+    // Each successor is made at its rotation, which takes a spare.
     config.prepare_ahead = false;
-    config.spares = 1;
+    constexpr std::uint32_t kept = 4;
+    config.retained_files = kept;
+    constexpr byte_count reserve{256_KiB};
+    config.control_reserve_bytes = reserve;
+    const wal_writer_contract::held_files whole{
+      kept, kept * config.capacity_bytes.value()};
     co_await append::with_writer(
       files,
       ownership,
@@ -624,7 +665,7 @@ seastar::future<> recycled_files(
       budget,
       drive,
       config,
-      [&](auto& writer, auto& work) -> seastar::future<> {
+      [&](auto& writer, auto& control, auto&, auto& work) -> seastar::future<> {
           using writer_type = std::remove_reference_t<decltype(writer)>;
           // What reclaims the WAL holds of its writer, as the append owner
           // gives it.
@@ -647,6 +688,34 @@ seastar::future<> recycled_files(
               take(done.failure.outcome());
               co_return group;
           };
+          const auto held = [&](std::string_view after) -> seastar::future<> {
+              const auto found = co_await wal_writer_contract::wal_files_held(
+                files, spec, drive);
+              const auto message
+                = std::string{"the WAL's files on its device were not "
+                              "retained_files whole files "}
+                  + std::string{after};
+              require(
+                found.files == whole.files && found.bytes == whole.bytes,
+                message.c_str());
+          };
+          require(
+            writer.holds_files() && writer.statistics().spares_made == kept - 1
+              && writer.spares().size() == kept - 1
+              && writer.retained().files() == 1,
+            "the first start did not make every file but the head a spare");
+          co_await held("after the first start");
+          const auto reserved = take(paths.reserve(0));
+          const auto reserve_file = take(
+            co_await drive.lifecycle(files.stat(reserved)));
+          const auto reserve_bytes = co_await store_contract::read_all_bytes(
+            files, reserved, drive);
+          require(
+            control.reserve() == std::optional{reserve}
+              && reserve_file.size == reserve
+              && reserve_bytes == std::string(reserve.value(), '\0'),
+            "the first start did not hold the control reserve, whole and "
+            "zero-written, beside the WAL's files");
           std::vector<model::wal_incarnation_id> made{
             writer.prepared_head()->incarnation};
           for (int i = 0; i != 2; ++i) {
@@ -655,26 +724,55 @@ seastar::future<> recycled_files(
                 co_await drive.lifecycle(
                   writer.rotate(group.boundary, byte_count{8_KiB}, work)));
               made.push_back(writer.prepared_head()->incarnation);
+              co_await held("after a rotation");
           }
+          require(
+            writer.statistics().spares_taken == 2
+              && writer.spares().size() == kept - 3,
+            "a rotation did not make its successor of a spare");
           const auto oldest = take(paths.wal(0, made[0]));
           const auto second = take(paths.wal(0, made[1]));
           const auto old_bytes = co_await store_contract::read_all_bytes(
             files, oldest, drive);
           // Both files before the head lie below a cutoff at its start.
           const auto reclaimed = co_await drive.lifecycle(reclaim_wal_prefix(
-            files, spec, 0, writer.progress()->reserved, holder));
+            files, spec, 0, writer.progress()->reserved, holder, {}));
           const auto spare = take(paths.spare(0, made[0]));
           require(
             !reclaimed.failed && reclaimed.removed == 2
-              && reclaimed.recycled == 1 && reclaimed.owed == 0
-              && writer.spares().size() == 1 && writer.retained().files() == 1
+              && reclaimed.recycled == 2 && reclaimed.owed == 0
+              && writer.spares().size() == kept - 1
+              && writer.retained().files() == 1
               && !take(co_await drive.lifecycle(files.exists(oldest)))
               && !take(co_await drive.lifecycle(files.exists(second)))
               && (co_await store_contract::read_all_bytes(files, spare, drive))
                    == old_bytes,
-            "a reclaimed file was not kept as a spare below the bound, or "
-            "was kept above it");
-          // The next file is made of the spare.
+            "a reclaimed file was not kept as a spare with none made ahead");
+          co_await held("after a reclaim");
+          // The device full, not a byte free: the next rotation takes the
+          // spare the first start made, writes past nothing it holds, and
+          // publishes the control record in what the reserve held.
+          const auto left = co_await fill(
+            files, drive, std::optional<std::uint64_t>{0});
+          {
+              const auto group = co_await write_one();
+              take(
+                co_await drive.lifecycle(
+                  writer.rotate(group.boundary, byte_count{8_KiB}, work)));
+              co_await held("after a rotation on a full device");
+              if (left) {
+                  const auto free = co_await fill(files, drive, std::nullopt);
+                  const bool kept = take(
+                    co_await drive.lifecycle(files.exists(reserved)));
+                  require(
+                    free == std::optional{reserve.value()} && !control.reserve()
+                      && !kept,
+                    "a rotation on a device with no free byte did not "
+                    "publish in what the control reserve held, or took "
+                    "more");
+              }
+          }
+          // The next file is made of the oldest reclaimed one.
           const auto group = co_await write_one();
           take(
             co_await drive.lifecycle(
@@ -685,7 +783,8 @@ seastar::future<> recycled_files(
           const auto remade = co_await store_contract::read_all_bytes(
             files, take(paths.wal(0, next.incarnation)), drive);
           require(
-            writer.statistics().spares_taken == 1 && writer.spares().size() == 0
+            writer.statistics().spares_taken == 4
+              && writer.spares().size() == kept - 3
               && !take(co_await drive.lifecycle(files.exists(spare)))
               && remade.size() == old_bytes.size()
               && remade.substr(0, header.size()) == header
@@ -693,6 +792,7 @@ seastar::future<> recycled_files(
                    == old_bytes.substr(header.size()),
             "the next file was not the spare with its own header over the old "
             "one");
+          co_await held("after a rotation of a reclaimed file");
           const auto synchronized = writer.statistics().synchronized_writes;
           const auto flushes = writer.statistics().flush_calls;
           const auto last = co_await write_one();

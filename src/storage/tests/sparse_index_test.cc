@@ -3,9 +3,11 @@
 #include "src/bytes/test_allocation_profile.h"
 #include "src/codec/limits.h"
 #include "src/resource/resource_registry.h"
+#include "src/runtime/waiting.h"
 #include "src/storage/format_context.h"
 #include "src/storage/local_store_config.h"
 #include "src/storage/sparse_index.h"
+#include "src/storage/tests/seeded_stream.h"
 
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/coroutine.hh>
@@ -156,24 +158,6 @@ active_sparse_index make(
     BOOST_REQUIRE(made.has_value());
     return std::move(*made);
 }
-
-// A seeded stream of choices, so one seed replays one index exactly.
-class seeded_choices final {
-public:
-    explicit seeded_choices(std::uint64_t seed) noexcept
-      : state_(seed) {}
-    // Uniform in [0, bound).
-    std::uint64_t uniform(std::uint64_t bound) noexcept {
-        state_ += 0x9e3779b97f4a7c15ULL;
-        auto z = state_;
-        z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-        z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
-        return (z ^ (z >> 31U)) % bound;
-    }
-
-private:
-    std::uint64_t state_;
-};
 
 void check(
   const active_sparse_index& index,
@@ -496,7 +480,7 @@ SEASTAR_TEST_CASE(sparse_index_anchors_at_least_every_run_of_blocks) {
 SEASTAR_TEST_CASE(sparse_index_sized_by_its_stride_never_fills) {
     co_await with_budget([](workload_budget& budget) {
         constexpr std::uint64_t cap = 1_MiB;
-        seeded_choices choice{0x51ed};
+        storage::testing::seeded_stream choice{0x51ed};
         for (const std::uint64_t stride :
              std::array<std::uint64_t, 5>{1, 4096, 32768, 3000, cap}) {
             // Blocks of any size, and blocks exactly one stride long, which
@@ -1074,8 +1058,8 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_outlives_the_callers_that_leave) {
     }
     BOOST_CHECK(!first.available());
     BOOST_CHECK(rebuilder.running());
-    // Its place still counts until the rebuild ends.
-    BOOST_CHECK_EQUAL(rebuilder.waiters(), 2U);
+    // It left the rebuild's waiters: nothing of it is kept.
+    BOOST_CHECK_EQUAL(rebuilder.waiters(), 1U);
     // So does the caller that started it: the owner runs the work.
     first_caller.request_abort();
     {
@@ -1083,9 +1067,10 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_outlives_the_callers_that_leave) {
         BOOST_CHECK(is(settled, errc::aborted));
     }
     BOOST_CHECK(rebuilder.running());
+    BOOST_CHECK_EQUAL(rebuilder.waiters(), 0U);
     BOOST_CHECK_EQUAL(shard.running(), 1U);
     auto third = rebuilder.run(never_runs, third_caller);
-    BOOST_CHECK_EQUAL(rebuilder.waiters(), 3U);
+    BOOST_CHECK_EQUAL(rebuilder.waiters(), 1U);
     work.set_value(outcome{});
     {
         const auto settled = co_await std::move(third);
@@ -1151,25 +1136,38 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_that_throws_fails_like_any_other) {
     co_await rebuilder.stop();
 }
 
-SEASTAR_TEST_CASE(sparse_index_rebuild_is_refused_at_its_limits) {
+SEASTAR_TEST_CASE(sparse_index_rebuild_waits_at_its_limits) {
     sparse_index_rebuild_limit shard{2};
-    sparse_index_rebuilder a{shard}, b{shard}, c{shard};
-    seastar::promise<outcome> work_a, work_b;
+    sparse_index_rebuilder a{shard}, b{shard}, c{shard}, d{shard};
+    seastar::promise<outcome> work_a, work_b, work_c;
+    seastar::promise<> c_started;
     seastar::abort_source caller;
     auto first = a.run(
       [&](seastar::abort_source&) { return work_a.get_future(); }, caller);
     auto second = b.run(
       [&](seastar::abort_source&) { return work_b.get_future(); }, caller);
     BOOST_CHECK_EQUAL(shard.running(), 2U);
-    // A third segment's rebuild is refused, never run beside the limit.
-    bool ran = false;
-    const auto counted = [&](seastar::abort_source&) {
-        ran = true;
-        return done();
-    };
-    BOOST_CHECK(is(co_await c.run(counted, caller), errc::queue_full));
-    BOOST_CHECK(!ran && !c.running());
+    // Two more segments' rebuilds are made at once and wait, in the order
+    // they were asked for, for a place among the shard's: never run beside
+    // the limit, and never refused.
+    std::vector<char> ran;
+    auto third = c.run(
+      [&](seastar::abort_source&) {
+          ran.push_back('c');
+          c_started.set_value();
+          return work_c.get_future();
+      },
+      caller);
+    auto fourth = d.run(
+      [&](seastar::abort_source&) {
+          ran.push_back('d');
+          return done();
+      },
+      caller);
+    BOOST_CHECK(c.running() && d.running());
+    BOOST_CHECK(ran.empty() && !third.available() && !fourth.available());
     BOOST_CHECK_EQUAL(shard.running(), 2U);
+    BOOST_CHECK_EQUAL(shard.waiting(), 2U);
     // A request for a segment already rebuilding still joins.
     auto joined = a.run(never_runs, caller);
     work_a.set_value(outcome{});
@@ -1181,27 +1179,39 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_is_refused_at_its_limits) {
         const auto settled = co_await std::move(joined);
         BOOST_CHECK(settled.has_value());
     }
-    // The place a finished rebuild held is free again.
-    BOOST_CHECK((co_await c.run(counted, caller)).has_value());
-    BOOST_CHECK(ran);
+    // The place a finished rebuild held goes to the first that waited.
+    co_await c_started.get_future();
+    BOOST_CHECK(ran == std::vector<char>{'c'});
+    BOOST_CHECK_EQUAL(shard.running(), 2U);
+    BOOST_CHECK_EQUAL(shard.waiting(), 1U);
+    work_c.set_value(outcome{});
     {
-        // One rebuild takes a bounded number of callers, and a caller that
-        // left still holds its place.
+        const auto settled = co_await std::move(third);
+        BOOST_CHECK(settled.has_value());
+    }
+    {
+        const auto settled = co_await std::move(fourth);
+        BOOST_CHECK(settled.has_value());
+    }
+    BOOST_CHECK((ran == std::vector<char>{'c', 'd'}));
+    {
+        // One rebuild takes any number of callers, and a caller that left
+        // holds nothing of it.
+        constexpr std::size_t callers = 100;
         std::vector<seastar::future<outcome>> waiting;
-        waiting.reserve(sparse_index_rebuilder::maximum_waiters);
+        waiting.reserve(callers);
         seastar::abort_source leaving;
         waiting.push_back(b.run(never_runs, leaving));
-        for (auto n = b.waiters(); n < sparse_index_rebuilder::maximum_waiters;
-             ++n)
+        while (waiting.size() < callers)
             waiting.push_back(b.run(never_runs, caller));
-        BOOST_CHECK_EQUAL(b.waiters(), sparse_index_rebuilder::maximum_waiters);
-        BOOST_CHECK(is(co_await b.run(never_runs, caller), errc::queue_full));
+        BOOST_CHECK_EQUAL(b.waiters(), callers + 1);
         leaving.request_abort();
         {
             const auto settled = co_await std::move(waiting.front());
             BOOST_CHECK(is(settled, errc::aborted));
         }
-        BOOST_CHECK(is(co_await b.run(never_runs, caller), errc::queue_full));
+        BOOST_CHECK_EQUAL(b.waiters(), callers);
+        BOOST_CHECK(b.running());
         work_b.set_value(outcome{});
         {
             const auto settled = co_await std::move(second);
@@ -1212,11 +1222,21 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_is_refused_at_its_limits) {
             BOOST_CHECK(settled.has_value());
         }
         BOOST_CHECK(!b.running());
-        BOOST_CHECK((co_await b.run(counted, caller)).has_value());
+        bool again = false;
+        BOOST_CHECK((co_await b.run(
+                       [&](seastar::abort_source&) {
+                           again = true;
+                           return done();
+                       },
+                       caller))
+                      .has_value());
+        BOOST_CHECK(again);
     }
+    BOOST_CHECK_EQUAL(shard.running(), 0U);
     co_await a.stop();
     co_await b.stop();
     co_await c.stop();
+    co_await d.stop();
 }
 
 SEASTAR_TEST_CASE(sparse_index_rebuild_is_ended_by_its_owner_alone) {
@@ -1230,7 +1250,9 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_is_ended_by_its_owner_alone) {
           // A code no failed wait is reported with: what a waiter gets is
           // what the stopped work returned.
           asked = stop.subscribe(
-            [&work]() noexcept { work.set_value(failed(errc::unavailable)); });
+            [&work](const std::optional<std::exception_ptr>&) noexcept {
+                work.set_value(failed(errc::unavailable));
+            });
           return work.get_future();
       },
       caller);
@@ -1251,7 +1273,119 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_is_ended_by_its_owner_alone) {
       },
       caller);
     BOOST_CHECK(!ran && is(closed, errc::closed));
+    {
+        // A rebuild still waiting for the shard is ended closed, and its
+        // work never runs.
+        sparse_index_rebuild_limit one{1};
+        sparse_index_rebuilder holding{one}, queued{one};
+        seastar::promise<outcome> held;
+        auto first = holding.run(
+          [&](seastar::abort_source&) { return held.get_future(); }, caller);
+        bool started = false;
+        auto second = queued.run(
+          [&](seastar::abort_source&) {
+              started = true;
+              return done();
+          },
+          caller);
+        BOOST_CHECK_EQUAL(one.waiting(), 1U);
+        co_await queued.stop();
+        BOOST_CHECK(!started && !queued.running());
+        {
+            const auto settled = co_await std::move(second);
+            BOOST_CHECK(is(settled, errc::closed));
+        }
+        held.set_value(outcome{});
+        const auto ran = co_await std::move(first);
+        BOOST_CHECK(ran.has_value());
+        co_await holding.stop();
+    }
 }
+
+#if !defined(SEASTAR_DEFAULT_ALLOCATOR)
+// Waiting for a rebuild allocates nothing: callers that join one in flight
+// and are told its outcome allocate what callers turned away at once do, and
+// a caller that leaves allocates nothing as it leaves. Counted by Seastar's
+// allocator once every path has run once.
+SEASTAR_TEST_CASE(sparse_index_rebuild_wait_allocates_nothing) {
+    sparse_index_rebuild_limit shard;
+    sparse_index_rebuilder rebuilder{shard};
+    constexpr std::size_t callers = 64;
+    const auto mallocs = [] { return seastar::memory::stats().mallocs(); };
+    // The shard's cached exceptions are made on their first use.
+    static_cast<void>(runtime::operation_aborted());
+    std::vector<seastar::future<outcome>> waiting;
+    waiting.reserve(callers);
+    seastar::abort_source gone;
+    gone.request_abort();
+    const auto refused = [&]() -> seastar::future<std::uint64_t> {
+        const auto before = mallocs();
+        for (std::size_t n = 0; n != callers; ++n)
+            waiting.push_back(rebuilder.run(never_runs, gone));
+        for (auto& one : waiting) {
+            const auto turned = co_await std::move(one);
+            BOOST_CHECK(is(turned, errc::aborted));
+        }
+        const auto counted = mallocs() - before;
+        waiting.clear();
+        co_return counted;
+    };
+    const auto joined = [&]() -> seastar::future<std::uint64_t> {
+        seastar::promise<outcome> work;
+        seastar::abort_source caller;
+        auto first = rebuilder.run(
+          [&work](seastar::abort_source&) { return work.get_future(); },
+          caller);
+        const auto before = mallocs();
+        for (std::size_t n = 0; n != callers; ++n)
+            waiting.push_back(rebuilder.run(never_runs, caller));
+        BOOST_CHECK_EQUAL(rebuilder.waiters(), callers + 1);
+        work.set_value(outcome{});
+        for (auto& one : waiting) {
+            const auto told = co_await std::move(one);
+            BOOST_CHECK(told.has_value());
+        }
+        const auto counted = mallocs() - before;
+        waiting.clear();
+        const auto started = co_await std::move(first);
+        BOOST_CHECK(started.has_value());
+        co_return counted;
+    };
+    static_cast<void>(co_await refused());
+    static_cast<void>(co_await joined());
+    const auto turned = co_await refused();
+    const auto waited = co_await joined();
+    BOOST_TEST_MESSAGE(
+      "a rebuild's waiters allocate " << waited << " for " << callers
+                                      << " callers, turned away at once "
+                                      << turned);
+    BOOST_CHECK_EQUAL(waited, turned);
+    for (unsigned round = 0; round != 2; ++round) {
+        // A caller that leaves its wait.
+        seastar::promise<outcome> work;
+        seastar::abort_source caller;
+        runtime::deadline_abort_source leaving;
+        auto first = rebuilder.run(
+          [&work](seastar::abort_source&) { return work.get_future(); },
+          caller);
+        auto left = rebuilder.run(never_runs, leaving);
+        const auto before = mallocs();
+        leaving.request_abort();
+        const auto gone_away = co_await std::move(left);
+        const auto counted = mallocs() - before;
+        BOOST_CHECK(is(gone_away, errc::aborted));
+        work.set_value(outcome{});
+        const auto started = co_await std::move(first);
+        BOOST_CHECK(started.has_value());
+        if (round == 1) {
+            BOOST_TEST_MESSAGE(
+              "a rebuild waiter's abort allocates " << counted);
+            BOOST_CHECK_EQUAL(counted, 0U);
+        }
+    }
+    co_await rebuilder.stop();
+}
+#endif
 
 SEASTAR_TEST_CASE(sparse_index_read_faults_owe_the_third_running) {
     sparse_index_read_faults faults;
@@ -1435,7 +1569,7 @@ SEASTAR_TEST_CASE(sparse_index_lookup_agrees_with_a_sorted_map_on_any_offset) {
         constexpr std::uint64_t first_offset = 45;
         constexpr std::uint32_t entries = 30;
         for (std::uint64_t seed = 1; seed <= 16; ++seed) {
-            seeded_choices choices{seed};
+            storage::testing::seeded_stream choices{seed};
             const auto step = [&choices] { return choices.uniform(15) + 1; };
             auto index = make(budget, {byte_count{0}}, entries);
             // An index that holds nothing finds nothing.

@@ -1,4 +1,5 @@
 #include "src/broker/native_store_test_support.h"
+#include "src/config/bootstrap_config.h"
 #include "src/runtime/testing/test_directory.h"
 #include "src/storage/tests/engine_fixture_contract.h"
 #include "src/storage/tests/engine_history.h"
@@ -19,6 +20,7 @@
 #include <array>
 #include <cstdint>
 #include <exception>
+#include <string>
 #include <utility>
 
 // The storage contracts that need the shard's second budget, the engine
@@ -42,7 +44,11 @@
 //    cases below look only at what holds once the requests are durable;
 //  - adding a device to a store, and the check of every device before any
 //    is changed: both crash the device, and one holds two owners of a
-//    directory at once, which a host lock refuses.
+//    directory at once, which a host lock refuses;
+//  - the engine cases that set a fault on a chosen operation, fill the
+//    device, crash it, or step a start or a seal one scheduler event at a
+//    time: the device-failure, full-device, failed-flush mode, restart
+//    budget and restart job pool cases, for the reasons above.
 namespace {
 using namespace kwaque;
 namespace contract = storage::testing::local_append_contract;
@@ -139,12 +145,106 @@ seastar::future<> materialized_on_the_image() {
               });
         }));
 }
+// Three directories of their own, as the image is laid out on, and `body`
+// run on them.
+template<typename Body>
+seastar::future<> on_three_directories(Body body) {
+    co_await seastar::tmp_dir::do_with(
+      runtime::testing::test_directory_template(),
+      seastar::coroutine::lambda(
+        [&body](seastar::tmp_dir& directory) -> seastar::future<> {
+            const auto& base = directory.get_path();
+            co_await broker::testing::with_native_devices(
+              std::array{base / "w", base / "a", base / "b"},
+              image::devices,
+              std::move(body));
+        }));
+}
+// The same image with one data device lost, then back.
+seastar::future<> lost_device_on_the_image() {
+    co_await seastar::tmp_dir::do_with(
+      runtime::testing::test_directory_template(),
+      seastar::coroutine::lambda(
+        [](seastar::tmp_dir& directory) -> seastar::future<> {
+            const auto& base = directory.get_path();
+            co_await broker::testing::with_native_devices(
+              std::array{base / "w", base / "a", base / "b"},
+              image::devices,
+              [](
+                auto& files,
+                auto& owner,
+                const auto& devices,
+                auto& budget,
+                auto& reserve,
+                auto drive,
+                auto& timer) {
+                  return image::lost_device_set_aside<clock_type>(
+                    files, owner, devices, budget, reserve, drive, timer);
+              });
+        }));
+}
 } // namespace
+
+SEASTAR_TEST_CASE(local_engine_native_recovered_sealed_while_running) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          recovered_sealed_while_running<clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_native_recovered_seals_take_sealed_places) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          recovered_seals_take_sealed_places<clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(engine_fixture_native_removal_beside_lost_device) {
+    co_await on_three_directories([](auto&&... shared) {
+        return image::removal_beside_lost_device<clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(engine_fixture_native_pressure_names_lost_device) {
+    co_await on_three_directories([](auto&&... shared) {
+        return image::pressure_names_lost_device<clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_native_failure_seal_holds_cutoff) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          failure_seal_holds_cutoff<clock_type>(shared...);
+    });
+}
 
 SEASTAR_TEST_CASE(local_engine_native_started_and_restarted) {
     co_await with_reserved_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::started_and_restarted<
           clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_native_checkpoint_withheld_on_latched_device) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          checkpoint_withheld_on_latched_device<clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_native_discard_retired_by_checkpoint) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          discard_retired_by_checkpoint<clock_type>(shared...);
+    });
+}
+
+// The stop comes as soon as the start has begun.
+SEASTAR_TEST_CASE(local_engine_native_stopped_while_starting) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::stopped_while_starting<
+          clock_type>(
+          shared..., storage::testing::local_engine_contract::unstepped{});
     });
 }
 
@@ -158,6 +258,34 @@ SEASTAR_TEST_CASE(local_engine_native_prepared_restarted) {
 SEASTAR_TEST_CASE(local_engine_native_derived_segments) {
     co_await with_reserved_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::derived_segments<
+          clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_native_restart_marks_told) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::restart_marks_told<
+          clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_native_restart_mark_cadence) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::restart_mark_cadence<
+          clock_type>(shared..., 10, false);
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_native_release_syncs_holders) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::release_syncs_holders<
+          clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_native_release_held_back) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::release_held_back<
           clock_type>(shared...);
     });
 }
@@ -180,6 +308,34 @@ SEASTAR_TEST_CASE(local_engine_native_stale_control_check_passes_spares) {
     co_await with_reserved_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           stale_control_check_passes_spares<clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_native_temporaries_removed_at_start) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          temporaries_removed_at_start<clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_native_temporaries_beyond_one_start) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          temporaries_beyond_one_start<clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_native_temporaries_kept_before_bootstrap) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          temporaries_kept_before_bootstrap<clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_native_wal_files_held_across_starts) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          wal_files_held_across_starts<clock_type>(shared...);
     });
 }
 
@@ -215,6 +371,44 @@ SEASTAR_TEST_CASE(local_checkpoint_native_after_sync) {
 SEASTAR_TEST_CASE(local_checkpoint_native_retained_limit_pressure) {
     co_await with_reserved_store([](auto&&... shared) {
         return successor::retained_wal_pressure<clock_type>(shared...);
+    });
+}
+
+// Defaults written in two places are one fact. The decision log's default
+// is twice the table's default writable segments and the checkpoint's
+// default discards. The bootstrap configuration's WAL keys default to the
+// WAL writer's defaults, and its retained files are read within the WAL
+// writer's own bounds.
+SEASTAR_TEST_CASE(local_engine_defaults_agree) {
+    BOOST_REQUIRE_EQUAL(
+      storage::default_recovery_decisions,
+      2 * storage::segment_table_config{}.maximum_writable
+        + storage::checkpoint_pin_limits{}.decisions);
+    const config::storage_config configured;
+    BOOST_REQUIRE_EQUAL(
+      configured.wal_file_bytes, storage::default_wal_file_bytes.value());
+    BOOST_REQUIRE_EQUAL(
+      configured.wal_retained_files, storage::default_retained_wal_files);
+    const auto read = [](std::uint64_t files) {
+        return config::parse_bootstrap_config(
+                 "kwaque:\n  schema_version: 1\n  data_directory: "
+                 "/var/lib/kwaque\n  storage:\n    devices: [{path: "
+                 "/var/lib/kwaque, role: all}]\n    wal_retained_files: "
+                 + std::to_string(files) + "\n")
+          .has_value();
+    };
+    BOOST_REQUIRE(read(storage::minimum_retained_wal_files));
+    BOOST_REQUIRE(read(storage::maximum_retained_wal_files));
+    BOOST_REQUIRE(!read(storage::minimum_retained_wal_files - 1));
+    BOOST_REQUIRE(!read(storage::maximum_retained_wal_files + 1));
+    co_return;
+}
+
+// A relief at the retained limit refused for want of space, with requests
+// holding units forming.
+SEASTAR_TEST_CASE(local_append_native_relief_refused_for_space) {
+    co_await with_reserved_store([](auto&&... shared) {
+        return contract::relief_refused_for_space<clock_type>(shared...);
     });
 }
 
@@ -347,4 +541,10 @@ SEASTAR_TEST_CASE(engine_fixture_native_sealed_segment_read_from_the_image) {
 // their PREPAREs: the start writes them back before it publishes A.
 SEASTAR_TEST_CASE(engine_fixture_native_lost_blocks_written_from_the_wal) {
     co_await materialized_on_the_image();
+}
+
+// The same image with one data device lost, then back: the shard serves the
+// rest and the lost device's segment answers unavailable.
+SEASTAR_TEST_CASE(engine_fixture_native_lost_device_set_aside) {
+    co_await lost_device_on_the_image();
 }

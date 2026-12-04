@@ -41,6 +41,7 @@ CLASSIFICATIONS = (
     "footer_only",
     "materialize",
     "candidate",
+    "discarded",
     "suffix",
     "conflict",
     "content",
@@ -53,6 +54,7 @@ CLASSIFICATIONS = (
 COUNTERS = (
     "window_bytes",
     "read_ahead",
+    "write_bytes",
     "payload_bytes",
     "requests",
     "segments",
@@ -67,7 +69,13 @@ COUNTERS = (
     "runtime_operations",
     "sampled_admission_peak",
     "sampled_handle_peak",
+    "inventory_retried",
+    "publications_retried",
+    "restart_rejected",
 )
+# Counts that follow a run's timing, not its store: summarized, never
+# required to agree between runs.
+RETRIES = ("inventory_retried", "publications_retried", "restart_rejected")
 FLAGS = (
     "timing_only",
     "ndebug",
@@ -221,6 +229,9 @@ def validate(row: dict) -> None:
         raise ValueError("requests disagree with the segments")
     if row["wal_files"] == 0:
         raise ValueError("a store without a WAL file")
+    # A pool makes at most three attempts a job: at most two again.
+    if row["inventory_retried"] > 2 * row["segments"]:
+        raise ValueError("the inventory tried a segment again more than twice")
     window = row["window_bytes"]
     if (
         not 4096 <= window <= MAXIMUM_WINDOW
@@ -262,6 +273,9 @@ def validate(row: dict) -> None:
         if row["wal"]["flushes"] < 1:
             raise ValueError("the head was closed without its fresh flush")
     validate_classification(row)
+    # A pool makes at most three attempts a job: at most two again.
+    if row["publications_retried"] > 2 * row["classification"]["published"]:
+        raise ValueError("a publication was tried again more than twice")
     if row["memory_observed"]:
         for key in ("memory_peak", "largest_allocation"):
             integer(row[key], key)
@@ -286,6 +300,7 @@ def signature(row: dict) -> tuple:
         row["state"],
         row["window_bytes"],
         row["read_ahead"],
+        row["write_bytes"],
         row["fdatasync"],
         row["timing_only"],
         row["memory_observed"],
@@ -328,6 +343,7 @@ def summarize(rows: list[dict]) -> dict:
         "state": first["state"],
         "window_bytes": first["window_bytes"],
         "read_ahead": first["read_ahead"],
+        "write_bytes": first["write_bytes"],
         "fdatasync": first["fdatasync"],
         "timing_only": first["timing_only"],
         "build_profile": first["build_profile"],
@@ -348,6 +364,14 @@ def summarize(rows: list[dict]) -> dict:
         },
         "sampled_admission_peak": max(r["sampled_admission_peak"] for r in rows),
         "sampled_handle_peak": max(r["sampled_handle_peak"] for r in rows),
+        "retries": {
+            key: {
+                "median": median(rows, key),
+                "minimum": min(r[key] for r in rows),
+                "maximum": max(r[key] for r in rows),
+            }
+            for key in RETRIES
+        },
         "classification": first["classification"],
     }
     if first["memory_observed"]:

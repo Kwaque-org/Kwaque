@@ -1033,11 +1033,28 @@ SEASTAR_TEST_CASE(wal_writer_fake_rotation_failed_body_falls_back) {
     co_await run(config());
     BOOST_REQUIRE_NE(found.object, 0U);
     BOOST_REQUIRE_NE(found.writes, 0U);
+    // Its first write meets no space, which is no failure of its device: a
+    // device failure there is the WAL's (wal_body_failed in the engine's
+    // contract).
+    const auto first = take(runtime::fault_occurrence::make(1));
     co_await run(config(
-      runtime::builtin_fault_point::file_write,
+      std::nullopt,
       runtime::fault_action::file_failure_before_effect,
       1,
-      runtime::fault_object_key::from_u64(found.object)));
+      std::nullopt,
+      std::nullopt,
+      take(
+        fault_rule::make(
+          take(fault_rule_id::make(1)),
+          runtime::builtin_fault_point::file_write,
+          runtime::fault_object_key::from_u64(found.object),
+          first,
+          first,
+          fault_selector::once(),
+          take(
+            runtime::fault_decision::make_file_failure(
+              runtime::fault_action::file_failure_before_effect,
+              runtime::file_failure_detail::no_space))))));
 }
 
 // A group inside the WAL's zero-written window is one synchronized write:
@@ -1123,8 +1140,40 @@ SEASTAR_TEST_CASE(wal_writer_fake_rotation_recycled_files) {
           const std::array specs{spec};
           ownership_input owner{specs};
           take(co_await drive.lifecycle(files.create_directories(spec.root)));
+          // The device's free bytes taken by a file outside the store but
+          // for those asked to be kept, and the free bytes then.
           co_await storage::testing::wal_rotation_contract::recycled_files(
-            files, owner, spec, budget, drive);
+            files,
+            owner,
+            spec,
+            budget,
+            drive,
+            [](auto& files, auto drive, std::optional<std::uint64_t> keep)
+              -> seastar::future<std::optional<std::uint64_t>> {
+                const auto root = take(runtime::file_path::make("/kwaque"));
+                const auto space = take(
+                  co_await drive.lifecycle(files.space(root)));
+                if (!keep) co_return space.free().value();
+                BOOST_REQUIRE_GE(space.free().value(), *keep);
+                const auto filler = take(
+                  runtime::file_path::make("/kwaque/filler"));
+                auto file = take(
+                  co_await drive.lifecycle(files.open(
+                    filler,
+                    {.access = runtime::file_access::read_write,
+                     .create = true,
+                     .exclusive = true})));
+                runtime::first_failure failed;
+                failed.observe(
+                  co_await drive.lifecycle(
+                    file.truncate(space.free().value() - *keep)));
+                failed.observe(co_await drive.lifecycle(file.close()));
+                take(failed.outcome());
+                const auto left = take(
+                  co_await drive.lifecycle(files.space(root)));
+                BOOST_REQUIRE_EQUAL(left.free().value(), *keep);
+                co_return left.free().value();
+            });
       });
 }
 
@@ -2070,10 +2119,10 @@ seastar::future<std::size_t> wal_namespace_history(
         control.reset();
     }
     take(failed.outcome());
-    // A crashed process issues nothing more, but these stale owners kept
-    // running: a publication they resumed after the crash can rename without
-    // its directory sync. Crash again so restart sees only what survived.
-    take(co_await drive.lifecycle(files.crash()));
+    // The device stayed down from the crash while these stale owners were
+    // joined and closed, so they changed nothing, and restart sees only what
+    // survived.
+    files.power_on();
     const auto paths = take(local_paths::make(spec.root));
     const auto control_path = take(paths.control(0));
     const auto recovered = co_await read_bytes(files, control_path, drive);
@@ -2147,7 +2196,10 @@ seastar::future<std::size_t> wal_namespace_history(
             && chain
                  == (fields.wal_head ? (fields.wal_head == next_head ? 2U : 1U) : 0U),
           "reopened inventory lost the selected chain");
-        if (restart == 0) take(co_await drive.lifecycle(files.crash()));
+        if (restart == 0) {
+            take(co_await drive.lifecycle(files.crash()));
+            files.power_on();
+        }
         require(
           (co_await read_bytes(files, control_path, drive)) == recovered,
           "second crash changed selected control bytes");
@@ -2375,6 +2427,7 @@ seastar::future<> wal_data_history(
           if (mode != survival_history::lost_write)
               take(co_await drive.lifecycle(files.crash()));
           static_cast<void>(co_await drive.lifecycle(writer.close()));
+          files.power_on();
           const auto recovered = co_await read_bytes(files, path, drive);
           require(
             oracle.allows(recovered),
@@ -2388,6 +2441,7 @@ seastar::future<> wal_data_history(
                        == std::string(recovered.size() - 16384, '\0'),
                 "partial gather altered a completed member");
           take(co_await drive.lifecycle(files.crash()));
+          files.power_on();
           require(
             (co_await read_bytes(files, path, drive)) == recovered,
             "second crash changed the recovered WAL image");
@@ -3929,6 +3983,7 @@ seastar::future<> commit_crash_history(
                     static_cast<void>(
                       co_await drive.lifecycle(std::move(*client)));
                 static_cast<void>(co_await drive.lifecycle(writer.close()));
+                files.power_on();
                 const auto recovered = co_await read_bytes(files, path, drive);
                 require(
                   oracle.allows(recovered),
@@ -3947,6 +4002,7 @@ seastar::future<> commit_crash_history(
                       "successor crash image violated independent bounds");
                 }
                 take(co_await drive.lifecycle(files.crash()));
+                files.power_on();
                 require(
                   (co_await read_bytes(files, path, drive)) == recovered,
                   "second crash changed old WAL image");

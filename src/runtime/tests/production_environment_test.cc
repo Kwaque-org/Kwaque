@@ -404,7 +404,7 @@ SEASTAR_TEST_CASE(
             bool view_rejected = false;
             bool admission_closed = false;
             auto subscription = target.tasks().abort_source().subscribe(
-              [&] noexcept {
+              [&](const std::optional<std::exception_ptr>&) noexcept {
                   ++notifications;
                   admission_closed = target.tasks().admission_closed();
                   const auto task = target.tasks().spawn([&] {

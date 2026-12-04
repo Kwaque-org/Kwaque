@@ -1,7 +1,10 @@
 #include "src/base/error.h"
 #include "src/base/units.h"
+#include "src/runtime/alarm.h"
+#include "src/runtime/deadlines.h"
 #include "src/runtime/file.h"
 #include "src/runtime/file_error.h"
+#include "src/runtime/testing/contracts/hand_alarm.h"
 #include "src/runtime/time.h"
 #include "src/storage/device_placement.h"
 #include "src/storage/local_metadata.h"
@@ -13,9 +16,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace kwaque::storage {
@@ -31,6 +36,10 @@ Id id(std::uint8_t value) {
 }
 device_store_id device(std::uint8_t value) {
     return id<device_store_id>(value);
+}
+// A file failure with `detail`, of the code a backend gives it.
+runtime::operation_error failed_with(file_failure_detail detail) {
+    return runtime::make_file_error(runtime::file_failure_code(detail), detail);
 }
 local_device_spec spec(
   const char* path,
@@ -66,10 +75,17 @@ monotonic_time after(monotonic_time from, std::uint64_t nanoseconds) {
 monotonic_time before(monotonic_time from, std::uint64_t nanoseconds) {
     return from.checked_sub(runtime::monotonic_duration{nanoseconds}).value();
 }
-void hand(device_table& table, byte_count share, monotonic_time now = at) {
+// A sample as the sampler takes it: the shard is asked what it owes, then
+// handed its shares.
+void hand(
+  device_table& table,
+  byte_count share,
+  monotonic_time now = at,
+  bool inodes_short = false) {
     std::array<device_pool_share, device_table::maximum_devices> shares{};
     for (auto& pool : shares)
-        pool = {true, false, share};
+        pool = {true, false, share, inodes_short};
+    table.await_shares();
     table.sampled(shares, now);
 }
 
@@ -184,9 +200,11 @@ TEST(DevicePlacementTest, DevicesOnOneFilesystemShareOnePool) {
     EXPECT_EQ(table->share(device(2)).value(), 10_MiB);
 }
 
-// With no room a pool is low and takes no new segment; it returns when
-// the bound it was last asked for fits again, not before.
-TEST(DevicePlacementTest, ALowPoolReturnsWhenWhatWasAskedFitsAgain) {
+// With no room a pool is low and takes no new segment; it returns once its
+// share covers the smallest bound it refused since it last had room: a large
+// bound refused does not keep it low for a small one. Its going low and its
+// return are each told once.
+TEST(DevicePlacementTest, ALowPoolReturnsWhenItsSmallestRefusalFits) {
     const std::vector<local_device_spec> devices{
       spec("/c", 9, local_device_role::all, 10)};
     std::vector<device_report> told;
@@ -207,15 +225,39 @@ TEST(DevicePlacementTest, ALowPoolReturnsWhenWhatWasAskedFitsAgain) {
     EXPECT_EQ(table->state(device(9), at), device_state::low);
     ASSERT_EQ(told.size(), 1U);
     EXPECT_EQ(told[0].state, device_state::low);
+    EXPECT_FALSE(told[0].cleared);
+    // A small bound is refused while it is low; room for it, though not for
+    // the large one, returns the pool.
     EXPECT_FALSE(table->choose(byte_count{1_MiB}, at).has_value());
-    hand(*table, byte_count{8_MiB});
+    hand(*table, byte_count{4_MiB});
     EXPECT_EQ(table->state(device(9), at), device_state::healthy);
-    EXPECT_TRUE(table->choose(byte_count{8_MiB}, at).has_value());
+    EXPECT_TRUE(table->choose(byte_count{1_MiB}, at).has_value());
+    ASSERT_EQ(told.size(), 2U);
+    EXPECT_EQ(told[1].state, device_state::low);
+    EXPECT_TRUE(told[1].cleared);
     // No room at all is low too, with nothing asked.
     hand(*table, byte_count{});
     EXPECT_EQ(table->state(device(9), at), device_state::low);
     hand(*table, byte_count{1});
     EXPECT_EQ(table->state(device(9), at), device_state::healthy);
+    // Free inodes below their floor make a pool low whatever its bytes.
+    hand(*table, byte_count{1_GiB}, at, true);
+    EXPECT_EQ(table->state(device(9), at), device_state::low);
+    EXPECT_FALSE(table->choose(byte_count{1}, at).has_value());
+    hand(*table, byte_count{1_GiB});
+    EXPECT_EQ(table->state(device(9), at), device_state::healthy);
+    EXPECT_EQ(told.size(), 6U);
+    // The other order: a small bound refused, then a large one. Room for
+    // the small one returns the pool, though the latest refused was large.
+    hand(*table, byte_count{512_KiB});
+    EXPECT_FALSE(table->choose(byte_count{1_MiB}, at).has_value());
+    EXPECT_FALSE(table->choose(byte_count{8_MiB}, at).has_value());
+    hand(*table, byte_count{512_KiB});
+    EXPECT_EQ(table->state(device(9), at), device_state::low);
+    hand(*table, byte_count{4_MiB});
+    EXPECT_EQ(table->state(device(9), at), device_state::healthy);
+    EXPECT_TRUE(table->choose(byte_count{1_MiB}, at).has_value());
+    EXPECT_EQ(told.size(), 8U);
 }
 
 // A sample that failed, or is too old, gives no share: the last good
@@ -243,40 +285,234 @@ TEST(DevicePlacementTest, AFailedOrOldSampleGivesNoShare) {
     table->sampled(failed, late);
     EXPECT_EQ(table->state(device(9), late), device_state::stale);
     EXPECT_EQ(table->share(device(9)).value(), 0U);
-    // Asked what it owes, a shard promises nothing until its shares come.
-    hand(*table, byte_count{1_GiB}, late);
-    table->await_shares();
-    EXPECT_EQ(table->share(device(9)).value(), 0U);
-    EXPECT_FALSE(table->choose(byte_count{1}, late).has_value());
     hand(*table, byte_count{1_GiB}, late);
     EXPECT_TRUE(table->choose(byte_count{1}, late).has_value());
 }
 
-// What a failure does to its device: space returns, an I/O error, a
-// read-only filesystem and a device that is gone do not, and what is no
-// fault of the device changes nothing.
+// Between the sampler's question and the shares it hands, a shard keeps
+// promising from its last good shares: a creation that fits them is placed,
+// not refused, and what it placed is taken from the new shares when they
+// arrive, since the answer that sample took off did not count it. What was
+// given back meanwhile goes back on them.
+TEST(DevicePlacementTest, TheWindowServesTheLastShareAndTakesItsPlacements) {
+    const auto devices = three();
+    auto table = device_table::make(devices, {}).value();
+    hand(*table, byte_count{10_MiB});
+    table->await_shares();
+    EXPECT_EQ(table->share(device(1)).value(), 10_MiB);
+    const auto inside = table->choose(byte_count{6_MiB}, at, device(1));
+    ASSERT_TRUE(inside.has_value());
+    table->placed(device(1), byte_count{6_MiB});
+    table->taken(device(2), byte_count{1_MiB});
+    table->given(device(2), byte_count{256_KiB});
+    std::array<device_pool_share, device_table::maximum_devices> shares{};
+    for (auto& pool : shares)
+        pool = {true, false, byte_count{20_MiB}};
+    table->sampled(shares, at);
+    EXPECT_EQ(table->share(device(1)).value(), 14_MiB);
+    EXPECT_EQ(table->share(device(2)).value(), 20_MiB - 768_KiB);
+    EXPECT_EQ(table->share(device(3)).value(), 20_MiB);
+    // Outside a window nothing is carried to the next sample: one handed
+    // with no question asked before it.
+    table->placed(device(3), byte_count{2_MiB});
+    table->sampled(shares, at);
+    EXPECT_EQ(table->share(device(3)).value(), 20_MiB);
+    // Placed beyond what a new share holds leaves nothing, not a wrap.
+    table->await_shares();
+    table->placed(device(1), byte_count{30_MiB});
+    table->sampled(shares, at);
+    EXPECT_EQ(table->share(device(1)).value(), 0U);
+}
+
+// A full device returns only on a sample asked after its refusal, which can
+// have been read only after it, showing room and inodes above their floor:
+// one asked before the refusal does not return it, whatever it shows. Its
+// return is told, as its going full was.
+TEST(DevicePlacementTest, AFullDeviceReturnsOnASampleAskedAfterItsRefusal) {
+    const auto devices = three();
+    std::vector<device_report> told;
+    told.reserve(8);
+    auto table
+      = device_table::make(devices, {}, [&](const auto& report) noexcept {
+            if (told.size() != told.capacity()) told.push_back(report);
+        }).value();
+    hand(*table, byte_count{1_GiB});
+    std::array<device_pool_share, device_table::maximum_devices> shares{};
+    for (auto& pool : shares)
+        pool = {true, false, byte_count{1_GiB}};
+    // Asked, then refused for space with bytes free: the sample handed
+    // after may have been read before the refusal.
+    table->await_shares();
+    table->failed(device(1), failed_with(file_failure_detail::no_space));
+    table->sampled(shares, at);
+    EXPECT_EQ(table->state(device(1), at), device_state::full);
+    // A sample asked after the refusal, short of inodes, does not return it.
+    for (auto& pool : shares)
+        pool.inodes_short = true;
+    table->await_shares();
+    table->sampled(shares, at);
+    EXPECT_EQ(table->state(device(1), at), device_state::full);
+    // One with inodes above the floor does, and its return is told.
+    for (auto& pool : shares)
+        pool.inodes_short = false;
+    const auto earlier = told.size();
+    table->await_shares();
+    table->sampled(shares, at);
+    EXPECT_EQ(table->state(device(1), at), device_state::healthy);
+    const auto returned = [&](std::size_t from, std::size_t to) {
+        return std::count_if(
+          told.begin() + static_cast<std::ptrdiff_t>(from),
+          told.begin() + static_cast<std::ptrdiff_t>(to),
+          [](const device_report& report) {
+              return report.device == device(1)
+                     && report.state == device_state::full && report.cleared;
+          });
+    };
+    ASSERT_FALSE(told.empty());
+    EXPECT_EQ(told.front().state, device_state::full);
+    EXPECT_FALSE(told.front().cleared);
+    EXPECT_EQ(returned(0, earlier), 0);
+    EXPECT_EQ(returned(earlier, told.size()), 1);
+}
+
+// The time the shard's deadlines below read, and an alarm a test rings as
+// that time passes.
+monotonic_time deadlines_now{at};
+struct test_clock final {
+    [[nodiscard]] static monotonic_time now() noexcept { return deadlines_now; }
+};
+using test_deadlines
+  = runtime::basic_deadlines<runtime::testing::hand_alarm, test_clock>;
+// Moves the time to `until`, ringing the alarm at each time it was armed for.
+void pass_until(test_deadlines& deadlines, monotonic_time until) {
+    for (;;) {
+        const auto armed = deadlines.alarm().armed();
+        if (!armed || *armed > until) {
+            deadlines_now = until;
+            return;
+        }
+        deadlines_now = std::max(deadlines_now, *armed);
+        deadlines.alarm().ring();
+    }
+}
+
+// Given the shard's deadlines, a pool's sample is trusted until it grows too
+// old and its devices are told stale when it does, not at the next call into
+// the table; a sample that could not be read makes them stale at once. Each
+// is told fresh again by the next good sample, once a transition.
+TEST(DevicePlacementTest, ThePoolsSinkHearsThemGoStaleAndFresh) {
+    deadlines_now = at;
+    test_deadlines deadlines{256};
+    const std::vector<local_device_spec> devices{
+      spec("/c", 9, local_device_role::all, 10),
+      spec("/a", 1, local_device_role::data, 10)};
+    std::vector<device_report> told;
+    told.reserve(16);
+    auto table = device_table::make(
+                   devices,
+                   {},
+                   [&](const auto& report) noexcept {
+                       if (told.size() != told.capacity())
+                           told.push_back(report);
+                   },
+                   runtime::deadlines_handle{deadlines})
+                   .value();
+    hand(*table, byte_count{1_GiB}, at);
+    EXPECT_EQ(deadlines.size(), 1U);
+    // Three seconds old is trusted; the next tick after, it is stale.
+    pass_until(deadlines, after(at, 3'000'000'000));
+    EXPECT_TRUE(told.empty());
+    pass_until(deadlines, after(at, 3'001'000'000));
+    EXPECT_EQ(table->state(device(9), deadlines_now), device_state::stale);
+    ASSERT_EQ(told.size(), 2U);
+    for (const auto& report : told) {
+        EXPECT_EQ(report.state, device_state::stale);
+        EXPECT_FALSE(report.cleared);
+    }
+    EXPECT_EQ(deadlines.size(), 0U);
+    // Fresh again with the next sample, told once.
+    hand(*table, byte_count{1_GiB}, deadlines_now);
+    ASSERT_EQ(told.size(), 4U);
+    EXPECT_EQ(told[2].state, device_state::stale);
+    EXPECT_TRUE(told[2].cleared);
+    EXPECT_EQ(table->state(device(1), deadlines_now), device_state::healthy);
+    // A sample that could not be read: stale at once, and its entry gone.
+    std::array<device_pool_share, device_table::maximum_devices> unread{};
+    table->await_shares();
+    table->sampled(unread, deadlines_now);
+    ASSERT_EQ(told.size(), 6U);
+    EXPECT_FALSE(told[4].cleared);
+    EXPECT_EQ(deadlines.size(), 0U);
+    hand(*table, byte_count{1_GiB}, deadlines_now);
+    ASSERT_EQ(told.size(), 8U);
+    EXPECT_TRUE(told[6].cleared);
+    // A table that goes while its pools' entries wait leaves none behind.
+    table.reset();
+    EXPECT_EQ(deadlines.size(), 0U);
+}
+
+// What a failure does to its device, judged over the whole error: space
+// returns; an I/O error, a read-only filesystem, a device that is gone,
+// permission refused and an I/O failure of no named cause do not; what is no
+// fault of the device (descriptors, a refusal before dispatch, a named
+// answer such as not found, or no file failure at all) changes nothing.
 TEST(DevicePlacementTest, FailuresAreClassifiedAndToldOnce) {
-    static_assert(
-      device_verdict_of(file_failure_detail::no_space).state
-      == device_state::full);
-    static_assert(
-      device_verdict_of(file_failure_detail::quota).state
-      == device_state::full);
-    static_assert(
-      device_verdict_of(file_failure_detail::device_io).cause
-      == device_failure::io_error);
-    static_assert(
-      device_verdict_of(file_failure_detail::read_only).cause
-      == device_failure::read_only);
-    static_assert(
-      device_verdict_of(file_failure_detail::device_gone).cause
-      == device_failure::gone);
-    static_assert(
-      device_verdict_of(file_failure_detail::permission).state
-      == device_state::healthy);
-    static_assert(
-      device_verdict_of(file_failure_detail::unknown).state
-      == device_state::healthy);
+    const auto verdict = [](const runtime::operation_error& why) {
+        return device_verdict_of(why);
+    };
+    EXPECT_EQ(
+      verdict(failed_with(file_failure_detail::no_space)).state,
+      device_state::full);
+    EXPECT_EQ(
+      verdict(failed_with(file_failure_detail::quota)).state,
+      device_state::full);
+    EXPECT_EQ(
+      verdict(failed_with(file_failure_detail::device_io)).cause,
+      device_failure::io_error);
+    EXPECT_EQ(
+      verdict(failed_with(file_failure_detail::read_only)).cause,
+      device_failure::read_only);
+    EXPECT_EQ(
+      verdict(failed_with(file_failure_detail::device_gone)).cause,
+      device_failure::gone);
+    EXPECT_EQ(
+      verdict(failed_with(file_failure_detail::permission)).cause,
+      device_failure::permission);
+    // No named cause: the code decides.
+    EXPECT_EQ(
+      verdict(failed_with(file_failure_detail::unknown)).cause,
+      device_failure::io_error);
+    for (const auto code :
+         {errc::not_found,
+          errc::already_exists,
+          errc::invalid_argument,
+          errc::invariant_violation,
+          errc::timed_out,
+          errc::aborted,
+          errc::closed,
+          errc::resource_exhausted})
+        EXPECT_EQ(
+          verdict(runtime::operation_error{code, runtime::operation_kind::file})
+            .state,
+          device_state::healthy);
+    for (const auto detail :
+         {file_failure_detail::descriptor_limit,
+          file_failure_detail::admission_not_dispatched})
+        EXPECT_EQ(verdict(failed_with(detail)).state, device_state::healthy);
+    // An I/O failure of no file operation is no file failure.
+    EXPECT_EQ(
+      verdict(runtime::operation_error{errc::io_failure}).state,
+      device_state::healthy);
+    // The two questions every owner asks read the same verdict.
+    for (std::uint8_t detail = 0;
+         detail <= static_cast<std::uint8_t>(file_failure_detail::device_gone);
+         ++detail) {
+        const auto why = failed_with(static_cast<file_failure_detail>(detail));
+        EXPECT_EQ(
+          fails_device(why), verdict(why).state == device_state::failed);
+        EXPECT_EQ(refuses_space(why), verdict(why).state == device_state::full);
+        EXPECT_FALSE(fails_device(why) && refuses_space(why));
+    }
     const auto devices = three();
     std::vector<device_report> told;
     told.reserve(16);
@@ -286,22 +522,27 @@ TEST(DevicePlacementTest, FailuresAreClassifiedAndToldOnce) {
         }).value();
     hand(*table, byte_count{1_GiB});
     // Full: no new segment until a sample shows room.
-    table->failed(device(1), file_failure_detail::no_space);
-    table->failed(device(1), file_failure_detail::no_space);
+    table->failed(device(1), failed_with(file_failure_detail::no_space));
+    table->failed(device(1), failed_with(file_failure_detail::no_space));
     EXPECT_EQ(table->state(device(1), at), device_state::full);
     EXPECT_EQ(table->choose(byte_count{1_MiB}, at).value(), device(2));
     hand(*table, byte_count{1_GiB});
     EXPECT_EQ(table->state(device(1), at), device_state::healthy);
     // No fault of the device.
-    table->failed(device(2), file_failure_detail::permission);
-    table->failed(device(2), file_failure_detail::descriptor_limit);
+    table->failed(
+      device(2), failed_with(file_failure_detail::descriptor_limit));
+    table->failed(
+      device(2),
+      runtime::operation_error{errc::not_found, runtime::operation_kind::file});
     EXPECT_EQ(table->state(device(2), at), device_state::healthy);
-    // Failed lasts, with its first cause.
-    table->failed(device(2), file_failure_detail::device_io);
-    table->failed(device(2), file_failure_detail::device_gone);
+    // Failed lasts, with its first cause: permission refused, then an I/O
+    // error and a device gone change nothing more.
+    table->failed(device(2), failed_with(file_failure_detail::permission));
+    table->failed(device(2), failed_with(file_failure_detail::device_io));
+    table->failed(device(2), failed_with(file_failure_detail::device_gone));
     hand(*table, byte_count{1_GiB});
     EXPECT_EQ(table->state(device(2), at), device_state::failed);
-    EXPECT_EQ(table->cause(device(2)), device_failure::io_error);
+    EXPECT_EQ(table->cause(device(2)), device_failure::permission);
     const auto named = table->choose(byte_count{1_MiB}, at, device(2));
     ASSERT_FALSE(named.has_value());
     EXPECT_EQ(named.error().code(), errc::unavailable);
@@ -314,13 +555,17 @@ TEST(DevicePlacementTest, FailuresAreClassifiedAndToldOnce) {
     EXPECT_EQ(table->state(device(3), at), device_state::failed);
     EXPECT_EQ(table->cause(device(3)), device_failure::read_only);
     EXPECT_EQ(table->choose(byte_count{1_MiB}, at).value(), device(1));
-    ASSERT_EQ(told.size(), 3U);
+    ASSERT_EQ(told.size(), 4U);
     EXPECT_EQ(told[0].device, device(1));
     EXPECT_EQ(told[0].state, device_state::full);
-    EXPECT_EQ(told[1].device, device(2));
-    EXPECT_EQ(told[1].cause, device_failure::io_error);
-    EXPECT_EQ(told[2].device, device(3));
-    EXPECT_EQ(told[2].cause, device_failure::read_only);
+    EXPECT_FALSE(told[0].cleared);
+    EXPECT_EQ(told[1].device, device(1));
+    EXPECT_EQ(told[1].state, device_state::full);
+    EXPECT_TRUE(told[1].cleared);
+    EXPECT_EQ(told[2].device, device(2));
+    EXPECT_EQ(told[2].cause, device_failure::permission);
+    EXPECT_EQ(told[3].device, device(3));
+    EXPECT_EQ(told[3].cause, device_failure::read_only);
 }
 
 // A device whose oldest operation has been in flight past the first
@@ -351,13 +596,15 @@ TEST(DevicePlacementTest, AnOldOperationStallsItsDeviceUntilItEnds) {
     EXPECT_EQ(table->choose(byte_count{1_MiB}, later).value(), device(2));
     table->aged(device(1), std::nullopt, later);
     EXPECT_EQ(table->state(device(1), later), device_state::healthy);
-    EXPECT_EQ(told.size(), 1U);
+    ASSERT_EQ(told.size(), 2U);
+    EXPECT_EQ(told[1].state, device_state::stalled);
+    EXPECT_TRUE(told[1].cleared);
     // A start that is not before the reading is no age: nothing stalls.
     table->aged(device(1), after(later, 1), later);
     table->aged(device(2), later, later);
     EXPECT_EQ(table->state(device(1), later), device_state::healthy);
     EXPECT_EQ(table->state(device(2), later), device_state::healthy);
-    EXPECT_EQ(told.size(), 1U);
+    EXPECT_EQ(told.size(), 2U);
 }
 
 // What is left after the floor and what is owed is divided evenly, and

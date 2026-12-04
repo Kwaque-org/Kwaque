@@ -6,6 +6,7 @@
 #include "src/runtime/production/clocks.h"
 #include "src/runtime/production/timer.h"
 #include "src/runtime/testing/test_directory.h"
+#include "src/runtime/waiting.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/tests/local_append_test_access.h"
@@ -35,12 +36,14 @@
 #include <deque>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace kwaque::storage::testing::local_storage_bench_support {
@@ -340,6 +343,8 @@ seastar::future<> open_stack(
     const bool large = selected.payload_bytes >= 4_MiB;
     auto wal = wal_writer_contract::configuration();
     wal.capacity_bytes = byte_count{128_MiB};
+    // Every request in one file: the fewest kept.
+    wal.retained_files = minimum_retained_wal_files;
     if (large) wal.children.working_bytes = byte_count{16_MiB};
     if (synchronized)
         wal.preallocation_bytes = synchronized_window(
@@ -361,11 +366,28 @@ seastar::future<> open_stack(
     cohort.maximum_wait = runtime::monotonic_duration{selected.wait_ns};
     s.commit = take(wal_group_commit::make(*s.writer, s.budget, cohort));
     take(s.commit->template start<clock>(s.timer));
+    if (chosen == scope::candidate) {
+        local_append_config config;
+        config.maximum_requests = 128;
+        config.policy = s.work.policy();
+        // Every group in the WAL and written at once, as the compositions
+        // it is compared with.
+        config.segment_placement_bytes = byte_count{
+          std::numeric_limits<std::uint64_t>::max()};
+        config.held_run_bytes = byte_count{};
+        s.append = take(
+          append_type::make(s.budget, *s.commit, *s.writer, config));
+    }
     s.segments.reserve(selected.segments);
     for (std::uint32_t i = 0; i < selected.segments; ++i) {
         auto config = segment_writer_contract::configuration();
         config.retry_object = local_object_sequence::make(45 + i).value();
         config.policy = s.work.policy();
+        // Made with its device's latch from the append owner it is
+        // attached to.
+        if (s.append)
+            config.device_latch = take(
+              s.append->device_latch_of(s.data_spec.owner.device()));
         config.admission.working_bytes = segment_working(selected);
         if (synchronized)
             config.preallocation_bytes = synchronized_window(
@@ -389,15 +411,6 @@ seastar::future<> open_stack(
             [&created, &s] { return created.create_new(s.work); }));
     }
     if (chosen != scope::candidate) co_return;
-    local_append_config config;
-    config.maximum_requests = 128;
-    config.policy = s.work.policy();
-    // Every group in the WAL and written at once, as the compositions it is
-    // compared with.
-    config.segment_placement_bytes = byte_count{
-      std::numeric_limits<std::uint64_t>::max()};
-    config.held_run_bytes = byte_count{};
-    s.append = take(append_type::make(s.budget, *s.commit, *s.writer, config));
     s.targets.reserve(selected.segments);
     for (auto& segment : s.segments)
         s.targets.push_back(take(s.append->attach(*segment)));
@@ -568,7 +581,7 @@ seastar::future<> compose_group(
               history.profile};
             auto child = take(
               admitted_wal_batch::make(
-                std::move(request.batch),
+                std::move(std::get<encoded_assigned_batch>(request.batch)),
                 std::move(request.backing),
                 request.append_time,
                 s.writer->child_limits().charge));
@@ -875,9 +888,12 @@ seastar::future<std::array<char, 33>> verify_data(
     co_return hex_digest(digest);
 }
 
-// The WAL holds each request's exact PREPARE, in call order, naming the
-// block it was stored as, and nothing after them. Members of one group lie
-// back to back and the last ends the write.
+// The WAL holds each request's exact PREPARE, naming the block it was
+// stored as, and nothing after them: a segment's in call order, and those of
+// different segments in the order their segments' acceptance put them. Each
+// stored PREPARE is matched to its request by the segment, generation and
+// position its target names. Members of one group lie back to back and the
+// last ends the write.
 seastar::future<std::array<char, 33>> verify_wal(
   stack& s,
   const local_wal_cursor& start,
@@ -889,8 +905,49 @@ seastar::future<std::array<char, 33>> verify_wal(
     runtime::first_failure checked;
     codec::xxh3_128_hasher expected_hash;
     try {
+        // A PREPARE's target: its segment's ID, as two little-endian words,
+        // its generation and its block's position.
+        using target_key = std::array<std::uint64_t, 4>;
+        std::map<target_key, std::size_t> by_target;
+        for (std::size_t i = 0; i != members.size(); ++i) {
+            const auto segment = take(s.segments[members[i].segment]->capture())
+                                   .history()
+                                   .segment;
+            target_key key{
+              0,
+              0,
+              segment.generation().value(),
+              members[i].block->records.bytes().begin().value()};
+            const auto identity = segment.segment();
+            const auto id = identity.bytes();
+            for (std::size_t b = 0; b != id.size(); ++b)
+                key[b / 8] |= std::uint64_t{static_cast<std::uint8_t>(id[b])}
+                              << (8 * (b % 8));
+            by_target.emplace(key, i);
+        }
+        std::vector<std::optional<std::size_t>> last(s.segments.size());
         auto position = start.position().value();
-        for (auto& member : members) {
+        for (std::size_t stored = 0; stored != members.size(); ++stored) {
+            const auto low = co_await stored_field(file, position + 32 + 72, 8);
+            const auto high = co_await stored_field(
+              file, position + 32 + 80, 8);
+            const auto generation = co_await stored_field(
+              file, position + 32 + 88, 8);
+            const auto begin = co_await stored_field(
+              file, position + 32 + 112, 8);
+            const auto named = by_target.find(
+              target_key{low, high, generation, begin});
+            require(
+              named != by_target.end(),
+              "the WAL holds a PREPARE no request made");
+            const auto index = named->second;
+            by_target.erase(named);
+            auto& member = members[index];
+            auto& previous = last[member.segment];
+            require(
+              !previous || *previous < index,
+              "a segment's PREPAREs are not in call order");
+            previous = index;
             const auto history
               = take(s.segments[member.segment]->capture()).history();
             const auto& block = *member.block;
@@ -962,7 +1019,7 @@ seastar::future<std::array<char, 33>> verify_wal(
                     read.data(),
                     encoded.share(byte_count{offset}, length).value(),
                     work),
-                  "the WAL differs from the exact PREPAREs in call order");
+                  "the WAL differs from the exact PREPAREs");
                 offset += length.value();
             }
             position += encoded.size().value();
@@ -1403,7 +1460,7 @@ private:
                 if (!stop_foreground) ++result.foreground_turns;
             }
         };
-        std::optional<seastar::semaphore_units<>> hold;
+        std::optional<runtime::unit_queue::units> hold;
         deferred_segments deferred;
         // Requests in flight together never share a work account: each has
         // its own, made before any interval and kept until the owners close.
@@ -1571,7 +1628,7 @@ private:
       std::span<pending> members,
       std::deque<codec::cooperative_work>& accounts,
       std::span<request_sample> samples,
-      std::optional<seastar::semaphore_units<>>& hold,
+      std::optional<runtime::unit_queue::units>& hold,
       measurement& observed) {
         const auto count = members.size();
         std::vector<std::optional<local_append_outcome>> outcomes(count);

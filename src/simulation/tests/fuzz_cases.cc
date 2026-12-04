@@ -1000,7 +1000,7 @@ struct file_command_observation final {
     bool value_matches{true};
 };
 
-[[nodiscard]] file_command_observation execute_file_command(
+[[nodiscard]] file_command_observation execute_one_file_command(
   scheduler& events,
   fake_file_system& files,
   const dense_storage_model& model,
@@ -1100,6 +1100,20 @@ struct file_command_observation final {
               throw std::system_error(make_error_code(closed.error().code()));
           }
       });
+}
+
+// One command. A crash the command asked for, or one injected into one of
+// its operations, leaves the device down; nothing of the command runs on
+// after it returns, so the command that follows is the next life's, on the
+// device powered on again.
+[[nodiscard]] file_command_observation execute_file_command(
+  scheduler& events,
+  fake_file_system& files,
+  const dense_storage_model& model,
+  const storage_command& command) {
+    auto observed = execute_one_file_command(events, files, model, command);
+    files.power_on();
+    return observed;
 }
 
 [[nodiscard]] bool storage_matches(
@@ -1730,6 +1744,10 @@ file_history_model_rules(std::uint8_t profile) {
               std::rethrow_exception(failure);
           }
       });
+    // A crash above, asked for or injected into a write, left the device
+    // down; its handles are joined and closed, so what follows is the next
+    // life's.
+    files.power_on();
     if (result.code != errc::success || !storage_matches(files, model)) {
         return mismatch(runtime::operation_kind::file);
     }

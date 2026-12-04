@@ -243,6 +243,41 @@ kwaque_cc_seastar_gtest(
     ],
 )
 
+kwaque_cc_seastar_gtest(
+    name = "batch_envelope_test",
+    srcs = ["batch_envelope_test.cc"],
+    memory = "256MiB",
+    deps = [
+        ":record_fuzz_cases",
+        "//src/base",
+        "//src/base:error",
+        "//src/bytes:allocation_test_profile",
+        "//src/bytes:fragmented_buffer",
+        "//src/bytes:fragmented_buffer_parser",
+        "//src/bytes:fragmented_buffer_test_support",
+        "//src/codec:cooperative",
+        "//src/codec:crc32c",
+        "//src/codec:digest",
+        "//src/codec:envelope",
+        "//src/codec:error",
+        "//src/codec:integer",
+        "//src/codec:limits",
+        "//src/compression",
+        "//src/model:batch",
+        "//src/model:batch_builder",
+        "//src/model:batch_codec",
+        "//src/model:batch_context",
+        "//src/model:batch_identity",
+        "//src/model:epoch",
+        "//src/model:fingerprint",
+        "//src/model:identity",
+        "//src/model:position",
+        "//src/model:record",
+        "//src/model:record_codec",
+        "//src/runtime:time",
+    ],
+)
+
 kwaque_cc_library(
     name = "record_fuzz_cases",
     testonly = True,

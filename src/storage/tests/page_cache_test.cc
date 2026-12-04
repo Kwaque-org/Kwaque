@@ -3,6 +3,7 @@
 #include "src/bytes/test_allocation_profile.h"
 #include "src/resource/resource_registry.h"
 #include "src/runtime/error.h"
+#include "src/runtime/waiting.h"
 #include "src/storage/page_cache.h"
 #include "src/storage/workload_budget.h"
 
@@ -43,6 +44,17 @@ using value_slot = cache_slot<value>;
 using value_index = cache_index<std::uint64_t, value>;
 using loaded = runtime::result<value>;
 using fetched = runtime::result<cache_ref<value>>;
+
+// A join as a future of its own, for a case that holds several at once. The
+// object joined is used only before the first suspension.
+seastar::future<fetched>
+joining(value_slot& place, seastar::abort_source& caller) {
+    co_return co_await place.join(caller);
+}
+seastar::future<fetched>
+joining(value_index& places, std::uint64_t key, seastar::abort_source& caller) {
+    co_return co_await places.join(key, caller);
+}
 
 template<typename Func>
 seastar::future<> with_budget(Func body) {
@@ -393,7 +405,7 @@ SEASTAR_TEST_CASE(page_cache_index_lets_its_entries_go_in_steps) {
           BOOST_REQUIRE(first && last);
           auto load = places.lead(cache, entries, byte_count{512});
           BOOST_REQUIRE(load.has_value());
-          auto waiting = places.join(entries, caller);
+          auto waiting = joining(places, entries, caller);
           // The object is closed with two values held and a load in flight.
           co_await places.clear_gently();
           BOOST_CHECK(places.empty());
@@ -669,8 +681,8 @@ SEASTAR_TEST_CASE(page_cache_load_it_cannot_take_is_shared_under_its_reader) {
           BOOST_CHECK(is(
             place.lead(cache, byte_count{64_KiB}, reader->share()),
             errc::already_exists));
-          auto first = place.join(caller);
-          auto second = place.join(caller);
+          auto first = joining(place, caller);
+          auto second = joining(place, caller);
           // Its reader's reservation stands behind it, not the reader.
           reader.reset();
           BOOST_CHECK_EQUAL(budget.snapshot().tasks, 2U);
@@ -705,8 +717,8 @@ SEASTAR_TEST_CASE(page_cache_load_is_started_once_and_shared) {
           BOOST_CHECK(is(co_await places.join(3, caller), errc::not_found));
           auto load = places.lead(cache, 3, byte_count{4_KiB});
           BOOST_REQUIRE(load.has_value());
-          auto first = places.join(3, caller);
-          auto second = places.join(3, caller);
+          auto first = joining(places, 3, caller);
+          auto second = joining(places, 3, caller);
           BOOST_CHECK(!first.available() && !second.available());
           // Whoever arrives during the load finds it and starts no other.
           BOOST_CHECK(
@@ -725,7 +737,7 @@ SEASTAR_TEST_CASE(page_cache_load_is_started_once_and_shared) {
           BOOST_REQUIRE(hit);
           BOOST_CHECK(&*hit == &**one);
           // A caller that asks once it is ready waits for nothing.
-          auto ready = places.join(3, caller);
+          auto ready = joining(places, 3, caller);
           BOOST_CHECK(ready.available());
           const auto late = co_await std::move(ready);
           BOOST_REQUIRE(late.has_value());
@@ -743,8 +755,8 @@ SEASTAR_TEST_CASE(page_cache_failed_load_is_told_to_everyone_and_not_kept) {
           {
               auto load = place.lead(cache, byte_count{4_KiB});
               BOOST_REQUIRE(load.has_value());
-              auto first = place.join(caller);
-              auto second = place.join(caller);
+              auto first = joining(place, caller);
+              auto second = joining(place, caller);
               std::move(*load).fail(failed(errc::corrupt_data));
               // The entry left its slot at once.
               BOOST_CHECK(place.empty());
@@ -766,7 +778,7 @@ SEASTAR_TEST_CASE(page_cache_failed_load_is_told_to_everyone_and_not_kept) {
               // other.
               auto load = place.lead(cache, byte_count{4_KiB});
               BOOST_REQUIRE(load.has_value());
-              auto waiting = place.join(caller);
+              auto waiting = joining(place, caller);
               [](cache_load<value>) {}(std::move(*load));
               BOOST_CHECK(place.empty());
               {
@@ -794,8 +806,8 @@ SEASTAR_TEST_CASE(page_cache_waiter_that_leaves_leaves_alone) {
           // A caller already released does not wait.
           BOOST_CHECK(is(co_await place.join(gone), errc::aborted));
           BOOST_CHECK_EQUAL(cache.snapshot().waits, 0U);
-          auto first = place.join(staying);
-          auto second = place.join(leaving);
+          auto first = joining(place, staying);
+          auto second = joining(place, leaving);
           leaving.request_abort();
           {
               const auto settled = co_await std::move(second);
@@ -803,7 +815,7 @@ SEASTAR_TEST_CASE(page_cache_waiter_that_leaves_leaves_alone) {
           }
           // The load goes on for the other, and for whoever comes next.
           BOOST_CHECK(place.loading() && !first.available());
-          auto third = place.join(staying);
+          auto third = joining(place, staying);
           // Waiting costs the cache nothing.
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, charged);
           BOOST_CHECK_EQUAL(cache.snapshot().waits, 3U);
@@ -821,7 +833,7 @@ SEASTAR_TEST_CASE(page_cache_waiter_that_leaves_leaves_alone) {
           auto next = place.lead(cache, byte_count{4_KiB});
           BOOST_REQUIRE(next.has_value());
           seastar::abort_source late;
-          auto told = place.join(late);
+          auto told = joining(place, late);
           std::move(*next).publish(5);
           late.request_abort();
           {
@@ -835,8 +847,8 @@ SEASTAR_TEST_CASE(page_cache_waiter_that_leaves_leaves_alone) {
           auto last = place.lead(cache, byte_count{4_KiB});
           BOOST_REQUIRE(last.has_value());
           seastar::abort_source all;
-          auto fourth = place.join(all);
-          auto fifth = place.join(all);
+          auto fourth = joining(place, all);
+          auto fifth = joining(place, all);
           all.request_abort();
           {
               const auto settled = co_await std::move(fourth);
@@ -869,7 +881,7 @@ SEASTAR_TEST_CASE(page_cache_load_takes_any_number_of_callers) {
               // Every third caller leaves before the load ends.
               for (std::size_t n = 0; n < callers; ++n)
                   waiting.push_back(
-                    places.join(9, n % 3 == 0 ? leaving : caller));
+                    joining(places, 9, n % 3 == 0 ? leaving : caller));
               // None was refused, and none cost the cache a byte.
               BOOST_CHECK_EQUAL(cache.snapshot().waits, waited + callers);
               BOOST_CHECK_EQUAL(cache.snapshot().bytes, charged);
@@ -1606,10 +1618,12 @@ SEASTAR_TEST_CASE(page_cache_stop_joins_loads_and_tells_every_waiter) {
                   outcome.set_value(
                     runtime::failure(failed(errc::unavailable)));
               else
-                  asked = stop.subscribe([&outcome]() noexcept {
-                      outcome.set_value(
-                        runtime::failure(failed(errc::unavailable)));
-                  });
+                  asked = stop.subscribe(
+                    [&outcome](
+                      const std::optional<std::exception_ptr>&) noexcept {
+                        outcome.set_value(
+                          runtime::failure(failed(errc::unavailable)));
+                    });
               return outcome.get_future();
           },
           caller);
@@ -1670,10 +1684,12 @@ SEASTAR_TEST_CASE(page_cache_stop_joins_a_reader_waiting_for_a_slot) {
                   outcome.set_value(
                     runtime::failure(failed(errc::unavailable)));
               else
-                  asked = stop.subscribe([&outcome]() noexcept {
-                      outcome.set_value(
-                        runtime::failure(failed(errc::unavailable)));
-                  });
+                  asked = stop.subscribe(
+                    [&outcome](
+                      const std::optional<std::exception_ptr>&) noexcept {
+                        outcome.set_value(
+                          runtime::failure(failed(errc::unavailable)));
+                    });
               return outcome.get_future();
           },
           caller);
@@ -1733,7 +1749,7 @@ SEASTAR_TEST_CASE(page_cache_fetch_does_not_wait_for_a_load_its_owner_leads) {
           BOOST_CHECK(places.loading(2) && places.loading(5));
           // What the owners publish is the cache's like anything else, and
           // whoever joins an owner's load by asking to is still let.
-          auto joined = places.join(2, caller);
+          auto joined = joining(places, 2, caller);
           std::move(*late).publish(value{20});
           std::move(*own).publish(value{50});
           {
@@ -1768,7 +1784,10 @@ SEASTAR_TEST_CASE(page_cache_stop_settles_ten_thousand_waiters) {
                 ++*started;
                 seastar::promise<> stopped;
                 const auto asked = stop.subscribe(
-                  [&stopped]() noexcept { stopped.set_value(); });
+                  [&stopped](
+                    const std::optional<std::exception_ptr>&) noexcept {
+                      stopped.set_value();
+                  });
                 if (asked) co_await stopped.get_future();
                 co_return runtime::failure(failed(errc::unavailable));
             };
@@ -1838,7 +1857,7 @@ SEASTAR_TEST_CASE(page_cache_entry_outlives_its_object_for_those_holding_it) {
           BOOST_REQUIRE(held);
           auto load = places->lead(cache, 3, byte_count{4_KiB});
           BOOST_REQUIRE(load.has_value());
-          auto waiting = places->join(3, caller);
+          auto waiting = joining(*places, 3, caller);
           const auto charged = cache.snapshot().bytes;
           // The object goes with a value held and a load in flight. Only
           // the value nothing held is given back.
@@ -1871,7 +1890,7 @@ SEASTAR_TEST_CASE(page_cache_bytes_outlive_the_cache_until_they_are_released) {
         // stops.
         auto load = pending.lead(*cache, byte_count{4_KiB});
         BOOST_REQUIRE(load.has_value());
-        auto waiting = pending.join(caller);
+        auto waiting = joining(pending, caller);
         co_await cache->stop();
         cache.reset();
         // The capacity stays admitted while anything is charged to it.
@@ -1995,3 +2014,149 @@ SEASTAR_TEST_CASE(page_cache_fetch_that_cannot_allocate_keeps_nothing) {
         });
     });
 }
+
+#if !defined(SEASTAR_DEFAULT_ALLOCATOR)
+// Waiting in the cache allocates nothing: a caller that joins a load in
+// flight allocates what one answered at once does, and so does a caller that
+// waits for a load slot and is then let in, beside one that found a slot
+// free; a caller that leaves its wait for a slot allocates nothing as it
+// leaves. Counted by Seastar's allocator once every path has run once.
+SEASTAR_TEST_CASE(page_cache_waits_allocate_nothing) {
+    co_await with_cache(
+      [](workload_budget&, page_cache& cache) -> seastar::future<> {
+          constexpr std::size_t callers = 64;
+          const auto mallocs = [] {
+              return seastar::memory::stats().mallocs();
+          };
+          // The shard's cached exceptions are made on their first use.
+          static_cast<void>(runtime::operation_aborted());
+          seastar::abort_source caller;
+          std::vector<seastar::future<fetched>> waiting;
+          waiting.reserve(callers);
+          // Joiners of a load in flight, or of a value already there.
+          const auto joins =
+            [&](bool loading) -> seastar::future<std::uint64_t> {
+              value_slot place;
+              std::optional<cache_load<value>> load;
+              if (loading) {
+                  auto led = place.lead(cache, byte_count{4_KiB});
+                  BOOST_REQUIRE(led.has_value());
+                  load.emplace(std::move(*led));
+              } else
+                  fill(cache, place, byte_count{4_KiB}, 7);
+              const auto before = mallocs();
+              for (std::size_t n = 0; n != callers; ++n)
+                  waiting.push_back(joining(place, caller));
+              if (load) std::move(*load).publish(7);
+              for (auto& one : waiting) {
+                  auto told = co_await std::move(one);
+                  BOOST_REQUIRE(told.has_value());
+                  BOOST_CHECK_EQUAL(**told, 7U);
+              }
+              const auto counted = mallocs() - before;
+              waiting.clear();
+              place.drop();
+              co_return counted;
+          };
+          for (const bool loading : {true, false})
+              static_cast<void>(co_await joins(loading));
+          const auto joined = co_await joins(true);
+          const auto answered = co_await joins(false);
+          BOOST_TEST_MESSAGE(
+            "a join's allocations: " << joined << " for " << callers
+                                     << " callers, answered at once "
+                                     << answered);
+          BOOST_CHECK_EQUAL(joined, answered);
+      });
+    co_await with_cache(
+      [](workload_budget&, page_cache& cache) -> seastar::future<> {
+          const auto mallocs = [] {
+              return seastar::memory::stats().mallocs();
+          };
+          static_cast<void>(runtime::operation_aborted());
+          seastar::abort_source never;
+          // A load the case holds in its one slot until it lets it end:
+          // running once `started` is told, so that what it allocates to run
+          // is behind the case.
+          const auto held = [&](
+                              value_slot& place,
+                              seastar::promise<>& started,
+                              seastar::promise<>& gate) {
+              return place.fetch(
+                cache,
+                byte_count{4_KiB},
+                [&started,
+                 &gate](seastar::abort_source&) -> seastar::future<loaded> {
+                    started.set_value();
+                    co_await gate.get_future();
+                    co_return value{1};
+                },
+                never);
+          };
+          const auto quick = [](seastar::abort_source&) {
+              return seastar::make_ready_future<loaded>(value{2});
+          };
+          // A fetch let in once the slot is free, or let in at once.
+          const auto slot_wait =
+            [&](bool busy) -> seastar::future<std::uint64_t> {
+              value_slot blocked, wanted;
+              seastar::promise<> started, gate;
+              std::optional<seastar::future<fetched>> holding;
+              if (busy) {
+                  holding.emplace(held(blocked, started, gate));
+                  co_await started.get_future();
+              }
+              const auto before = mallocs();
+              auto fetching = wanted.fetch(
+                cache, byte_count{4_KiB}, quick, never);
+              if (busy) {
+                  BOOST_CHECK(!fetching.available());
+                  gate.set_value();
+              }
+              auto got = co_await std::move(fetching);
+              BOOST_REQUIRE(got.has_value());
+              BOOST_CHECK_EQUAL(**got, 2U);
+              const auto counted = mallocs() - before;
+              if (holding) {
+                  const auto held_value = co_await std::move(*holding);
+                  BOOST_CHECK(held_value.has_value());
+              }
+              co_return counted;
+          };
+          for (const bool busy : {true, false})
+              static_cast<void>(co_await slot_wait(busy));
+          const auto granted = co_await slot_wait(true);
+          const auto free = co_await slot_wait(false);
+          BOOST_TEST_MESSAGE(
+            "a fetch's allocations: " << granted << " after a slot wait, "
+                                      << free << " with a slot free");
+          BOOST_CHECK_EQUAL(granted, free);
+          // A caller that leaves its wait for a slot.
+          for (unsigned round = 0; round != 2; ++round) {
+              value_slot blocked, wanted;
+              seastar::promise<> started, gate;
+              auto holding = held(blocked, started, gate);
+              co_await started.get_future();
+              runtime::deadline_abort_source leaving;
+              auto fetching = wanted.fetch(
+                cache, byte_count{4_KiB}, quick, leaving);
+              BOOST_CHECK(!fetching.available());
+              const auto before = mallocs();
+              leaving.request_abort();
+              const auto left = co_await std::move(fetching);
+              const auto counted = mallocs() - before;
+              BOOST_CHECK(is(left, errc::aborted));
+              gate.set_value();
+              const auto held_value = co_await std::move(holding);
+              BOOST_CHECK(held_value.has_value());
+              if (round == 1) {
+                  BOOST_TEST_MESSAGE(
+                    "a slot wait's abort allocates " << counted);
+                  BOOST_CHECK_EQUAL(counted, 0U);
+              }
+          }
+      },
+      1_MiB,
+      1);
+}
+#endif

@@ -293,6 +293,27 @@ SEASTAR_TEST_CASE(segment_writer_native_certified_stamps) {
       64);
 }
 
+// Each policy in a store of its own.
+SEASTAR_TEST_CASE(segment_writer_native_empty_segment_bound) {
+    for (const auto policy :
+         storage::testing::segment_writer_contract::empty_segment_policies)
+        co_await with_installation(
+          68,
+          [policy](
+            auto& files,
+            auto& owner,
+            const auto& spec,
+            auto& budget,
+            auto drive) {
+              return storage::testing::segment_writer_contract::
+                empty_segment_bound<runtime::production::monotonic_clock>(
+                  files, owner, spec, budget, drive, policy);
+          },
+          byte_count{48_MiB},
+          resource::workload_class::foreground_protocol,
+          64);
+}
+
 SEASTAR_TEST_CASE(segment_writer_native_exact_fit) {
     co_await with_installation(
       68,
@@ -321,6 +342,27 @@ SEASTAR_TEST_CASE(segment_writer_native_prepared_extent) {
               return storage::testing::segment_writer_contract::prepared_extent<
                 runtime::production::monotonic_clock>(
                 files, owner, spec, budget, drive, unit);
+          },
+          byte_count{48_MiB},
+          resource::workload_class::foreground_protocol,
+          128);
+}
+
+// A forming set planned a batch at a time plans as a whole, natively, on
+// fewer shapes than the fake runs.
+SEASTAR_TEST_CASE(segment_writer_native_incremental_plan) {
+    for (const std::uint64_t unit : {4096U, 8192U})
+        co_await with_installation(
+          68,
+          [unit](
+            auto& files,
+            auto& owner,
+            const auto& spec,
+            auto& budget,
+            auto drive) {
+              return storage::testing::segment_writer_contract::
+                incremental_plan<runtime::production::monotonic_clock>(
+                  files, owner, spec, budget, drive, unit, 25, unit);
           },
           byte_count{48_MiB},
           resource::workload_class::foreground_protocol,
@@ -404,6 +446,21 @@ SEASTAR_TEST_CASE(sparse_index_native_resident_roots) {
       resource::workload_class::foreground_protocol,
       64);
 }
+
+#if !defined(SEASTAR_DEFAULT_ALLOCATOR)
+SEASTAR_TEST_CASE(sparse_index_native_root_open_joined) {
+    co_await with_installation(
+      68,
+      [](auto& files, auto& owner, const auto& spec, auto& budget, auto drive) {
+          return storage::testing::sparse_index_contract::root_open_joined<
+            runtime::production::monotonic_clock>(
+            files, owner, spec, budget, drive);
+      },
+      byte_count{48_MiB},
+      resource::workload_class::foreground_protocol,
+      256);
+}
+#endif
 
 SEASTAR_TEST_CASE(sparse_index_native_scanned_lookups) {
     co_await with_installation(

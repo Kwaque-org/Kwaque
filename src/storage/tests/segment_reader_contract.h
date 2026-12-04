@@ -26,9 +26,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -308,7 +310,9 @@ seastar::future<> run_checks(
                 const auto at = covered.bytes().begin().value();
                 require(
                   block.logical == covered.logical()
-                    && block.physical == covered.physical()
+                    && run.physical(i) == covered.physical()
+                    && block.physical_end == covered.physical().end()
+                    && block.append_time == blocks[i].stamps().append_time
                     && begin + block.offset == at
                     && block.bytes == covered.bytes().size().value()
                     && data.substr(at + block.batch_offset, block.batch_bytes)
@@ -419,28 +423,47 @@ seastar::future<> run_checks(
                                  std::uint64_t until,
                                  std::uint64_t ordinal,
                                  std::uint64_t at) {
-                return segment_run_block{
-                  .logical = model::range_logical_span::make(
-                               model::range_logical_end{from},
-                               model::range_logical_end{until})
-                               .value(),
-                  .physical = model::segment_relative_span::make(
-                                model::segment_relative_end{ordinal},
-                                model::segment_relative_end{
-                                  ordinal + until - from})
-                                .value(),
-                  .offset = at * unit,
-                  .bytes = static_cast<std::uint32_t>(unit),
-                  .batch_offset = 0,
-                  .batch_bytes = 1,
-                  .part = 0};
+                const auto records = model::segment_relative_span::make(
+                                       model::segment_relative_end{ordinal},
+                                       model::segment_relative_end{
+                                         ordinal + until - from})
+                                       .value();
+                return std::pair{
+                  segment_run_block{
+                    .logical = model::range_logical_span::make(
+                                 model::range_logical_end{from},
+                                 model::range_logical_end{until})
+                                 .value(),
+                    .physical_end = records.end(),
+                    .append_time
+                    = runtime::wall_time{static_cast<runtime::wall_time::rep>(
+                      1'000 + from)},
+                    .offset = at * unit,
+                    .bytes = static_cast<std::uint32_t>(unit),
+                    .batch_offset = 0,
+                    .batch_bytes = 1,
+                    .part = 0},
+                  records};
             };
             segment_run_builder building{
               runtime::file_position{begin}, resources};
             take(building.part(buffer(std::string(3 * unit, 'x'))));
-            take(building.block(spans(110, 115, 0, 0)));
-            take(building.block(spans(120, 121, 5, 1)));
-            take(building.block(spans(121, 130, 6, 2)));
+            for (const auto& [block, records] :
+                 {spans(110, 115, 0, 0),
+                  spans(120, 121, 5, 1),
+                  spans(121, 130, 6, 2)})
+                take(building.block(block, records));
+            {
+                // A block whose records do not begin where the one before it
+                // ends them is not one of this run.
+                auto [apart, records] = spans(130, 131, 16, 2);
+                const auto refused = building.block(apart, records);
+                require(
+                  !refused && refused.error().code() == errc::wrong_context
+                    && building.run().blocks().size() == 3,
+                  "a run took a block whose records do not follow the "
+                  "block before it");
+            }
             building.end_at(3 * unit);
             const auto run = std::move(building).finish();
             const auto found = [&](std::uint64_t target) {
@@ -456,13 +479,62 @@ seastar::future<> run_checks(
             const auto second = run.at(1);
             const auto last = run.after(2);
             require(
-              second.position.value() == begin + unit
+              run.physical(0).begin().value() == 0
+                && run.physical(1).begin().value() == 5
+                && run.physical(1).end().value() == 6
+                && run.physical(2).end().value() == 15
+                && run.blocks()[2].append_time.unix_nanoseconds() == 1'121
+                && second.position.value() == begin + unit
                 && second.base == offset(120) && second.physical.value() == 5
                 && run.after(0) == std::optional{second} && last.has_value()
                 && last->position.value() == begin + 3 * unit
                 && last->base == offset(130) && last->physical.value() == 15,
               "a run with offsets left out does not say where its blocks "
               "and what follows them begin");
+        }
+        {
+            // A run of the most blocks one holds: its table is one
+            // allocation every charge profile prices, the debug and
+            // sanitizer builds' included, and one block more is refused.
+            constexpr std::uint64_t each = 48;
+            segment_run_builder full{runtime::file_position{begin}, resources};
+            take(
+              full.part(buffer(std::string(maximum_run_blocks * each, 'x'))));
+            const auto block_at = [&](std::uint32_t i) {
+                const auto records = model::segment_relative_span::make(
+                                       model::segment_relative_end{i},
+                                       model::segment_relative_end{i + 1U})
+                                       .value();
+                return std::pair{
+                  segment_run_block{
+                    .logical = model::range_logical_span::make(
+                                 model::range_logical_end{1'000U + i},
+                                 model::range_logical_end{1'001U + i})
+                                 .value(),
+                    .physical_end = records.end(),
+                    .append_time = runtime::wall_time{i},
+                    .offset = i * each,
+                    .bytes = static_cast<std::uint32_t>(each),
+                    .batch_offset = 0,
+                    .batch_bytes = 1,
+                    .part = 0},
+                  records};
+            };
+            for (std::uint32_t i = 0; i != maximum_run_blocks; ++i) {
+                const auto [block, records] = block_at(i);
+                take(full.block(block, records));
+            }
+            const auto [extra, records] = block_at(maximum_run_blocks);
+            const auto refused = full.block(extra, records);
+            const auto& run = full.run();
+            require(
+              !refused && refused.error().code() == errc::out_of_range
+                && run.blocks().size() == maximum_run_blocks
+                && run.physical(maximum_run_blocks - 1).end().value()
+                     == maximum_run_blocks
+                && run.charge().value() >= std::size_t{maximum_run_blocks}
+                                             * sizeof(segment_run_block),
+              "a run of the most blocks was not priced, or took one more");
         }
         const auto after = resources.snapshot();
         require(
@@ -550,6 +622,8 @@ struct sealed_world final {
             if (
               batch.logical != covered.logical()
               || batch.physical != covered.physical()
+              || batch.append_time
+                   != segment.blocks[from + i].stamps().append_time
               || flat(batch.bytes) != expected[from + i])
                 return false;
             bytes += expected[from + i].size();
@@ -1827,7 +1901,9 @@ seastar::future<> fed_tail(
                 const auto& fed = kept->blocks()[i];
                 const auto& back = read->blocks()[i];
                 same = fed.logical == back.logical
-                       && fed.physical == back.physical
+                       && fed.physical_end == back.physical_end
+                       && kept->physical(i) == read->physical(i)
+                       && fed.append_time == back.append_time
                        && fed.offset == back.offset && fed.bytes == back.bytes
                        && fed.batch_offset == back.batch_offset
                        && fed.batch_bytes == back.batch_bytes
@@ -4262,13 +4338,14 @@ inline bool same_read(const segment_read& one, const segment_read& other) {
 }
 
 // One session that its owner extends reads what a new session at each bound
-// would: nothing past the bound it was last given, everything below it.
-// A read in flight keeps the bounds it began with. Bounds only widen: a
-// narrower one, a second seal, a seal before what was returned, a bound past
-// what the segment holds, and any change to a session whose bound was cut
-// to what its copy holds are refused and change nothing. The session keeps
-// its place: runs it reads in a row across an extension are asked for ahead
-// as they would be without one. Extending allocates nothing.
+// would: nothing past what its caller may see, everything below it. What is
+// durable is the segment's runs' to say, never the caller's: an extension to
+// any visible bound takes it as it stands, and is never refused for it. A
+// read in flight keeps the bounds it began with. What may be seen only
+// widens: a narrower one, and any change to a session whose bound was cut to
+// what its copy holds, are refused and change nothing. The session keeps its
+// place: runs it reads in a row across an extension are asked for ahead as
+// they would be without one. Extending allocates nothing.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4323,28 +4400,49 @@ seastar::future<> extended_session(
         };
         // A scan's config: the cache keeps nothing these sessions read.
         const segment_reader_config scan{.fill = false};
+        // What a session that sees `seen` batches is given now.
+        const auto now_at = [&](std::uint64_t seen) {
+            return segment_read_bounds{
+              .durable = runs.durable_position(),
+              .sealed = std::nullopt,
+              .visible = model::range_logical_end{first + seen}};
+        };
+        require(
+          runs.durable_position().value() == w.at(8),
+          "the runs did not say all eight groups are durable");
         {
-            // Extended a group at a time, it returns what a new session
-            // with each bound returns, and nothing past the bound.
-            auto extended = co_await open(bound_at(1), scan);
+            // Opened on the first group alone, then extended a batch at a
+            // time: it takes what is durable from its runs, and returns
+            // what a new session with each bound returns.
+            auto opening = bound_at(1);
+            opening.visible = model::range_logical_end{first + 1};
+            auto extended = co_await open(opening, scan);
             segment_read_position at{
               model::range_logical_end{first}, std::nullopt};
             bool same = true;
-            for (std::uint64_t groups = 1; groups <= 6 && same; ++groups) {
-                if (groups != 1) take(extended.extend(bound_at(groups)));
-                auto fresh = co_await open(bound_at(groups), scan);
+            for (std::uint64_t seen = 1; seen <= 6 && same; ++seen) {
+                if (seen != 1) {
+                    take(
+                      extended.extend(model::range_logical_end{first + seen}));
+                    same = extended.bounds().durable == runs.durable_position();
+                }
+                auto fresh = co_await open(
+                  seen == 1 ? opening : now_at(seen), scan);
                 const auto mine = co_await drive.lifecycle(
                   extended.read({at, all, true}, asking));
                 const auto theirs = co_await drive.lifecycle(
                   fresh.read({at, all, true}, asking));
-                same = same_read(mine, theirs) && w.matches(mine, groups - 1, 1)
-                       && mine.stop == segment_read_stop::short_of_visibility;
+                same
+                  = same && same_read(mine, theirs)
+                    && w.matches(mine, seen - 1, 1)
+                    && (seen == 1 || mine.stop == segment_read_stop::not_yet_visible);
                 at = mine.next;
             }
             require(
               same,
               "an extended session read other than new sessions with its "
-              "bounds, or past its bound");
+              "bounds, past its bound, or kept a durable end its runs had "
+              "passed");
         }
         {
             // What its caller may see is a bound too.
@@ -4358,69 +4456,39 @@ seastar::future<> extended_session(
                 && shown.stop == segment_read_stop::not_yet_visible,
               "a session read past what its caller may see");
 
-            // Each refused, with nothing changed.
+            // Narrowing is refused, with nothing changed.
             const auto kept = session.bounds();
-            const auto unchanged = [&] {
-                const auto& now = session.bounds();
-                return now.durable == kept.durable && now.sealed == kept.sealed
-                       && now.visible == kept.visible
-                       && now.short_of_visibility == kept.short_of_visibility;
-            };
-            const auto refused = [&](const segment_read_bounds& bounds) {
-                const auto given = session.extend(bounds);
-                return !given && given.error().code() == errc::invalid_argument
-                       && unchanged();
-            };
-            auto narrower = seen;
-            narrower.durable = runtime::file_position{w.at(7)};
-            auto unseen = seen;
-            unseen.visible = model::range_logical_end{first + 6};
-            auto beyond = seen;
-            beyond.durable = runtime::file_position{w.at(9)};
-            auto early = seen;
-            early.sealed = model::range_logical_end{first + 6};
-            auto cut_short = seen;
-            cut_short.short_of_visibility = true;
+            const auto unseen = session.extend(
+              model::range_logical_end{first + 6});
             require(
-              refused(narrower) && refused(unseen) && refused(beyond)
-                && refused(early) && refused(cut_short),
-              "a bound that narrows, passes what the segment holds, ends "
-              "before what was returned or is cut was taken");
-            // Sealed once, and never again or elsewhere.
-            auto sealed = seen;
-            sealed.sealed = model::range_logical_end{first + 8};
-            take(session.extend(sealed));
-            auto resealed = sealed;
-            resealed.sealed = model::range_logical_end{first + 9};
-            auto moved = sealed;
-            moved.durable = runtime::file_position{w.at(9)};
-            const auto sealed_kept = session.bounds();
-            const auto refused_sealed = [&](const segment_read_bounds& bounds) {
-                const auto given = session.extend(bounds);
-                const auto& now = session.bounds();
-                return !given && given.error().code() == errc::invalid_argument
-                       && now.sealed == sealed_kept.sealed
-                       && now.durable == sealed_kept.durable;
-            };
+              !unseen && unseen.error().code() == errc::invalid_argument
+                && session.bounds().visible == kept.visible
+                && session.bounds().durable == kept.durable,
+              "a visible bound that narrows was taken");
+            // Any visible bound past what is durable is taken: the durable
+            // end is the runs', and nothing is refused for it.
+            take(session.extend(model::range_logical_end{first + 7}));
+            take(session.extend(model::range_logical_end{first + 1'000'000}));
             require(
-              refused_sealed(resealed) && refused_sealed(moved),
-              "a sealed session's end or extent was moved");
-            auto wider = sealed;
-            wider.visible = model::range_logical_end{first + 64};
-            take(session.extend(wider));
+              session.bounds().durable == runs.durable_position()
+                && session.bounds().visible.value() == first + 1'000'000,
+              "an extension past what is durable was refused or moved the "
+              "durable end past the runs'");
             const auto last = co_await drive.lifecycle(
               session.read({shown.next, all, true}, asking));
             require(
               w.matches(last, 7, 1)
-                && last.stop == segment_read_stop::end_of_segment,
-              "a session extended to its segment's end did not read to it");
+                && last.stop == segment_read_stop::short_of_visibility,
+              "a session extended past what is durable did not read to it, "
+              "or past it");
         }
         {
             // A session whose bound was cut to what its copy holds.
             auto bounds = bound_at(2);
             bounds.short_of_visibility = true;
             auto recovered = co_await open(bounds, scan);
-            const auto given = recovered.extend(bound_at(3));
+            const auto given = recovered.extend(
+              model::range_logical_end{first + 64});
             require(
               !given && given.error().code() == errc::invalid_argument
                 && recovered.bounds().durable == bounds.durable
@@ -4431,28 +4499,29 @@ seastar::future<> extended_session(
             // A read in flight keeps the bounds it began with: an
             // extension made while it waits for the device is the next
             // read's.
-            auto reader = co_await open(bound_at(4), scan);
+            auto reader = co_await open(now_at(4), scan);
             auto pending = reader.read(offset(first + 2), all, asking);
-            take(reader.extend(bound_at(6)));
+            take(reader.extend(model::range_logical_end{first + 6}));
             const auto read = co_await drive.lifecycle(std::move(pending));
             const auto next = co_await drive.lifecycle(
               reader.read({read.next, all, true}, asking));
             require(
               w.matches(read, 2, 2)
-                && read.stop == segment_read_stop::short_of_visibility
-                && w.matches(next, 4, 2),
+                && read.stop == segment_read_stop::not_yet_visible
+                && w.matches(next, 4, 2)
+                && next.stop == segment_read_stop::not_yet_visible,
               "an extension changed a read in flight, or was not the next "
               "read's");
         }
         {
             // Runs read in a row across an extension: the second asks for
             // the one after it, as without one.
-            auto reader = co_await open(bound_at(5), one_ahead);
+            auto reader = co_await open(now_at(5), one_ahead);
             const auto one = co_await drive.lifecycle(
               reader.read(offset(first), byte_count{1}, asking));
             const auto two = co_await drive.lifecycle(
               reader.read({one.next, byte_count{1}, true}, asking));
-            take(reader.extend(bound_at(7)));
+            take(reader.extend(model::range_logical_end{first + 7}));
             const auto asked = runs.prefetches();
             const auto three = co_await drive.lifecycle(
               reader.read({two.next, byte_count{1}, true}, asking));
@@ -4465,7 +4534,8 @@ seastar::future<> extended_session(
             // Extending allocates nothing.
             auto& injector = seastar::memory::local_failure_injector();
             injector.fail_after(0);
-            const auto given = reader.extend(bound_at(8));
+            const auto given = reader.extend(
+              model::range_logical_end{first + 8});
             const bool allocated = injector.failed();
             injector.cancel();
             require(
@@ -4541,10 +4611,7 @@ seastar::future<> steady_tail(
             const auto cut = co_await write_tail(
               w, push, resources, work, drive);
             take(w.writer->report(cut));
-            take(reader->extend(
-              {.durable = runs.durable_position(),
-               .sealed = std::nullopt,
-               .visible = model::range_logical_end{first + pushes}}));
+            take(reader->extend(model::range_logical_end{first + pushes}));
             const auto read = co_await drive.lifecycle(
               reader->read(offset(first + push), byte_count{1_MiB}, asking));
             every = w.matches(read, push, 1)
@@ -4643,9 +4710,10 @@ seastar::future<> reported_before_made(
             && unmade.error().code() == errc::out_of_range,
           "a report past the groups made was told to readers, or the "
           "writer gave bytes it has not made");
-        auto bounds = unread;
-        bounds.durable = runs.durable_position();
-        take(reader->extend(bounds));
+        take(reader->extend(unread.visible));
+        require(
+          reader->bounds().durable == runs.durable_position(),
+          "an extension did not take what the runs say is durable");
         const auto before = co_await drive.lifecycle(
           reader->read(offset(w.first()), byte_count{1_MiB}, asking));
         require(
@@ -4656,12 +4724,11 @@ seastar::future<> reported_before_made(
         take((co_await drive.lifecycle(std::move(submitted.written)))
                .failure.outcome());
         co_await drive.lifecycle(runs.settled());
-        bounds.durable = runs.durable_position();
-        take(reader->extend(bounds));
+        take(reader->extend(unread.visible));
         const auto after = co_await drive.lifecycle(
           reader->read(offset(w.first()), byte_count{1_MiB}, asking));
         require(
-          bounds.durable == cut.end().bytes && w.matches(after, 0, 2)
+          reader->bounds().durable == cut.end().bytes && w.matches(after, 0, 2)
             && after.stop == segment_read_stop::short_of_visibility,
           "a reported group once made was not told to its readers");
         require(
@@ -4758,6 +4825,9 @@ seastar::future<> woken_tail(
     };
     std::vector<replay> replays;
     replays.reserve(8);
+    // Where every runs of the case counts its reads of the device into a
+    // tail, as a shard's table counts them for all its segments.
+    std::uint64_t shard_tail_reads = 0;
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -4830,6 +4900,7 @@ seastar::future<> woken_tail(
 
         const auto replay_with =
           [&](segment_runs_config runs_config) -> replay& {
+            runs_config.tail_device_reads = &shard_tail_reads;
             replay made_runs;
             made_runs.index = std::make_unique<active_sparse_index>(take(
               active_sparse_index::make(
@@ -4884,10 +4955,10 @@ seastar::future<> woken_tail(
                 one_ahead));
         };
         const auto widen = [&](segment_reader& reader, replay& on) {
-            take(reader.extend(
-              {.durable = on.runs->durable_position(),
-               .sealed = std::nullopt,
-               .visible = model::range_logical_end{first + 64}}));
+            take(reader.extend(model::range_logical_end{first + 64}));
+            require(
+              reader.bounds().durable == on.runs->durable_position(),
+              "an extension did not take what the runs say is durable");
         };
         seastar::abort_source asking;
         const byte_count all{1_MiB};
@@ -5036,6 +5107,21 @@ seastar::future<> woken_tail(
     } catch (...) {
         failed.observe(std::current_exception());
     }
+    // The shard's count is the sum of what every runs counted, before and
+    // after they close and once they are gone, and the gap above read one.
+    const auto summed = [&replays] {
+        std::uint64_t sum = 0;
+        for (const auto& made_runs : replays)
+            sum += made_runs.runs->tail_device_reads();
+        return sum;
+    };
+    const auto before_close = shard_tail_reads;
+    if (shard_tail_reads != summed() || shard_tail_reads == 0)
+        failed.observe(
+          std::make_exception_ptr(
+            std::runtime_error(
+              "the shard's count of reads into a tail is not what its runs "
+              "counted")));
     for (auto& made_runs : replays) {
         try {
             failed.observe(co_await drive.lifecycle(made_runs.runs->close()));
@@ -5049,7 +5135,17 @@ seastar::future<> woken_tail(
         failed.observe(std::current_exception());
     }
     writer.reset();
+    if (shard_tail_reads != before_close || shard_tail_reads != summed())
+        failed.observe(
+          std::make_exception_ptr(
+            std::runtime_error(
+              "closing runs changed the shard's count of reads into a tail")));
     replays.clear();
+    if (shard_tail_reads != before_close)
+        failed.observe(
+          std::make_exception_ptr(
+            std::runtime_error(
+              "runs that went took the shard's count of reads into a tail")));
     try {
         co_await drive.lifecycle(cache->stop());
     } catch (...) {
@@ -5333,7 +5429,9 @@ struct device_probe final {
 // can be told to fail one. The read that met it returns what it read
 // before, where it stopped and why; nothing of the failure is kept, and the
 // next read goes on from there with one more read of that run. Every run
-// is otherwise read from the device once.
+// is otherwise read from the device once. The failure fails its device, so
+// it is told once to whoever keeps the device's state; nothing is told when
+// nothing fails.
 //
 // `probe` says what the segment's data file is and how many reads it has
 // had, which `learned` is given before anything is read. With `faulted`,
@@ -5361,6 +5459,9 @@ seastar::future<> failed_reads(
       files, owner, spec, resources, work, drive, 9);
     auto& w = *world;
     auto& cache = *w.cache;
+    // What the runs told, which outlives them.
+    std::vector<errc> told;
+    told.reserve(2);
     std::unique_ptr<segment_runs> runs;
     runtime::first_failure failed;
     try {
@@ -5370,7 +5471,10 @@ seastar::future<> failed_reads(
         seastar::abort_source asking;
         const byte_count all{1_MiB};
         learned = probe(path);
-        runs = w.runs(resources);
+        runs = w.runs(
+          resources, [&told](const runtime::operation_error& why) noexcept {
+              if (told.size() != told.capacity()) told.push_back(why.code());
+          });
         {
             auto reader = w.session(*runs, resources, last);
             const auto got = co_await drive.lifecycle(
@@ -5379,9 +5483,9 @@ seastar::future<> failed_reads(
                 require(
                   w.matches(got, 0, 9)
                     && got.stop == segment_read_stop::end_of_segment
-                    && probe(path).reads == learned.reads + 5,
+                    && probe(path).reads == learned.reads + 5 && told.empty(),
                   "a segment's runs were not each read from the device "
-                  "once");
+                  "once, or a failure was told");
             } else {
                 require(
                   w.matches(got, 0, 2) && got.stop == segment_read_stop::failed
@@ -5400,6 +5504,10 @@ seastar::future<> failed_reads(
                     && probe(path).reads == learned.reads + 6,
                   "the read after one that failed at the device did not go "
                   "on from there with one read of each run");
+                require(
+                  told.size() == 1 && told[0] == errc::io_failure,
+                  "a read that failed at the device was not told once, as "
+                  "the device's failure");
             }
         }
         take(co_await drive.lifecycle(runs->close()));

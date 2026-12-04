@@ -35,6 +35,12 @@ constexpr broker::testing::native_budgets wide{
   .appends
   = {.tasks = 1024 + 12 * width, .bytes = byte_count{4_GiB}, .handles = 32 + 16 * width},
   .reserve = {.tasks = 256, .bytes = byte_count{64_MiB}, .handles = 64}};
+// The appends' budget at its floor: its bytes, not its tasks or handles,
+// bound the writable segments.
+constexpr broker::testing::native_budgets at_floor{
+  .appends
+  = {.tasks = 1024 + 12 * width, .bytes = byte_count{128_MiB}, .handles = 32 + 16 * width},
+  .reserve = {.tasks = 256, .bytes = byte_count{64_MiB}, .handles = 64}};
 } // namespace
 #endif
 
@@ -55,6 +61,48 @@ SEASTAR_TEST_CASE(local_engine_native_wide_shard) {
                     clock_type>(shared...);
               },
               wide);
+        }));
+#endif
+}
+
+SEASTAR_TEST_CASE(local_engine_native_wide_device_failure) {
+#if defined(SEASTAR_DEFAULT_ALLOCATOR)
+    BOOST_TEST_MESSAGE(
+      "a shard's width needs the native allocator's memory statistics");
+    co_return;
+#else
+    co_await seastar::tmp_dir::do_with(
+      runtime::testing::test_directory_template(),
+      seastar::coroutine::lambda(
+        [](seastar::tmp_dir& directory) -> seastar::future<> {
+            co_await broker::testing::with_native_store(
+              directory.get_path() / "store",
+              [](auto&&... shared) {
+                  return storage::testing::local_engine_contract::
+                    wide_device_failure<clock_type>(shared...);
+              },
+              wide);
+        }));
+#endif
+}
+
+SEASTAR_TEST_CASE(local_engine_native_floor_shard) {
+#if defined(SEASTAR_DEFAULT_ALLOCATOR)
+    BOOST_TEST_MESSAGE(
+      "a shard's width needs the native allocator's memory statistics");
+    co_return;
+#else
+    co_await seastar::tmp_dir::do_with(
+      runtime::testing::test_directory_template(),
+      seastar::coroutine::lambda(
+        [](seastar::tmp_dir& directory) -> seastar::future<> {
+            co_await broker::testing::with_native_store(
+              directory.get_path() / "store",
+              [](auto&&... shared) {
+                  return storage::testing::local_engine_contract::floor_shard<
+                    clock_type>(shared...);
+              },
+              at_floor);
         }));
 #endif
 }

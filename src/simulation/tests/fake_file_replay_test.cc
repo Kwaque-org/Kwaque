@@ -534,6 +534,7 @@ seastar::future<compound_result> run_compound(
     auto close_b = file_b.close();
     co_await require_aborted(environment.events, close_b);
 
+    environment.files->power_on();
     auto reopen_b = environment.files->open(
       path("/kwaque/b/file"),
       {.access = kwaque::runtime::file_access::read_write});
@@ -549,6 +550,7 @@ seastar::future<compound_result> run_compound(
     auto close_after_unsynced = current_b.close();
     co_await require_success(environment.events, close_after_unsynced);
 
+    environment.files->power_on();
     auto reopen_old = environment.files->open(
       path("/kwaque/b/file"),
       {.access = kwaque::runtime::file_access::read_write});
@@ -566,6 +568,7 @@ seastar::future<compound_result> run_compound(
     auto close_after_sync = renamed_b.close();
     co_await require_success(environment.events, close_after_sync);
 
+    environment.files->power_on();
     auto final_a = environment.files->open(
       path("/kwaque/a/file"),
       {.access = kwaque::runtime::file_access::read_only});
