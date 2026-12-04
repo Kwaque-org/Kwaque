@@ -95,12 +95,35 @@ struct segment_scan_limits final {
     [[nodiscard]] runtime::result<void> validate() const noexcept;
 };
 
+// Where a walk stands between two objects, which segment_scanner::make()
+// resumes from with nothing read again: the first object the walk has not
+// handed on, at its report's content_end; the evidence for everything before
+// it; the last block's stamp; and the bound the walk reads to, with a bounded
+// walk's end.
+struct segment_scan_position final {
+    extent_position verified;
+    runtime::file_position stamp;
+    runtime::file_position bound;
+    std::optional<runtime::file_position> end;
+    segment_scan_report report;
+};
+// A suspended walk keeps one of these a segment, in the merge's per-target
+// table: a change to the report or the verifier's fields changes what every
+// target costs, and is seen here.
+static_assert(sizeof(segment_scan_position) == 512);
+// Which object a walk suspended now resumes at: the one the last next()
+// returned, which its caller still holds and has not consumed, or the one
+// after it.
+enum class segment_scan_resume : std::uint8_t { returned, after };
+
 // One complete object after the pin, borrowed until the next call.
 struct segment_scanned_object final {
     // A block decoded under the segment's independent placement.
     const segment_block* block{nullptr};
-    // A footer whose covered history matched the scanned prefix exactly.
+    // A footer whose covered history matched the scanned prefix exactly, and
+    // its exact bytes, which that check and its digest verified.
     const segment_scan_boundary* footer{nullptr};
+    const bytes::fragmented_buffer* footer_bytes{nullptr};
 };
 
 // One forward pass over an active or recovering segment's data file, from the
@@ -115,8 +138,9 @@ struct segment_scanned_object final {
 // treats `end` as its file end; its verifier admits objects up to `end`, so
 // a recovered seal may substitute objects past the current file end. A digest
 // walk hashes every byte it accepts and therefore starts at the data start,
-// never at a pin. The data file and budget outlive close(); one operation at
-// a time.
+// never at a pin. A CRC walk can be suspended between objects at its
+// position() and made again from it, reading nothing it read before. The
+// data file and budget outlive close(); one operation at a time.
 class segment_scanner final {
 public:
     [[nodiscard]] static seastar::future<
@@ -130,6 +154,19 @@ public:
       codec::cooperative_work& work,
       std::optional<runtime::file_position> end = std::nullopt,
       extent_integrity integrity = extent_integrity::crc32c);
+    // The walk `at` left off, on the same file: its working set reserved as
+    // make() reserves it, its verifier and report as they were there, and a
+    // reader from the first object it had not handed on to the same bound.
+    // Nothing before that object is read.
+    [[nodiscard]] static seastar::future<
+      runtime::result<std::unique_ptr<segment_scanner>>>
+    make(
+      runtime::file& data,
+      workload_budget& budget,
+      segment_history_context history,
+      const segment_scan_position& at,
+      segment_scan_limits limits,
+      codec::cooperative_work& work);
     segment_scanner(const segment_scanner&) = delete;
     segment_scanner& operator=(const segment_scanner&) = delete;
     segment_scanner(segment_scanner&&) = delete;
@@ -145,6 +182,12 @@ public:
     [[nodiscard]] const segment_scan_report& report() const noexcept {
         return report_;
     }
+    // Where this walk resumes if it is suspended now, between calls: at
+    // the object the last next() returned (`returned`), or after it. A
+    // CRC walk that has not stopped, or that stopped at its bound (a
+    // reconstructed object ends there) only.
+    [[nodiscard]] runtime::result<segment_scan_position>
+    position(segment_scan_resume at) const;
     // Once the walk ended cleanly: the evidence for everything it accepted,
     // with the digest of exactly those bytes when one was requested. Once.
     [[nodiscard]] runtime::result<verified_extent>
@@ -202,18 +245,41 @@ private:
       bool intact = false,
       bool stale = false);
 
+    // Where the walk stands now, after the last object it took.
+    [[nodiscard]] runtime::result<segment_scan_position> here() const;
+
     runtime::file& data_;
     workload_budget& budget_;
     segment_history_context history_;
     segment_scan_limits limits_;
     workload_reservation working_;
     std::optional<runtime::file_position> end_;
+    // What the reader reads to: the file's size when the walk was made, or
+    // a bounded walk's end, whichever is less.
+    runtime::file_position bound_;
+    // Where the walk stood before the object the last next() returned, while
+    // that object is borrowed: what taking it changed, the boundary only when
+    // it was a footer.
+    struct taken final {
+        extent_position verified;
+        runtime::file_position stamp, content_end, proven_end;
+        std::uint32_t suffix_blocks{0};
+        bool footer{false};
+        std::optional<segment_scan_boundary> boundary;
+    };
+    std::optional<taken> before_;
+    // What taking an object changes, before it is taken; none for a digest
+    // walk, whose position cannot be taken.
+    [[nodiscard]] std::optional<taken> taking(bool footer) const;
     std::unique_ptr<scan_reader> reader_;
     std::optional<extent_verifier> verifier_;
     // The physical begin of the next block, and the stamp of the last one.
     model::segment_relative_end physical_;
     runtime::file_position stamp_;
     std::optional<segment_block> block_;
+    // The last footer's exact bytes, shared from the read windows as a
+    // block's are, and released with it.
+    std::optional<bytes::fragmented_buffer> footer_bytes_;
     segment_scan_report report_;
     bool pending_advance_{false}, stopped_{false}, closed_{false};
 };

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <exception>
 #include <optional>
 #include <span>
@@ -51,6 +52,9 @@ struct recovered_segment_outcome final {
     bool published{false};
     recovery_read_bound reads;
     std::optional<runtime::operation_error> failure;
+    // The failure is a read of the WAL, met writing the segment's run back
+    // from it: the failure of the WAL's device, not of the segment's.
+    bool wal_failed{false};
 };
 struct recovered_publications final {
     workload_reservation held;
@@ -59,6 +63,8 @@ struct recovered_publications final {
     // Every planned recovering publication is durable. Only then, and once
     // the planned WAL successor is active, may the shard become ready.
     bool complete{false};
+    // Publications tried again after a refusal beside another.
+    std::size_t retried{0};
 };
 struct recovered_publication_limits final {
     // Segments flushed and published at once. A job holds one recovered
@@ -70,20 +76,32 @@ struct recovered_publication_limits final {
 
 // Establishes fresh durability for every recovered segment whose classified
 // prefix will seed evidence, then publishes it as recovering. A ready plan
-// only: each `publish_recovering` segment first gets what its tail walk
-// filled below the boundary written, verified again as it is written against
-// the PREPAREs on `wal` (the same boundary, or an error), then is opened as
-// the inventory found it, gets one new flush of its data file, which covers
-// those writes, and only after that succeeded a recovering publication
-// pinning its recovered boundary, never below its pin.
+// only: first one writing pass (detail::run_recovery_tail_pass(),
+// recovery_writes::rewrite) over the tails of the `publish_recovering`
+// segments that have anything to write, which reads their PREPAREs again
+// from `wal` over the union of their spans and writes what each tail walk
+// filled below the boundary, and every slot after the recovered boundary
+// that a PREPARE names and that it found intact again, verified again as it
+// is written (the same boundary, or wrong_context). A segment whose tail
+// failed fails with that failure and is not tried; a failed read of the WAL
+// fails every segment of the pass, each as the WAL's (`wal_failed`). Then
+// each segment is opened as the inventory found it, gets one new flush of
+// its data file, and only after that succeeded a recovering publication
+// pinning its recovered boundary, never below its pin: a publication reads
+// no WAL. That flush covers the pass's writes and the merge's, which wrote
+// again the runs before that boundary that a PREPARE names and that it found
+// intact, and completed before the merge returned; a segment whose merge
+// write failed fails with that failure and is not tried.
 // `retain` segments are not touched. Surviving bytes prove no earlier flush,
 // so nothing is published on them alone. A failed or uncertain flush or
 // publication leaves that segment as published before and the result
 // incomplete: the shard stays out of ready, nothing it holds can seed a
 // checkpoint or reclamation, and the next restart classifies it again. Up to
-// `limits.jobs` segments run at once, each with its own cooperative work; the
-// caller's work is polled before each, and an abort fails the call. A segment
-// refused admission beside other jobs is published again alone.
+// `limits.jobs` segments run at once (detail::run_recovery_jobs), each with
+// its own cooperative work; the caller's work is polled before each, and an
+// abort fails the call. A segment refused admission beside another job waits
+// for a job to end and is published again; a refusal met alone is its
+// outcome, the one a single job would meet.
 // `visible` are the owner's supplied visible ends; each outcome's read bound
 // honours them. The plan, inventory and tails must come from the same
 // targets and merge.
@@ -137,7 +155,8 @@ publish_recovered_segments(
     byte_count charge;
     for (const auto [count, element] :
          {std::pair{scanned, sizeof(recovered_segment_outcome)},
-          std::pair{jobs, sizeof(job)}}) {
+          std::pair{jobs, sizeof(job)},
+          std::pair{jobs, sizeof(detail::recovery_tail_member)}}) {
         auto charged = chunked_allocation_charge(budget, count, element);
         if (!charged) co_return runtime::failure(charged.error());
         auto next = charge.checked_add(*charged);
@@ -165,7 +184,14 @@ publish_recovered_segments(
         std::optional<model::range_logical_end> supplied;
         for (const auto& value : visible)
             if (value.segment == segment_plan.segment) supplied = value.end;
-        if (segment_plan.action == recovery_plan_action::publish_recovering)
+        // A segment whose runs the merge could not write again fails as its
+        // own write would have, and is never tried: what it met, admission
+        // refused among it, is the merge's, which nothing here redoes. The
+        // next start writes it again from the WAL.
+        const auto* unwritten = tails.failure(i);
+        if (
+          segment_plan.action == recovery_plan_action::publish_recovering
+          && !unwritten)
             queue.push_back({output.segments.size(), entry, i});
         output.segments.push_back(
           {segment_plan.segment,
@@ -174,39 +200,133 @@ publish_recovered_segments(
            bound_recovered_reads(
              target.logical_origin, segment_plan.recovered_end, supplied),
            {}});
+        if (
+          segment_plan.action == recovery_plan_action::publish_recovering
+          && unwritten)
+            output.segments.back().failure = *unwritten;
     }
-    // One segment: open it as the inventory found it, publish, close.
-    auto publish_one = [&](job item, codec::cooperative_work& job_work)
-      -> seastar::future<runtime::result<void>> {
+    // The device a job's segment is on, as the inventory found it.
+    const auto spec_of = [&](const job& item) {
         const auto& found = inventory.entries[item.entry];
-        const auto spec = std::find_if(
+        return std::find_if(
           devices.begin(), devices.end(), [&found](const auto& value) {
               return value.owner.device() == found.device;
           });
+    };
+    {
+        // The writing pass's members: each job whose tail has anything to
+        // write, under its place in the queue.
+        seastar::chunked_vector<detail::recovery_tail_member> members;
+        members.reserve(queue.size());
+        for (std::size_t i = 0; i < queue.size(); ++i) {
+            const auto* tail = tails.find(queue[i].target);
+            const auto spec = spec_of(queue[i]);
+            if (
+              !tail || tail->blocks + tail->footers + tail->rewritten == 0
+              || spec == devices.end())
+                continue;
+            const auto& history = tail->history;
+            members.push_back(
+              {i,
+               &tail->span,
+               wal_target{
+                 history.segment,
+                 history.alignment,
+                 history.data_start,
+                 history.profile,
+                 tail->device},
+               tail,
+               &*spec});
+        }
+        // A tail whose walk failed fails its segment as the segment's own;
+        // one that reaches another boundary than the proving pass did read
+        // bytes that changed under recovery.
+        struct writing final {
+            recovered_publications* output;
+            const seastar::chunked_vector<job>* queue;
+            using member = detail::recovery_tail_member;
+            static seastar::future<runtime::result<bool>> told() {
+                return seastar::make_ready_future<runtime::result<bool>>(true);
+            }
+            auto slot(const member&, const detail::recovery_tail_slot&) {
+                return told();
+            }
+            auto wait(const member&, const detail::recovery_tail_slot&) {
+                return told();
+            }
+            auto cover(const member&, bool, bool) { return told(); }
+            auto uncover(const member&) { return told(); }
+            auto region(const member&, const detail::recovery_tail_region&) {
+                return told();
+            }
+            auto prepare(const member&, const recovery_tail_prepare&) {
+                return told();
+            }
+            auto finished(
+              const member& at, const detail::recovery_tail_outcome& walked) {
+                const auto& kept = at.tail->boundary;
+                const auto& reached = walked.boundary;
+                if (
+                  reached.has_value() != kept.has_value()
+                  || (reached && reached->footer != kept->footer)) {
+                    auto& outcome
+                      = output->segments[(*queue)[at.index].outcome];
+                    outcome.failure = detail::path_error(errc::wrong_context);
+                    outcome.wal_failed = true;
+                }
+                return told();
+            }
+            bool failed(const member& at, const runtime::operation_error& why) {
+                auto& outcome = output->segments[(*queue)[at.index].outcome];
+                outcome.failure = why;
+                outcome.wal_failed = false;
+                return true;
+            }
+        } handler{&output, &queue};
+        auto written = co_await detail::run_recovery_tail_pass(
+          files,
+          ownership,
+          wal,
+          shard,
+          tails,
+          table_view<detail::recovery_tail_member>{members},
+          recovery_writes::rewrite,
+          budget,
+          work,
+          handler);
+        if (!written)
+            for (const auto& member : members) {
+                auto& outcome = output.segments[queue[member.index].outcome];
+                if (outcome.failure) continue;
+                outcome.failure = written.error();
+                outcome.wal_failed = true;
+            }
+        // What failed here is not tried.
+        const auto kept = std::remove_if(
+          queue.begin(), queue.end(), [&output](const job& item) {
+              return output.segments[item.outcome].failure.has_value();
+          });
+        if (
+          const auto dropped = static_cast<std::size_t>(queue.end() - kept);
+          dropped != 0)
+            queue.pop_back_n(dropped);
+    }
+    // One segment: open it as the inventory found it, publish, close.
+    auto publish_one = [&](
+                         this auto, job item, codec::cooperative_work& job_work)
+      -> seastar::future<runtime::result<void>> {
+        const auto& found = inventory.entries[item.entry];
+        const auto spec = spec_of(item);
         if (spec == devices.end())
             co_return runtime::failure(detail::path_error(errc::wrong_context));
         const auto& boundary = planned[item.target].boundary;
         if (const auto* tail = tails.find(item.target)) {
-            const auto found = tail->boundary
-                                 ? std::optional{tail->boundary->footer}
-                                 : std::nullopt;
-            if (found != boundary)
+            const auto proved = tail->boundary
+                                  ? std::optional{tail->boundary->footer}
+                                  : std::nullopt;
+            if (proved != boundary)
                 co_return runtime::failure(
                   detail::path_error(errc::invalid_argument));
-            if (tail->blocks + tail->footers != 0)
-                if (
-                  auto written = co_await detail::materialize_recovery_tail(
-                    files,
-                    ownership,
-                    *spec,
-                    wal,
-                    shard,
-                    tails,
-                    *tail,
-                    budget,
-                    job_work);
-                  !written)
-                    co_return runtime::failure(written.error());
         }
         auto contexts = detail::recovery_root_contexts(
           *spec, shard, found.history, found.publication, nullptr);
@@ -241,59 +361,32 @@ publish_recovered_segments(
         if (failed.exception()) std::rethrow_exception(failed.exception());
         co_return failed.outcome();
     };
-    // The caller's work is polled before each segment; once it is aborted no
-    // further segment starts.
-    std::exception_ptr thrown;
-    std::optional<runtime::operation_error> aborted;
-    std::size_t next = 0;
-    auto worker = [&]() -> seastar::future<> {
-        seastar::abort_source abort;
-        codec::cooperative_work job_work{work.policy(), abort};
-        while (next < queue.size() && !aborted) {
-            if (auto ready = work.poll(); !ready) {
-                aborted = detail::path_error(ready.error().code());
-                break;
-            }
-            const auto item = queue[next++];
-            auto& outcome = output.segments[item.outcome];
-            try {
-                auto done = co_await publish_one(item, job_work);
-                if (done)
-                    outcome.published = true;
-                else
-                    outcome.failure = done.error();
-            } catch (...) {
-                if (!thrown) thrown = std::current_exception();
-            }
-        }
-    };
-    std::array<std::optional<seastar::future<>>, maximum_recovery_jobs> running;
-    const auto workers = std::min<std::size_t>(limits.jobs, queue.size());
-    for (std::size_t k = 0; k < workers; ++k)
-        running[k].emplace(worker());
-    for (std::size_t k = 0; k < workers; ++k)
-        co_await std::move(*running[k]);
-    if (thrown) std::rethrow_exception(thrown);
-    if (aborted) co_return runtime::failure(*aborted);
-    // A refusal beside other jobs is retried alone: a refusal now is the
-    // one-at-a-time outcome.
-    for (const auto& item : queue) {
+    // Each attempt records its segment's outcome.
+    auto attempt =
+      [&](this auto, std::size_t index, codec::cooperative_work& job_work)
+      -> seastar::future<runtime::result<void>> {
+        const auto item = queue[index];
+        auto done = co_await publish_one(item, job_work);
         auto& outcome = output.segments[item.outcome];
-        if (
-          outcome.published || !outcome.failure
-          || !detail::recovery_admission_refused(*outcome.failure))
-            continue;
-        if (auto ready = work.poll(); !ready)
-            co_return runtime::failure(
-              detail::path_error(ready.error().code()));
-        auto done = co_await publish_one(item, work);
         outcome.published = done.has_value();
         outcome.failure.reset();
         if (!done) outcome.failure = done.error();
-    }
+        co_return done;
+    };
+    auto ran = co_await detail::run_recovery_jobs(
+      queue.size(),
+      limits.jobs,
+      work,
+      detail::recovery_jobs_order::every_job,
+      attempt);
+    if (!ran) co_return runtime::failure(ran.error());
+    output.retried = ran->retried;
     output.complete = std::all_of(
-      queue.begin(), queue.end(), [&output](const job& item) {
-          return output.segments[item.outcome].published;
+      output.segments.begin(),
+      output.segments.end(),
+      [](const recovered_segment_outcome& segment) {
+          return segment.action != recovery_plan_action::publish_recovering
+                 || segment.published;
       });
     co_return output;
 }

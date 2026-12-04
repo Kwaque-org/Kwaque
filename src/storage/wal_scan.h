@@ -78,12 +78,17 @@ struct wal_scanned_prepare final {
     // Its claims are as its checksums keep them, and only its stamps are
     // evidence: of this file's certified end and its target's.
     bool survival{false};
+    // Its WAL file's data start, which decoding it again needs beside its
+    // incarnation, the file's alignment and its replay profile (`prepare`).
+    runtime::file_position data_start{};
 };
 
 // One scanned file. A rotated file's predecessor cursor in its successor
 // sealed its prefix after a completed barrier, so anything but `end` there is
 // damage to certified bytes. The head has no such record: where its content
-// stops says nothing about whether those bytes were ever certified.
+// stops says nothing about whether those bytes were ever certified. Where a
+// scan begins in any file, the checkpoint cutoff, is certified all the same:
+// a file shorter than it, or than its sealed end, is refused, never scanned.
 struct wal_file_scan final {
     model::wal_incarnation_id incarnation;
     // Its layout, from its descriptor: what decoding its PREPAREs needs.
@@ -492,8 +497,11 @@ seastar::future<runtime::result<bool>> probe_wal_head(
 
 // Scans the pinned chain in WAL order, from the checkpoint cutoff (or the
 // oldest file) to the head. A rotated file is scanned exactly to its sealed
-// end: any damage there, or a file shorter than it, is corruption of
-// certified bytes and stops the scan. The head is scanned to its first damage,
+// end: any damage there is corruption of certified bytes and stops the scan.
+// A file shorter than its sealed end, or than the cutoff inside it, the
+// head's included, lost certified bytes: the scan is refused (wrong_context,
+// which a restart takes as a corrupt store) before anything of it is read,
+// as the chain walk refuses it. The head is scanned to its first damage,
 // which ends its content without changing any byte; its content is its whole
 // writes before that damage, found by a first pass over their claims, and a
 // write that stops before its ends_write member is not content. Each
@@ -648,6 +656,18 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                     break;
                 }
                 report.file_bytes = *size;
+                // A file shorter than its sealed end, or than where the scan
+                // begins in it, lost bytes that were certified: a durable
+                // cutoff never passes the WAL's durable end. The chain walk
+                // refused such a file before it was opened; one that is
+                // shorter now than the walk found it is refused the same way,
+                // never ended as a tear, the head's included.
+                if (
+                  (link->sealed_end && link->sealed_end->value() > *size)
+                  || report.begin.value() > *size) {
+                    failed.observe(detail::path_error(errc::wrong_context));
+                    break;
+                }
                 auto end = link->sealed_end ? *link->sealed_end
                                             : runtime::file_position{*size};
                 // Past a live bound nothing is read; what the file does not
@@ -657,8 +677,10 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                       {end.value(),
                        limits.live_end->position().value(),
                        *size})};
-                if (end.value() > *size || report.begin > end) {
-                    // Certified bytes are missing.
+                // A live bound below where the scan begins leaves nothing of
+                // the file content yet; a cutoff past a rotated file's sealed
+                // end, which the chain walk refuses, leaves none either.
+                if (report.begin > end) {
                     report.stop = wal_scan_stop::torn;
                     break;
                 }
@@ -815,7 +837,9 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                       *state.claims,
                       decoded ? &decoded->value : nullptr,
                       decoded ? &*state.target : nullptr,
-                      digest};
+                      digest,
+                      false,
+                      state.data_start};
                     auto proceed = co_await visit_prepare(scanned);
                     if (!proceed) {
                         failed.observe(proceed);

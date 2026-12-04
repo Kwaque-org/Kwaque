@@ -9,10 +9,11 @@
 namespace kwaque::storage {
 
 // What startup may change in one scope. No action truncates or deletes, and
-// none replaces an intact object: a recovered WAL head is closed by its
-// successor, a segment's suffix leaves only through a durable decision's
-// recovered seal, and only slots the walk could not read are filled from the
-// WAL.
+// none replaces an intact object with other bytes: a recovered WAL head is
+// closed by its successor, a segment's suffix leaves only through a durable
+// decision's recovered seal, slots the walk could not read are filled from
+// the WAL, and slots above a segment's pin that a PREPARE names and that the
+// walk found intact are written again with the same bytes.
 enum class recovery_plan_action : std::uint8_t {
     // Proven corruption, a conflict or a misplaced claim: nothing in this
     // scope changes, and its evidence stays for a supplied decision.
@@ -20,9 +21,10 @@ enum class recovery_plan_action : std::uint8_t {
     // Nothing changes: a sealed segment, a recovering one already pinned at
     // its recovered boundary, or a WAL that was never activated.
     retain,
-    // What the WAL fills below the boundary is written, then one fresh
-    // flush, then a recovering publication pinning that boundary, never
-    // below its pin. The segment stays roll-required.
+    // What the WAL fills below the boundary, and what it holds above the
+    // pin found intact, is written, then one fresh flush, then a recovering
+    // publication pinning that boundary, never below its pin. The segment
+    // stays roll-required.
     publish_recovering,
     // One fresh flush of the head, then a successor whose predecessor cursor
     // is the head's classified content end.
@@ -47,16 +49,36 @@ struct recovery_segment_plan final {
     // for a segment with no footer.
     std::optional<local_footer_reference> boundary;
     // The logical end that boundary covers, or the segment's logical origin
-    // without one. Nothing after it is certified here.
+    // without one. Nothing after it is certified here. And the times that
+    // boundary carries, which the restart found as it verified it.
     model::range_logical_end recovered_end{};
+    std::optional<boundary_times> recovered_times;
     // Slots below the boundary that the WAL fills or that were found intact
     // after the recovered one: written, then flushed with it. Those among
     // them filled below what the segment proves certified.
     std::uint32_t materialized{0}, repaired{0};
+    // Slots above the pin found intact and identical to the PREPARE that
+    // names them, in runs whose every block a PREPARE names: written again,
+    // from the bytes found identical to that PREPARE, and flushed with the
+    // rest, since bytes a failed flush left readable are not made durable by
+    // one that succeeds later on every stack. Those found after the
+    // recovered boundary are materialized too.
+    std::uint32_t rewritten{0};
     // Kept for a supplied resolution; never served or truncated here.
     std::uint32_t candidates{0}, suffix{0};
-    // Damage after the boundary that nothing proves certified and nothing
-    // fills: retained, never content.
+    // PREPAREs a sealed segment's seal left out, which its decision
+    // discarded: never content, and nothing holds them.
+    std::uint32_t discarded{0};
+    // Why the walk's content ends, and where it first met bytes it could not
+    // read: `end` at the file's end; `unwritten` at all-zero space, which a
+    // file zero-written past its writes holds there; any other at a write
+    // that did not verify. A sealed one is not walked and ends at `end`.
+    segment_scan_stop stop{segment_scan_stop::end};
+    std::optional<runtime::file_position> first_damage;
+    // The walk stopped before the file's end, nothing proves what follows
+    // the boundary certified, and nothing fills it: retained, never content.
+    // Zero-written space past the last write counts as damage does; `stop`
+    // tells the two apart.
     bool uncertified_tail{false};
 };
 struct recovery_wal_plan final {

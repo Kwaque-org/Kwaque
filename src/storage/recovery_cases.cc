@@ -15,6 +15,7 @@ using pattern = std::array<recovery_matcher, recovery_predicate_count>;
 // A batch slot: the region predicates are false.
 constexpr pattern batch(
   recovery_matcher prepare,
+  recovery_matcher excluded,
   recovery_matcher block,
   recovery_matcher pinned,
   recovery_matcher covered,
@@ -25,6 +26,7 @@ constexpr pattern batch(
     return {
       f0,
       prepare,
+      excluded,
       block,
       pinned,
       covered,
@@ -44,38 +46,44 @@ constexpr pattern region(
   recovery_matcher certified,
   recovery_matcher filled) noexcept {
     return {
-      t1, a0, a0, a0, a0, a0, a0, a0, a0, slack, damage, certified, filled};
+      t1, a0, a0, a0, a0, a0, a0, a0, a0, a0, slack, damage, certified, filled};
 }
 
 using enum recovery_classification;
 // clang-format off
 constexpr std::array cases{
-    //                                                   prep blk pin cov ord ident place contig
+    //                                                   prep excl blk pin cov ord ident place contig
     // Both copies. A scanned block never lies inside pinned evidence, and a
     // block at the slot proves the slot is placed. One found after the
     // recovered boundary is taken when a footer the walk reaches covers it,
     // and otherwise waits as a candidate: its group was never certified.
-    recovery_case{"@satisfied",           satisfied,   batch(t1, t1, a0, t1, t1, t1, a1, xx)},
-    recovery_case{"@adopt",               materialize, batch(t1, t1, a0, f0, t1, t1, a1, t1)},
-    recovery_case{"@found_candidate",     candidate,   batch(t1, t1, a0, f0, t1, t1, a1, f0)},
-    recovery_case{"@differing_copies",    conflict,    batch(t1, t1, a0, xx, t1, f0, a1, xx)},
-    recovery_case{"@block_out_of_order",  conflict,    batch(t1, t1, a0, xx, f0, xx, a1, xx)},
+    // Taken, a found copy is evidence, and restart writes the slot again.
+    recovery_case{"@satisfied",           satisfied,   batch(t1, f0, t1, a0, t1, t1, t1, a1, xx)},
+    recovery_case{"@adopt",               materialize, batch(t1, f0, t1, a0, f0, t1, t1, a1, t1)},
+    recovery_case{"@found_candidate",     candidate,   batch(t1, f0, t1, a0, f0, t1, t1, a1, f0)},
+    recovery_case{"@differing_copies",    conflict,    batch(t1, f0, t1, a0, xx, t1, f0, a1, xx)},
+    recovery_case{"@block_out_of_order",  conflict,    batch(t1, f0, t1, a0, xx, f0, xx, a1, xx)},
     // A PREPARE whose slot lies in pinned evidence gets a layout check only.
-    recovery_case{"@satisfied_pinned",    satisfied,   batch(t1, f0, t1, a1, t1, a0, t1, xx)},
-    recovery_case{"@pinned_misplaced",    conflict,    batch(t1, f0, t1, a1, t1, a0, f0, xx)},
-    recovery_case{"@pinned_out_of_order", conflict,    batch(t1, f0, t1, a1, f0, a0, xx, xx)},
+    recovery_case{"@satisfied_pinned",    satisfied,   batch(t1, f0, f0, t1, a1, t1, a0, t1, xx)},
+    recovery_case{"@pinned_misplaced",    conflict,    batch(t1, f0, f0, t1, a1, t1, a0, f0, xx)},
+    recovery_case{"@pinned_out_of_order", conflict,    batch(t1, f0, f0, t1, a1, f0, a0, xx, xx)},
     // Scanned history up to the boundary has a block at every placed slot.
-    recovery_case{"@covered_misplaced",   conflict,    batch(t1, f0, f0, t1, xx, a0, a0, xx)},
+    recovery_case{"@covered_misplaced",   conflict,    batch(t1, f0, f0, f0, t1, xx, a0, a0, xx)},
     // After the boundary, including the damaged tail: the WAL fills the
     // slot when every slot before it is filled, and otherwise it waits.
-    recovery_case{"@materialize",         materialize, batch(t1, f0, f0, f0, t1, a0, t1, t1)},
-    recovery_case{"@candidate",           candidate,   batch(t1, f0, f0, f0, t1, a0, t1, f0)},
-    recovery_case{"@tail_misplaced",      conflict,    batch(t1, f0, f0, f0, t1, a0, f0, xx)},
-    recovery_case{"@tail_out_of_order",   conflict,    batch(t1, f0, f0, f0, f0, a0, xx, xx)},
+    recovery_case{"@materialize",         materialize, batch(t1, f0, f0, f0, f0, t1, a0, t1, t1)},
+    recovery_case{"@candidate",           candidate,   batch(t1, f0, f0, f0, f0, t1, a0, t1, f0)},
+    recovery_case{"@tail_misplaced",      conflict,    batch(t1, f0, f0, f0, f0, t1, a0, f0, xx)},
+    recovery_case{"@tail_out_of_order",   conflict,    batch(t1, f0, f0, f0, f0, f0, a0, xx, xx)},
+    // At or after a sealed root, whose cold extent is not read: the seal's
+    // end left the slot out, and its decision discarded the PREPARE. Out of
+    // WAL order, it is a conflict like any other.
+    recovery_case{"@excluded",            discarded,   batch(t1, t1, a0, a0, a0, t1, a0, a0, a0)},
+    recovery_case{"@excluded_out_of_order", conflict,  batch(t1, t1, a0, a0, a0, f0, a0, a0, a0)},
     // A block without a surviving PREPARE: ordinary for a segment-placed
     // block under its footer, and never adopted after the boundary.
-    recovery_case{"@footer_only",         footer_only, batch(f0, a1, a0, t1, a0, a0, a0, a0)},
-    recovery_case{"@suffix_unsourced",    suffix,      batch(f0, a1, a0, f0, a0, a0, a0, a0)},
+    recovery_case{"@footer_only",         footer_only, batch(f0, a0, a1, a0, t1, a0, a0, a0, a0)},
+    recovery_case{"@suffix_unsourced",    suffix,      batch(f0, a0, a1, a0, f0, a0, a0, a0, a0)},
     //                                                          slack damage certified filled
     recovery_case{"@slack",               slack,            region(t1, xx, a0, a0)},
     recovery_case{"@content",             content,          region(f0, f0, xx, a0)},
@@ -184,31 +192,6 @@ recovery_copy_identity recovery_identity(
       child};
 }
 
-result<recovery_copy_difference> compare_recovery_claims(
-  const recovery_copy_identity& prepare, const segment_block& block) {
-    const auto descriptor = block.descriptor();
-    const auto placed = descriptor.coverage();
-    if (
-      prepare.target.segment() != descriptor.context()
-      || prepare.target.position() != placed.bytes().begin()
-      || prepare.target.physical_begin() != placed.physical().begin())
-        return recovery_copy_difference::target;
-    const auto info = descriptor.batch();
-    const auto data = info.context.submitted();
-    if (prepare.id != data.id()) return recovery_copy_difference::batch_id;
-    if (prepare.binding != data.binding())
-        return recovery_copy_difference::original_binding;
-    if (
-      prepare.stamps != descriptor.stamps()
-      || prepare.max_record_time != info.max_record_time)
-        return recovery_copy_difference::stamps;
-    auto child = block.child();
-    if (!child) return failure(child.error());
-    if (prepare.child_bytes != child->size())
-        return recovery_copy_difference::length;
-    return recovery_copy_difference::none;
-}
-
 recovery_parameters batch_parameters(const recovery_slot& slot) noexcept {
     return batch_parameters(
       recovery_slot_evidence{
@@ -226,6 +209,7 @@ recovery_parameters
 batch_parameters(const recovery_slot_evidence& slot) noexcept {
     recovery_parameters output{};
     output[at(recovery_predicate::prepare)] = slot.prepare;
+    output[at(recovery_predicate::excluded)] = slot.prepare && slot.excluded;
     output[at(recovery_predicate::block)] = slot.block;
     output[at(recovery_predicate::pinned)] = slot.pinned;
     output[at(recovery_predicate::covered)] = slot.covered;

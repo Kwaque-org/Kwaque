@@ -19,6 +19,21 @@ enum class extent_integrity {
 class extent_verifier;
 struct resumed_extent;
 
+// Where a CRC-only walk stands between two objects: everything resuming it
+// there needs beside its history and its policy, so that nothing it verified
+// is read again (extent_verifier::position(), resume()).
+struct extent_position final {
+    storage::coverage expected;
+    extent_layout_kind kind{extent_layout_kind::initial_append};
+    model::range_logical_end logical;
+    model::segment_relative_end physical;
+    runtime::file_position position;
+    std::optional<storage::coverage> last;
+    boundary_times times;
+    std::uint32_t count{0};
+    std::uint32_t crc{0};
+};
+
 // The digest half of a deferred-digest walk. Callers supply the same stored
 // bytes, in file order, after the owning verifier accepted them. It also
 // recomputes CRC32C over exactly the bytes it hashed; finish compares that
@@ -83,6 +98,14 @@ public:
       bytes::fragmented_buffer&& source,
       codec::decode_budget memory,
       codec::cooperative_work& work,
+      codec::field_context context = {});
+    // A CRC-only walk continued where position() left it: the same expected
+    // coverage, layout and running fields, under `policy`. Only what make()
+    // checks of them, and that the fields lie inside the expected coverage.
+    [[nodiscard]] static codec::result<extent_verifier> resume(
+      segment_history_context history,
+      const extent_position& where,
+      const codec::limits& policy,
       codec::field_context context = {});
     extent_verifier(const extent_verifier&) = delete;
     extent_verifier& operator=(const extent_verifier&) = delete;
@@ -187,6 +210,10 @@ public:
     [[nodiscard]] bool closed() const noexcept {
         return state_ == state::closed;
     }
+    // Where this walk stands: before the object an operation in progress
+    // adds, else after the last one added. A CRC-only walk only, since a
+    // digest's state cannot be resumed; never once closed.
+    [[nodiscard]] codec::result<extent_position> position() const noexcept;
 
 private:
     enum class state { open, active, closed };

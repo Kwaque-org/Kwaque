@@ -19,6 +19,10 @@ enum class recovery_predicate : std::uint8_t {
     region,
     // A resolved PREPARE in the WAL's classified content names the slot.
     prepare,
+    // The PREPARE's segment is sealed and the slot starts at or after its
+    // sealed root: the end its seal chose left the slot out. The extent is
+    // cold, so no copy is read and nothing else holds.
+    excluded,
     // A complete block starts at the slot, scanned before the segment's first
     // damage.
     block,
@@ -54,7 +58,7 @@ enum class recovery_predicate : std::uint8_t {
     // The damaged region was filled again from the WAL at restart.
     filled,
 };
-inline constexpr std::size_t recovery_predicate_count = 13;
+inline constexpr std::size_t recovery_predicate_count = 14;
 using recovery_parameters = std::array<bool, recovery_predicate_count>;
 
 enum class recovery_matcher : std::uint8_t {
@@ -70,18 +74,26 @@ enum class recovery_matcher : std::uint8_t {
 // nothing and changes no byte; actions on it are supplied separately.
 enum class recovery_classification : std::uint8_t {
     // Both copies agree under the recovered boundary, or the slot lies in
-    // pinned evidence: the local data obligation is met.
+    // pinned evidence. Pinned, the local data obligation is met; above the
+    // pin, it is met once restart has written the slot again, from the bytes
+    // it found identical to the PREPARE, flushed and published it.
     satisfied,
     // A footer-covered block whose PREPARE did not survive in the WAL's
     // classified content. Overlapped barriers make this ordinary.
     footer_only,
     // A PREPARE whose slot lies below the boundary restart publishes, after
-    // the recovered one: its block is written from the PREPARE, or was found
-    // intact and identical, and is flushed before it is published.
+    // the recovered one: its block is written from the PREPARE, or, found
+    // intact and identical, written again, and is flushed before it is
+    // published.
     materialize,
     // A PREPARE behind a slot nothing fills: it was never reported. Preserve
     // it until a supplied resolution.
     candidate,
+    // A PREPARE whose slot its segment's seal left out. The seal's decision
+    // discarded every candidate at or after its end, and its sealed root
+    // carried that out. Nothing local is owed, though the WAL holds the
+    // PREPARE until a cut passes it.
+    discarded,
     // A complete block after the recovered boundary: unresolved, never
     // readable merely because its checksums pass.
     suffix,
@@ -157,10 +169,6 @@ struct recovery_copy_identity final {
 };
 [[nodiscard]] recovery_copy_identity recovery_identity(
   const wal_prepare& prepare, codec::immutable_object_digest child) noexcept;
-// compare_recovery_copies up to the child bytes, in the same order: none means
-// every claim and the length agree, and the children's identities decide.
-[[nodiscard]] result<recovery_copy_difference> compare_recovery_claims(
-  const recovery_copy_identity& prepare, const segment_block& block);
 
 // One batch slot as the merge of WAL and segment evidence found it.
 struct recovery_slot final {
@@ -187,6 +195,8 @@ struct recovery_slot_evidence final {
     bool placed{false};
     bool contiguous{false};
     recovery_copy_difference difference{recovery_copy_difference::none};
+    // Meaningful only with a PREPARE.
+    bool excluded{false};
 };
 
 // Predicates that depend on an absent copy are false.

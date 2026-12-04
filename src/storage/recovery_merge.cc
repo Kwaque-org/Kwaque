@@ -1,8 +1,9 @@
 #include "src/storage/recovery_merge.h"
 
-#include "src/base/allocation.h"
 #include "src/codec/xxh3.h"
 #include "src/storage/recovery_hash.h"
+
+#include <bit>
 
 namespace kwaque::storage {
 namespace {
@@ -21,13 +22,20 @@ runtime::result<void> recovery_merge_limits::validate() const noexcept {
     if (
       cursors == 0 || cursors > maximum_recovery_cursors || pending == 0
       || obligations == 0 || obligations > maximum_recovery_obligations
-      || std::size_t{pending} * sizeof(detail::recovery_queued)
-           > maximum_contiguous_allocation_bytes)
+      || records == 0 || records > maximum_recovery_records
+      || tail_window < minimum_recovery_tail_window
+      || tail_window > maximum_recovery_tail_window
+      || !detail::valid_recovery_write_bytes(write_bytes))
         return runtime::failure(path_error(errc::invalid_argument));
     return {};
 }
 
 namespace detail {
+bool valid_recovery_write_bytes(byte_count bytes) noexcept {
+    return std::has_single_bit(bytes.value())
+           && bytes >= maximum_segment_alignment_bytes
+           && bytes <= runtime::maximum_file_io_bytes;
+}
 runtime::result<void>
 validate_recovery_targets(table_view<recovery_target> targets) noexcept {
     for (std::size_t i = 0; i < targets.size(); ++i) {
@@ -37,9 +45,6 @@ validate_recovery_targets(table_view<recovery_target> targets) noexcept {
           target.header.context() != segment
           || (target.placement && target.placement->segment != segment))
             return runtime::failure(path_error(errc::invalid_argument));
-        for (std::size_t j = 0; j < i; ++j)
-            if (targets[j].descriptor.segment == segment)
-                return runtime::failure(path_error(errc::invalid_argument));
         const auto& pin = target.pin;
         if (pin && !pin->validate_alignment(target.descriptor.alignment))
             return runtime::failure(path_error(errc::invalid_argument));
@@ -64,7 +69,9 @@ codec::content_digest recovery_binding(
   const local_shard_control& control,
   std::optional<local_wal_cursor> cutoff,
   table_view<recovery_target> targets,
-  std::uint32_t pending) noexcept {
+  std::uint32_t pending,
+  std::uint32_t records,
+  byte_count tail_window) noexcept {
     static constexpr std::string_view domain{"KQ/RECOVERY-MERGE/1"};
     codec::xxh3_128_hasher hash;
     hash.update(domain.data(), domain.size());
@@ -92,6 +99,8 @@ codec::content_digest recovery_binding(
         hash_footer(hash, target.pin);
     }
     hash_u64(hash, pending);
+    hash_u64(hash, records);
+    hash_u64(hash, tail_window.value());
     return std::move(hash).final();
 }
 
@@ -121,6 +130,9 @@ void count_slot(
         break;
     case recovery_classification::candidate:
         ++report.candidates;
+        break;
+    case recovery_classification::discarded:
+        ++report.discarded;
         break;
     case recovery_classification::suffix:
         ++report.suffix;

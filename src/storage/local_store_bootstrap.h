@@ -1,6 +1,8 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/storage/device_latch.h"
+#include "src/storage/fragment_table.h"
 #include "src/storage/local_publication.h"
 #include "src/storage/local_store_inspection.h"
 
@@ -125,13 +127,18 @@ seastar::future<local_publication_outcome> confirm_local_metadata(
     co_return output;
 }
 
+// A directory made under `parent` when none is there, and `parent` synced.
+// Its making and the sync are write-side steps on the device, kept in
+// `latch`, the latch of the device's owner (latched()); what it reads is
+// not.
 template<runtime::file_system_backend Backend>
 seastar::future<runtime::result<void>> ensure_local_directory(
   Backend& files,
   const local_device_spec& spec,
   const runtime::file_path& parent,
   const runtime::file_name& name,
-  codec::cooperative_work& work) {
+  codec::cooperative_work& work,
+  const device_latch_ptr& latch) {
     auto checked = co_await inspect_local_path(
       files, spec.root, parent, runtime::file_kind::directory, work);
     if (!checked) co_return checked;
@@ -151,11 +158,13 @@ seastar::future<runtime::result<void>> ensure_local_directory(
                 if (!ready)
                     failed.observe(path_error(ready.error().code()));
                 else
-                    failed.observe(co_await files.create_directories(*path));
+                    failed.observe(
+                      latched(latch, co_await files.create_directories(*path)));
             }
         } else if (status->kind != runtime::file_kind::directory)
             failed.observe(path_error(errc::wrong_context));
-        if (!failed.failed()) failed.observe(co_await directory.sync());
+        if (!failed.failed())
+            failed.observe(latched(latch, co_await directory.sync()));
     } catch (...) {
         failed.observe(std::current_exception());
     }
@@ -227,6 +236,40 @@ seastar::future<local_publication_outcome> publish_initial_metadata(
     }
     co_return output;
 }
+// Unlinks each temporary in `kept` that lies on a device whose store
+// exists, with no directory sync, counting in `output` those unlinked and
+// those that were not. One step of `work` for each. Nothing removes a
+// temporary between the inspection that listed it and this, so one that is
+// not there was named wrong and is not counted removed.
+template<runtime::file_system_backend Backend, typename Outcome>
+seastar::future<runtime::result<void>> remove_local_temporaries(
+  Backend& files,
+  std::span<const local_device_spec> specs,
+  Outcome& output,
+  const fragment_table<local_temporary>& kept,
+  codec::cooperative_work& work) {
+    for (const auto& temporary : kept) {
+        if (auto ready = co_await path_checkpoint(work); !ready)
+            co_return ready;
+        if (
+          temporary.device >= specs.size()
+          || output.reports[temporary.device].state
+               != local_store_state::existing)
+            continue;
+        bool gone = false;
+        if (const auto paths = local_paths::make(specs[temporary.device].root))
+            if (auto path = local_temporary_path(*paths, temporary)) {
+                try {
+                    gone = (co_await files.remove_file(std::move(*path)))
+                             .has_value();
+                } catch (...) {
+                    static_cast<void>(recognized_or_rethrown());
+                }
+            }
+        ++(gone ? output.temporaries_removed : output.temporaries_unremoved);
+    }
+    co_return runtime::result<void>{};
+}
 } // namespace detail
 
 enum class local_bootstrap_stage : std::uint8_t {
@@ -240,17 +283,35 @@ struct local_bootstrap_outcome final {
     std::array<local_bootstrap_stage, maximum_local_devices> stages{};
     std::size_t inspected{0};
     bool mutation_attempted{false};
+    // Temporaries of interrupted publications on the devices whose store
+    // exists: unlinked, those whose unlink failed, and those beyond what one
+    // start keeps. The last two are left for the next start.
+    std::uint32_t temporaries_removed{0}, temporaries_unremoved{0},
+      temporaries_beyond{0};
     runtime::first_failure failure;
     std::optional<local_publication_outcome> last_publication;
 };
 
 // All specs and the external ownership provider outlive this joined operation.
 // Own configured roots must already exist on their expected mounts. This never
-// creates/replaces a root, cleans temps, resets counters, or activates a WAL.
+// creates/replaces a root, resets counters, or activates a WAL.
 // Creation/resumption is limited to a fully matching zero-state bootstrap
 // prefix across the complete device set. Any failure requires a fresh
 // classified startup attempt; no data/ID admission follows this outcome's
 // failure.
+//
+// What interrupted publications left is removed here, before anything a
+// start publishes: once every device is inspected, each temporary the
+// inspection accepted on a device whose store exists is unlinked, with no
+// directory sync, up to maximum_start_temporaries of them; one a crash
+// brings back, one whose unlink failed and one beyond them are removed by
+// the next start. A publication names its temporaries by its target and
+// generation, and repeats them, so one left over would cost its later
+// attempts their names. Kept: a WAL file's, which the WAL takes in at a
+// restart, and every name on a device whose store is not yet made, whose
+// identity and first control temporaries are what the bootstrap resumes
+// from. A name the inspection does not know fails the inspection, as it
+// did, and nothing is removed.
 //
 // add_devices extends the store that is there: its control device must
 // exist, every other device either exists or is a data device the options
@@ -312,11 +373,39 @@ seastar::future<local_bootstrap_outcome> initialize_local_stores(
                       detail::path_error(errc::invalid_argument));
                     co_return output;
                 }
+        // The temporaries the inspection keeps, in a table charged at its
+        // most before the first device is inspected.
+        std::optional<workload_reservation> kept_held;
+        fragment_table<local_temporary> kept;
+        {
+            const auto charge = fragment_table<local_temporary>::charge(
+              budget, maximum_start_temporaries);
+            if (!charge) {
+                output.failure.observe(charge);
+                co_return output;
+            }
+            auto held = budget.try_reserve(*charge);
+            if (!held) {
+                output.failure.observe(held);
+                co_return output;
+            }
+            kept_held.emplace(std::move(*held));
+            try {
+                kept = fragment_table<local_temporary>::make(
+                  maximum_start_temporaries);
+            } catch (const std::bad_alloc&) {
+                output.failure.observe(
+                  detail::path_error(errc::resource_exhausted));
+                co_return output;
+            }
+        }
+        local_temporary_sink sink{&kept};
         bool all_existing = true, compatible = true;
         bool extended = false, addable = true;
         for (std::size_t i = 0; i < specs.size(); ++i) {
+            sink.device = static_cast<std::uint8_t>(i);
             auto report = co_await inspect_local_store(
-              files, owner, specs[i], options, budget, limits, work);
+              files, owner, specs[i], options, budget, limits, work, &sink);
             if (!report) {
                 output.failure.observe(report);
                 co_return output;
@@ -340,6 +429,14 @@ seastar::future<local_bootstrap_outcome> initialize_local_stores(
                   detail::path_error(errc::malformed_data)));
                 co_return output;
             }
+        }
+        output.temporaries_beyond = sink.beyond;
+        if (
+          auto removed = co_await detail::remove_local_temporaries(
+            files, specs, output, kept, work);
+          !removed) {
+            output.failure.observe(removed);
+            co_return output;
         }
         if (adding) {
             if (!extended || !addable) {
@@ -443,12 +540,16 @@ seastar::future<local_bootstrap_outcome> initialize_local_stores(
                             runtime::file_name::make("shards").value())
                             .value();
             output.mutation_attempted = true;
+            // The bootstrap runs before any shard's owners: no latch is made
+            // yet, so its directories keep their failures in none, and what
+            // fails fails the bootstrap.
             auto created = co_await detail::ensure_local_directory(
               files,
               spec,
               spec.root,
               runtime::file_name::make("shards").value(),
-              work);
+              work,
+              {});
             if (!created) {
                 output.failure.observe(created);
                 co_return output;
@@ -469,7 +570,7 @@ seastar::future<local_bootstrap_outcome> initialize_local_stores(
                                       directory.value().rfind('/') + 1))
                                     .value();
                 created = co_await detail::ensure_local_directory(
-                  files, spec, shards, name, work);
+                  files, spec, shards, name, work, {});
                 if (!created) {
                     output.failure.observe(created);
                     co_return output;
@@ -480,7 +581,8 @@ seastar::future<local_bootstrap_outcome> initialize_local_stores(
                       spec,
                       directory,
                       runtime::file_name::make("segments").value(),
-                      work);
+                      work,
+                      {});
                     if (!created) {
                         output.failure.observe(created);
                         co_return output;
@@ -494,7 +596,8 @@ seastar::future<local_bootstrap_outcome> initialize_local_stores(
                           spec,
                           directory,
                           runtime::file_name::make(leaf).value(),
-                          work);
+                          work,
+                          {});
                         if (!created) {
                             output.failure.observe(created);
                             co_return output;
@@ -510,7 +613,8 @@ seastar::future<local_bootstrap_outcome> initialize_local_stores(
                       spec,
                       checkpoints,
                       runtime::file_name::make("evidence").value(),
-                      work);
+                      work,
+                      {});
                     if (!created) {
                         output.failure.observe(created);
                         co_return output;
