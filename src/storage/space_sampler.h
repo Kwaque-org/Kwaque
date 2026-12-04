@@ -1,18 +1,20 @@
 #pragma once
 
 #include "src/base/error.h"
+#include "src/base/invariant.h"
 #include "src/base/units.h"
+#include "src/runtime/deadline_wheel.h"
+#include "src/runtime/deadlines.h"
 #include "src/runtime/error.h"
 #include "src/runtime/file.h"
 #include "src/runtime/first_failure.h"
 #include "src/runtime/shard_affinity.h"
 #include "src/runtime/time.h"
-#include "src/runtime/timer.h"
 #include "src/storage/device_placement.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/local_store_config.h"
 
-#include <seastar/core/abort_source.hh>
+#include <seastar/core/condition-variable.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/future.hh>
 #include <seastar/util/noncopyable_function.hh>
@@ -33,15 +35,23 @@ namespace kwaque::storage {
 
 struct space_sampler_config final {
     // How often each filesystem is read.
-    std::uint64_t period_nanoseconds{1'000'000'000};
+    std::uint64_t period_nanoseconds{space_sample_period_nanoseconds};
     // What is never promised to a segment: this part of the filesystem, and
     // at least this much. It is for what no segment's bound counts: index
     // bundles, checkpoints, decisions, pointers and temporaries. Seals,
     // checkpoints and removals draw on it when nothing else is left.
     std::uint32_t floor_percent{1};
     byte_count floor_minimum{1_GiB};
+    // A filesystem whose free inodes are below this part of its inodes has
+    // no room for a new segment, whatever its bytes.
+    std::uint32_t inode_floor_percent{1};
+    // Failed passes in a row after which the sampler reports the internal
+    // failure that ends the process.
+    std::uint32_t failed_passes{3};
     [[nodiscard]] runtime::result<void> validate() const noexcept {
-        if (period_nanoseconds == 0 || floor_percent > 100)
+        if (
+          period_nanoseconds == 0 || floor_percent > 100
+          || inode_floor_percent > 100 || failed_passes == 0)
             return runtime::failure(detail::path_error(errc::invalid_argument));
         return {};
     }
@@ -73,17 +83,29 @@ struct space_division final {
     }
     return divided;
 }
+// Whether a filesystem's free inodes are below `percent` of its inodes. One
+// that reports no inodes is never short of them.
+[[nodiscard]] constexpr bool inodes_short(
+  std::uint64_t inodes,
+  std::uint64_t free_inodes,
+  std::uint32_t percent) noexcept {
+    return inodes != 0
+           && static_cast<unsigned __int128>(free_inodes) * 100
+                < static_cast<unsigned __int128>(inodes) * percent;
+}
 
-// The one sampler of a process, on one shard. Each period it reads every
-// filesystem that holds data, asks each shard what it still owes there,
-// and hands each shard its share of what is left. It is the only thing
-// about space that crosses shards, and no append and no creation waits
-// for it.
+// The one sampler of a process, on one shard. Each period it asks each shard
+// what it still owes, then reads every filesystem that holds data, and hands
+// each shard its share of what is left. Asked first, so that what a file
+// grows by between the two is counted in both rather than in neither. It is
+// the only thing about space that crosses shards, and no append and no
+// creation waits for it.
 //
 // A filesystem that could not be read, and every filesystem when a shard
 // could not be asked, is handed as not sampled: the shards then promise
-// nothing there, and the last good number is not used. A failed sample
-// never ends the sampling.
+// nothing there, and the last good number is not used. A pass that throws is
+// counted and the next period samples again; failed_passes of them in a row
+// report the internal failure, once, and the sampling goes on.
 class space_sampler final : public runtime::shard_affine {
 public:
     static constexpr std::size_t maximum_pools = maximum_local_devices;
@@ -101,7 +123,8 @@ public:
             const runtime::file_path&)>
           space;
         // Asks a shard what it owes on each pool. From its answer until its
-        // shares arrive that shard promises nothing new.
+        // shares arrive that shard keeps promising from its last shares, and
+        // takes what it places meanwhile from the new ones.
         seastar::noncopyable_function<
           seastar::future<runtime::result<owed_bytes>>(std::uint32_t)>
           owed;
@@ -109,12 +132,19 @@ public:
         seastar::noncopyable_function<seastar::future<>(
           std::uint32_t, pool_shares)>
           hand;
+        // The internal failure: told once, after failed_passes passes in a
+        // row threw. It must not throw.
+        seastar::noncopyable_function<void(
+          const runtime::first_failure&) noexcept>
+          failed;
     };
     // What the last sample found of one pool.
     struct view final {
         bool sampled{false};
         bool read_only{false};
         byte_count capacity, available, owed;
+        std::uint64_t inodes{0}, free_inodes{0};
+        bool inodes_short{false};
         space_division divided;
     };
 
@@ -125,7 +155,7 @@ public:
         if (
           given.pools.empty() || given.pools.size() > maximum_pools
           || given.shards == 0 || given.shards > maximum_local_shards
-          || !given.space || !given.owed || !given.hand)
+          || !given.space || !given.owed || !given.hand || !given.failed)
             return runtime::failure(detail::path_error(errc::invalid_argument));
         try {
             auto made = std::unique_ptr<space_sampler>{
@@ -140,6 +170,15 @@ public:
     }
     space_sampler(const space_sampler&) = delete;
     space_sampler& operator=(const space_sampler&) = delete;
+    // Its sampling must have been joined (stop()), and no pass may run: each
+    // refers to it.
+    ~space_sampler() {
+        static_cast<void>(period_.cancel());
+        KWAQUE_INVARIANT(
+          invariant_id{"KQ-SPACE-SAMPLER-JOINED"},
+          !running_ && !joining_ && !sampling_,
+          "space sampler destroyed before its sampling was joined");
+    }
 
     [[nodiscard]] view last(std::size_t pool) const noexcept {
         assert_current();
@@ -149,30 +188,26 @@ public:
         assert_current();
         return samples_;
     }
-    // Why the sampling ended, when it was not stop() that ended it.
+    // Passes that threw, in a row up to the last one.
+    [[nodiscard]] std::uint32_t failed_passes() const noexcept {
+        assert_current();
+        return failing_;
+    }
+    // What the last pass that threw failed with.
     [[nodiscard]] runtime::first_failure failure() const {
         assert_current();
         return ended_;
     }
 
-    // One sample: every filesystem read, every shard asked, every shard
-    // handed its shares. One at a time.
+    // One sample: every shard asked, every filesystem read, every shard
+    // handed its shares. One at a time. Every call it starts is joined, even
+    // in a pass that threw.
     [[nodiscard]] seastar::future<> sample() {
         assert_current();
         if (sampling_) co_return;
         sampling_ = true;
+        runtime::first_failure thrown;
         std::array<view, maximum_pools> seen{};
-        for (std::size_t pool = 0; pool != given_.pools.size(); ++pool) {
-            try {
-                const auto read = co_await given_.space(given_.pools[pool]);
-                if (!read) continue;
-                seen[pool].sampled = true;
-                seen[pool].read_only = read->read_only();
-                seen[pool].capacity = read->capacity();
-                seen[pool].available = read->available();
-            } catch (...) {
-            }
-        }
         // Every shard is asked at once; the answers are added up.
         bool answered = true;
         asked_.clear();
@@ -180,6 +215,7 @@ public:
             try {
                 asked_.push_back(given_.owed(shard));
             } catch (...) {
+                thrown.observe(std::current_exception());
                 answered = false;
             }
         }
@@ -200,10 +236,31 @@ public:
                         answered = false;
                 }
             } catch (...) {
+                thrown.observe(std::current_exception());
                 answered = false;
             }
         }
         asked_.clear();
+        // Read after every answer: what a file grew by since is in its
+        // shard's owed bytes and in this reading both.
+        for (std::size_t pool = 0; pool != given_.pools.size(); ++pool) {
+            try {
+                const auto read = co_await given_.space(given_.pools[pool]);
+                if (!read) continue;
+                seen[pool].sampled = true;
+                seen[pool].read_only = read->read_only();
+                seen[pool].capacity = read->capacity();
+                seen[pool].available = read->available();
+                seen[pool].inodes = read->inodes();
+                seen[pool].free_inodes = read->free_inodes();
+                seen[pool].inodes_short = inodes_short(
+                  read->inodes(),
+                  read->free_inodes(),
+                  config_.inode_floor_percent);
+            } catch (...) {
+                thrown.observe(std::current_exception());
+            }
+        }
         pool_shares shares{};
         for (std::size_t pool = 0; pool != given_.pools.size(); ++pool) {
             auto& found = seen[pool];
@@ -216,40 +273,47 @@ public:
               found.owed,
               given_.shards,
               config_);
-            shares[pool] = {true, found.read_only, found.divided.share};
+            shares[pool] = {
+              true, found.read_only, found.divided.share, found.inodes_short};
         }
         handed_.clear();
         for (std::uint32_t shard = 0; shard != given_.shards; ++shard) {
             try {
                 handed_.push_back(given_.hand(shard, shares));
             } catch (...) {
+                thrown.observe(std::current_exception());
             }
         }
         for (auto& handed : handed_) {
             try {
                 co_await std::move(handed);
             } catch (...) {
+                thrown.observe(std::current_exception());
             }
         }
         handed_.clear();
         last_ = seen;
         ++samples_;
+        counted(thrown);
         sampling_ = false;
     }
 
-    // Samples every period from here on, on `timer`. A period that a
-    // sample overran is not caught up.
-    template<runtime::monotonic_clock Clock, runtime::timer_service Timer>
-    [[nodiscard]] runtime::result<void> start(Timer& timer) {
+    // Samples now and every period from here on, from the shard's
+    // `deadlines`, which outlive stop(): each period is an entry there, so no
+    // sleep is made and none can fail. A period that a sample overran is
+    // not caught up.
+    [[nodiscard]] runtime::result<void>
+    start(runtime::deadlines_handle deadlines) {
         assert_current();
         if (running_ || stopping_)
             return runtime::failure(detail::path_error(errc::closed));
-        timer_ = &timer;
-        sleep_ = sleep_function<Timer>;
-        now_ = []() noexcept { return Clock::now(); };
+        deadlines_.emplace(deadlines);
+        period_.sampler = this;
+        stirred_ = true;
         try {
             running_.emplace(run());
         } catch (...) {
+            deadlines_.reset();
             return runtime::failure(
               detail::path_error(errc::resource_exhausted));
         }
@@ -259,48 +323,80 @@ public:
     [[nodiscard]] seastar::future<> stop() {
         assert_current();
         stopping_ = true;
-        abort_.request_abort();
+        static_cast<void>(period_.cancel());
+        wake_.broadcast();
         if (running_) {
             auto joined = std::move(*running_);
             running_.reset();
+            joining_ = true;
             co_await std::move(joined);
+            joining_ = false;
         }
     }
 
 private:
-    using sleep_fn = seastar::future<runtime::result<void>> (*)(
-      void*, runtime::monotonic_time, seastar::abort_source&);
-    template<runtime::timer_service Timer>
-    static seastar::future<runtime::result<void>> sleep_function(
-      void* timer,
-      runtime::monotonic_time deadline,
-      seastar::abort_source& abort) {
-        return static_cast<Timer*>(timer)->sleep_until(deadline, abort);
-    }
+    // The next period on the shard's deadlines: a node in the sampler.
+    struct period_entry final : runtime::wheel_entry {
+        period_entry() noexcept
+          : wheel_entry(&ended) {}
+        period_entry(const period_entry&) = delete;
+        period_entry& operator=(const period_entry&) = delete;
+        period_entry(period_entry&&) = delete;
+        period_entry& operator=(period_entry&&) = delete;
+        ~period_entry() = default;
+
+        static void ended(runtime::wheel_entry& entry) noexcept {
+            auto& sampler = *static_cast<period_entry&>(entry).sampler;
+            sampler.stirred_ = true;
+            sampler.wake_.signal();
+        }
+
+        space_sampler* sampler{nullptr};
+    };
 
     space_sampler(providers given, space_sampler_config config) noexcept
       : given_(std::move(given))
       , config_(config) {}
 
+    // A pass that threw is counted; one that did not ends the run of them.
+    void counted(const runtime::first_failure& thrown) noexcept {
+        if (!thrown.failed()) {
+            failing_ = 0;
+            return;
+        }
+        ended_ = thrown;
+        if (failing_ != config_.failed_passes) ++failing_;
+        if (failing_ == config_.failed_passes && !reported_) {
+            reported_ = true;
+            given_.failed(ended_);
+        }
+    }
+
+    // The sampling's one task: a pass each time a period ends, waiting only
+    // on its condition variable.
     seastar::future<> run() {
-        while (!stopping_) {
-            const auto began = now_();
-            co_await sample();
+        for (;;) {
+            while (!stirred_ && !stopping_)
+                co_await wake_.when();
             if (stopping_) break;
-            const auto next = began.checked_add(
+            stirred_ = false;
+            const auto next = deadlines_->now().checked_add(
               runtime::monotonic_duration{config_.period_nanoseconds});
-            runtime::result<void> slept = runtime::failure(
-              detail::path_error(errc::out_of_range));
+            if (
+              next
+              && deadlines_->arm(
+                   period_, *next, runtime::deadline_wheel::precision::exact)
+                   == runtime::deadline_wheel::insertion::due)
+                stirred_ = true;
             try {
-                if (next) slept = co_await sleep_(timer_, *next, abort_);
+                co_await sample();
             } catch (...) {
-                slept = runtime::failure(detail::answer_thrown(ended_));
-            }
-            // Its timer stopped: no sample follows, the shards' shares go
-            // stale, and why is kept.
-            if (!slept && !stopping_) {
-                ended_.observe(slept.error());
-                break;
+                // A pass that could not even begin: counted as one that
+                // threw, and the next period samples again.
+                sampling_ = false;
+                runtime::first_failure thrown;
+                thrown.observe(std::current_exception());
+                counted(thrown);
             }
         }
     }
@@ -311,13 +407,15 @@ private:
     std::vector<seastar::future<runtime::result<owed_bytes>>> asked_;
     std::vector<seastar::future<>> handed_;
     std::uint64_t samples_{0};
-    void* timer_{nullptr};
-    sleep_fn sleep_{nullptr};
-    runtime::monotonic_time (*now_)() noexcept {nullptr};
-    seastar::abort_source abort_;
+    std::uint32_t failing_{0};
+    std::optional<runtime::deadlines_handle> deadlines_;
+    period_entry period_;
+    seastar::condition_variable wake_;
     std::optional<seastar::future<>> running_;
     runtime::first_failure ended_;
-    bool sampling_{false}, stopping_{false};
+    bool sampling_{false}, stopping_{false}, stirred_{false}, reported_{false};
+    // stop() joins the sampling.
+    bool joining_{false};
 };
 
 } // namespace kwaque::storage

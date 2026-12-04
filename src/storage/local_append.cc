@@ -12,7 +12,8 @@ runtime::result<void> local_append_config::validate() const noexcept {
       || execution_bytes.value() < 4_KiB
       || execution_bytes.value() > maximum_contiguous_allocation_bytes
       || held_run_bytes > maximum_segment_hold_bytes || concurrent_syncs == 0
-      || concurrent_syncs > maximum_local_append_segments)
+      || concurrent_syncs > maximum_local_append_segments
+      || space_retry_nanoseconds == 0)
         return runtime::failure(
           runtime::operation_error{
             errc::invalid_argument, runtime::operation_kind::file});

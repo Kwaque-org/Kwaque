@@ -265,6 +265,7 @@ private:
     wal_submission_admission(
       wal_captured_boundary start,
       workload_reservation working,
+      bool decodes,
       workload_reservation encoded,
       workload_reservation descriptor,
       std::uint32_t members,
@@ -276,11 +277,15 @@ private:
       , descriptor_(std::move(descriptor))
       , members_(members)
       , extent_(extent)
-      , retained_(retained) {}
+      , retained_(retained)
+      , decodes_(decodes) {}
     wal_captured_boundary start_;
     workload_reservation working_, encoded_, descriptor_;
     std::uint32_t members_;
     byte_count extent_, retained_;
+    // Whether working_ holds a decode allowance: only when a member was
+    // admitted needing a decode.
+    bool decodes_;
 };
 struct wal_admission_outcome final {
     wal_admission_measure measure;

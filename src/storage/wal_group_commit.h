@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/timer.h"
 #include "src/storage/wal_writer.h"
 
@@ -190,12 +191,15 @@ private:
         seastar::abort_source peer_abort, timer_abort;
         // Install fallible subscription storage before creating the native
         // peer.
-        auto subscription = caller.subscribe([&reason, &peer_abort] noexcept {
-            reason.observe(
-              runtime::operation_error{
-                errc::aborted, runtime::operation_kind::timer});
-            peer_abort.request_abort();
-        });
+        auto subscription = runtime::subscribe(
+          caller,
+          [&reason,
+           &peer_abort](const std::optional<std::exception_ptr>&) noexcept {
+              reason.observe(
+                runtime::operation_error{
+                  errc::aborted, runtime::operation_kind::timer});
+              peer_abort.request_abort();
+          });
         if (!subscription) {
             reason.observe(
               runtime::operation_error{
@@ -565,6 +569,9 @@ public:
     }
     [[nodiscard]] std::size_t queued_groups() const noexcept;
     [[nodiscard]] std::uint32_t retained_groups() const noexcept;
+    // What one group's commit node reserves: its node and result state,
+    // its observers and its execution allowance, in one reservation.
+    [[nodiscard]] runtime::result<byte_count> group_charge() const;
     // The budget that funds this owner.
     [[nodiscard]] const workload_budget& budget() const noexcept {
         assert_current();

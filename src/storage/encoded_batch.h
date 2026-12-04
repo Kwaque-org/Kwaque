@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/model/batch_codec.h"
+#include "src/model/batch_envelope.h"
 
 #include <utility>
 
@@ -42,6 +43,11 @@ public:
         return std::exchange(bytes_, kwaque::bytes::fragmented_buffer{});
     }
 
+    // Whether validate() under `policy` decodes these bytes: they were last
+    // validated under limits looser than it in some member. Without a
+    // decode, validate() uses nothing of its memory but the charge.
+    [[nodiscard]] bool needs_decode(const codec::limits& policy) const noexcept;
+
     // Borrow this owner exclusively through joined completion. memory excludes
     // its backing/descriptors/promotion and other live/native/frame costs.
     // Check current expectations and resource bounds every time. Reuse semantic
@@ -61,6 +67,27 @@ public:
       codec::cooperative_work& work,
       codec::field_context context = {});
 
+    // validate() for a batch that needs no decode under `policy`, in one
+    // synchronous step: the same resource and expectation checks, walking
+    // no record. Refused invalid_argument for a batch that would decode.
+    [[nodiscard]] codec::result<void> check(
+      const model::batch_decode_expectation& expected,
+      const codec::limits& policy,
+      kwaque::bytes::allocation_charge_fn charge,
+      codec::field_context context = {}) const;
+    // share() for such a batch, in one synchronous step: check() against
+    // its own facts, then an alias whose descriptors `memory` funds.
+    [[nodiscard]] codec::result<encoded_assigned_batch> share_checked(
+      codec::decode_budget memory,
+      const codec::limits& policy,
+      codec::field_context context = {});
+    // A copy whose bytes are its own, in fragments of at most `fragment`
+    // bytes, each sized to what it holds: what was validated of these bytes
+    // holds of the copy unchanged, so it is never decoded again. Throws
+    // bad_alloc.
+    [[nodiscard]] codec::result<encoded_assigned_batch>
+    copy(byte_count fragment) const;
+
 private:
     friend class detail::encoded_batch_codec;
     encoded_assigned_batch(
@@ -74,6 +101,36 @@ private:
     assigned_batch_info info_;
     codec::limits validated_;
 };
+
+// What a validation that reserved no decode allowance is handed: it funds no
+// decode, so it suits only a batch whose needs_decode() is false; a decode
+// handed it is refused.
+[[nodiscard]] constexpr codec::decode_budget
+no_decode_allowance(kwaque::bytes::allocation_charge_fn charge) noexcept {
+    return {byte_count{}, byte_count{}, charge};
+}
+
+// Whether a batch validated under `validated` needs no decode under
+// `policy`: no member of `validated` is looser.
+[[nodiscard]] bool validation_holds(
+  const codec::limits& validated, const codec::limits& policy) noexcept;
+
+// Assigns a verified submission at `base` in place and makes the batch the
+// WAL and the segment writer take, with no decode and no copy of its
+// records: what the batch states comes from its verification, which counts
+// as its validation under the limits it was verified under. Refused
+// invalid_argument when those limits do not hold under `policy`, so the
+// batch never needs a decode there; wrong_context for a binding other than
+// `expected`; out_of_range for a span past the largest logical end. Each
+// refusal is decided before anything is written and leaves the envelope as
+// it was, as does an allocation failure, which throws.
+[[nodiscard]] codec::result<encoded_assigned_batch>
+assign_encoded_batch_in_place(
+  model::verified_submitted_envelope&& envelope,
+  model::range_logical_end base,
+  const model::producer_stream_binding& expected,
+  const codec::limits& policy,
+  codec::field_context context = {});
 
 // Consumes before the first await, including failure/abort. Outer coroutine
 // allocation failure precedes transfer. Input is already reserved exactly once;
