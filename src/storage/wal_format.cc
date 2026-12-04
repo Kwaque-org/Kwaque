@@ -413,6 +413,12 @@ codec::result<aligned_envelope_layout> preflight_wal_prepare(
     return layout;
 }
 
+codec::result<wal_prepare> wal_prepare::copy(byte_count fragment) const {
+    auto child = batch_.copy(fragment);
+    if (!child) return codec::failure(child.error());
+    return wal_prepare{*this, std::move(*child)};
+}
+
 namespace detail {
 class wal_codec final {
 public:

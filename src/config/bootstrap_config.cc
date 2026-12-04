@@ -358,6 +358,8 @@ struct integer_bounds final {
     std::uint64_t minimum;
     std::uint64_t maximum;
     bool power_of_two{false};
+    // Every value is a multiple of this.
+    std::uint64_t multiple{1};
 };
 
 constexpr std::uint64_t unbounded = std::numeric_limits<std::int64_t>::max();
@@ -366,6 +368,9 @@ std::string describe_bounds(const integer_bounds& bounds) {
     std::string text = "must be ";
     if (bounds.power_of_two) {
         text += "a power of two ";
+    }
+    if (bounds.multiple > 1) {
+        text += "a multiple of " + std::to_string(bounds.multiple) + " ";
     }
     if (bounds.maximum == unbounded) {
         return text + "at least " + std::to_string(bounds.minimum);
@@ -400,7 +405,9 @@ std::expected<std::optional<std::uint64_t>, config_error> bounded_integer(
           make_error(config_errc::out_of_range, field, refused));
     }
     const auto unsigned_value = static_cast<std::uint64_t>(*value);
-    if (bounds.power_of_two && (unsigned_value & (unsigned_value - 1U)) != 0) {
+    if (
+      (bounds.power_of_two && (unsigned_value & (unsigned_value - 1U)) != 0)
+      || (bounds.multiple > 1 && unsigned_value % bounds.multiple != 0)) {
         return std::unexpected(
           make_error(config_errc::invalid_value, field, refused));
     }
@@ -475,6 +482,26 @@ decode_storage(const YAML::Node& settings, bool developer_mode) {
         "kwaque.storage",
         {.minimum = 512, .maximum = 65'536, .power_of_two = true},
         storage.metadata_alignment_bytes);
+      !read) {
+        return std::unexpected(read.error());
+    }
+    if (
+      auto read = read_integer_key(
+        *group,
+        "wal_file_bytes",
+        "kwaque.storage",
+        {.minimum = 16_MiB, .maximum = 1_GiB, .multiple = 1_MiB},
+        storage.wal_file_bytes);
+      !read) {
+        return std::unexpected(read.error());
+    }
+    if (
+      auto read = read_integer_key(
+        *group,
+        "wal_retained_files",
+        "kwaque.storage",
+        {.minimum = 2, .maximum = 64},
+        storage.wal_retained_files);
       !read) {
         return std::unexpected(read.error());
     }
@@ -1150,6 +1177,10 @@ std::string render_config(const bootstrap_config& configuration) {
     add(
       "storage.metadata_alignment_bytes",
       number(configuration.storage.metadata_alignment_bytes));
+    add("storage.wal_file_bytes", number(configuration.storage.wal_file_bytes));
+    add(
+      "storage.wal_retained_files",
+      number(configuration.storage.wal_retained_files));
     const auto& metadata = configuration.metadata;
     add("metadata.ring_size", number(metadata.ring_size));
     add("metadata.journal_file_bytes", number(metadata.journal_file_bytes));

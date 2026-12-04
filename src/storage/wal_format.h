@@ -136,9 +136,22 @@ public:
     [[nodiscard]] encoded_assigned_batch release_batch() && noexcept {
         return std::move(batch_);
     }
+    // A copy whose child's bytes are its own, in fragments of at most
+    // `fragment` bytes (encoded_assigned_batch::copy()): what decoding this
+    // PREPARE established holds of the copy unchanged. Throws bad_alloc.
+    [[nodiscard]] codec::result<wal_prepare> copy(byte_count fragment) const;
 
 private:
     friend class detail::wal_codec;
+    wal_prepare(const wal_prepare& facts, encoded_assigned_batch batch) noexcept
+      : wal_(facts.wal_)
+      , target_(facts.target_)
+      , routing_(facts.routing_)
+      , profile_(facts.profile_)
+      , target_profile_(facts.target_profile_)
+      , extent_(facts.extent_)
+      , stamps_(facts.stamps_)
+      , batch_(std::move(batch)) {}
     wal_prepare(
       const wal_prepare_expectation& expected,
       model::file_byte_span extent,

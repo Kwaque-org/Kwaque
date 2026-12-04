@@ -7,9 +7,11 @@
 #include "src/runtime/file.h"
 #include "src/runtime/first_failure.h"
 #include "src/runtime/shard_affinity.h"
+#include "src/storage/device_latch.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/local_store_bootstrap.h"
 #include "src/storage/local_store_config.h"
+#include "src/storage/retained_wal.h"
 
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/semaphore.hh>
@@ -24,12 +26,14 @@
 
 namespace kwaque::storage {
 
-// The most spares a shard keeps of WAL files, and of segments' data files
-// on one data device, and how many unless configured.
-inline constexpr std::uint32_t maximum_wal_spares = 8;
-inline constexpr std::uint32_t default_wal_spares = 2;
+// The most spares a shard keeps of WAL files: every WAL file it keeps but
+// its head (see wal_writer_config::retained_files). And of segments' data
+// files on one data device, and how many unless configured.
+inline constexpr std::uint32_t maximum_wal_spares = maximum_retained_wal_files
+                                                    - 1;
 inline constexpr std::uint32_t maximum_segment_spares = 64;
 inline constexpr std::uint32_t default_segment_spares = 8;
+static_assert(maximum_wal_spares <= maximum_segment_spares);
 
 // What a start found in a spare directory.
 struct local_spares_found final {
@@ -73,18 +77,32 @@ public:
           ? local_spare_kind::wal
           : local_spare_kind::segment;
 
-    // `spec` outlives this owner. A bound of zero keeps no spare.
+    // `spec` outlives this owner. A bound of zero keeps no spare. Given
+    // `whole`, a spare is a file of exactly that many bytes: no file of
+    // another size is moved in.
     local_spares(
       Backend& files,
       const local_device_spec& spec,
       std::uint32_t shard,
-      std::uint32_t bound) noexcept
+      std::uint32_t bound,
+      std::optional<byte_count> whole = std::nullopt) noexcept
       : files_(files)
       , spec_(&spec)
       , shard_(shard)
-      , bound_(std::min(bound, maximum_segment_spares)) {}
+      , bound_(std::min(bound, maximum_segment_spares))
+      , whole_(whole) {}
     local_spares(const local_spares&) = delete;
     local_spares& operator=(const local_spares&) = delete;
+
+    // The latch of spec's device that the owner of these spares shares with
+    // every owner there (device_latch): from here a rename, unlink,
+    // directory making or directory sync of the spares that fails the
+    // device is kept there in the step that met it. Its stats, listings and
+    // inspections are reads.
+    void share_device_latch(device_latch_ptr latch) noexcept {
+        assert_current();
+        latch_ = std::move(latch);
+    }
 
     [[nodiscard]] std::uint32_t size() const noexcept {
         assert_current();
@@ -114,10 +132,11 @@ public:
 
     // Inside a turn: moves the regular file at `from` in under `name`, and
     // syncs the directory `from` lies in. False, with nothing kept, when the
-    // spares are full, when nothing is at `from`, when a spare holds the
-    // name already, or when the spares would hold more than `within` bytes
-    // with it: the caller then removes the file itself. settle() makes the
-    // moves of the turn durable in the spare directory.
+    // spares are full, when nothing is at `from`, when it is not a whole
+    // file, when a spare holds the name already, or when the spares would
+    // hold more than `within` bytes with it: the caller then removes the
+    // file itself. settle() makes the moves of the turn durable in the
+    // spare directory.
     [[nodiscard]] seastar::future<runtime::result<bool>> move_in(
       const runtime::file_path& from,
       Identity name,
@@ -131,6 +150,7 @@ public:
             co_return runtime::failure(status.error());
         }
         if (status->kind != runtime::file_kind::regular) co_return false;
+        if (whole_ && status->size != *whole_) co_return false;
         if (within) {
             const auto held = bytes_.checked_add(status->size);
             if (!held || *held > *within) co_return false;
@@ -139,8 +159,10 @@ public:
             co_return runtime::failure(made.error());
         const auto to = path(name);
         if (!to) co_return runtime::failure(to.error());
-        const auto renamed = co_await files_.rename(
-          from, *to, runtime::file_rename_policy::no_replace);
+        const auto renamed = latched(
+          latch_,
+          co_await files_.rename(
+            from, *to, runtime::file_rename_policy::no_replace));
         if (!renamed) {
             if (
               renamed.error().code() == errc::not_found
@@ -151,11 +173,31 @@ public:
         const auto bytes = status->size;
         // The name it left goes first: until its directory is synced the
         // spare directory is not.
-        if (auto synced = co_await sync(parent_of(from), work); !synced)
+        if (auto synced = co_await sync(local_parent_path(from), work); !synced)
             co_return runtime::failure(synced.error());
         push(name, bytes);
         unsettled_ = true;
         co_return true;
+    }
+    // Inside a turn: where a spare made in place is made under `name`, its
+    // directory made first. Once the caller has made, written and flushed
+    // it there, kept() takes it in, and settle() makes its name durable with
+    // the turn's others.
+    [[nodiscard]] seastar::future<runtime::result<runtime::file_path>>
+    place(const Identity& name, codec::cooperative_work& work) {
+        assert_current();
+        if (auto made = co_await prepare(work); !made)
+            co_return runtime::failure(made.error());
+        co_return path(name);
+    }
+    // Inside a turn: takes in the spare of `bytes` made at place(name).
+    // False, with nothing kept, when the spares are full.
+    bool kept(const Identity& name, byte_count bytes) noexcept {
+        assert_current();
+        if (size_ >= bound_) return false;
+        push(name, bytes);
+        unsettled_ = true;
+        return true;
     }
     // Inside a turn, after its moves in: syncs the spare directory, once.
     [[nodiscard]] seastar::future<runtime::result<void>>
@@ -181,8 +223,10 @@ public:
             const auto taken = pop();
             const auto from = path(taken.name);
             if (!from) co_return output{runtime::failure(from.error())};
-            const auto renamed = co_await files_.rename(
-              *from, to, runtime::file_rename_policy::no_replace);
+            const auto renamed = latched(
+              latch_,
+              co_await files_.rename(
+                *from, to, runtime::file_rename_policy::no_replace));
             if (!renamed) {
                 if (renamed.error().code() == errc::not_found) continue;
                 co_return output{runtime::failure(renamed.error())};
@@ -208,7 +252,7 @@ public:
             const auto taken = pop();
             const auto at = path(taken.name);
             if (!at) co_return runtime::failure(at.error());
-            const auto gone = co_await files_.remove_file(*at);
+            const auto gone = latched(latch_, co_await files_.remove_file(*at));
             if (!gone && gone.error().code() != errc::not_found) co_return gone;
         }
         co_return runtime::result<void>{};
@@ -280,7 +324,8 @@ public:
                         ++found.adopted;
                         continue;
                     }
-                    const auto gone = co_await files_.remove_file(*spare);
+                    const auto gone = latched(
+                      latch_, co_await files_.remove_file(*spare));
                     if (!gone && gone.error().code() != errc::not_found) {
                         failed.observe(gone);
                         break;
@@ -327,12 +372,6 @@ private:
         else
             return parse_local_segment_spare(name);
     }
-    [[nodiscard]] static runtime::file_path
-    parent_of(const runtime::file_path& path) {
-        return runtime::file_path::make(
-                 path.value().substr(0, path.value().rfind('/')))
-          .value();
-    }
     // The spare directory, made once in this process.
     seastar::future<runtime::result<void>>
     prepare(codec::cooperative_work& work) {
@@ -344,7 +383,7 @@ private:
         if (!leaf) co_return runtime::failure(leaf.error());
         if (
           auto made = co_await detail::ensure_local_directory(
-            files_, *spec_, parent_of(*at), *leaf, work);
+            files_, *spec_, local_parent_path(*at), *leaf, work, latch_);
           !made)
             co_return made;
         ready_ = true;
@@ -362,7 +401,7 @@ private:
         auto held = std::move(*opened);
         runtime::first_failure failed;
         try {
-            failed.observe(co_await held.sync());
+            failed.observe(latched(latch_, co_await held.sync()));
         } catch (...) {
             failed.observe(std::current_exception());
         }
@@ -387,9 +426,12 @@ private:
     }
 
     Backend& files_;
+    // See share_device_latch().
+    device_latch_ptr latch_;
     const local_device_spec* spec_;
     std::uint32_t shard_;
     std::uint32_t bound_;
+    std::optional<byte_count> whole_;
     seastar::semaphore turn_{1};
     // Oldest first, in a ring.
     std::array<entry, maximum_segment_spares> entries_{};

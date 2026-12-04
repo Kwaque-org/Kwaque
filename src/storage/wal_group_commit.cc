@@ -255,6 +255,24 @@ wal_group_commit::~wal_group_commit() {
       "cohort owner destroyed before joined close");
     if (close_worker_) close_worker_->get();
 }
+runtime::result<byte_count> wal_group_commit::group_charge() const {
+    auto object = budget_.allocation_charge(
+      byte_count{sizeof(detail::wal_commit_node) + 64});
+    auto result = budget_.allocation_charge(
+      byte_count{sizeof(detail::wal_commit_result_state) + 64});
+    auto observers = observer_storage<wal_commit_result>(
+      budget_, config_.maximum_observers);
+    auto execution = budget_.allocation_charge(config_.execution_bytes);
+    if (!object) return runtime::failure(object.error());
+    if (!result) return runtime::failure(result.error());
+    if (!observers) return runtime::failure(observers.error());
+    if (!execution) return runtime::failure(execution.error());
+    return budget_.reservation_charge(
+      byte_count{
+        object->value() + result->value() + observers->value()
+        + execution->value()});
+}
+
 runtime::result<detail::wal_commit_node_ptr> wal_group_commit::reserve(
   std::size_t members,
   runtime::monotonic_time origin,
@@ -534,8 +552,10 @@ wal_group_commit::bind_shutdown(seastar::abort_source& abort) {
         request_stop();
         return {};
     }
-    shutdown_subscription_ = abort.subscribe(
-      [this] noexcept { request_stop(); });
+    shutdown_subscription_ = runtime::subscribe(
+      abort, [this](const std::optional<std::exception_ptr>&) noexcept {
+          request_stop();
+      });
     shutdown_bound_ = true;
     if (!shutdown_subscription_ && abort.abort_requested()) request_stop();
     return {};

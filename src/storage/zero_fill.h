@@ -29,4 +29,18 @@ inline constexpr std::uint64_t zero_write_chunks = 64;
   std::uint64_t begin,
   std::uint64_t end,
   codec::cooperative_work& work);
+
+// Allocates [begin, end) whole, then zero-writes it (zero_fill()) and
+// flushes it under `metadata`, so that its blocks are written extents inside
+// the file's size: the whole range first, since the zero writes alone
+// fragment the file into many small extents. The first step that fails is
+// answered, and nothing after it is tried; its caller keeps what fails the
+// device as it keeps any failure of its own steps.
+[[nodiscard]] seastar::future<runtime::result<void>> zero_range(
+  runtime::file& file,
+  bytes::fragmented_buffer& chunk,
+  std::uint64_t begin,
+  std::uint64_t end,
+  runtime::file::metadata_reservation& metadata,
+  codec::cooperative_work& work);
 } // namespace kwaque::storage::detail

@@ -1,12 +1,16 @@
 #include "src/storage/encoded_batch.h"
 
+#include "src/base/error.h"
 #include "src/base/invariant.h"
+#include "src/bytes/fragmented_buffer_builder.h"
 
 #include <seastar/core/coroutine.hh>
 
+#include <algorithm>
 #include <exception>
 #include <limits>
 #include <optional>
+#include <span>
 
 namespace kwaque::storage {
 namespace {
@@ -16,7 +20,8 @@ codec::error at(errc code, codec::field_context context) noexcept {
 
 // Only semantic/format ceilings determine reuse. Each operation separately
 // admits current allocations, fragments, live bytes and cooperative work.
-bool satisfies(const codec::limits& validated, const codec::limits& required) {
+bool satisfies(
+  const codec::limits& validated, const codec::limits& required) noexcept {
     const auto a = validated.config(), b = required.config();
     for (auto member :
          {&codec::limits_config::max_record_bytes,
@@ -93,6 +98,52 @@ codec::result<kwaque::bytes::buffer_allocation_cost> inspect(
       context.origin);
     if (!valid) return codec::failure(valid.error());
     return *cost;
+}
+
+// What every validation of a batch checks before it decides whether to
+// decode it, awaited or not: its bytes' resource bounds under `policy`, then
+// its facts against `expected`.
+codec::result<void> checked_facts(
+  const kwaque::bytes::fragmented_buffer& bytes,
+  assigned_batch_info info,
+  const model::batch_decode_expectation& expected,
+  const codec::limits& policy,
+  kwaque::bytes::allocation_charge_fn charge,
+  codec::field_context context) {
+    if (auto cost = inspect(bytes, policy, charge, context); !cost)
+        return codec::failure(cost.error());
+    return matches(info, expected, context);
+}
+
+// An alias of all of `bytes`, whose new descriptors `memory` funds under
+// `policy`: what every share of a validated batch takes, awaited or not.
+codec::result<kwaque::bytes::fragmented_buffer> funded_share(
+  kwaque::bytes::fragmented_buffer& bytes,
+  codec::decode_budget memory,
+  const codec::limits& policy,
+  codec::field_context context) {
+    const auto cost = bytes.slice_allocation_cost(
+      {}, bytes.size(), memory.charge);
+    if (!cost)
+        return codec::failure(
+          codec::detail::allocation_cost_error(
+            cost.error(), context, context.origin));
+    if (
+      auto valid = codec::detail::validate_decode_cost(
+        bytes.size(), bytes.size(), *cost, policy, context, context.origin);
+      !valid)
+        return codec::failure(valid.error());
+    if (
+      auto reserved = codec::detail::consume_decode_budget(
+        policy, memory, {}, cost->descriptors, context, context.origin);
+      !reserved)
+        return codec::failure(reserved.error());
+    auto shared = bytes.share({}, bytes.size());
+    if (!shared)
+        return codec::failure(
+          codec::detail::allocation_cost_error(
+            shared.error(), context, context.origin));
+    return std::move(*shared);
 }
 
 seastar::future<codec::result<assigned_batch_info>> read_info(
@@ -257,6 +308,11 @@ validate_encoded_assigned_batch(
     co_return codec::failure(info->error());
 }
 
+bool encoded_assigned_batch::needs_decode(
+  const codec::limits& policy) const noexcept {
+    return !satisfies(validated_, policy);
+}
+
 seastar::future<codec::result<void>> encoded_assigned_batch::validate(
   model::batch_decode_expectation expected,
   codec::decode_budget memory,
@@ -270,9 +326,9 @@ seastar::future<codec::result<void>> encoded_assigned_batch::validate(
     if (auto ready = work.poll(anchor); !ready)
         co_return codec::failure(ready.error());
     if (
-      auto cost = inspect(bytes_, work.policy(), memory.charge, context); !cost)
-        co_return codec::failure(cost.error());
-    if (auto valid = matches(info_, expected, context); !valid)
+      auto valid = checked_facts(
+        bytes_, info_, expected, work.policy(), memory.charge, context);
+      !valid)
         co_return codec::failure(valid.error());
     if (!satisfies(validated_, work.policy())) {
         const auto checked = co_await read_info(
@@ -299,32 +355,8 @@ encoded_assigned_batch::share(
     const auto anchor = at(errc::success, context);
     if (auto ready = work.poll(anchor); !ready)
         co_return codec::failure(ready.error());
-    const auto cost = bytes_.slice_allocation_cost(
-      {}, bytes_.size(), memory.charge);
-    if (!cost)
-        co_return codec::failure(
-          codec::detail::allocation_cost_error(
-            cost.error(), context, context.origin));
-    if (
-      auto valid = codec::detail::validate_decode_cost(
-        bytes_.size(),
-        bytes_.size(),
-        *cost,
-        work.policy(),
-        context,
-        context.origin);
-      !valid)
-        co_return codec::failure(valid.error());
-    if (
-      auto reserved = codec::detail::consume_decode_budget(
-        work.policy(), memory, {}, cost->descriptors, context, context.origin);
-      !reserved)
-        co_return codec::failure(reserved.error());
-    auto shared = bytes_.share({}, bytes_.size());
-    if (!shared)
-        co_return codec::failure(
-          codec::detail::allocation_cost_error(
-            shared.error(), context, context.origin));
+    auto shared = funded_share(bytes_, memory, work.policy(), context);
+    if (!shared) co_return codec::failure(shared.error());
     if (auto ready = work.poll(anchor); !ready) {
         co_await work.drain_inline(work.byte_quantum(), work.item_quantum());
         shared = kwaque::bytes::fragmented_buffer{};
@@ -332,6 +364,105 @@ encoded_assigned_batch::share(
     }
     co_return detail::encoded_batch_codec::make(
       std::move(*shared), info_, validated_);
+}
+
+codec::result<void> encoded_assigned_batch::check(
+  const model::batch_decode_expectation& expected,
+  const codec::limits& policy,
+  kwaque::bytes::allocation_charge_fn charge,
+  codec::field_context context) const {
+    context.family = static_cast<std::uint16_t>(
+      codec::format_family::assigned_batch);
+    if (
+      auto valid = checked_facts(
+        bytes_, info_, expected, policy, charge, context);
+      !valid)
+        return codec::failure(valid.error());
+    // A batch this would decode is validate()'s: here nothing is walked.
+    if (!satisfies(validated_, policy))
+        return codec::failure(at(errc::invalid_argument, context));
+    return {};
+}
+
+codec::result<encoded_assigned_batch> encoded_assigned_batch::share_checked(
+  codec::decode_budget memory,
+  const codec::limits& policy,
+  codec::field_context context) {
+    context.family = static_cast<std::uint16_t>(
+      codec::format_family::assigned_batch);
+    if (
+      auto valid = check(expectation(info_), policy, memory.charge, context);
+      !valid)
+        return codec::failure(valid.error());
+    auto shared = funded_share(bytes_, memory, policy, context);
+    if (!shared) return codec::failure(shared.error());
+    return detail::encoded_batch_codec::make(
+      std::move(*shared), info_, validated_);
+}
+
+codec::result<encoded_assigned_batch>
+encoded_assigned_batch::copy(byte_count fragment) const {
+    const auto refused = [](const std::error_code& code) {
+        return codec::failure(
+          codec::error{to_errc(code).value_or(errc::resource_exhausted)});
+    };
+    const auto size = bytes_.size().value();
+    if (size == 0 || fragment.value() == 0)
+        return codec::failure(codec::error{errc::invalid_argument});
+    const auto count = (size + fragment.value() - 1) / fragment.value();
+    const byte_count each{std::min(size, fragment.value())};
+    kwaque::bytes::fragmented_buffer_builder copied{
+      {.initial_fragment_bytes = each,
+       .max_fragment_bytes = each,
+       .max_total_bytes = byte_count{size},
+       .max_retained_bytes = byte_count{count * fragment.value()},
+       .max_fragments = static_cast<std::size_t>(count)}};
+    if (auto reserved = copied.reserve_fragments(item_count{count}); !reserved)
+        return refused(reserved.error());
+    for (const auto piece : bytes_)
+        if (
+          auto appended = copied.append(
+            std::span<const char>{piece.data(), piece.size()});
+          !appended)
+            return refused(appended.error());
+    auto finished = copied.finish();
+    if (!finished) return refused(finished.error());
+    return detail::encoded_batch_codec::make(
+      std::move(*finished), info_, validated_);
+}
+
+bool validation_holds(
+  const codec::limits& validated, const codec::limits& policy) noexcept {
+    return satisfies(validated, policy);
+}
+
+codec::result<encoded_assigned_batch> assign_encoded_batch_in_place(
+  model::verified_submitted_envelope&& envelope,
+  model::range_logical_end base,
+  const model::producer_stream_binding& expected,
+  const codec::limits& policy,
+  codec::field_context context) {
+    context.family = static_cast<std::uint16_t>(
+      codec::format_family::assigned_batch);
+    // Limits that hold under the policy make every later validation reuse
+    // the verification, so nothing it hands the WAL or a segment decodes.
+    if (!satisfies(envelope.verified_under(), policy))
+        return codec::failure(at(errc::invalid_argument, context));
+    auto assigned = model::assign_in_place(std::move(envelope), base, expected);
+    if (!assigned)
+        return codec::failure(at(
+          to_errc(assigned.error()).value_or(errc::invalid_argument), context));
+    // Assignment keeps every submitted record, so the digest it carries is
+    // the one the verification recomputed over them.
+    const assigned_batch_info info{
+      assigned->context(),
+      assigned->fingerprint(),
+      assigned->header_count(),
+      model::batch_fingerprint_verification::recomputed,
+      assigned->max_record_time()};
+    const auto verified = assigned->verified_under();
+    return detail::encoded_batch_codec::make(
+      std::move(*assigned).release_bytes(), info, verified);
 }
 
 seastar::future<codec::result<encoded_assigned_batch>>

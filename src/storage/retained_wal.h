@@ -10,24 +10,22 @@
 namespace kwaque::storage {
 
 // The most WAL files a shard can hold, which is also the highest limit that
-// can be configured, and the limit it has unless configured otherwise.
+// can be configured, the fewest that can (a head and one file to rotate
+// into), and the limit it has unless configured otherwise.
 inline constexpr std::uint32_t maximum_retained_wal_files = 64;
+inline constexpr std::uint32_t minimum_retained_wal_files = 2;
 inline constexpr std::uint32_t default_retained_wal_files = 8;
 
 // The WAL files a shard holds: its chain from the oldest file not yet removed
 // to the head. A file whose removal failed still counts.
 struct wal_retention final {
     std::uint32_t files{0};
-    // The most a rotation may leave it holding; zero sets no limit below the
-    // most a shard can hold.
-    std::uint32_t limit{0};
-    // A rotation would add a file past the limit, or past the most a shard
-    // can hold.
+    // The most a rotation may leave it holding.
+    std::uint32_t limit{default_retained_wal_files};
+    // A rotation would add a file past the limit.
     [[nodiscard]] bool full() const noexcept { return files >= most(); }
-    // The most a rotation may leave it holding, whichever bound applies.
-    [[nodiscard]] std::uint32_t most() const noexcept {
-        return limit != 0 ? limit : maximum_retained_wal_files;
-    }
+    // The most a rotation may leave it holding.
+    [[nodiscard]] std::uint32_t most() const noexcept { return limit; }
     bool operator==(const wal_retention&) const noexcept = default;
 };
 

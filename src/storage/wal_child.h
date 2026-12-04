@@ -54,6 +54,12 @@ private:
       workload_budget&,
       wal_child_limits,
       codec::cooperative_work&);
+    friend runtime::result<wal_prepared_children> prepare_wal_children_now(
+      admitted_wal_batch&&,
+      wal_child_expectation,
+      workload_budget&,
+      wal_child_limits,
+      const codec::limits&);
     explicit admitted_wal_batch(contents value) noexcept
       : value_(std::move(value)) {}
     contents value_;
@@ -78,5 +84,17 @@ prepare_wal_children(
   workload_budget&,
   wal_child_limits,
   codec::cooperative_work&);
+
+// prepare_wal_children for a batch that needs no decode under `policy`, in
+// one synchronous step that walks no record: the same context check, alias
+// and reservations, but no execution allowance, since nothing of it runs
+// past the call. Refused invalid_argument for a batch that would decode.
+// Consumes the input, also on refusal.
+[[nodiscard]] runtime::result<wal_prepared_children> prepare_wal_children_now(
+  admitted_wal_batch&&,
+  wal_child_expectation,
+  workload_budget&,
+  wal_child_limits,
+  const codec::limits& policy);
 
 } // namespace kwaque::storage

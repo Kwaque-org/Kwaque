@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/storage/device_latch.h"
 #include "src/storage/local_control.h"
 #include "src/storage/local_discovery.h"
 #include "src/storage/local_paths.h"
@@ -35,20 +36,26 @@ struct wal_reclaim_outcome final {
 // debt. The names are the WAL writer's own, kept as each file became the
 // head; `holder` gives them as retained_wal() and is told of each removal
 // through wal_released(). While the WAL's spares, which `holder` gives as
-// wal_spares(), have room, a file is moved in among them instead, under one
-// turn of theirs for the call, and the spare directory is synced once
-// after the moves; one unlinked awaits no directory sync. The durable
+// wal_spares(), have room, a whole file is moved in among them instead,
+// under one turn of theirs for the call, and the spare directory is synced
+// once after the moves; one unlinked awaits no directory sync. The spares
+// keep every file the WAL keeps but its head, so a whole file always has
+// room. The durable
 // cutoff is the authority: a name that comes back after a crash is below it
 // and is taken again at the next open, and incarnations are never used
 // twice. A file already gone counts as removed. Nothing here reports space
 // as durably released.
+// An unlink keeps its failure in `latch`, the latch of the WAL's device
+// (latched()), none for an owner that holds no latch; the spares keep their
+// own.
 template<runtime::file_system_backend Backend, typename Holder>
 seastar::future<wal_reclaim_outcome> reclaim_wal_prefix(
   Backend& files,
   const local_device_spec& spec,
   std::uint32_t shard,
   local_wal_cursor cutoff,
-  Holder& holder) {
+  Holder& holder,
+  const device_latch_ptr& latch) {
     wal_reclaim_outcome output;
     const auto paths = local_paths::make(spec.root);
     if (!paths) {
@@ -76,8 +83,9 @@ seastar::future<wal_reclaim_outcome> reclaim_wal_prefix(
             if (*kept) {
                 ++output.recycled;
             } else {
-                const auto removed = co_await files.remove_file(*path);
-                if (!removed && removed.error().code() != errc::not_found) {
+                const auto removed = latched(
+                  latch, co_await detail::unlink_file(files, *path));
+                if (!removed) {
                     output.failed = removed.error();
                     break;
                 }
@@ -152,15 +160,17 @@ seastar::future<runtime::result<bool>> retire_wal_file(
 // With no checkpoint there is no cutoff and nothing below it is removed.
 //
 // Given the WAL's spares, under one turn of theirs: the spares their
-// directory holds are taken in first, those of no more than `capacity`
-// bytes up to their bound, and the rest removed unread; then a name below
-// the cutoff, and a temporary of a WAL file at any place, which nothing
-// names and no rotation took, is moved in among them while there is room
-// and removed otherwise. None is ever read or promoted by its name.
+// directory holds are taken in first, those of exactly `capacity` bytes,
+// whole files, up to their bound, and the rest removed unread; then a name
+// below the cutoff, and a temporary of a WAL file at any place, which
+// nothing names and no rotation took, is moved in among them while there is
+// room and it is whole, and removed otherwise. None is ever read or
+// promoted by its name.
 //
-// A restart calls this only once its plan is ready. A plan that stops
-// permits no mutation, and a name that came back below the cutoff is then
-// left as the crash left it.
+// A restart calls this only once its plan is ready, and before it closes
+// the recovered head with a successor, which is made of a spare. A plan
+// that stops permits no mutation, and a name that came back below the
+// cutoff is then left as the crash left it.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<wal_reopen_outcome>> remove_wal_below(
   Backend& files,
@@ -184,7 +194,7 @@ seastar::future<runtime::result<wal_reopen_outcome>> remove_wal_below(
     if (spares) {
         turn.emplace(co_await spares->turn());
         auto found = co_await spares->adopt(
-          [capacity](byte_count bytes) { return bytes <= capacity; }, work);
+          [capacity](byte_count bytes) { return bytes == capacity; }, work);
         if (!found) co_return runtime::failure(found.error());
         output.spares = *found;
     }

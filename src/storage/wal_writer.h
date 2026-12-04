@@ -3,8 +3,12 @@
 #include "src/base/units.h"
 #include "src/bytes/fragmented_buffer_builder.h"
 #include "src/codec/transaction.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/storage/completion_resources.h"
+#include "src/storage/device_latch.h"
+#include "src/storage/device_placement.h"
 #include "src/storage/local_id_allocator.h"
+#include "src/storage/local_paths.h"
 #include "src/storage/local_spares.h"
 #include "src/storage/wal_child.h"
 #include "src/storage/wal_inventory.h"
@@ -20,6 +24,7 @@
 #include <exception>
 #include <limits>
 #include <span>
+#include <utility>
 
 namespace kwaque::storage {
 
@@ -33,11 +38,14 @@ enum class wal_start_intent : std::uint8_t {
 // A zero-written range that reaches as far as a file does.
 inline constexpr byte_count wal_whole_file{
   std::numeric_limits<std::uint64_t>::max()};
+// The size of a WAL file unless configured otherwise.
+inline constexpr byte_count default_wal_file_bytes{128_MiB};
 struct wal_writer_config final {
     storage_alignment alignment;
-    // Logical bound of every file. A file the checkpoint reclaims is kept,
-    // while there are fewer than `spares`, and a later file is made of it.
-    byte_count capacity_bytes;
+    // Logical bound of every file, and the size of every file that is
+    // zero-written whole. A file the checkpoint reclaims is kept as a spare,
+    // and a later file is made of it.
+    byte_count capacity_bytes{default_wal_file_bytes};
     // Making a file writes zeros this far past its header, capped by the
     // capacity, and makes them durable once: by default to its end, so that
     // it can be written with O_DSYNC from the start. Writes inside the
@@ -61,30 +69,50 @@ struct wal_writer_config final {
     byte_count maximum_pending_bytes{runtime::maximum_file_io_bytes};
     completion_resource_limits completion{};
     wal_child_limits children{};
-    // The most WAL files the shard may hold: its chain from the oldest file
-    // not yet removed to the head. A rotation that would add one past it is
-    // refused before anything is allocated, until whoever reclaims the WAL
-    // has removed a file. Zero sets no limit below the most a shard can
-    // hold, which bounds every writer; one could never rotate.
+    // The WAL files the shard keeps, from 2 to the most a shard can hold:
+    // its chain from the oldest file not yet removed to the head is never
+    // more, and a rotation that would add one past it is refused before
+    // anything is allocated, until whoever reclaims the WAL has removed a
+    // file. Reclaimed files are kept as spares, all but the head at most,
+    // to make later ones of: a file made of a spare needs no zeros written,
+    // its blocks being written already. A writer that zero-writes every
+    // file whole holds this many on its device from its first start (see
+    // hold_files()), so that no rotation allocates.
     std::uint32_t retained_files{default_retained_wal_files};
-    // Reclaimed files kept to be made into later ones, at most
-    // maximum_wal_spares; zero unlinks each. A file made of a spare needs no
-    // zeros written, its blocks being written already.
-    std::uint32_t spares{default_wal_spares};
     // While a file is the head, its successor is made ready: a spare taken,
     // or a fresh file zero-written, its incarnation allocated and its
     // handles open. A rotation then only writes the successor's header,
     // names it and syncs its directory. Without one ready, a rotation makes
     // its successor itself.
     bool prepare_ahead{true};
+    // The bytes of the shard's reserve on the device that holds its control
+    // record, kept beside its files by a writer that holds them (see
+    // hold_files()): one file of this size, zero-written whole and flushed,
+    // that whatever publishes there gives up when the device has no room
+    // left (see local_control_owner::release_reserve()). Zero keeps none.
+    // A multiple of the alignment.
+    byte_count control_reserve_bytes{};
 };
 struct wal_writer_statistics final {
     std::uint64_t accepted_groups{0}, encoded_groups{0}, write_calls{0},
       gathered_groups{0}, flush_calls{0}, rotations{0};
     // Writes durable at completion, and background zero-written extensions.
     std::uint64_t synchronized_writes{0}, extensions{0};
-    // Rotations that took a successor made ahead, and files made of a spare.
-    std::uint64_t ahead_rotations{0}, spares_taken{0};
+    // Rotations that took a successor made ahead, files made of a spare,
+    // and spares made whole to hold the WAL's files.
+    std::uint64_t ahead_rotations{0}, spares_taken{0}, spares_made{0};
+    // Spares that holding the WAL's files could not make, for want of
+    // space, quota or admission: the count stays short of retained_files
+    // until a rotation that finds no spare makes a fresh file, or the next
+    // start makes them. Of the spares whose making failed, those whose
+    // unlink failed as well: each stays in the spares' directory, holding
+    // what its making took of the device outside the WAL's count, until the
+    // next start takes it in or removes it.
+    std::uint64_t spares_unmade{0}, spares_left{0};
+    // Starts at which holding the WAL's files could not make the control
+    // reserve, for want of space, quota or admission: none is held until
+    // the next start makes it.
+    std::uint64_t reserve_unmade{0};
 };
 
 // A size observation is neither an allocation guarantee nor a complete end.
@@ -170,9 +198,11 @@ public:
           || (config.preallocation_extension_bytes.value() != 0
               && config.preallocation_bytes.value() == 0)
           || config.synchronous_write_bytes > runtime::maximum_file_io_bytes
-          || config.retained_files == 1
+          || config.retained_files < minimum_retained_wal_files
           || config.retained_files > maximum_retained_wal_files
-          || config.spares > maximum_wal_spares)
+          || config.control_reserve_bytes.value()
+                 % config.alignment.bytes().value()
+               != 0)
             return runtime::failure(detail::path_error(errc::invalid_argument));
         if (
           auto profile = parse_replay_profile(
@@ -215,15 +245,16 @@ public:
         // The write queue's one emptied chunk kept for reuse.
         auto chunk = budget.allocation_charge(
           byte_count{16 * sizeof(detail::wal_write_descriptor::pointer) + 64});
-        // Select the largest power-of-two chunk whose allocator-served charge
-        // fits the ceiling. Install this bound on each file before activation;
-        // reserving a smaller amount alone would not bound native staging.
-        auto write_allocation = byte_count{maximum_contiguous_allocation_bytes};
-        auto staging = budget.allocation_charge(write_allocation);
-        while (!staging && write_allocation > config.alignment.bytes()) {
-            write_allocation = byte_count{write_allocation.value() / 2};
-            staging = budget.allocation_charge(write_allocation);
-        }
+        // The largest chargeable chunk. Install this bound on each file
+        // before activation; reserving a smaller amount alone would not bound
+        // native staging.
+        const auto chargeable = largest_chargeable(
+          budget, config.alignment.bytes());
+        const auto write_allocation = chargeable.value_or(
+          config.alignment.bytes());
+        auto staging = chargeable ? budget.allocation_charge(write_allocation)
+                                  : runtime::result<byte_count>{
+                                      runtime::failure(chargeable.error())};
         auto gather = budget.allocation_charge(
           byte_count{
             bytes::max_buffer_fragments
@@ -345,8 +376,10 @@ public:
             request_stop();
             return {};
         }
-        shutdown_subscription_ = source.subscribe(
-          [this] noexcept { request_stop(); });
+        shutdown_subscription_ = runtime::subscribe(
+          source, [this](const std::optional<std::exception_ptr>&) noexcept {
+              request_stop();
+          });
         if (!shutdown_subscription_ && source.abort_requested()) request_stop();
         return {};
     }
@@ -430,6 +463,81 @@ public:
         assert_current();
         return budget_;
     }
+    // Whether what `other` admits can keep this owner from admitting what it
+    // needs: its own budget's admissions, and its control's, against which
+    // each control update it makes is admitted (a successor named as the
+    // head, a block of WAL ids).
+    [[nodiscard]] bool
+    shares_admission_with(const workload_budget& other) const noexcept {
+        assert_current();
+        return budget_.shares_admission_with(other)
+               || control_.budget().shares_admission_with(other);
+    }
+    // What one member adds to the group admissions that hold `child`,
+    // bounded over any group: its PREPARE's staging with the most padding
+    // that may end it, its entry in the group and its descriptors, and the
+    // write staging of its PREPARE, each counted twice, since a list of n
+    // entries is charged at most twice their sum; and the decode allowance
+    // when it decodes under `policy`.
+    [[nodiscard]] runtime::result<byte_count> member_charge(
+      const encoded_assigned_batch& child, const codec::limits& policy) const {
+        assert_current();
+        const byte_count most_padding{config_.alignment.bytes().value() - 1U};
+        const auto memory = detail::wal_prepare_memory(
+          child, most_padding, policy, config_.children.charge);
+        if (!memory) return runtime::failure(memory.error());
+        const auto staging = write_staging(
+          codec::envelope_prefix_bytes + wal_prepare_fixed_bytes.value()
+          + child.bytes().size().value() + most_padding.value());
+        if (!staging) return runtime::failure(staging.error());
+        const auto entry = budget_.allocation_charge(
+          byte_count{sizeof(detail::wal_group_member)});
+        const auto descriptors = budget_.allocation_charge(
+          byte_count{
+            memory->fragments.value()
+            * bytes::fragmented_buffer::fragment_descriptor_size()});
+        if (!entry) return runtime::failure(entry.error());
+        if (!descriptors) return runtime::failure(descriptors.error());
+        return byte_count{
+          2
+            * (memory->additional.value() + staging->value() + entry->value()
+               + descriptors->value())
+          + (child.needs_decode(policy)
+               ? config_.children.working_bytes.value()
+               : 0)};
+    }
+    // What a group admission reserves whatever it holds: its execution
+    // allowance, its assembly's and its node's reservations, and the
+    // group of its offer, in four reservations.
+    [[nodiscard]] runtime::result<byte_count> group_charge() const {
+        assert_current();
+        const auto execution = budget_.reservation_charge(
+          config_.children.execution_bytes);
+        const auto assembly = budget_.reservation_charge(byte_count{});
+        const auto node = detail::wal_write_descriptor::charge(
+          budget_, config_.children.execution_bytes);
+        if (!node) return runtime::failure(node.error());
+        const auto descriptor = budget_.reservation_charge(*node);
+        const auto members = budget_.allocation_charge(
+          byte_count{sizeof(detail::wal_group_member)});
+        const auto outer = budget_.allocation_charge(byte_count{64});
+        const auto object = budget_.allocation_charge(
+          byte_count{sizeof(wal_group) + 64});
+        if (!execution) return runtime::failure(execution.error());
+        if (!assembly) return runtime::failure(assembly.error());
+        if (!descriptor) return runtime::failure(descriptor.error());
+        if (!members) return runtime::failure(members.error());
+        if (!outer) return runtime::failure(outer.error());
+        if (!object) return runtime::failure(object.error());
+        const auto group = budget_.reservation_charge(
+          byte_count{members->value() + outer->value() + object->value()});
+        if (!group) return runtime::failure(group.error());
+        return byte_count{
+          execution->value() + assembly->value() + descriptor->value()
+          + group->value()};
+    }
+    // The reservations group_charge() counts.
+    static constexpr std::uint32_t group_reservations = 4;
     // Whether this owner continues a recovered head: the shard restarted.
     [[nodiscard]] bool recovered() const noexcept {
         assert_current();
@@ -507,6 +615,55 @@ public:
         assert_current();
         return spares_;
     }
+    // The device its files are on, which holds the control record.
+    [[nodiscard]] device_store_id device() const noexcept {
+        assert_current();
+        return control_.spec_.owner.device();
+    }
+    // The latch of device() it shares with every owner there (device_latch):
+    // from here every write-side step on its files, spares and directories
+    // that fails the device is kept there in the step that met it
+    // (latched()), and a receipt or a publication that would come after any
+    // owner kept one fails this writer with it instead. Without one it keeps
+    // its failures to itself.
+    void share_device_latch(device_latch_ptr latch) noexcept {
+        assert_current();
+        spares_.share_device_latch(latch);
+        latch_ = std::move(latch);
+    }
+    // Whether every file is zero-written to its capacity when it is made:
+    // the WAL then holds its files' space on its device, retained_files of
+    // them from its first start (see hold_files()).
+    [[nodiscard]] bool holds_files() const noexcept {
+        assert_current();
+        return config_.preallocation_bytes >= config_.capacity_bytes
+               && config_.preallocation_extension_bytes.value() == 0;
+    }
+    // Makes or removes spares so that the WAL's files on its device, its
+    // chain, a successor made ahead and its spares, number retained_files,
+    // when the writer holds its files: its bootstrap calls this once the
+    // control record pins the first head, and a restart once its WAL has
+    // taken in what its directories hold and its successor is made. A spare
+    // is made in place as a fresh file of the capacity, zero-written and
+    // flushed, under the name of an incarnation allocated for it that no
+    // WAL file takes, and the spare directory is synced once after them.
+    // Spares beyond the count are removed, oldest first, with no directory
+    // sync. A spare whose making fails is unlinked. One refused in a way
+    // that comes back by itself (unmade(): space or quota that ran out, or
+    // admission) is counted (statistics().spares_unmade; one whose unlink
+    // failed too, spares_left), and none more is made: the count stays
+    // short until a rotation that finds no spare makes a fresh file, or the
+    // next start makes it. Any other failure fails this, as a failed
+    // removal or directory sync does: its device's (fails_device()), and
+    // the device cannot make the file the WAL will need next; or one no
+    // wait returns, descriptors exhausted among them, which is no shortfall
+    // of space and is answered as itself.
+    [[nodiscard]] seastar::future<runtime::result<void>>
+    hold_files(codec::cooperative_work& work) {
+        assert_current();
+        return hold(
+          retained_.files() + (successor_file().body ? 1U : 0U), work);
+    }
     // Waits until the successor being made ahead, if one is, is made or
     // given up: true when one is ready for the next rotation.
     [[nodiscard]] seastar::future<bool> successor_made() {
@@ -527,6 +684,13 @@ public:
             return;
         const auto& next = successor_file();
         if (next.body || next.ready || next.file || next.preparation) return;
+        // A WAL that holds its files makes none past them: with no spare and
+        // its chain at the count, no rotation may come before a reclaim
+        // gives one back, and that rotation takes it.
+        if (
+          holds_files() && spares_.size() == 0
+          && retained_.files() >= config_.retained_files)
+            return;
         try {
             ahead_.emplace(
               seastar::with_scheduling_group(
@@ -738,6 +902,63 @@ private:
             return {};
         }
     };
+    // A group's members folded from its start: their bounds, the costliest
+    // padding any of them would add as the one that ends the group's write,
+    // where the last ends, and whether a member already made it too large.
+    struct group_fold final {
+        group_fold() noexcept = default;
+        explicit group_fold(runtime::file_position at) noexcept
+          : end(at) {}
+        group_bounds bounds;
+        detail::wal_member_memory padding{};
+        runtime::file_position end;
+        bool too_large{false};
+    };
+
+public:
+    // What measure_submission() of a set's members has folded so far: kept
+    // by the caller beside the set, so that a set that grows one member at
+    // a time is measured one member at a time (measure_joined()).
+    class set_measure final {
+        friend class wal_writer;
+        std::optional<local_wal_cursor> start;
+        std::size_t members{0};
+        const encoded_assigned_batch* last{nullptr};
+        group_fold fold;
+    };
+    // measure_submission() of `members`, the set `kept` was folded for and
+    // one member more, measuring only that member when `kept` holds the
+    // others from the current reserved end, and all of them otherwise; and
+    // the fold of all of them, which the caller keeps as the set's when the
+    // member joins it. The answer is measure_submission()'s.
+    [[nodiscard]] runtime::result<std::pair<wal_admission_measure, set_measure>>
+    measure_joined(
+      const set_measure& kept,
+      std::span<const wal_admission_member> members,
+      const codec::limits& policy,
+      wal_submission_limits limits = {}) const {
+        auto before = positions();
+        if (!before) return runtime::failure(before.error());
+        const bool held = kept.start && *kept.start == before->reserved
+                          && members.size() == kept.members + 1
+                          && members.size() >= 2
+                          && members[members.size() - 2].child == kept.last;
+        set_measure next;
+        next.start = before->reserved;
+        next.fold = held ? kept.fold : group_fold{before->reserved.position()};
+        auto measured = measure_group(
+          held ? members.last(1) : members,
+          policy,
+          limits,
+          next.fold,
+          members.size());
+        if (!measured) return runtime::failure(measured.error());
+        next.members = members.size();
+        next.last = members.empty() ? nullptr : members.back().child;
+        return std::pair{measured->measure, next};
+    }
+
+private:
     struct member_cost final {
         aligned_envelope_layout layout;
         detail::wal_member_memory memory;
@@ -796,14 +1017,28 @@ private:
       wal_submission_limits limits) const {
         auto before = positions();
         if (!before) return runtime::failure(before.error());
+        group_fold fold{before->reserved.position()};
+        return measure_group(members, policy, limits, fold, members.size());
+    }
+    // Folds `members` into `fold`, which holds the group's members before
+    // them, and measures the group of `count` members it then holds: one
+    // pass over the members it is handed, whatever the group held before.
+    runtime::result<group_measure> measure_group(
+      std::span<const wal_admission_member> members,
+      const codec::limits& policy,
+      wal_submission_limits limits,
+      group_fold& fold,
+      std::size_t count) const {
+        auto before = positions();
+        if (!before) return runtime::failure(before.error());
         if (
-          members.empty() || limits.members == 0
+          count == 0 || limits.members == 0
           || limits.members > maximum_wal_group_members
           || limits.encoded_bytes.value() == 0
           || limits.encoded_bytes > runtime::maximum_file_io_bytes)
             return runtime::failure(detail::path_error(errc::invalid_argument));
         group_measure output;
-        if (members.size() > limits.members) return output;
+        if (count > limits.members) return output;
         // A submission may hold fewer of these members, when some of their
         // segments do not freeze, and then another member ends its write.
         // So each is checked as one that may end it, and the bounds keep
@@ -822,13 +1057,12 @@ private:
                 codec::detail::allocation_cost_error(ending.error(), {}, 0)
                   .code()));
         const byte_count most_padding{config_.alignment.bytes().value() - 1U};
-        detail::wal_member_memory padding{};
         const auto more = [](byte_count padded, byte_count bare) {
             return padded.checked_sub(bare).value_or(byte_count{});
         };
         const auto start = before->reserved.position();
-        auto end = start;
         for (const auto& member : members) {
+            if (fold.too_large) break;
             if (!member.child || !member.expected)
                 return runtime::failure(
                   detail::path_error(errc::invalid_argument));
@@ -839,7 +1073,7 @@ private:
                 before->reserved,
                 config_.alignment,
                 current_file().descriptor->data_start,
-                end),
+                fold.end),
               envelope_placement::continues,
               policy,
               before->owner);
@@ -850,30 +1084,37 @@ private:
             auto padded = detail::wal_prepare_memory(
               *member.child, most_padding, policy, config_.children.charge);
             if (!padded) return runtime::failure(padded.error());
-            padding.additional = std::max(
-              padding.additional,
+            fold.padding.additional = std::max(
+              fold.padding.additional,
               more(padded->additional, cost->memory.additional));
-            padding.retained = std::max(
-              padding.retained, more(padded->retained, cost->memory.retained));
-            padding.fragments = std::max(
-              padding.fragments,
+            fold.padding.retained = std::max(
+              fold.padding.retained,
+              more(padded->retained, cost->memory.retained));
+            fold.padding.fragments = std::max(
+              fold.padding.fragments,
               item_count{
                 padded->fragments.value() - cost->memory.fragments.value()});
-            if (!output.bounds.add(cost->memory, policy)) return output;
-            end = cost->layout.at(end)->end();
+            if (!fold.bounds.add(cost->memory, policy)) {
+                fold.too_large = true;
+                break;
+            }
+            fold.end = cost->layout.at(fold.end)->end();
         }
+        if (fold.too_large) return output;
+        output.bounds = fold.bounds;
         // The last member pads the write to the next boundary.
+        auto end = fold.end;
         const auto pad = end_padding(end, byte_count{}, config_.alignment);
         if (!pad)
             return runtime::failure(detail::path_error(errc::out_of_range));
         end = runtime::file_position{end.value() + pad->value()};
-        if (!output.bounds.add(padding, policy)) return output;
+        if (!output.bounds.add(fold.padding, policy)) return output;
         const auto extent = model::file_byte_span::make(start, end).value();
         output.measure.encoded_bytes = extent.size();
         if (
           extent.size() > config_.maximum_pending_bytes
           || extent.size() > limits.encoded_bytes
-          || members.size() > UINT64_MAX - reserved_members_)
+          || count > UINT64_MAX - reserved_members_)
             return output;
         if (end.value() <= config_.capacity_bytes.value()) {
             output.measure.decision = wal_admission_decision::fits;
@@ -923,9 +1164,15 @@ private:
           || *queued > config_.maximum_pending_bytes || !kept
           || *kept > config_.maximum_pending_bytes)
             return runtime::failure(detail::path_error(errc::queue_full));
+        // A decode allowance only when a member decodes under the policy:
+        // children validated under limits no looser reuse that validation.
+        const bool decodes = std::ranges::any_of(
+          members, [&policy](const wal_admission_member& member) {
+              return member.child->needs_decode(policy);
+          });
         auto working = budget_.try_reserve(
           byte_count{
-            config_.children.working_bytes.value()
+            (decodes ? config_.children.working_bytes.value() : 0)
             + config_.children.execution_bytes.value()});
         if (!working) return runtime::failure(working.error());
         const auto descriptors = budget_.allocation_charge(
@@ -950,6 +1197,7 @@ private:
           wal_submission_admission{
             *capture(),
             std::move(*working),
+            decodes,
             std::move(*encoded),
             std::move(*descriptor),
             static_cast<std::uint32_t>(members.size()),
@@ -1116,13 +1364,26 @@ private:
         preflight_busy_ = true;
         auto idle = seastar::defer(
           [this] noexcept { preflight_busy_ = false; });
+        // A decode allowance only when a member decodes under this policy,
+        // as admit_entered() reserves it; an admission made under a policy
+        // that needed none takes one now.
+        const bool decodes = std::ranges::any_of(
+          group.members_, [&admission](const auto& member) {
+              return member.input.batch.needs_decode(admission.policy());
+          });
         std::optional<workload_reservation> working;
-        if (admitted)
+        if (admitted) {
             working.emplace(std::move(admitted->working_));
-        else {
+            if (decodes && !admitted->decodes_) {
+                auto more = budget_.try_reserve(config_.children.working_bytes);
+                if (!more) co_return runtime::failure(more.error());
+                if (auto adopted = working->adopt(std::move(*more)); !adopted)
+                    co_return runtime::failure(adopted.error());
+            }
+        } else {
             auto held = budget_.try_reserve(
               byte_count{
-                config_.children.working_bytes.value()
+                (decodes ? config_.children.working_bytes.value() : 0)
                 + config_.children.execution_bytes.value()});
             if (!held) co_return runtime::failure(held.error());
             working.emplace(std::move(*held));
@@ -1149,9 +1410,12 @@ private:
             if (!cost) co_return runtime::failure(cost.error());
             auto valid = co_await member.input.batch.validate(
               e.batch,
-              {config_.children.working_bytes,
-               config_.children.metadata_bytes,
-               config_.children.charge},
+              member.input.batch.needs_decode(admission.policy())
+                ? codec::decode_budget{
+                    config_.children.working_bytes,
+                    config_.children.metadata_bytes,
+                    config_.children.charge}
+                : no_decode_allowance(config_.children.charge),
               admission);
             if (!valid)
                 co_return runtime::failure(
@@ -1259,6 +1523,13 @@ private:
     void remember(const runtime::first_failure& failure) noexcept {
         if (failure.exception()) first_.observe(failure.exception());
         if (failure.error()) first_.observe(*failure.error());
+    }
+    // What an owner on the device kept there fails this writer as its own,
+    // before any step that would make something durable or give a receipt:
+    // a flush there since proves nothing of what the failure may have lost.
+    void take_device_failure() noexcept {
+        if (first_.failed() || !latch_) return;
+        if (const auto& met = latch_->failure()) first_.observe(*met);
     }
     void fail_node(detail::wal_write_descriptor& node) noexcept {
         if (first_.exception())
@@ -1528,9 +1799,10 @@ private:
                     if (!failed.failed()) {
                         ++statistics_.write_calls;
                         statistics_.gathered_groups += count - 1;
-                        auto written = co_await (
-                                         synchronous ? *slot.sync : *slot.file)
-                                         .write(position, std::move(data));
+                        auto written = latched(
+                          latch_,
+                          co_await (synchronous ? *slot.sync : *slot.file)
+                            .write(position, std::move(data)));
                         failed.observe(written);
                         if (written && *written != logical)
                             failed.observe(
@@ -1582,15 +1854,20 @@ private:
                 const auto covered = slot.plain_writes;
                 if (!slot.sync || covered != slot.flushed_plain_writes) {
                     ++statistics_.flush_calls;
-                    first_.observe(
-                      co_await slot.file->flush(slot.completion->metadata()));
+                    first_.observe(latched(
+                      latch_,
+                      co_await slot.file->flush(slot.completion->metadata())));
                     if (!first_.failed())
                         slot.flushed_plain_writes = std::max(
                           slot.flushed_plain_writes, covered);
                 }
                 if (!first_.failed()) check_selected_head();
+                take_device_failure();
                 if (!first_.failed()) positions_->durable = cut.cursor_;
             }
+            // Synchronized writes give their receipt here too, with no
+            // flush: so does a device's failure withhold it.
+            take_device_failure();
             if (!first_.failed())
                 result.receipt = wal_durable_receipt{std::move(cut)};
         } catch (...) {
@@ -1626,7 +1903,12 @@ private:
       , ids_(ids)
       , budget_(budget)
       , config_(std::move(config))
-      , spares_(control.files_, control.spec_, control.shard_, config_.spares)
+      , spares_(
+          control.files_,
+          control.spec_,
+          control.shard_,
+          config_.retained_files - 1,
+          config_.capacity_bytes)
       , write_allocation_(write_allocation)
       , lifetime_(std::move(lifetime))
       , inflight_(config_.maximum_descriptors, config_.maximum_pending_bytes) {}
@@ -1667,11 +1949,6 @@ private:
         if (!staging) return runtime::failure(staging.error());
         return budget_.try_reserve(*staging);
     }
-    static runtime::file_path parent_of(const runtime::file_path& path) {
-        return runtime::file_path::make(
-                 path.value().substr(0, path.value().rfind('/')))
-          .value();
-    }
     static runtime::file_name leaf_of(const runtime::file_path& path) {
         return runtime::file_name::make(
                  path.value().substr(path.value().rfind('/') + 1))
@@ -1681,8 +1958,10 @@ private:
         if (outcome.failure.exception())
             first_.observe(outcome.failure.exception());
         if (outcome.failure.error()) first_.observe(*outcome.failure.error());
+        // A publication is durable or failed: one kept neither way is no
+        // fact of the device.
         if (outcome.disposition != local_publication_disposition::durable)
-            first_.observe(detail::path_error(errc::io_failure));
+            first_.observe(detail::path_error(errc::invariant_violation));
         return !first_.failed();
     }
     file_slot& current_file() noexcept { return slots_[active_slot_]; }
@@ -1745,12 +2024,21 @@ private:
                && result.failure.error()
                && admission_pressure(*result.failure.error());
     }
+    // A publication refused for want of space that changed nothing: see
+    // local_publication_outcome::space_refused.
+    static bool
+    space_refused(const local_publication_outcome& result) noexcept {
+        return result.space_refused
+               && result.disposition == local_publication_disposition::untouched
+               && !result.failure.exception() && result.failure.error();
+    }
     static runtime::result<void>
     publication_result(const local_publication_outcome& result) {
         auto status = result.failure.outcome();
         if (!status) return status;
         if (result.disposition != local_publication_disposition::durable)
-            return runtime::failure(detail::path_error(errc::io_failure));
+            return runtime::failure(
+              detail::path_error(errc::invariant_violation));
         return {};
     }
     // Reused by initial creation and the single frozen successor. Each retry
@@ -1837,10 +2125,15 @@ private:
         }
         if (stop_preparation(slot))
             co_return runtime::failure(detail::path_error(errc::closed));
-        const auto parent = parent_of(*slot.path);
+        const auto parent = local_parent_path(*slot.path);
         if (!slot.ancestors_ready) {
             checked = co_await detail::ensure_local_directory(
-              files, spec, parent_of(parent), leaf_of(parent), work);
+              files,
+              spec,
+              local_parent_path(parent),
+              leaf_of(parent),
+              work,
+              latch_);
             if (!checked) co_return checked;
             slot.ancestors_ready = true;
         }
@@ -1884,6 +2177,7 @@ private:
                 leaf_of(*slot.path),
                 runtime::file_rename_policy::no_replace,
                 {}});
+            slot.publisher->share_device_latch(latch_);
             slot.header_publication = co_await slot.publisher->publish(
               {owner, header.generation(), {}},
               std::move(encoded->bytes),
@@ -1973,6 +2267,266 @@ private:
         slot.ancestors_ready = slot.verified = slot.ready = slot.retryable
           = slot.abandoned = false;
     }
+    // See hold_files(): the spares made or removed beside `chain` files.
+    seastar::future<runtime::result<void>>
+    hold(std::uint32_t chain, codec::cooperative_work& work) {
+        if (!holds_files()) co_return runtime::result<void>{};
+        runtime::result<void> held{};
+        {
+            const auto turn = co_await spares_.turn();
+            const auto keep = chain >= config_.retained_files
+                                ? 0U
+                                : config_.retained_files - chain;
+            if (spares_.size() > keep) {
+                held = co_await spares_.trim(keep, work);
+            } else {
+                // The spares' bound is all but the head, so they take every
+                // one.
+                while (spares_.size() < keep && !spares_.full()) {
+                    if (auto made = co_await make_spare(work); !made) {
+                        if (!unmade(made.error())) co_return made;
+                        statistics_.spares_unmade += keep - spares_.size();
+                        break;
+                    }
+                    ++statistics_.spares_made;
+                }
+                held = co_await spares_.settle(work);
+            }
+        }
+        if (!held) co_return held;
+        co_return co_await hold_reserve(work);
+    }
+    // Beside the spares: the control reserve (see
+    // wal_writer_config::control_reserve_bytes), taken in when a start
+    // finds it whole, and made otherwise as a spare is: a fresh file of its
+    // bytes, its whole range allocated, then zero-written and flushed, so
+    // that its blocks are written extents inside its size, then its
+    // directory synced. One of another size, as a crash during its making
+    // leaves, is unlinked and made again. A refusal that comes back by
+    // itself (unmade()) is counted (statistics().reserve_unmade), what its
+    // making took unlinked, and none is held until the next start makes it;
+    // any other failure fails this, as a spare's does.
+    seastar::future<runtime::result<void>>
+    hold_reserve(codec::cooperative_work& work) {
+        const auto bytes = config_.control_reserve_bytes;
+        if (bytes.value() == 0 || control_.reserve_)
+            co_return runtime::result<void>{};
+        auto& files = control_.files_;
+        auto path = control_.reserve_path();
+        if (!path) co_return runtime::failure(path.error());
+        const auto counted =
+          [this](const runtime::operation_error& why) -> runtime::result<void> {
+            if (!unmade(why)) return runtime::failure(why);
+            ++statistics_.reserve_unmade;
+            return {};
+        };
+        auto found = co_await files.stat(*path);
+        if (
+          found && found->kind == runtime::file_kind::regular
+          && found->size == bytes) {
+            control_.reserve_ = bytes;
+            co_return runtime::result<void>{};
+        }
+        if (found) {
+            auto removed = latched(latch_, co_await files.remove_file(*path));
+            if (!removed) co_return counted(removed.error());
+        } else if (found.error().code() != errc::not_found) {
+            co_return runtime::failure(found.error());
+        }
+        const auto io = control_.limits_;
+        auto held = budget_.try_reserve(
+          byte_count{io.operation_bytes.value() + io.execution_bytes.value()});
+        if (!held) co_return counted(held.error());
+        if (auto handles = held->try_acquire_handles(1U); !handles)
+            co_return counted(handles.error());
+        bool left = false;
+        if (auto made = co_await make_zeroed(*path, bytes, work, left); !made)
+            co_return counted(made.error());
+        // Its name durable, so that a start after a crash finds it.
+        runtime::first_failure failed;
+        try {
+            auto parent = co_await files.open_directory(
+              local_parent_path(*path));
+            if (!parent) {
+                failed.observe(parent.error());
+            } else {
+                try {
+                    failed.observe(latched(latch_, co_await parent->sync()));
+                } catch (...) {
+                    failed.observe(std::current_exception());
+                }
+                // Closed whatever the sync did.
+                try {
+                    failed.observe(co_await parent->close());
+                } catch (...) {
+                    failed.observe(std::current_exception());
+                }
+            }
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        if (failed.failed()) {
+            static_cast<void>(co_await unmake(*path));
+            const auto why = detail::settled(failed);
+            co_return counted(why.error());
+        }
+        control_.reserve_ = bytes;
+        co_return runtime::result<void>{};
+    }
+    // Whether `why`, from making one of the WAL's spares or its control
+    // reserve, is a refusal that comes back by itself: space or quota that
+    // ran out on its device (refuses_space()), or admission refused before
+    // anything reached it. Such a file is counted unmade, and the start goes
+    // on without it. Anything else is no shortfall the next attempt can
+    // outwait: a failure of its device (fails_device()), descriptors
+    // exhausted, or a code no step of the making expects.
+    static bool unmade(const runtime::operation_error& why) noexcept {
+        return refuses_space(why) || admission_pressure(why);
+    }
+    // Inside the spares' turn: one spare made in place, a fresh file of the
+    // capacity made under a new incarnation's name (make_zeroed()). One
+    // whose making failed is unlinked, with no directory sync, so that what
+    // it took of the device is given back, and counted when its unlink fails
+    // (spares_left); one a crash or a failed unlink leaves is taken in by a
+    // start when it is whole, and removed otherwise.
+    seastar::future<runtime::result<void>>
+    make_spare(codec::cooperative_work& work) {
+        const auto io = control_.limits_;
+        auto held = budget_.try_reserve(
+          byte_count{io.operation_bytes.value() + io.execution_bytes.value()});
+        if (!held) co_return runtime::failure(held.error());
+        if (auto handles = held->try_acquire_handles(1U); !handles)
+            co_return runtime::failure(handles.error());
+        if (ids_.busy_ || (ids_.wal_.remaining == 0 && control_.busy_))
+            co_return runtime::failure(detail::path_error(errc::queue_full));
+        const auto id = co_await ids_.allocate_wal(work);
+        if (!id) co_return runtime::failure(id.error());
+        const auto at = co_await spares_.place(*id, work);
+        if (!at) co_return runtime::failure(at.error());
+        bool left = false;
+        auto made = co_await make_zeroed(
+          *at, config_.capacity_bytes, work, left);
+        if (!made) {
+            if (left) ++statistics_.spares_left;
+            co_return made;
+        }
+        // Its caller makes one only inside the spares' turn and while they
+        // are not full, and nothing else takes a spare in during a turn.
+        const bool kept = spares_.kept(*id, config_.capacity_bytes);
+        KWAQUE_INVARIANT(
+          invariant_id{"KQ-WAL-SPARE-KEPT"},
+          kept,
+          "a spare made inside the spares' turn found them full");
+        co_return runtime::result<void>{};
+    }
+    // A fresh file at `path` of `bytes`, made as the WAL makes every file it
+    // keeps whole ahead of its use: created exclusively, its whole range
+    // allocated, then zero-written and flushed (detail::zero_range()), so
+    // that its blocks are written extents inside its size, and closed on
+    // every path. One whose making failed once it was created is unlinked
+    // (unmake()), with no directory sync, so that what it took of the device
+    // is given back; `left` is set when that unlink failed too. What a step
+    // meets that fails the device is kept in the latch (latched()).
+    seastar::future<runtime::result<void>> make_zeroed(
+      const runtime::file_path& path,
+      byte_count bytes,
+      codec::cooperative_work& work,
+      bool& left) {
+        file_slot made;
+        auto opened = latched(
+          latch_,
+          co_await control_.files_.open(
+            path,
+            {.access = runtime::file_access::read_write,
+             .create = true,
+             .exclusive = true}));
+        if (!opened) co_return runtime::failure(opened.error());
+        made.file.emplace(std::move(*opened));
+        runtime::first_failure failed;
+        try {
+            do {
+                if (
+                  auto limited = made.file->limit_write_allocation(
+                    write_allocation_);
+                  !limited) {
+                    failed.observe(limited);
+                    break;
+                }
+                if (zero_.empty())
+                    zero_ = detail::make_zero_chunk(write_allocation_);
+                auto staged = reserve_zero_staging(made);
+                if (!staged) {
+                    failed.observe(staged);
+                    break;
+                }
+                auto unit = made.file->try_reserve_metadata();
+                if (!unit) {
+                    failed.observe(unit);
+                    break;
+                }
+                failed.observe(latched(
+                  latch_,
+                  co_await detail::zero_range(
+                    *made.file, zero_, 0, bytes.value(), *unit, work)));
+            } while (false);
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        try {
+            failed.observe(co_await made.file->close());
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        made.file.reset();
+        if (!failed.failed()) co_return runtime::result<void>{};
+        left = !co_await unmake(path);
+        co_return detail::settled(failed);
+    }
+    // Unlinks a file the WAL made and let go, with no directory sync
+    // (detail::unlink_file()), its failure kept in the latch: whether it is
+    // gone.
+    seastar::future<bool> unmake(const runtime::file_path& path) {
+        co_return bool(
+          latched(latch_, co_await detail::unlink_file(control_.files_, path)));
+    }
+    // Makes `slot` the successor of `predecessor`, unless one is made
+    // already: of a spare while one is kept, moved out of the spares and its
+    // header written, and otherwise a fresh file. What fails of a spare is
+    // let go (abandon_body()), unless its device failed (fails_device()):
+    // that is the WAL's failure, as a fresh file's would be. A WAL that holds
+    // its files has a spare for every rotation its limit allows, so it makes a
+    // fresh file only for one a failure lost, which restores their number. A
+    // spare that failed and went back among the spares whole is not lost: a
+    // fresh file then would hold one file more than the limit allows, so the
+    // refusal stands, and is retried as pressure, which takes a spare again.
+    seastar::future<runtime::result<void>> make_successor(
+      file_slot& slot,
+      local_wal_cursor predecessor,
+      codec::cooperative_work& work) {
+        if (
+          !slot.body && !slot.ready && !slot.file && !slot.preparation
+          && !slot.descriptor && spares_.size() != 0) {
+            const auto kept = spares_.size();
+            runtime::result<void> made{};
+            try {
+                made = co_await prepare_body(slot, work);
+            } catch (...) {
+                made = runtime::failure(detail::recognized_or_rethrown());
+            }
+            if (!made) {
+                if (fails_device(made.error())) first_.observe(made.error());
+                co_await abandon_body(slot);
+            }
+            if (first_.failed())
+                co_return runtime::failure(detail::path_error(errc::closed));
+            if (!made && spares_.size() == kept) {
+                slot.retryable = true;
+                co_return made;
+            }
+        }
+        if (slot.body) co_return co_await name_body(slot, predecessor, work);
+        co_return co_await prepare_file(slot, predecessor, work);
+    }
     seastar::future<runtime::result<void>> rotate_owned(
       wal_captured_boundary cut,
       byte_count required_bytes,
@@ -1992,29 +2546,11 @@ private:
                 // A successor being made ahead is finished first: one file
                 // is made at a time, and the one made ahead is taken.
                 co_await join_ahead();
-                // With none made ahead, a spare is made into it here before
-                // a fresh file is: what fails of that is let go, and a fresh
-                // file is made instead.
-                if (
-                  !next.body && !next.ready && !next.file && !next.preparation
-                  && !next.descriptor && spares_.size() != 0) {
-                    runtime::result<void> made{};
-                    try {
-                        made = co_await prepare_body(next, work);
-                    } catch (...) {
-                        made = runtime::failure(
-                          detail::recognized_or_rethrown());
-                    }
-                    if (!made) co_await abandon_body(next);
-                    // Only what letting it go could not recognize failed the
-                    // WAL.
-                    if (first_.failed()) break;
-                }
-                auto prepared = next.body
-                                  ? co_await name_body(
-                                      next, rotation_->cut.cursor_, work)
-                                  : co_await prepare_file(
-                                      next, rotation_->cut.cursor_, work);
+                auto prepared = co_await make_successor(
+                  next, rotation_->cut.cursor_, work);
+                // Only its device's failure in making the body, or what
+                // letting a spare go could not recognize, failed the WAL.
+                if (first_.failed()) break;
                 if (!prepared) {
                     if ((next.retryable || next.abandoned) && !first_.failed())
                         co_return prepared;
@@ -2083,8 +2619,15 @@ private:
                       co_return runtime::result<void>{};
                   },
                   work);
+                // Refused for want of space before anything of it was
+                // visible, with the reserve given up for it already (see
+                // local_control_owner::release_reserve()): no WAL position
+                // moved and the control record is as it was, so the rotation
+                // stays pending and its caller asks again once there may be
+                // room, as for pressure. Nothing fails.
                 if (
-                  untouched_pressure(next.head_publication)
+                  (untouched_pressure(next.head_publication)
+                   || space_refused(next.head_publication))
                   && !control_.fenced() && !first_.failed())
                     co_return next.head_publication.failure.outcome();
                 if (!published(next.head_publication)) break;
@@ -2200,6 +2743,12 @@ private:
                     stopped = true;
                     break;
                 }
+                // The WAL holds its files from its first start: beside the
+                // head, each of the others it keeps.
+                if (auto held = co_await hold(1, work); !held) {
+                    first_.observe(held);
+                    break;
+                }
                 if (!co_await start_current(owner)) {
                     stopped = admission_stopped_;
                     break;
@@ -2299,7 +2848,7 @@ private:
                     failed.observe(unit);
                     break;
                 }
-                failed.observe(co_await file.flush(*unit));
+                failed.observe(latched(latch_, co_await file.flush(*unit)));
             } while (false);
         } catch (...) {
             failed.observe(std::current_exception());
@@ -2367,7 +2916,7 @@ private:
                 codec::cooperative_work barrier_work{policy, execution_abort};
                 auto [fresh, successor] = co_await seastar::when_all(
                   flush_recovered(old.incarnation, at, barrier_work),
-                  prepare_file(current_file(), content_end, work));
+                  make_successor(current_file(), content_end, work));
                 std::exception_ptr thrown;
                 runtime::result<void> flushed{}, prepared{};
                 try {
@@ -2392,7 +2941,7 @@ private:
                 if (
                   !prepared && current_file().retryable
                   && !current_file().abandoned && !admission_stopped_)
-                    prepared = co_await prepare_file(
+                    prepared = co_await make_successor(
                       current_file(), content_end, work);
                 if (!prepared) {
                     if (
@@ -2519,17 +3068,16 @@ private:
                 zero_ = detail::make_zero_chunk(write_allocation_);
             auto staged = reserve_zero_staging(slot);
             if (!staged) co_return runtime::failure(staged.error());
-            // Reserve the whole range first, then zero-write it: otherwise
-            // the zero writes fragment the file into many small extents.
-            auto reserved = co_await slot.file->allocate(
-              runtime::file_position{start}, byte_count{window});
-            if (!reserved) co_return reserved;
-            auto zeroed = co_await detail::zero_fill(
-              *slot.file, zero_, start, start + window, work);
+            auto zeroed = latched(
+              latch_,
+              co_await detail::zero_range(
+                *slot.file,
+                zero_,
+                start,
+                start + window,
+                slot.completion->metadata(),
+                work));
             if (!zeroed) co_return zeroed;
-            auto synced = co_await slot.file->flush(
-              slot.completion->metadata());
-            if (!synced) co_return synced;
             slot.zero_begin = start;
             slot.zeroed_end = start + window;
         }
@@ -2562,11 +3110,12 @@ private:
         joining_ahead_ = false;
         changed_.broadcast();
     }
-    // The task that makes the successor ahead. What it fails with is no
-    // failure of the WAL: what it made is let go, and the rotation that
-    // comes makes its successor itself, where the same cause, if it stays,
-    // is the WAL's. Only an exception of no family an operation expects is
-    // kept, as itself.
+    // The task that makes the successor ahead. What it fails with for want
+    // of space, quota or admission is no failure of the WAL: what it made is
+    // let go, and the rotation that comes makes its successor itself, where
+    // the same cause, if it stays, is the WAL's. Its device's failure
+    // (fails_device()) is the WAL's at once, as a fresh successor's is, and
+    // so is an exception of no family an operation expects, kept as itself.
     seastar::future<> make_ahead() {
         codec::cooperative_work work{codec::limits::defaults(), ahead_abort_};
         auto& next = successor_file();
@@ -2579,10 +3128,12 @@ private:
             made = runtime::failure(
               code.value_or(detail::path_error(errc::invariant_violation)));
         }
-        if (made)
+        if (made) {
             next.ahead = true;
-        else
+        } else {
+            if (fails_device(made.error())) first_.observe(made.error());
             co_await abandon_body(next);
+        }
         co_await work.drain_inline(work.byte_quantum(), work.item_quantum());
         changed_.broadcast();
     }
@@ -2632,7 +3183,7 @@ private:
             const auto name = local_temporary_name(
               leaf_of(*path), local_publication_generation::make(1).value(), 0);
             if (!name) co_return runtime::failure(name.error());
-            auto temporary = local_child_path(parent_of(*path), *name);
+            auto temporary = local_child_path(local_parent_path(*path), *name);
             if (!temporary) co_return runtime::failure(temporary.error());
             slot.incarnation = *id;
             slot.data_start = runtime::file_position{
@@ -2642,10 +3193,15 @@ private:
         }
         if (admission_stopped_)
             co_return runtime::failure(detail::path_error(errc::closed));
-        const auto parent = parent_of(*slot.path);
+        const auto parent = local_parent_path(*slot.path);
         if (!slot.ancestors_ready) {
             checked = co_await detail::ensure_local_directory(
-              files, spec, parent_of(parent), leaf_of(parent), work);
+              files,
+              spec,
+              local_parent_path(parent),
+              leaf_of(parent),
+              work,
+              latch_);
             if (!checked) co_return checked;
             slot.ancestors_ready = true;
         }
@@ -2661,11 +3217,13 @@ private:
                 taken = *moved;
                 if (taken) ++statistics_.spares_taken;
             }
-            auto opened = co_await files.open(
-              *slot.temporary,
-              {.access = runtime::file_access::read_write,
-               .create = !taken,
-               .exclusive = !taken});
+            auto opened = latched(
+              latch_,
+              co_await files.open(
+                *slot.temporary,
+                {.access = runtime::file_access::read_write,
+                 .create = !taken,
+                 .exclusive = !taken}));
             if (!opened) co_return runtime::failure(opened.error());
             slot.file.emplace(std::move(*opened));
             if (
@@ -2710,17 +3268,16 @@ private:
                     zero_ = detail::make_zero_chunk(write_allocation_);
                 auto staged = reserve_zero_staging(slot);
                 if (!staged) co_return runtime::failure(staged.error());
-                // The whole range first, then its zeros: see preallocate().
-                auto reserved = co_await slot.file->allocate(
-                  runtime::file_position{slot.zeroed_end},
-                  byte_count{end - slot.zeroed_end});
-                if (!reserved) co_return reserved;
-                auto zeroed = co_await detail::zero_fill(
-                  *slot.file, zero_, slot.zeroed_end, end, work);
+                auto zeroed = latched(
+                  latch_,
+                  co_await detail::zero_range(
+                    *slot.file,
+                    zero_,
+                    slot.zeroed_end,
+                    end,
+                    slot.completion->metadata(),
+                    work));
                 if (!zeroed) co_return zeroed;
-                auto synced = co_await slot.file->flush(
-                  slot.completion->metadata());
-                if (!synced) co_return synced;
                 slot.zeroed_end = end;
             }
             slot.zero_begin = start;
@@ -2743,18 +3300,33 @@ private:
         co_return runtime::result<void>{};
     }
     // What a successor made ahead left once its making failed or stopped:
-    // its handles close and its body is unlinked, with no directory sync,
-    // and neither is the WAL's failure. A body that comes back after a crash
+    // its handles close and its body goes back among the spares when it is
+    // whole and they have room, and is unlinked otherwise, with no
+    // directory sync; neither is the WAL's failure, which is its caller's
+    // to keep (fails_device()). A body that comes back after a crash
     // is a temporary a start takes in as a spare or removes.
     seastar::future<> abandon_body(file_slot& slot) {
         co_await close_slot(slot, true);
         if (slot.file || slot.sync) co_return;
         if (slot.temporary) {
+            bool kept = false;
             try {
-                static_cast<void>(
-                  co_await control_.files_.remove_file(*slot.temporary));
+                if (slot.incarnation) {
+                    seastar::abort_source abort;
+                    codec::cooperative_work work{
+                      codec::limits::defaults(), abort};
+                    const auto turn = co_await spares_.turn();
+                    const auto moved = co_await spares_.move_in(
+                      *slot.temporary, *slot.incarnation, work);
+                    kept = moved && *moved;
+                    if (kept) static_cast<void>(co_await spares_.settle(work));
+                }
+                if (!kept)
+                    static_cast<void>(latched(
+                      latch_,
+                      co_await control_.files_.remove_file(*slot.temporary)));
             } catch (...) {
-                // Unlinked or not, nothing names it.
+                // Kept, unlinked or not, nothing names it.
                 static_cast<void>(detail::recognized_or_rethrown());
             }
         }
@@ -2814,26 +3386,31 @@ private:
                   detail::path_error(errc::invariant_violation));
             slot.head.emplace(*slot.incarnation, encoded->digest);
             auto& through = slot.sync ? *slot.sync : *slot.file;
-            auto written = co_await through.write(
-              runtime::file_position{}, std::move(encoded->bytes));
+            auto written = latched(
+              latch_,
+              co_await through.write(
+                runtime::file_position{}, std::move(encoded->bytes)));
             if (!written) co_return runtime::failure(written.error());
             if (written->value() != slot.data_start.value())
                 co_return runtime::failure(
                   detail::path_error(errc::io_failure));
             if (!slot.sync) {
-                auto synced = co_await slot.file->flush(
-                  slot.completion->metadata());
+                auto synced = latched(
+                  latch_,
+                  co_await slot.file->flush(slot.completion->metadata()));
                 if (!synced) co_return synced;
             }
             if (slot.temporary) {
-                auto renamed = co_await files.rename(
-                  *slot.temporary,
-                  *slot.path,
-                  runtime::file_rename_policy::no_replace);
+                auto renamed = latched(
+                  latch_,
+                  co_await files.rename(
+                    *slot.temporary,
+                    *slot.path,
+                    runtime::file_rename_policy::no_replace));
                 if (!renamed) co_return renamed;
                 slot.temporary.reset();
             }
-            const auto parent = parent_of(*slot.path);
+            const auto parent = local_parent_path(*slot.path);
             if (
               auto inspected = co_await inspect_local_path(
                 files, spec.root, parent, runtime::file_kind::directory, work);
@@ -2844,7 +3421,7 @@ private:
             auto directory = std::move(*opened);
             runtime::first_failure failed;
             try {
-                failed.observe(co_await directory.sync());
+                failed.observe(latched(latch_, co_await directory.sync()));
             } catch (...) {
                 failed.observe(std::current_exception());
             }
@@ -2911,16 +3488,18 @@ private:
             co_return;
         }
         try {
-            failed.observe(
-              co_await detail::zero_fill(*slot.file, zero_, begin, end, work));
+            failed.observe(latched(
+              latch_,
+              co_await detail::zero_fill(*slot.file, zero_, begin, end, work)));
             // Each handle sizes the file once, when opened, and resizes it
             // to the end of any write it believes extends the file. Set the
             // synchronized handle's size to the new end first, while no
             // write is past it, so it never cuts what this handle wrote.
             if (!failed.failed())
-                failed.observe(co_await slot.sync->truncate(end));
+                failed.observe(
+                  latched(latch_, co_await slot.sync->truncate(end)));
             if (!failed.failed()) {
-                auto synced = co_await slot.file->flush();
+                auto synced = latched(latch_, co_await slot.file->flush());
                 if (!synced && synced.error().code() != errc::queue_full)
                     failed.observe(synced);
             }
@@ -2954,6 +3533,8 @@ private:
     std::optional<rotation_state> rotation_;
     std::optional<wal_writer_positions> positions_;
     runtime::first_failure first_;
+    // See share_device_latch().
+    device_latch_ptr latch_;
     wal_writer_statistics statistics_;
     std::uint64_t reserved_members_{0};
     seastar::abort_source dispatch_abort_;

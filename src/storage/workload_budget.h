@@ -9,6 +9,7 @@
 #include "src/runtime/shard_affinity.h"
 
 #include <seastar/core/shared_ptr.hh>
+#include <seastar/util/noncopyable_function.hh>
 
 #include <bit>
 #include <cstddef>
@@ -57,8 +58,15 @@ public:
     // Moves another exclusive reservation of the same budget into this
     // exclusive one. Only its requested allowance moves; its task unit and
     // control charge return with its state. No wait or new allocation;
-    // rejection leaves both unchanged. Handle credits are not merged.
+    // rejection leaves both unchanged. Handle credits are not merged, and a
+    // reservation that will run a release (on_release) is never adopted.
     [[nodiscard]] runtime::result<void> adopt(workload_reservation&& other);
+    // Runs `released` once its last share is dropped, after its allowance
+    // returned to the budget, so whatever was admitted for these bytes is
+    // let go with them. One a reservation; it must not throw, and nothing
+    // here allocates when its closure fits the function's inline buffer.
+    [[nodiscard]] runtime::result<void>
+    on_release(seastar::noncopyable_function<void() noexcept> released);
 
 private:
     friend class workload_budget;
@@ -123,6 +131,13 @@ chunked_fragment_elements(std::size_t element) noexcept {
   const workload_budget& budget,
   std::size_t count,
   std::size_t element) noexcept;
+// The largest power of two from the contiguous ceiling down to `floor` whose
+// allocator-served charge under `budget`'s profile fits the ceiling: what
+// bounds one staging allocation, or one fragment of a write. The debug and
+// sanitizer profile prices a whole 128 KiB above the ceiling, so it is half
+// that there. The floor's own refusal when not even the floor fits.
+[[nodiscard]] runtime::result<byte_count>
+largest_chargeable(const workload_budget& budget, byte_count floor) noexcept;
 
 } // namespace kwaque::storage
 

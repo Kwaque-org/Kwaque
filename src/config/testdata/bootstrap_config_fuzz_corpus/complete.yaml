@@ -10,6 +10,8 @@ kwaque:
   diagnostic_memory_per_shard_bytes: 134217728
   storage:
     metadata_alignment_bytes: 4096
+    wal_file_bytes: 134217728
+    wal_retained_files: 8
     devices:
       - path: "./fuzz-data"
         role: wal_control

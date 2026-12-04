@@ -45,8 +45,11 @@ inline constexpr std::array<std::string_view, 11> bootstrap_config_keys{
   "range"};
 inline constexpr std::array<std::string_view, 2> bootstrap_admin_keys{
   "address", "port"};
-inline constexpr std::array<std::string_view, 2> bootstrap_storage_keys{
-  "devices", "metadata_alignment_bytes"};
+inline constexpr std::array<std::string_view, 4> bootstrap_storage_keys{
+  "devices",
+  "metadata_alignment_bytes",
+  "wal_file_bytes",
+  "wal_retained_files"};
 inline constexpr std::array<std::string_view, 3> bootstrap_device_keys{
   "path", "role", "mount_marker"};
 inline constexpr std::size_t max_bootstrap_devices = 8;
@@ -103,6 +106,11 @@ struct device_config final {
 struct storage_config final {
     std::vector<device_config> devices;
     std::uint64_t metadata_alignment_bytes{4096};
+    // The size of each of a shard's WAL files, and how many it holds on its
+    // device from its first start: its chain, the successor made ahead and
+    // its spares.
+    std::uint64_t wal_file_bytes{128_MiB};
+    std::uint64_t wal_retained_files{8};
 
     bool operator==(const storage_config&) const = default;
 };
