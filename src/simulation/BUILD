@@ -331,6 +331,7 @@ kwaque_cc_library(
     deps = [
         ":scheduler",
         "//src/base:invariant",
+        "//src/runtime:abort_subscription",
         "//src/runtime:error",
         "//src/runtime:shard_affinity",
         "//src/runtime:time",
@@ -448,6 +449,7 @@ kwaque_cc_library(
         "//src/base:invariant",
         "//src/bytes:fragmented_buffer",
         "//src/bytes:fragmented_buffer_builder",
+        "//src/runtime:abort_subscription",
         "//src/runtime:error",
         "//src/runtime:network",
         "//src/runtime:random",
@@ -479,6 +481,7 @@ kwaque_cc_library(
         ":scheduler",
         "//src/base",
         "//src/base:invariant",
+        "//src/runtime:abort_subscription",
         "//src/runtime:dns",
         "//src/runtime:error",
         "//src/runtime:fault_api",

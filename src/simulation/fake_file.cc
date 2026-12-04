@@ -36,11 +36,6 @@ constexpr invariant_id fake_storage_transaction_invariant{
   "KQ-FAKE-STORAGE-TRANSACTION"};
 constexpr invariant_id fake_storage_drained_invariant{
   "KQ-FAKE-STORAGE-DRAINED"};
-// Precedes a crash policy's chosen survivors where they are hashed. No field
-// hashed in its place takes this value.
-constexpr std::uint64_t namespace_survivors_tag{UINT64_C(0x6e616d6573757276)};
-constexpr std::uint64_t write_zeroes_tag{UINT64_C(0x77727a65726f6573)};
-
 [[nodiscard]] runtime::operation_error file_error(errc code) noexcept {
     return runtime::operation_error{code, runtime::operation_kind::file};
 }
@@ -133,6 +128,12 @@ struct fake_file_system::crash_state final {
         std::optional<fake_object_id> chosen;
         bool inserted{false};
     };
+    // A write the device was taking when it crashed, with the bytes it lays.
+    struct in_flight_write final {
+        fake_object_id object;
+        std::uint64_t position;
+        seastar::temporary_buffer<char> bytes;
+    };
     explicit crash_state(fake_operation_id operation, std::uint64_t next_epoch)
       : active(operation)
       , epoch(next_epoch) {}
@@ -148,6 +149,9 @@ struct fake_file_system::crash_state final {
     seastar::chunked_vector<page_change> pages;
     seastar::chunked_vector<file_change> files;
     seastar::chunked_vector<name_change> names;
+    seastar::chunked_vector<in_flight_write> in_flight;
+    // Clean files a write in flight reaches, marked dirty to be visited.
+    seastar::chunked_vector<std::uint64_t> marked;
     std::
       map<std::pair<std::uint64_t, std::string>, std::optional<fake_object_id>>
         overrides;
@@ -512,7 +516,16 @@ fake_file_system::submit_cursor(
     metadata.cursor = &cursor;
     metadata.page_limits = limits;
     metadata.page_reservation = std::move(reservation);
-    if (kind == pending_kind::cursor_sync) operation.fault_b = 1;
+    if (kind == pending_kind::cursor_sync) {
+        operation.fault_b = 1;
+        // The cursor's handle holds its directory, and an object never
+        // changes kind.
+        metadata.sync_cover = cover_directory(*cursor.object);
+        KWAQUE_INVARIANT(
+          fake_directory_transaction_invariant,
+          metadata.sync_cover.has_value(),
+          "a directory cursor's object is not a directory");
+    }
     if (kind == pending_kind::cursor_next) {
         operation.fault_a = limits.maximum_entries.value();
         operation.fault_b = limits.maximum_name_bytes.value();
@@ -680,22 +693,12 @@ public:
             static_cast<const char*>(buffer),
             nullptr,
             intent,
-            generation_)
-          .then([owner = owner_, object = object_, handle = handle_, position](
-                  runtime::result<pending_value> outcome) {
+            generation_,
+            handle_)
+          .then([](runtime::result<pending_value> outcome) {
               auto value = native_value(std::move(outcome));
-              const auto written = std::get<byte_count>(value).value();
-              // Durability is promised only once the completion is returned;
-              // a crash before this point loses the write, as natively.
-              if (
-                handle->synchronous && written != 0
-                && handle->generation == owner->generation_) {
-                  auto synced = owner->flush_written(object, position, written);
-                  if (!synced)
-                      throw runtime::detail::file_operation_exception{
-                        synced.error()};
-              }
-              return static_cast<std::size_t>(written);
+              return static_cast<std::size_t>(
+                std::get<byte_count>(value).value());
           });
     }
 
@@ -786,6 +789,19 @@ public:
     }
 
     seastar::future<> flush() final {
+        // A handle opened for synchronized writes asks the device for
+        // nothing, as the native file issues no data sync for one: its
+        // writes were durable when they completed, and its flush makes
+        // nothing else durable.
+        if (handle_->synchronous) {
+            owner_->assert_current();
+            handle_->assert_current();
+            if (handle_->lifecycle != handle_lifecycle::open) return closed<>();
+            if (generation_ != owner_->generation_)
+                return seastar::make_exception_future<>(std::system_error(
+                  std::make_error_code(std::errc::operation_canceled)));
+            return seastar::make_ready_future<>();
+        }
         return void_operation(
           pending_kind::flush, runtime::builtin_fault_point::file_flush, 0);
     }
@@ -1217,13 +1233,17 @@ fake_file_system::canonicalize_root(std::string_view root) {
 
 runtime::result<canonical_fake_path>
 fake_file_system::validate_config(const fake_file_system_config& config) {
-    if (config.device_scope == 0 || config.device_scope > (UINT64_MAX >> 8U))
+    if (
+      config.device_scope == 0 || config.device_scope > (UINT64_MAX >> 8U)
+      || static_cast<std::uint8_t>(config.failed_flush)
+           > static_cast<std::uint8_t>(fake_failed_flush::revert))
         return runtime::failure(file_error(errc::invalid_argument));
     if (config.crash_policy) {
         const auto& policy = *config.crash_policy;
         if (
           policy.data_percent > 100 || policy.namespace_percent > 100
-          || policy.eof_percent > 100 || policy.granule_bytes == 0
+          || policy.eof_percent > 100 || policy.corrupt_percent > 100
+          || policy.granule_bytes == 0
           || policy.granule_bytes > fake_file_page_bytes
           || (policy.granule_bytes & (policy.granule_bytes - 1U)) != 0
           || policy.maximum_namespace_groups == 0
@@ -1329,88 +1349,83 @@ runtime::result<std::unique_ptr<fake_file_system>> fake_file_system::make(
       !valid) {
         return runtime::failure(valid.error());
     }
-    std::optional<std::array<trace_context_field, 4>> configuration;
-    event_trace::reservation reservation;
+    // Every field that changes what the device does is recorded, whatever
+    // is set, so that a replay under any other configuration refuses before
+    // a backend is published.
     const auto descriptor = trace_event_descriptor{
       .kind = trace_event_kind::filesystem,
       .stable_id = config.device_scope,
       .effect = trace_action::storage_configuration};
-    if (
-      config.crash_policy || config.device_scope != 1 || config.write_zeroes) {
-        codec::sha256_hasher hash;
-        auto field = [&hash](std::uint64_t value) {
-            std::array<std::uint8_t, 8> encoded{};
-            for (std::size_t i = 0; i < 8; ++i)
-                encoded[i] = static_cast<std::uint8_t>(value >> (i * 8U));
-            hash.update(encoded.data(), encoded.size());
-        };
-        constexpr std::string_view tag{"storage-configuration-v1"};
-        hash.update(tag.data(), tag.size());
-        field(root->bytes().size());
-        hash.update(root->bytes().data(), root->bytes().size());
-        field(config.device_scope);
-        field(config.logical_capacity.value());
-        field(config.maximum_objects);
-        field(config.maximum_operation_bytes.value());
-        field(config.maximum_retained_path_bytes.value());
-        field(config.maximum_open_handles);
-        field(config.maximum_pending_operations);
-        field(config.maximum_pending_bytes.value());
-        field(config.base_latency.nanoseconds());
-        field(config.read_latency_min.nanoseconds());
-        field(config.read_latency_mean.nanoseconds());
-        field(config.write_latency_min.nanoseconds());
-        field(config.write_latency_mean.nanoseconds());
-        field(config.maximum_pending_reads);
-        field(config.maximum_pending_writes);
-        field(config.memory_dma_alignment);
-        field(config.disk_read_dma_alignment);
-        field(config.disk_write_dma_alignment);
-        field(config.disk_overwrite_dma_alignment);
-        field(config.native_max_length);
-        field(config.crash_policy.has_value());
-        if (config.crash_policy) {
-            const auto& policy = *config.crash_policy;
-            field(policy.data_percent);
-            field(policy.namespace_percent);
-            field(policy.eof_percent);
-            field(policy.granule_bytes);
-            field(policy.maximum_namespace_groups);
-            field(policy.maximum_scratch_bytes.value());
-            // Only when it is set: a policy without it hashes as before.
-            if (policy.namespace_survivors) {
-                field(namespace_survivors_tag);
-                field(*policy.namespace_survivors);
-            }
-        }
-        field(config.space_override.has_value());
-        if (config.space_override) {
-            field(config.space_override->capacity().value());
-            field(config.space_override->free().value());
-            field(config.space_override->available().value());
-            field(config.space_override->read_only());
-        }
-        field(
-          config.space_error ? static_cast<std::uint64_t>(*config.space_error)
-                             : 0U);
-        // Only when it is set: a configuration without it hashes as before.
-        if (config.write_zeroes) field(write_zeroes_tag);
-        configuration = storage_digest_fields(std::move(hash).final());
-        auto reserved = event_scheduler.reserve_effect(
-          descriptor, *configuration);
-        if (!reserved) return runtime::failure(reserved.error());
-        reservation = std::move(*reserved);
+    codec::sha256_hasher hash;
+    auto field = [&hash](std::uint64_t value) {
+        std::array<std::uint8_t, 8> encoded{};
+        for (std::size_t i = 0; i < 8; ++i)
+            encoded[i] = static_cast<std::uint8_t>(value >> (i * 8U));
+        hash.update(encoded.data(), encoded.size());
+    };
+    constexpr std::string_view tag{"storage-configuration-v1"};
+    hash.update(tag.data(), tag.size());
+    field(root->bytes().size());
+    hash.update(root->bytes().data(), root->bytes().size());
+    field(config.device_scope);
+    field(config.logical_capacity.value());
+    field(config.maximum_objects);
+    field(config.maximum_operation_bytes.value());
+    field(config.maximum_retained_path_bytes.value());
+    field(config.maximum_open_handles);
+    field(config.maximum_pending_operations);
+    field(config.maximum_pending_bytes.value());
+    field(config.base_latency.nanoseconds());
+    field(config.read_latency_min.nanoseconds());
+    field(config.read_latency_mean.nanoseconds());
+    field(config.write_latency_min.nanoseconds());
+    field(config.write_latency_mean.nanoseconds());
+    field(config.maximum_pending_reads);
+    field(config.maximum_pending_writes);
+    field(config.memory_dma_alignment);
+    field(config.disk_read_dma_alignment);
+    field(config.disk_write_dma_alignment);
+    field(config.disk_overwrite_dma_alignment);
+    field(config.native_max_length);
+    field(config.crash_policy.has_value());
+    if (config.crash_policy) {
+        const auto& policy = *config.crash_policy;
+        field(policy.data_percent);
+        field(policy.namespace_percent);
+        field(policy.eof_percent);
+        field(policy.corrupt_percent);
+        field(policy.granule_bytes);
+        field(policy.maximum_namespace_groups);
+        field(policy.maximum_scratch_bytes.value());
+        field(policy.namespace_survivors.has_value());
+        field(policy.namespace_survivors.value_or(0));
     }
+    field(config.space_override.has_value());
+    if (config.space_override) {
+        field(config.space_override->capacity().value());
+        field(config.space_override->free().value());
+        field(config.space_override->available().value());
+        field(config.space_override->read_only());
+        field(config.space_override->inodes());
+        field(config.space_override->free_inodes());
+    }
+    field(
+      config.space_error ? static_cast<std::uint64_t>(*config.space_error)
+                         : 0U);
+    field(config.write_zeroes);
+    field(static_cast<std::uint8_t>(config.failed_flush));
+    const auto configuration = storage_digest_fields(std::move(hash).final());
+    auto reservation = event_scheduler.reserve_effect(
+      descriptor, configuration);
+    if (!reservation) return runtime::failure(reservation.error());
     std::string{}.swap(config.virtual_root);
     auto owner = std::unique_ptr<fake_file_system>{new fake_file_system{
       std::move(config), std::move(*root), &event_scheduler, &faults}};
-    if (configuration) {
-        if (
-          auto observed = event_scheduler.observe_effect(
-            descriptor, *configuration, reservation);
-          !observed)
-            return runtime::failure(observed.error());
-    }
+    if (
+      auto observed = event_scheduler.observe_effect(
+        descriptor, configuration, *reservation);
+      !observed)
+        return runtime::failure(observed.error());
     return owner;
 }
 
@@ -1696,6 +1711,11 @@ seastar::future<runtime::result<void>> fake_file_system::crash() {
       }));
 }
 
+void fake_file_system::power_on() noexcept {
+    assert_current();
+    down_ = false;
+}
+
 seastar::future<runtime::result<void>> fake_file_system::stop() {
     assert_current();
     if (state_ == fake_file_system_state::stopping) {
@@ -1904,6 +1924,7 @@ fake_file_system::sync_directory(runtime::file_path path) {
     const auto existing = lookup(*metadata.path);
     if (existing) {
         operation.object = *existing;
+        metadata.sync_cover = cover_directory(*existing);
     }
     return discard_pending_value(submit(
       std::move(operation),
@@ -2157,6 +2178,8 @@ fake_file_system::prepared_directory_change::prepared_directory_change(
   , name_(std::move(name))
   , replacement_(replacement)
   , path_byte_delta_(directory_change_path_delta(directory, name_)) {
+    // A sync in flight covers the directory as it is before this change.
+    owner.copy_sync_covers(directory_id, directory);
     previous_visible_ = visible_child(*directory_, name_);
     const auto unsynced = directory_->unsynced.find(name_);
     had_unsynced_ = unsynced != directory_->unsynced.end();
@@ -2236,6 +2259,7 @@ void fake_file_system::prepared_directory_change::commit() noexcept {
     directory_->unsynced.find(name_)->second = replacement_;
     owner_->apply_path_delta(path_byte_delta_);
     owner_->mark_dirty(*owner_->find_inode(directory_id_));
+    ++owner_->namespace_changes_;
     committed_ = true;
 }
 
@@ -2304,8 +2328,15 @@ runtime::result<void> fake_file_system::apply_directory_change(
 runtime::result<fake_object_id>
 fake_file_system::create(const canonical_fake_path& path, fake_file_kind kind) {
     assert_current();
-    if (object_ids_exhausted_ || objects_.size() >= config_.maximum_objects) {
+    if (object_ids_exhausted_) {
         return runtime::failure(file_error(errc::resource_exhausted));
+    }
+    // Its objects are its inodes, as a filesystem whose count is fixed when
+    // it is made has them: none left is no space.
+    if (objects_.size() >= config_.maximum_objects) {
+        return runtime::failure(
+          runtime::make_file_error(
+            errc::resource_exhausted, runtime::file_failure_detail::no_space));
     }
     auto parent_id = lookup_parent(path);
     if (!parent_id) {
@@ -2496,30 +2527,83 @@ fake_file_system::sync_directory(fake_object_id selected_id) {
     if (!selected) return runtime::failure(file_error(errc::not_found));
     if (selected->kind != fake_file_kind::directory)
         return runtime::failure(file_error(errc::not_a_directory));
-    auto& state = std::get<directory_state>(selected->state);
+    return apply_directory_sync(selected_id, nullptr);
+}
+
+std::optional<fake_file_system::directory_cover>
+fake_file_system::cover_directory(fake_object_id id) const {
+    const auto* selected = find_inode(id);
+    if (selected == nullptr || selected->kind != fake_file_kind::directory)
+        return std::nullopt;
+    return directory_cover{
+      .directory = id,
+      .sequence = next_namespace_sequence_ - 1U,
+      .changes = namespace_changes_};
+}
+
+runtime::result<void>
+fake_file_system::sync_directory(const directory_cover& cover) {
+    assert_current();
+    // The operation's pending reference holds the directory from its
+    // submission, and an object never changes kind.
+    auto* selected = find_inode(cover.directory);
+    KWAQUE_INVARIANT(
+      fake_directory_transaction_invariant,
+      selected != nullptr && selected->kind == fake_file_kind::directory,
+      "a directory sync's cover lost its directory");
+    const auto& state = std::get<directory_state>(selected->state);
+    // A sync asked for later has already made all of it durable.
+    if (cover.changes <= state.synced_changes) {
+        observe_file_effect(0);
+        return {};
+    }
+    return apply_directory_sync(cover.directory, &cover);
+}
+
+runtime::result<void> fake_file_system::apply_directory_sync(
+  fake_object_id selected_id, const directory_cover* cover) {
+    auto& state = std::get<directory_state>(find_inode(selected_id)->state);
+    // With no cover, or one that holds no copy because no name in the
+    // directory changed since it was taken, the sync covers the directory's
+    // whole volatile delta, every name of it settled; the namespace group
+    // and change it covers are its cover's, or the device's newest.
+    const bool whole = cover == nullptr || !cover->copied;
+    const auto& covered = whole ? state.unsynced : cover->unsynced;
+    const auto sequence = cover != nullptr ? cover->sequence
+                                           : next_namespace_sequence_ - 1U;
+    const auto changes_covered = cover != nullptr ? cover->changes
+                                                  : namespace_changes_;
 
     struct sync_change final {
         std::string name;
         std::optional<fake_object_id> replacement;
         std::optional<fake_object_id> previous;
         bool inserted{false};
+        // Whether the name's volatile change is the one made durable: a
+        // change applied after the cover was taken stays volatile.
+        bool settled{true};
     };
 
     seastar::chunked_vector<sync_change> changes;
-    changes.reserve(state.unsynced.size());
+    changes.reserve(covered.size());
     seastar::chunked_vector<std::uint64_t> maybe_unreachable;
-    maybe_unreachable.reserve(state.unsynced.size());
+    maybe_unreachable.reserve(covered.size());
     std::int64_t path_delta = 0;
-    for (const auto& [name, replacement] : state.unsynced) {
+    for (const auto& [name, replacement] : covered) {
         const auto existing = state.durable.find(name);
         const std::optional<fake_object_id> previous
           = existing == state.durable.end()
               ? std::optional<fake_object_id>{}
               : std::optional<fake_object_id>{existing->second};
+        const auto current = whole ? state.unsynced.end()
+                                   : state.unsynced.find(name);
+        const bool settled
+          = whole
+            || (current != state.unsynced.end() && current->second == replacement);
         if (previous && (!replacement || *previous != *replacement)) {
             maybe_unreachable.push_back(previous->value());
         }
-        path_delta -= static_cast<std::int64_t>(name.size());
+        if (settled) path_delta -= static_cast<std::int64_t>(name.size());
         if (replacement && !previous) {
             path_delta += static_cast<std::int64_t>(name.size());
         } else if (!replacement && previous) {
@@ -2530,6 +2614,7 @@ fake_file_system::sync_directory(fake_object_id selected_id) {
             .name = name,
             .replacement = replacement,
             .previous = previous,
+            .settled = settled,
           });
     }
 
@@ -2579,10 +2664,12 @@ fake_file_system::sync_directory(fake_object_id selected_id) {
         } else if (change.previous) {
             state.durable.erase(change.name);
         }
+        if (!whole && change.settled) state.unsynced.erase(change.name);
     }
-    state.unsynced.clear();
-    state.synced_sequence = next_namespace_sequence_ - 1U;
-    clear_dirty(*find_inode(selected_id));
+    if (whole) state.unsynced.clear();
+    state.synced_sequence = std::max(state.synced_sequence, sequence);
+    state.synced_changes = std::max(state.synced_changes, changes_covered);
+    if (state.unsynced.empty()) clear_dirty(*find_inode(selected_id));
     apply_path_delta(path_delta);
     collect_unreachable_from(std::move(maybe_unreachable));
     if (config_.crash_policy) prune_namespace_history();
@@ -2805,6 +2892,8 @@ runtime::result<byte_count> fake_file_system::write(
                             / fake_file_page_bytes;
     updates.reserve(static_cast<std::size_t>(final_page - first_page + 1U));
 
+    // A flush in flight covers the file as it is before this write.
+    copy_covers(id, file);
     std::size_t copied = 0;
     for (auto page_index = first_page; page_index <= final_page; ++page_index) {
         page initial{};
@@ -2838,13 +2927,16 @@ runtime::result<byte_count> fake_file_system::write(
           });
     }
 
+    // The new change count, stamped on every page this write changes.
+    const auto stamp = file.changes + 1U;
     try {
         for (auto& update : updates) {
             if (update.existed) {
                 continue;
             }
             const auto [position, inserted] = file.visible_pages.try_emplace(
-              update.index, page_state{.bytes = update.replacement});
+              update.index,
+              page_state{.bytes = update.replacement, .stamp = stamp});
             static_cast<void>(position);
             KWAQUE_INVARIANT(
               fake_storage_transaction_invariant,
@@ -2867,8 +2959,10 @@ runtime::result<byte_count> fake_file_system::write(
         if (!update.inserted) {
             auto& page = file.visible_pages.find(update.index)->second;
             page.bytes = std::move(update.replacement);
+            page.stamp = stamp;
         }
     }
+    file.changes = stamp;
     file.visible_size = new_size;
     mark_dirty(*object);
     return byte_count{static_cast<std::uint64_t>(bytes.size())};
@@ -2979,6 +3073,10 @@ fake_file_system::prepare_truncate(fake_object_id id, std::uint64_t size) {
             errc::resource_exhausted, runtime::file_failure_detail::no_space));
     }
 
+    // A flush in flight covers the file as it is before this truncation.
+    // A partial resize commits later; a flush asked for meanwhile copies
+    // its own cover.
+    if (size != previous_size) copy_covers(id, file);
     prepared_truncate prepared{
       .object = id,
       .size = size,
@@ -3036,8 +3134,17 @@ void fake_file_system::commit_truncate(prepared_truncate prepared) noexcept {
       file.visible_size == prepared.previous_size
         && retained_size(file) == prepared.retained_before,
       "prepared truncate observed intervening file state");
+    const bool changed = prepared.size != prepared.previous_size;
+    KWAQUE_INVARIANT(
+      fake_storage_transaction_invariant,
+      !changed || file.uncopied_covers == 0,
+      "truncate committed under an uncopied flush cover");
+    // The new change count, stamped on the tail page this truncation
+    // rewrites.
+    const auto stamp = file.changes + (changed ? 1U : 0U);
 
     if (!prepared.tail_node.empty()) {
+        prepared.tail_node.mapped().stamp = stamp;
         auto inserted = file.visible_pages.insert(
           std::move(prepared.tail_node));
         KWAQUE_INVARIANT(
@@ -3067,10 +3174,12 @@ void fake_file_system::commit_truncate(prepared_truncate prepared) noexcept {
               found != file.visible_pages.end(),
               "truncate tail override disappeared before commit");
             found->second.bytes = std::move(*prepared.tail);
+            found->second.stamp = stamp;
         }
     }
     file.visible_size = prepared.size;
-    if (prepared.size != prepared.previous_size) {
+    if (changed) {
+        file.changes = stamp;
         mark_dirty(*object);
     }
 }
@@ -3081,29 +3190,22 @@ runtime::result<void> fake_file_system::flush(const canonical_fake_path& path) {
     if (!id) {
         return runtime::failure(id.error());
     }
-    return flush(*id);
+    return flush(*id, std::nullopt);
 }
 
-runtime::result<void> fake_file_system::flush(fake_object_id id) {
-    assert_current();
-    auto* object = find_inode(id);
-    if (object == nullptr) {
-        return runtime::failure(file_error(errc::not_found));
-    }
-    if (object->kind != fake_file_kind::regular) {
-        return runtime::failure(file_error(errc::is_a_directory));
-    }
-    auto& file = std::get<regular_file_state>(object->state);
-    const auto before = retained_size(file);
+template<typename Pages, typename Skip>
+void fake_file_system::stage_durable_pages(
+  regular_file_state& file, const Pages& pages, Skip skip) {
     seastar::chunked_vector<std::uint64_t> inserted_pages;
-    inserted_pages.reserve(file.visible_pages.size());
+    if constexpr (std::ranges::sized_range<const Pages>)
+        inserted_pages.reserve(std::ranges::size(pages));
     try {
-        for (const auto& [page_index, visible] : file.visible_pages) {
-            if (file.durable_pages.contains(page_index)) {
+        for (const auto& [page_index, page] : pages) {
+            if (
+              skip(page_index, page) || file.durable_pages.contains(page_index))
                 continue;
-            }
             const auto [position, inserted] = file.durable_pages.try_emplace(
-              page_index, page_state{.bytes = visible.bytes});
+              page_index, page);
             static_cast<void>(position);
             KWAQUE_INVARIANT(
               fake_storage_transaction_invariant,
@@ -3123,27 +3225,134 @@ runtime::result<void> fake_file_system::flush(fake_object_id id) {
         }
         throw;
     }
+}
 
+runtime::result<void>
+fake_file_system::flush(fake_object_id id, std::optional<page_range> kept) {
+    assert_current();
+    auto* object = find_inode(id);
+    if (object == nullptr) {
+        return runtime::failure(file_error(errc::not_found));
+    }
+    if (object->kind != fake_file_kind::regular) {
+        return runtime::failure(file_error(errc::is_a_directory));
+    }
+    auto& file = std::get<regular_file_state>(object->state);
+    const auto lost = [&file,
+                       kept](std::uint64_t index, const page_state& visible) {
+        return (!kept || index < kept->first || index > kept->last)
+               && forgotten(file, visible);
+    };
+    const auto before = retained_size(file);
+    stage_durable_pages(file, file.visible_pages, lost);
+
+    // A durable truncation drops what it cut: every durable page past the
+    // cut but one a volatile write made durable here.
     if (file.cleared_from_page) {
         for (auto current = file.durable_pages.begin();
              current != file.durable_pages.end();) {
             const auto visible = file.visible_pages.find(current->first);
             if (
               current->first >= *file.cleared_from_page
-              && visible == file.visible_pages.end()) {
+              && (visible == file.visible_pages.end()
+                  || lost(visible->first, visible->second))) {
                 current = file.durable_pages.erase(current);
             } else {
                 ++current;
             }
         }
     }
-    for (const auto& [page_index, visible] : file.visible_pages) {
-        file.durable_pages.find(page_index)->second.bytes = visible.bytes;
+    // Forgotten pages stay volatile: readable, never durable.
+    for (auto visible = file.visible_pages.begin();
+         visible != file.visible_pages.end();) {
+        if (lost(visible->first, visible->second)) {
+            ++visible;
+            continue;
+        }
+        file.durable_pages.find(visible->first)->second = visible->second;
+        visible = file.visible_pages.erase(visible);
     }
     file.durable_size = file.visible_size;
-    file.visible_pages.clear();
+    file.durable_size_stamp = file.changes;
     file.cleared_from_page.reset();
-    clear_dirty(*object);
+    if (file.visible_pages.empty()) clear_dirty(*object);
+    static_cast<void>(update_retained_capacity(before, retained_size(file)));
+    return {};
+}
+
+runtime::result<void>
+fake_file_system::flush(fake_object_id id, const flush_cover& cover) {
+    assert_current();
+    auto* object = find_inode(id);
+    if (object == nullptr) {
+        return runtime::failure(file_error(errc::not_found));
+    }
+    if (object->kind != fake_file_kind::regular) {
+        return runtime::failure(file_error(errc::is_a_directory));
+    }
+    auto& file = std::get<regular_file_state>(object->state);
+    // Nothing was applied since it was asked for: it covers everything.
+    if (file.changes == cover.changes) return flush(id, std::nullopt);
+    KWAQUE_INVARIANT(
+      fake_storage_transaction_invariant,
+      cover.copied,
+      "a flush cover was not copied before its file changed");
+    // The size it covers, unless a flush asked for later already made a
+    // size durable; a synchronized write that grew the durable size since
+    // keeps it. Under revert, a flush that failed and took back every change
+    // this one covers took back their size too: this one makes none durable.
+    const bool sized = cover.changes > file.durable_size_stamp
+                       && !(
+                         config_.failed_flush == fake_failed_flush::revert
+                         && cover.changes <= file.forgotten_through);
+    const auto size = !sized ? file.durable_size
+                      : file.durable_grown_stamp > cover.changes
+                        ? std::max(cover.size, file.durable_size)
+                        : cover.size;
+    const auto covered = [&file](const page_state& page) {
+        return !forgotten(file, page);
+    };
+    const auto before = retained_size(file);
+    const auto after = std::max(file.visible_size, size);
+    if (
+      after > before
+      && after - before
+           > config_.logical_capacity.value() - retained_capacity_.value()) {
+        return runtime::failure(
+          runtime::make_file_error(
+            errc::resource_exhausted, runtime::file_failure_detail::no_space));
+    }
+    stage_durable_pages(
+      file, cover.pages, [&covered](std::uint64_t, const page_state& page) {
+          return !covered(page);
+      });
+    // A covered truncation drops what it cut and no later write made
+    // durable, but the pages this flush makes durable.
+    if (cover.cleared_from_page) {
+        for (auto current = file.durable_pages.begin();
+             current != file.durable_pages.end();) {
+            const auto page = cover.pages.find(current->first);
+            if (
+              current->first >= *cover.cleared_from_page
+              && current->second.stamp <= cover.changes
+              && (page == cover.pages.end() || !covered(page->second))) {
+                current = file.durable_pages.erase(current);
+            } else {
+                ++current;
+            }
+        }
+    }
+    // Covered bytes replace older durable bytes, never newer ones.
+    for (const auto& [page_index, page] : cover.pages) {
+        if (!covered(page)) continue;
+        auto& durable = file.durable_pages.find(page_index)->second;
+        if (durable.stamp <= page.stamp) durable = page;
+    }
+    if (sized) {
+        file.durable_size = size;
+        file.durable_size_stamp = cover.changes;
+    }
+    // What was applied later stays volatile: reads still find it first.
     static_cast<void>(update_retained_capacity(before, retained_size(file)));
     return {};
 }
@@ -3165,59 +3374,140 @@ runtime::result<void> fake_file_system::flush_written(
         return runtime::failure(file_error(errc::is_a_directory));
     }
     auto& file = std::get<regular_file_state>(object->state);
-    // A pending truncation commits with the metadata that makes this data
-    // readable, so keep the complete model consistent instead.
-    if (file.cleared_from_page) {
-        return flush(id);
-    }
     const auto first_page = position / fake_file_page_bytes;
     const auto final_page = (position + length - 1U) / fake_file_page_bytes;
-    seastar::chunked_vector<std::uint64_t> inserted_pages;
-    try {
-        for (auto page_index = first_page; page_index <= final_page;
-             ++page_index) {
-            const auto visible = file.visible_pages.find(page_index);
-            if (
-              visible == file.visible_pages.end()
-              || file.durable_pages.contains(page_index)) {
-                continue;
-            }
-            const auto [inserted_position, inserted]
-              = file.durable_pages.try_emplace(
-                page_index, page_state{.bytes = visible->second.bytes});
-            static_cast<void>(inserted_position);
-            KWAQUE_INVARIANT(
-              fake_storage_transaction_invariant,
-              inserted,
-              "new durable page was already present");
-            try {
-                inserted_pages.push_back(page_index);
-            } catch (...) {
-                file.durable_pages.erase(page_index);
-                throw;
-            }
-        }
-    } catch (...) {
-        for (const auto page_index : inserted_pages) {
-            file.durable_pages.erase(page_index);
-        }
-        throw;
+    // A pending truncation commits with the metadata that makes this data
+    // readable: everything applied up to this write's completion becomes
+    // durable. This write's own pages are durable even if a failed flush
+    // forgot the rest.
+    if (file.cleared_from_page) {
+        return flush(id, page_range{.first = first_page, .last = final_page});
     }
-    for (auto page_index = first_page; page_index <= final_page; ++page_index) {
-        const auto visible = file.visible_pages.find(page_index);
-        if (visible == file.visible_pages.end()) {
-            continue;
-        }
-        file.durable_pages.find(page_index)->second.bytes
-          = visible->second.bytes;
-        file.visible_pages.erase(visible);
+    const std::ranges::subrange written{
+      file.visible_pages.lower_bound(first_page),
+      file.visible_pages.upper_bound(final_page)};
+    stage_durable_pages(
+      file, written, [](std::uint64_t, const page_state&) { return false; });
+    for (auto visible = written.begin(); visible != written.end();) {
+        file.durable_pages.find(visible->first)->second = visible->second;
+        visible = file.visible_pages.erase(visible);
     }
-    file.durable_size = std::max(
-      file.durable_size, std::min(file.visible_size, position + length));
+    if (
+      const auto reached = std::min(file.visible_size, position + length);
+      reached > file.durable_size) {
+        file.durable_size = reached;
+        file.durable_grown_stamp = file.changes;
+    }
     if (file.visible_pages.empty() && file.durable_size == file.visible_size) {
         clear_dirty(*object);
     }
     return {};
+}
+
+void fake_file_system::copy_covers(
+  fake_object_id id, regular_file_state& file) {
+    if (file.uncopied_covers == 0) return;
+    pending_.copy_keys(pending_ids_);
+    for (const auto value : pending_ids_) {
+        auto* operation = pending_.find(value);
+        if (
+          operation == nullptr || operation->kind != pending_kind::flush
+          || operation->object != id)
+            continue;
+        auto* io = std::get_if<native_io_operation>(&operation->payload);
+        if (io == nullptr || !io->cover || io->cover->copied) continue;
+        KWAQUE_INVARIANT(
+          fake_storage_transaction_invariant,
+          io->cover->changes == file.changes,
+          "uncopied flush cover outlived a change to its file");
+        io->cover->pages = file.visible_pages;
+        io->cover->copied = true;
+        --file.uncopied_covers;
+    }
+}
+
+void fake_file_system::copy_sync_covers(
+  fake_object_id id, directory_state& directory) {
+    if (directory.uncopied_covers == 0) return;
+    pending_.copy_keys(pending_ids_);
+    for (const auto value : pending_ids_) {
+        auto* operation = pending_.find(value);
+        auto* metadata = operation == nullptr ? nullptr
+                                              : std::get_if<metadata_operation>(
+                                                  &operation->payload);
+        if (
+          metadata == nullptr || !metadata->sync_cover
+          || metadata->sync_cover->copied
+          || metadata->sync_cover->directory != id)
+            continue;
+        auto& cover = *metadata->sync_cover;
+        cover.unsynced = directory.unsynced;
+        cover.copied = true;
+        --directory.uncopied_covers;
+        // The sync holds what its cover names until it finishes: it may make
+        // a name durable whose volatile link is gone by then.
+        for (const auto& [name, child] : cover.unsynced) {
+            static_cast<void>(name);
+            if (child) ++find_inode(*child)->pending_references;
+        }
+    }
+}
+
+void fake_file_system::forget_failed_flush(
+  const pending_operation& operation) noexcept {
+    if (config_.failed_flush == fake_failed_flush::retain) return;
+    if (config_.failed_flush != fake_failed_flush::forget_device) {
+        auto* object = operation.object ? find_inode(*operation.object)
+                                        : nullptr;
+        if (object == nullptr || object->kind != fake_file_kind::regular)
+            return;
+        auto& file = std::get<regular_file_state>(object->state);
+        // The writes it covered: those applied when it was asked for. Every
+        // flush of a regular file takes its cover when it is submitted.
+        const auto* io = std::get_if<native_io_operation>(&operation.payload);
+        KWAQUE_INVARIANT(
+          fake_storage_transaction_invariant,
+          io != nullptr && io->cover.has_value(),
+          "a flush of a regular file has no cover");
+        file.forgotten_through = std::max(
+          file.forgotten_through, io->cover->changes);
+        if (config_.failed_flush == fake_failed_flush::revert)
+            revert_forgotten(*object, file);
+        return;
+    }
+    // The device lost every write it held and had not made durable. A file
+    // with no volatile state is clean, so the dirty list holds every one.
+    for (auto id = dirty_head_; id != 0;) {
+        auto& object = *find_inode(fake_object_id{id});
+        id = object.dirty_next;
+        if (object.kind != fake_file_kind::regular) continue;
+        auto& file = std::get<regular_file_state>(object.state);
+        file.forgotten_through = file.changes;
+    }
+}
+
+void fake_file_system::revert_forgotten(
+  inode& object, regular_file_state& file) noexcept {
+    // Every forgotten page reads back as its durable content: without its
+    // volatile copy, a read falls through to the durable page. The change
+    // count stays, so a flush in flight whose cover was not copied covers
+    // what it covered before, which never held these pages durable anyway.
+    for (auto at = file.visible_pages.begin();
+         at != file.visible_pages.end();) {
+        if (forgotten(file, at->second))
+            at = file.visible_pages.erase(at);
+        else
+            ++at;
+    }
+    // A file whose every change the failed flush covered is its durable
+    // state again, its size and any truncation it had pending included.
+    if (file.changes > file.forgotten_through || !file.visible_pages.empty())
+        return;
+    const auto before = retained_size(file);
+    file.visible_size = file.durable_size;
+    file.cleared_from_page.reset();
+    static_cast<void>(update_retained_capacity(before, retained_size(file)));
+    clear_dirty(object);
 }
 
 runtime::result<void>
@@ -3225,8 +3515,100 @@ fake_file_system::prepare_selective_crash(fake_operation_id active) {
     if (crash_ || crash_epoch_ == UINT64_MAX)
         return runtime::failure(file_error(errc::out_of_range));
     const auto& policy = *config_.crash_policy;
+    auto state = std::make_unique<crash_state>(active, crash_epoch_ + 1U);
+    state->charge(16_KiB, policy.maximum_scratch_bytes.value());
+    // Writes the device is still taking: a crash may leave any of their
+    // granules, as a direct write's sectors land apart. One the crash
+    // interrupted counts too, and so does one whose fault tears or corrupts
+    // it, laying what its fault lays; one that carries another injected
+    // fault, or would not fit the device, does not.
+    pending_.copy_keys(pending_ids_);
+    std::ranges::sort(pending_ids_);
+    std::uint64_t growth = 0;
+    std::uint64_t in_flight_pages = 0;
+    for (const auto value : pending_ids_) {
+        auto* operation = pending_.find(value);
+        if (operation == nullptr || operation->kind != pending_kind::write)
+            continue;
+        const auto action = operation->fault.action();
+        const bool own
+          = action == runtime::fault_action::none
+            || (value == active.value() && action == runtime::fault_action::crash);
+        if (
+          !own && action != runtime::fault_action::torn_write
+          && action != runtime::fault_action::corrupt)
+            continue;
+        auto* io = std::get_if<native_io_operation>(&operation->payload);
+        const auto* target = operation->object ? find_inode(*operation->object)
+                                               : nullptr;
+        if (
+          io == nullptr || target == nullptr
+          || target->kind != fake_file_kind::regular
+          || io->generation != generation_ || io->snapshot.size() == 0)
+            continue;
+        const auto& file = std::get<regular_file_state>(target->state);
+        auto bytes = action == runtime::fault_action::torn_write
+                       ? io->snapshot.share(
+                           0, static_cast<std::size_t>(operation->fault_a))
+                       : io->snapshot.share();
+        const auto end = io->position + bytes.size();
+        const auto extra = end > retained_size(file) ? end - retained_size(file)
+                                                     : 0U;
+        if (
+          extra > config_.logical_capacity.value() - retained_capacity_.value()
+                    - growth)
+            continue;
+        // The bit a corrupting fault flips, or, for a write with no fault of
+        // its own, one the crash flips by its chance.
+        const storage_fault_context at{
+          .scope = config_.device_scope << 8U,
+          .object = operation->object->value(),
+          .generation = generation_,
+          .position = io->position,
+          .epoch = state->epoch};
+        std::optional<std::uint64_t> flipped;
+        if (action == runtime::fault_action::corrupt)
+            flipped = operation->fault_a * 8U + operation->fault_b;
+        else if (
+          own
+          && storage_survives(
+            faults_->master_seed(),
+            {.scope = at.scope | 0x85U,
+             .object = at.object,
+             .generation = at.generation,
+             .position = at.position,
+             .epoch = at.epoch},
+            policy.corrupt_percent))
+            flipped = storage_draw(
+              faults_->master_seed(),
+              {.scope = at.scope | 0x86U,
+               .object = at.object,
+               .generation = at.generation,
+               .position = at.position,
+               .epoch = at.epoch},
+              bytes.size() * 8U);
+        if (flipped) {
+            state->charge(bytes.size(), policy.maximum_scratch_bytes.value());
+            auto copied = seastar::temporary_buffer<char>(
+              bytes.get(), bytes.size());
+            copied.get_write()[*flipped / 8U] ^= static_cast<char>(
+              1U << (*flipped % 8U));
+            bytes = std::move(copied);
+        }
+        growth += extra;
+        in_flight_pages += page_count(bytes.size()) + 1U;
+        state->charge(
+          sizeof(crash_state::in_flight_write) + 64U,
+          policy.maximum_scratch_bytes.value());
+        state->in_flight.push_back(
+          {*operation->object, io->position, std::move(bytes)});
+    }
+    // Every page a crash walks: the retained ones, one an object, those the
+    // writes in flight lay and those between a file's end and a write in
+    // flight past it.
     const auto pages = retained_capacity_.value() / fake_file_page_bytes
-                       + objects_.size() + 1U;
+                       + objects_.size() + 1U + in_flight_pages
+                       + growth / fake_file_page_bytes;
     const auto work = pages
                         * (fake_file_page_bytes / policy.granule_bytes + 16U)
                       + (objects_.size() + retained_path_bytes_
@@ -3240,8 +3622,6 @@ fake_file_system::prepare_selective_crash(fake_operation_id active) {
            > scheduler_->limits().total_events()
                - scheduler_->executed_events())
         return runtime::failure(file_error(errc::resource_exhausted));
-    auto state = std::make_unique<crash_state>(active, crash_epoch_ + 1U);
-    state->charge(16_KiB, policy.maximum_scratch_bytes.value());
     auto ids = scheduler_->reserve_event_id(continuations);
     auto slot = scheduler_->reserve_event_slot();
     auto work_trace = scheduler_->reserve_trace(
@@ -3306,11 +3686,10 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
         word(policy.data_percent);
         word(policy.eof_percent);
         word(policy.namespace_percent);
+        word(policy.corrupt_percent);
         word(policy.granule_bytes);
-        if (policy.namespace_survivors) {
-            word(namespace_survivors_tag);
-            word(*policy.namespace_survivors);
-        }
+        word(policy.namespace_survivors.has_value());
+        word(policy.namespace_survivors.value_or(0));
         auto required = [&](std::uint64_t object) {
             if (!state.required.contains(object)) {
                 state.charge(128, policy.maximum_scratch_bytes.value());
@@ -3397,6 +3776,15 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
             }
             if (pause()) co_await crash_pause{*this};
         }
+        // Files a write in flight reaches are visited as dirty ones are.
+        for (const auto& write : state.in_flight) {
+            check();
+            auto* target = find_inode(write.object);
+            if (target == nullptr || target->crash_dirty) continue;
+            state.charge(16U, policy.maximum_scratch_bytes.value());
+            state.marked.push_back(write.object.value());
+            mark_dirty(*target);
+        }
         // Retain synced backing; overlay selected current granules. No dense
         // file/store clone is made, and unchanged/full surviving pages alias.
         for (auto object_id = dirty_head_; object_id != 0;) {
@@ -3439,6 +3827,24 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
                 continue;
             }
             auto& file = std::get<regular_file_state>(object.state);
+            // A write in flight is laid over the file as if the device had
+            // taken it without answering; its granules and the end it
+            // reaches are then drawn as a completed write's are.
+            std::uint64_t in_flight_end = 0;
+            for (const auto& write : state.in_flight)
+                if (write.object == object.id)
+                    in_flight_end = std::max<std::uint64_t>(
+                      in_flight_end, write.position + write.bytes.size());
+            const auto visible_end = std::max(file.visible_size, in_flight_end);
+            const auto reached = [&state, &object](std::uint64_t index) {
+                const auto base = index * fake_file_page_bytes;
+                return std::ranges::any_of(
+                  state.in_flight, [&object, base](const auto& write) {
+                      return write.object == object.id
+                             && write.position < base + fake_file_page_bytes
+                             && base < write.position + write.bytes.size();
+                  });
+            };
             const bool eof = storage_survives(
               faults_->master_seed(),
               {(config_.device_scope << 8U) | 0x81U,
@@ -3447,7 +3853,26 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
                0,
                state.epoch},
               policy.eof_percent);
-            const auto size = eof ? file.visible_size : file.durable_size;
+            auto size = eof ? visible_end : file.durable_size;
+            // Or an end the unsynced writes reached on the way: each granule
+            // boundary past the synced end survives while its own draw keeps
+            // it, as the size grows write by write.
+            if (!eof && policy.eof_percent != 0)
+                for (auto end = (file.durable_size / policy.granule_bytes + 1U)
+                                * policy.granule_bytes;
+                     end < visible_end;
+                     end += policy.granule_bytes) {
+                    if (!storage_survives(
+                          faults_->master_seed(),
+                          {(config_.device_scope << 8U) | 0x84U,
+                           object.id.value(),
+                           original_generation,
+                           end,
+                           state.epoch},
+                          policy.eof_percent))
+                        break;
+                    size = end;
+                }
             state.charge(
               2U * sizeof(crash_state::file_change),
               policy.maximum_scratch_bytes.value());
@@ -3455,16 +3880,19 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
             word(object.id.value());
             word(file.durable_size);
             word(file.visible_size);
+            word(in_flight_end);
             word(size);
             // Numeric page order is independent of hash capacity and allocation
-            // history. Sparse positions are bounded by retained logical extent.
+            // history. Sparse positions are bounded by retained logical extent
+            // and the writes in flight.
             for (std::uint64_t index = 0;
-                 index < page_count(retained_size(file));
+                 index < page_count(std::max(retained_size(file), visible_end));
                  ++index) {
                 check();
+                const bool overlaid = in_flight_end != 0 && reached(index);
                 if (
                   !file.visible_pages.contains(index)
-                  && !file.durable_pages.contains(index)) {
+                  && !file.durable_pages.contains(index) && !overlaid) {
                     if (pause()) co_await crash_pause{*this};
                     continue;
                 }
@@ -3476,18 +3904,41 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
                 if (index < page_count(size)) {
                     page mixed{};
                     if (old_page) mixed = *old_page;
+                    // A forgotten page is what the device held before it.
                     const auto current = file.visible_pages.find(index);
                     page_pointer current_page
                       = current != file.visible_pages.end()
+                            && !forgotten(file, current->second)
                           ? current->second.bytes
                         : index < file.cleared_from_page.value_or(UINT64_MAX)
                           ? old_page
                           : page_pointer{};
                     const auto base = index * fake_file_page_bytes;
+                    if (overlaid) {
+                        page laid{};
+                        if (current_page) laid = *current_page;
+                        for (const auto& write : state.in_flight) {
+                            if (write.object != object.id) continue;
+                            const auto from = std::max<std::uint64_t>(
+                              write.position, base);
+                            const auto to = std::min<std::uint64_t>(
+                              write.position + write.bytes.size(),
+                              base + fake_file_page_bytes);
+                            if (from >= to) continue;
+                            std::memcpy(
+                              laid.data() + (from - base),
+                              write.bytes.get() + (from - write.position),
+                              static_cast<std::size_t>(to - from));
+                        }
+                        state.charge(
+                          8_KiB, policy.maximum_scratch_bytes.value());
+                        current_page = seastar::make_lw_shared<page>(
+                          std::move(laid));
+                    }
                     for (std::size_t at = 0; at < fake_file_page_bytes;
                          at += policy.granule_bytes) {
                         const auto end = std::min<std::uint64_t>(
-                          base + at + policy.granule_bytes, file.visible_size);
+                          base + at + policy.granule_bytes, visible_end);
                         if (base + at < end) {
                             const bool keep = storage_survives(
                               faults_->master_seed(),
@@ -3588,10 +4039,11 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
         for (auto& change : state.pages) {
             auto& file = std::get<regular_file_state>(
               find_inode(change.object)->state);
-            if (change.replacement)
-                file.durable_pages.find(change.index)->second.bytes = std::move(
-                  change.replacement);
-            else
+            if (change.replacement) {
+                auto& durable = file.durable_pages.find(change.index)->second;
+                durable.bytes = std::move(change.replacement);
+                durable.stamp = file.changes;
+            } else
                 file.durable_pages.erase(change.index);
             if (pause()) co_await crash_pause{*this};
         }
@@ -3604,6 +4056,7 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
                 if (pause()) co_await crash_pause{*this};
             }
             file.visible_size = file.durable_size = change.size;
+            file.durable_size_stamp = file.changes;
             file.cleared_from_page.reset();
             static_cast<void>(update_retained_capacity(before, change.size));
             clear_dirty(object);
@@ -3658,6 +4111,18 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
                   .durable.erase(change.name);
             if (pause()) co_await crash_pause{*this};
         }
+        for (const auto id : state.marked) {
+            clear_dirty(*find_inode(fake_object_id{id}));
+            if (pause()) co_await crash_pause{*this};
+        }
+    }
+    while (!state.in_flight.empty()) {
+        state.in_flight.pop_back();
+        if (pause()) co_await crash_pause{*this};
+    }
+    while (!state.marked.empty()) {
+        state.marked.pop_back();
+        if (pause()) co_await crash_pause{*this};
     }
     while (!state.pages.empty()) {
         state.pages.pop_back();
@@ -3787,9 +4252,15 @@ void fake_file_system::finish_selective_crash(
       fake_storage_transaction_invariant,
       operation != nullptr,
       "crash lost its completion owner");
+    // A crash that failed before it took effect rolled the device back and
+    // kept its handles, so the device stays up; the operations in flight
+    // were aborted when it began, as for any crash.
+    const bool crashed = crash_ && crash_->committed;
     crash_.reset();
-    if (state_ != fake_file_system_state::stopping)
+    if (state_ != fake_file_system_state::stopping) {
         state_ = fake_file_system_state::open;
+        if (crashed) down_ = true;
+    }
     operation_changed_.broadcast();
     runtime::result<void> result;
     try {
@@ -4046,6 +4517,7 @@ fake_file_system::begin_partial_resize(fake_operation_id active) {
         return runtime::failure(applied.error());
     }
     operation.completion_event = *applied;
+    ++partial_resizes_;
     return {};
 }
 
@@ -4095,6 +4567,7 @@ void fake_file_system::apply_crash(fake_operation_id active) noexcept {
     ++crash_epoch_;
     restore_durable_state();
     state_ = fake_file_system_state::open;
+    down_ = true;
     operation_changed_.broadcast();
     if (operation->kind == pending_kind::crash_control) {
         finish(*operation, pending_value{std::monostate{}}, true);
@@ -4125,6 +4598,7 @@ void fake_file_system::apply_partial_resize(fake_operation_id active) noexcept {
       "partial resize apply lost its prepared transaction");
     auto prepared = std::move(*operation->truncate_commit);
     operation->truncate_commit.reset();
+    --partial_resizes_;
     commit_truncate(std::move(prepared));
     finish(*operation, runtime::failure(file_error(errc::io_failure)), true);
 }
@@ -4313,7 +4787,11 @@ runtime::result<void> fake_file_system::validate_submission(
   byte_count retained_bytes,
   std::uint64_t retained_path_bytes,
   bool open_slot) const noexcept {
-    if (state_ == fake_file_system_state::crashing || down_) {
+    // A device that is down takes another crash, which finds nothing more
+    // to lose, and nothing else.
+    if (
+      state_ == fake_file_system_state::crashing
+      || (down_ && kind != pending_kind::crash_control)) {
         return runtime::failure(file_error(errc::unavailable));
     }
     if (state_ != fake_file_system_state::open) {
@@ -4512,6 +4990,24 @@ fake_file_system::submit_file_operation(
     io.generation = generation;
     io.intent.emplace(intent);
     io.handle = std::move(handle);
+    if (kind == pending_kind::flush) {
+        // The flush covers what was applied to the file when it was asked
+        // for; its completion makes only that durable.
+        if (
+          const auto* target = find_inode(object);
+          target != nullptr && target->kind == fake_file_kind::regular) {
+            const auto& file = std::get<regular_file_state>(target->state);
+            io.cover.emplace(
+              flush_cover{
+                .size = file.visible_size,
+                .cleared_from_page = file.cleared_from_page,
+                .changes = file.changes});
+            if (partial_resizes_ != 0) {
+                io.cover->pages = file.visible_pages;
+                io.cover->copied = true;
+            }
+        }
+    }
     if (kind == pending_kind::bulk_read && bytes != 0) {
         io.snapshot = seastar::temporary_buffer<char>(
           static_cast<std::size_t>(bytes));
@@ -4833,6 +5329,27 @@ fake_file_system::submit(
     if (pending_.at(id.value()).object) {
         ++find_inode(*pending_.at(id.value()).object)->pending_references;
     }
+    if (
+      const auto* flushing = std::get_if<native_io_operation>(
+        &pending_.at(id.value()).payload);
+      flushing != nullptr && flushing->cover && !flushing->cover->copied)
+        ++std::get<regular_file_state>(
+            find_inode(*pending_.at(id.value()).object)->state)
+            .uncopied_covers;
+    // A directory sync's cover holds no copy until a name in its directory
+    // changes; the directory counts it until then.
+    if (
+      const auto* held = std::get_if<metadata_operation>(
+        &pending_.at(id.value()).payload);
+      held != nullptr && held->sync_cover) {
+        KWAQUE_INVARIANT(
+          fake_directory_transaction_invariant,
+          !held->sync_cover->copied,
+          "a directory sync's cover was copied before it was submitted");
+        ++std::get<directory_state>(
+            find_inode(held->sync_cover->directory)->state)
+            .uncopied_covers;
+    }
     static_cast<void>(issue_operation_id());
     ++pending_operations_;
     pending_reads_ += is_read_operation(pending_.at(id.value()).kind);
@@ -4951,6 +5468,8 @@ void fake_file_system::finish_exception(
     const auto kind = operation.kind;
     const bool open_slot = operation.open_slot;
     const auto object = operation.object;
+    release_flush_cover(operation);
+    auto cover = take_sync_cover(operation);
     const auto erased = pending_.erase(id.value());
     KWAQUE_INVARIANT(
       fake_storage_transaction_invariant,
@@ -4968,6 +5487,7 @@ void fake_file_system::finish_exception(
         --find_inode(*object)->pending_references;
         collect_unreachable(*object);
     }
+    release_sync_cover(cover);
     completion.set_exception(exception);
     if (
       state_ == fake_file_system_state::stopping && pending_operations_ == 0) {
@@ -5171,6 +5691,8 @@ fake_file_system::apply_file_failure(pending_operation& operation) {
       decision.action() == runtime::fault_action::file_failure_before_effect) {
         if (io && io->intent) static_cast<void>(io->intent->retrieve());
         observe_file_effect(0, false);
+        if (operation.kind == pending_kind::flush)
+            forget_failed_flush(operation);
         return runtime::failure(failure);
     }
     const auto position = io ? io->position : 0U;
@@ -5232,6 +5754,8 @@ fake_file_system::apply(pending_operation& operation) {
           "native DMA buffer changed before simulated completion");
     }
     if (operation.fault.action() == runtime::fault_action::error) {
+        if (operation.kind == pending_kind::flush)
+            forget_failed_flush(operation);
         return runtime::failure(file_error(errc::fault_injected));
     }
     if (operation.fault.action() == runtime::fault_action::partial_resize) {
@@ -5291,7 +5815,7 @@ fake_file_system::apply(pending_operation& operation) {
         return pending_value{std::move(*page)};
     }
     case pending_kind::cursor_sync: {
-        auto result = sync_directory(*metadata->cursor->object);
+        auto result = sync_directory(*metadata->sync_cover);
         if (!result) return runtime::failure(result.error());
         return pending_value{std::monostate{}};
     }
@@ -5344,8 +5868,17 @@ fake_file_system::apply(pending_operation& operation) {
               fake_storage_transaction_invariant,
               free.has_value(),
               "retained bytes exceeded configured capacity");
+            // Every object, a file or a directory, takes one of its inodes.
+            const std::uint64_t inodes = config_.maximum_objects;
+            const std::uint64_t used = std::min<std::uint64_t>(
+              objects_.size(), inodes);
             return runtime::file_system_space::make(
-              config_.logical_capacity, *free, *free, false);
+              config_.logical_capacity,
+              *free,
+              *free,
+              false,
+              inodes,
+              inodes - used);
         }();
         trace_event_descriptor observation{
           .kind = trace_event_kind::filesystem,
@@ -5592,7 +6125,12 @@ fake_file_system::apply(pending_operation& operation) {
         return pending_value{std::monostate{}};
     }
     case pending_kind::sync_directory: {
-        auto result = sync_directory(*metadata->path);
+        // The directory the path named when the sync was asked for, as the
+        // native sync opens it then. A path that named no directory then is
+        // looked up now.
+        auto result = metadata->sync_cover
+                        ? sync_directory(*metadata->sync_cover)
+                        : sync_directory(*metadata->path);
         if (!result) {
             return runtime::failure(result.error());
         }
@@ -5666,11 +6204,28 @@ fake_file_system::apply(pending_operation& operation) {
         if (!written) {
             return runtime::failure(written.error());
         }
+        // A write through a handle opened for synchronized writes is durable
+        // when the device completes it, before its caller is answered: what
+        // it laid, and nothing a later write lays. One answered as failed
+        // proves nothing of what it left, and is left volatile.
+        if (
+          io->handle && io->handle->synchronous && written->value() != 0
+          && operation.configured_action
+               != runtime::fault_action::file_failure_after_prefix
+          && operation.configured_action
+               != runtime::fault_action::file_failure_after_effect) {
+            if (
+              auto synced = flush_written(
+                *operation.object, position, written->value());
+              !synced)
+                return runtime::failure(synced.error());
+        }
         return pending_value{
           report_full ? byte_count{io->requested_bytes} : *written};
     }
     case pending_kind::flush: {
-        auto result = flush(*operation.object);
+        auto result = io->cover ? flush(*operation.object, *io->cover)
+                                : flush(*operation.object, std::nullopt);
         if (!result) {
             return runtime::failure(result.error());
         }
@@ -5747,6 +6302,8 @@ void fake_file_system::finish(
     const auto kind = operation.kind;
     const bool open_slot = operation.open_slot;
     const auto object = operation.object;
+    release_flush_cover(operation);
+    auto cover = take_sync_cover(operation);
     const auto erased = pending_.erase(id);
     KWAQUE_INVARIANT(
       fake_storage_transaction_invariant,
@@ -5764,10 +6321,46 @@ void fake_file_system::finish(
         --find_inode(*object)->pending_references;
         collect_unreachable(*object);
     }
+    release_sync_cover(cover);
     completion.set_value(std::move(result));
     if (
       state_ == fake_file_system_state::stopping && pending_operations_ == 0) {
         finish_stop();
+    }
+}
+
+void fake_file_system::release_flush_cover(
+  const pending_operation& operation) noexcept {
+    // A partial resize that never committed.
+    if (operation.truncate_commit) --partial_resizes_;
+    const auto* io = std::get_if<native_io_operation>(&operation.payload);
+    if (io == nullptr || !io->cover || io->cover->copied) return;
+    --std::get<regular_file_state>(find_inode(*operation.object)->state)
+        .uncopied_covers;
+}
+
+std::optional<fake_file_system::directory_cover>
+fake_file_system::take_sync_cover(pending_operation& operation) noexcept {
+    auto* metadata = std::get_if<metadata_operation>(&operation.payload);
+    if (metadata == nullptr || !metadata->sync_cover) return std::nullopt;
+    return std::exchange(metadata->sync_cover, std::nullopt);
+}
+
+void fake_file_system::release_sync_cover(
+  const std::optional<directory_cover>& cover) {
+    if (!cover) return;
+    // A cover with no copy holds nothing but its directory's count, which
+    // goes with the directory if the operation's finish collected it.
+    if (!cover->copied) {
+        if (auto* directory = find_inode(cover->directory))
+            --std::get<directory_state>(directory->state).uncopied_covers;
+        return;
+    }
+    for (const auto& [name, child] : cover->unsynced) {
+        static_cast<void>(name);
+        if (!child) continue;
+        --find_inode(*child)->pending_references;
+        collect_unreachable(*child);
     }
 }
 

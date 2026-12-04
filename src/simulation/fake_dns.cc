@@ -1,6 +1,7 @@
 #include "src/simulation/fake_dns.h"
 
 #include "src/base/invariant.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/fault.h"
 #include "src/simulation/event_trace.h"
 #include "src/simulation/fault_schedule.h"
@@ -842,8 +843,10 @@ seastar::future<runtime::result<runtime::dns_result>> fake_dns::resolve(
         state.named = named;
         auto waiting = state.done.get_future();
         if (named) {
-            state.caller_subscription = caller_abort.subscribe(
-              [owner = impl_.get(), token] noexcept {
+            state.caller_subscription = runtime::subscribe(
+              caller_abort,
+              [owner = impl_.get(),
+               token](const std::optional<std::exception_ptr>&) noexcept {
                   owner->abort_queued(token);
               });
             if (!state.caller_subscription) {
