@@ -74,6 +74,53 @@ codec::result<extent_verifier> extent_verifier::make(
         return codec::failure(at(errc::invalid_argument, context));
     return extent_verifier{history, expected, policy, kind, integrity};
 }
+codec::result<extent_verifier> extent_verifier::resume(
+  segment_history_context history,
+  const extent_position& where,
+  const codec::limits& policy,
+  codec::field_context context) {
+    auto made = make(
+      history,
+      where.expected,
+      policy,
+      where.kind,
+      context,
+      extent_integrity::crc32c);
+    if (!made) return codec::failure(made.error());
+    const auto& expected = where.expected;
+    if (
+      where.position < expected.bytes().begin()
+      || where.position > expected.bytes().end()
+      || where.logical < expected.logical().begin()
+      || where.logical > expected.logical().end()
+      || where.physical < expected.physical().begin()
+      || where.physical > expected.physical().end())
+        return codec::failure(at(errc::invalid_argument, context));
+    auto verifier = std::move(*made);
+    verifier.logical_ = where.logical;
+    verifier.physical_ = where.physical;
+    verifier.position_ = where.position;
+    verifier.last_ = where.last;
+    verifier.times_ = where.times;
+    verifier.count_ = where.count;
+    verifier.crc_ = where.crc;
+    return verifier;
+}
+codec::result<extent_position> extent_verifier::position() const noexcept {
+    if (state_ == state::closed) return codec::failure(at(errc::closed, {}));
+    if (integrity_ != extent_integrity::crc32c)
+        return codec::failure(at(errc::invalid_argument, {}));
+    return extent_position{
+      expected_,
+      kind_,
+      logical_,
+      physical_,
+      position_,
+      last_,
+      times_,
+      count_,
+      crc_};
+}
 seastar::future<codec::result<resumed_extent>> extent_verifier::resume(
   footer_expectation pinned,
   codec::immutable_object_digest digest,

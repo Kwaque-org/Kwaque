@@ -3,6 +3,9 @@
 #include "src/base/allocation.h"
 #include "src/base/invariant.h"
 #include "src/base/units.h"
+#include "src/runtime/file_error.h"
+#include "src/runtime/waiting.h"
+#include "src/storage/device_placement.h"
 #include "src/storage/local_discovery.h"
 #include "src/storage/local_metadata_file.h"
 #include "src/storage/local_store_inspection.h"
@@ -15,15 +18,21 @@
 #include "src/storage/segment_scan.h"
 #include "src/storage/table_view.h"
 
+#include <seastar/core/abort_source.hh>
 #include <seastar/core/chunked_vector.hh>
 #include <seastar/core/coroutine.hh>
 
+#include <boost/intrusive/list.hpp>
+
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -112,13 +121,20 @@ seastar::future<runtime::result<recovery_store_report>> inspect_local_recovery(
 // What one discovery of a shard's decisions found besides its records.
 struct recovery_decision_discovery final {
     std::uint32_t decisions{0};
-    // Temporaries of publications that never completed: never decisions.
+    // Temporaries of publications that never completed: never decisions,
+    // and removed by the next start's store step (initialize_local_stores).
     std::uint32_t temporaries{0};
-    // Records naming a segment outside the catalog: retained, never acted on
-    // here.
+    // Records naming a segment outside the catalog: never decoded or held,
+    // and not counted against the limit. Each is handed to its caller by its
+    // sequence, for a start to retire.
     std::uint32_t unmatched{0};
     // False when the visitor stopped early.
     bool complete{false};
+};
+// What a discovery does with a record naming a segment outside the catalog
+// when its caller keeps nothing of one.
+struct ignore_unmatched_decisions final {
+    void operator()(local_decision_sequence) const noexcept {}
 };
 
 // Every durable decision record of one shard, after a restart. A record a
@@ -132,11 +148,16 @@ struct recovery_decision_discovery final {
 // allocated: wrong_context. Temporaries are counted and never read. Nothing
 // is changed but the directory's durability.
 // visit(const recovery_decision_record&) returns future<result<bool>>; false
-// stops the discovery.
+// stops the discovery. More records naming catalog segments than
+// `limits.decisions` refuse it: the decisions live at once are bounded by
+// that, and a record a crash brought back was live at the last directory
+// sync. unmatched(local_decision_sequence) is told, and must not throw, of
+// each record naming no catalog segment.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
-  typename Visitor>
+  typename Visitor,
+  typename Unmatched = ignore_unmatched_decisions>
 seastar::future<runtime::result<recovery_decision_discovery>>
 discover_recovery_decisions(
   Backend& files,
@@ -148,8 +169,11 @@ discover_recovery_decisions(
   workload_budget& budget,
   recovery_decision_limits limits,
   codec::cooperative_work& work,
-  Visitor visit) {
+  Visitor visit,
+  Unmatched unmatched = {}) {
     static_assert(sizeof(Visitor) <= 4_KiB);
+    static_assert(
+      std::is_nothrow_invocable_v<Unmatched&, local_decision_sequence>);
     if (auto valid = limits.validate(); !valid)
         co_return runtime::failure(valid.error());
     const auto owner = control.shard_owner(shard);
@@ -184,9 +208,6 @@ discover_recovery_decisions(
       -> seastar::future<runtime::result<bool>> {
         if (sequence > fields.decision_high.value())
             co_return runtime::failure(detail::path_error(errc::wrong_context));
-        if (output.decisions == limits.decisions)
-            co_return runtime::failure(
-              detail::path_error(errc::resource_exhausted));
         auto raw = co_await read_local_metadata_file(
           files,
           control.root,
@@ -236,8 +257,12 @@ discover_recovery_decisions(
           });
         if (found == catalog.end()) {
             ++output.unmatched;
+            unmatched(*decided);
             co_return true;
         }
+        if (output.decisions == limits.decisions)
+            co_return runtime::failure(
+              detail::path_error(errc::resource_exhausted));
         const auto header = local_metadata_header::make(
           local_metadata_kind::recovery_decision, *owner, *generation);
         if (!header)
@@ -360,6 +385,15 @@ struct recovery_catalog_entry final {
     // removal was accepted with, supplied again at every start, so that a
     // removal a restart resumes is checked as the first request was.
     std::optional<deletion_authorization> expiring{};
+    // The data device its owner placed it on, when its owner records it. A
+    // segment no readable device holds is unavailable, not lost, only when
+    // this names a device the start could not read.
+    std::optional<device_store_id> device{};
+    // For a segment its owner holds sealed: the publication generation the
+    // expectation its sealed row keeps was published at. A segment found
+    // sealed at another generation, or sealed while its owner holds it
+    // unsealed, is reported with the expectation its device holds.
+    std::optional<local_publication_generation> sealed{};
 };
 enum class recovery_entry_state : std::uint8_t {
     // Active, recovering or sealed, its pins opened: the merge reconciles it.
@@ -382,6 +416,11 @@ enum class recovery_entry_state : std::uint8_t {
     // in as prepared unless something says it was written (`conflict`), and
     // the merge never reads it.
     prepared,
+    // On a data device the start could not read, which its owner named:
+    // nothing of it is read, merged or changed, its decisions stay, and its
+    // PREPAREs stay pinned as unresolved claims. Only its state, its device
+    // and its segment are known.
+    unavailable,
 };
 // One catalog segment as restart found it, from its fixed publication and the
 // pins it carries. Only values are kept; nothing stays open.
@@ -401,11 +440,13 @@ struct recovery_entry final {
     bool marked{false};
     // What the catalog marks it expiring with, as supplied.
     std::optional<deletion_authorization> expiring;
-    // For an expiring segment found whole under its own name: the sealed
-    // extent the device holds of it, when it is sealed, and what its
-    // authorization was refused with when it does not name that. A refused
-    // one changes nothing: the segment is kept and read as any other.
+    // For a segment found sealed under its own name: the sealed extent its
+    // sealed root holds, and that root's times, as its pins read them. For an
+    // expiring one, what its authorization was refused with when it does not
+    // name that extent. A refused one changes nothing: the segment is kept
+    // and read as any other.
     std::optional<segment_immutable_expectation> sealed;
+    std::optional<boundary_times> sealed_times;
     std::optional<authorization_verdict> refused;
     // A prepared entry that something says was written: a publication other
     // than its first, an object of its own at its data start, an entry of
@@ -414,14 +455,33 @@ struct recovery_entry final {
     bool conflict{false};
 };
 struct recovery_inventory final {
-    // Holds the charge for both tables.
+    // Holds the charge of `entries` and `targets`, and of nothing else.
     workload_reservation held;
     // One per catalog segment, in catalog order, in fragments of at most
     // 128 KiB.
     seastar::chunked_vector<recovery_entry> entries;
     // What the merge reconciles: every target entry, in catalog order.
     seastar::chunked_vector<recovery_target> targets;
+    // Finds made again after a refusal beside another find.
+    std::size_t retried{0};
 };
+
+// Whether a start retires a decision it found once its plan lets it change
+// anything: nothing it or a later start reads needs the decision any more.
+// A discard that `durable`, the durable checkpoint's table, carries is kept,
+// whatever its segment: a start fails on a carried discard whose decision is
+// absent. Otherwise one of a segment the catalog does not list goes, as does
+// any decision of a segment being removed or gone, or one sealed on its
+// device, which consumed its seal decision at the decided end (sealed
+// anywhere else, the inventory refuses the start) and decides every
+// candidate whatever end it chose; and every discard no durable entry
+// carries. A sealing or unavailable segment's seal and candidate decisions
+// stay, as do an unsealed segment's candidate decisions but its discards.
+// `entries` are the inventory's, one per catalog segment.
+[[nodiscard]] bool recovery_decision_retired(
+  const recovery_decision_record& found,
+  table_view<recovery_entry> entries,
+  table_view<local_checkpoint_entry> durable) noexcept;
 
 // Segments a restart step works on at once: the inventory's finds and the
 // recovering publications, each with its own cooperative work.
@@ -490,7 +550,7 @@ select_recovery_publication(
 [[nodiscard]] runtime::result<std::optional<recovery_decision_pin>>
 pending_recovery_seal(
   const local_object_publication& publication,
-  std::span<const recovery_decision_record> decisions) noexcept;
+  table_view<recovery_decision_record> decisions) noexcept;
 } // namespace detail
 
 namespace detail {
@@ -545,10 +605,12 @@ seastar::future<runtime::result<recovery_found>> find_recovery_segment(
   std::span<const local_device_spec> devices,
   std::uint32_t shard,
   const recovery_catalog_entry& item,
-  std::span<const recovery_decision_record> decisions,
+  table_view<recovery_decision_record> decisions,
+  std::span<const device_store_id> set_aside,
   workload_budget& budget,
   local_store_io_limits limits,
-  codec::cooperative_work& work) {
+  codec::cooperative_work& work,
+  std::optional<device_store_id>& reading) {
     const auto unread = [&item](
                           recovery_entry_state state, device_store_id device) {
         recovery_found output{
@@ -577,12 +639,20 @@ seastar::future<runtime::result<recovery_found>> find_recovery_segment(
     const auto place = co_await find_segment_directory(
       files, ownership, devices, shard, item.descriptor.segment, work);
     if (!place) co_return runtime::failure(place.error());
-    // Under neither name: lost, unless its owner says it expires.
+    // Under neither name: lost, unless its owner says it expires, or it is
+    // on a device the start set aside.
     if (!*place) {
+        if (
+          item.device
+          && std::find(set_aside.begin(), set_aside.end(), *item.device)
+               != set_aside.end())
+            co_return unread(recovery_entry_state::unavailable, *item.device);
         if (item.expiring)
             co_return unread(recovery_entry_state::gone, device_store_id{});
         co_return runtime::failure(path_error(errc::not_found));
     }
+    // What fails from here is read from the device its directory is on.
+    reading = (*place)->device;
     // Under the deleting name it is being removed whatever it holds and
     // whatever the catalog says of the segment.
     if ((*place)->marked) {
@@ -713,6 +783,11 @@ seastar::future<runtime::result<recovery_found>> find_recovery_segment(
     if (!opened) co_return runtime::failure(opened.error());
     // An expiring segment is checked as the first request for its removal
     // was: against what the device holds it to be.
+    // A sealed one's extent and times, read from the sealed root under the
+    // pin the pins' open took: no second pin, so no room another job takes
+    // between two pins can leave the find without them.
+    entry.sealed = opened->sealed;
+    entry.sealed_times = opened->sealed_times;
     std::optional<authorization_verdict> verdict;
     if (item.expiring) {
         segment_held held{
@@ -722,21 +797,8 @@ seastar::future<runtime::result<recovery_found>> find_recovery_segment(
           std::nullopt};
         if (publication.state == local_object_state::sealed) {
             held.holding = segment_holding::sealed;
-            if (opened->owner) {
-                if (const auto pinned = opened->owner->pin()) {
-                    const auto& boundary = pinned->boundary();
-                    const auto* root = boundary ? std::get_if<sealed_footer>(
-                                                    &*boundary)
-                                                : nullptr;
-                    if (root)
-                        held.extent = segment_immutable_expectation{
-                          root->coverage(),
-                          root->extent_digest(),
-                          root->encoded_extent().end()};
-                }
-            }
+            held.extent = entry.sealed;
         }
-        entry.sealed = held.extent;
         verdict = authorize_deletion(*item.expiring, held);
     }
     if (opened->owner) {
@@ -763,12 +825,159 @@ seastar::future<runtime::result<recovery_found>> find_recovery_segment(
     co_return output;
 }
 
-// Admission refused for want of budget room, never for the data: a segment
-// that met it beside other jobs is found again alone.
+// Admission refused for want of room another job of the call gives back,
+// never for the data: the budget's, a file's own admission, descriptors. A
+// job that met it beside another job of its call is tried again once a job
+// ends (run_recovery_jobs). A file system out of space or quota is not
+// admission: another job's end returns none of it, and a write or a flush
+// it failed is not repaired by doing the rest again, since a later flush
+// that succeeds proves nothing of what the failed one may have lost. Such a
+// job fails for good with that failure, and the next start writes it anew
+// from the WAL, which keeps its copy.
 [[nodiscard]] inline bool
 recovery_admission_refused(const runtime::operation_error& error) noexcept {
-    return error.code() == errc::resource_exhausted
-           || error.code() == errc::queue_full;
+    return (error.code() == errc::resource_exhausted
+            || error.code() == errc::queue_full)
+           && !refuses_space(error);
+}
+
+// How a restart job pool treats a job that failed for good.
+enum class recovery_jobs_order : std::uint8_t {
+    // Every job is tried, whatever another's outcome: the recovering
+    // publications.
+    every_job,
+    // Once a job fails for good, no later job starts or is tried again:
+    // every earlier one already started, so the first failure in job order
+    // is the one a single worker would meet. The inventory, in catalog order.
+    first_failure,
+};
+// What one call of run_recovery_jobs did.
+struct recovery_jobs_run final {
+    std::size_t attempts{0};
+    // Attempts made again after a refusal.
+    std::size_t retried{0};
+};
+
+// Runs `jobs` restart jobs, numbered from 0 and taken in that order, up to
+// `workers` (1 to maximum_recovery_jobs) at once, each worker with its own
+// cooperative work. `attempt(job, job_work)` tries a job once, records its
+// outcome where its pool keeps it, and answers success or the failure; an
+// attempt that has ended holds nothing of any budget. The caller's `work` is
+// polled before each attempt: once it is aborted no further attempt starts
+// and the call fails with the abort. An attempt already running is not
+// stopped: each worker's own work has its own abort source, which nothing
+// requests, so a job's recovery, once begun, runs to its end, and an abort
+// waits for at most one attempt a worker. The first exception an attempt
+// throws stops further attempts too, and is rethrown once every worker is
+// joined.
+//
+// Admission is refused at once, never waited for, because a wait under
+// shared budgets could wait on what the waiter's own holders need. So the
+// wait is the pool's own, and only a job of the same call ends it. A job
+// refused admission (recovery_admission_refused) by an attempt that another
+// attempt of the call overlapped, at its start or while it ran, is not ended:
+// its worker waits in arrival order and holds nothing. A job that ends, done
+// or failed for good, wakes the first waiting job to be tried again; a
+// refusal wakes no one, so refused jobs never wake each other. Whenever no
+// attempt of the call runs and no woken job has yet been tried again, the
+// first waiting job is woken. A refusal met by an attempt that ran alone ends
+// its job: nothing else of the call held anything then, so it is the outcome
+// one worker would meet.
+//
+// The bound. Each job's first attempt is one attempt, and every other
+// follows a wake of its job: by a completion, at most one per job, or when
+// nothing ran. A job woken when nothing ran is tried alone: every other
+// worker then waits or has finished, and none is woken before that attempt
+// ends, so it ends its job, done or refused alone. So a call makes at most
+// 3 * jobs attempts, and ends.
+template<typename Attempt>
+seastar::future<runtime::result<recovery_jobs_run>> run_recovery_jobs(
+  std::size_t jobs,
+  std::uint32_t workers,
+  codec::cooperative_work& work,
+  recovery_jobs_order order,
+  Attempt attempt) {
+    if (workers == 0 || workers > maximum_recovery_jobs)
+        co_return runtime::failure(path_error(errc::invalid_argument));
+    recovery_jobs_run run;
+    boost::intrusive::
+      list<runtime::waiter<void>, boost::intrusive::constant_time_size<false>>
+        waiting;
+    // Jobs from `limit` on never start; `woken` waiters have yet to resume.
+    std::size_t next = 0, limit = jobs, running = 0, woken = 0, started = 0;
+    std::optional<runtime::operation_error> aborted;
+    std::exception_ptr thrown;
+    const auto stopped = [&] { return aborted || thrown; };
+    const auto wake = [&] {
+        if (waiting.empty()) return;
+        ++woken;
+        static_cast<void>(waiting.front().tell({}));
+    };
+    const auto idle = [&] {
+        if (running == 0 && woken == 0) wake();
+    };
+    // Nothing more starts: every waiting job ends.
+    const auto stop = [&] {
+        while (!waiting.empty())
+            wake();
+    };
+    auto worker = [&](this auto) -> seastar::future<> {
+        seastar::abort_source abort;
+        codec::cooperative_work job_work{work.policy(), abort};
+        while (!stopped() && next < limit) {
+            const auto job = next++;
+            bool again = false;
+            while (!stopped() && job < limit) {
+                if (auto ready = work.poll(); !ready) {
+                    aborted = path_error(ready.error().code());
+                    stop();
+                    break;
+                }
+                const auto before = started++;
+                const bool beside = running != 0;
+                ++running;
+                ++run.attempts;
+                if (again) ++run.retried;
+                runtime::result<void> done{};
+                try {
+                    done = co_await attempt(job, job_work);
+                } catch (...) {
+                    if (!thrown) thrown = std::current_exception();
+                    stop();
+                }
+                --running;
+                if (thrown) break;
+                const bool refused = !done
+                                     && recovery_admission_refused(
+                                       done.error());
+                if (!refused || (!beside && started == before + 1)) {
+                    if (!done && order == recovery_jobs_order::first_failure)
+                        limit = std::min(limit, job + 1);
+                    if (!refused) wake();
+                    break;
+                }
+                if (stopped() || job >= limit) break;
+                runtime::waiter<void> told;
+                runtime::no_deadlines* none = nullptr;
+                auto resumed = told.enlist(
+                  waiting, nullptr, none, std::nullopt);
+                idle();
+                static_cast<void>(co_await std::move(resumed));
+                --woken;
+                again = true;
+            }
+        }
+        idle();
+    };
+    std::array<std::optional<seastar::future<>>, maximum_recovery_jobs> joined;
+    const auto count = std::min<std::size_t>(workers, jobs);
+    for (std::size_t k = 0; k < count; ++k)
+        joined[k].emplace(worker());
+    for (std::size_t k = 0; k < count; ++k)
+        co_await std::move(*joined[k]);
+    if (thrown) std::rethrow_exception(thrown);
+    if (aborted) co_return runtime::failure(*aborted);
+    co_return run;
 }
 } // namespace detail
 
@@ -780,6 +989,25 @@ inline constexpr std::size_t maximum_recovery_catalog = 8192;
 static_assert(
   std::uint64_t{maximum_recovery_catalog} * maximum_retained_wal_files
   == maximum_recovery_obligations);
+
+namespace detail {
+// The positions of a catalog's entries, sorted by their segments' canonical
+// order, where two entries of one segment lie side by side; charged to the
+// budget it was made under and reserved before it was made, one chunk (32 KiB
+// at the bound), and held while the order is.
+struct recovery_catalog_order final {
+    std::optional<workload_reservation> held;
+    seastar::chunked_vector<std::uint32_t> order;
+
+    // The position of the entry of `catalog`, which the order was made of,
+    // that names `segment`, when one does: a binary search of the order.
+    [[nodiscard]] std::optional<std::uint32_t> find(
+      std::span<const recovery_catalog_entry> catalog,
+      const segment_context& segment) const noexcept;
+};
+[[nodiscard]] runtime::result<recovery_catalog_order> order_recovery_catalog(
+  std::span<const recovery_catalog_entry> catalog, workload_budget& budget);
+} // namespace detail
 
 // Locates and opens every catalog segment as restart must see it before the
 // merge: on the one device that holds it, under its fixed publication and the
@@ -793,11 +1021,19 @@ static_assert(
 // carried out supersedes its pins, as it does for the recovered seal: the
 // segment is sealing, its pins are not opened, and the caller resumes that seal
 // first and opens the inventory again. A listed segment found nowhere is an
-// error, never an empty one, unless its owner marks it expiring. Up to `jobs`
-// segments are found at once, each with its own cooperative work; one refused
-// admission beside other jobs is found again alone, so the outcome, including
-// which failure is returned, is the one-at-a-time outcome. Each target carries
-// the placement found for it. Reads only.
+// error, never an empty one, unless its owner marks it expiring or names a
+// data device in `set_aside`, one the caller could not read and left out of
+// `devices`: such a segment is unavailable, and nothing of it is read. Up to
+// `jobs` segments are found at once (detail::run_recovery_jobs), each with
+// its own cooperative work, taken in catalog order; once one fails no later
+// one starts. One refused admission beside another find waits for a find to
+// end and is found again; a refusal met alone is its outcome. So the
+// outcome, including which failure is returned, is the one-at-a-time
+// outcome. Each target carries the placement found for it. Reads only.
+// `failed_on`, when given and the call fails, is the device the failing find
+// was reading from: the one its segment's directory was found on, before
+// whatever of the segment it read there failed; nothing when the find failed
+// before it found the directory.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
   Backend& files,
@@ -805,35 +1041,52 @@ seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
   std::span<const local_device_spec> devices,
   std::uint32_t shard,
   std::span<const recovery_catalog_entry> catalog,
-  std::span<const recovery_decision_record> decisions,
+  table_view<recovery_decision_record> decisions,
   workload_budget& budget,
   local_store_io_limits limits,
   codec::cooperative_work& work,
-  std::uint32_t jobs = maximum_recovery_jobs) {
+  std::uint32_t jobs = maximum_recovery_jobs,
+  std::span<const device_store_id> set_aside = {},
+  std::optional<device_store_id>* failed_on = nullptr) {
     if (auto valid = validate_local_device_set(devices); !valid)
         co_return runtime::failure(valid.error());
     if (jobs == 0 || jobs > maximum_recovery_jobs)
         co_return runtime::failure(detail::path_error(errc::invalid_argument));
-    for (std::size_t i = 0; i < catalog.size(); ++i) {
-        // An entry says once which segment it is.
-        if (
-          catalog[i].expiring
-          && catalog[i].expiring->segment != catalog[i].descriptor.segment)
-            co_return runtime::failure(
-              detail::path_error(errc::invalid_argument));
-        for (std::size_t j = 0; j < i; ++j)
-            if (catalog[i].descriptor.segment == catalog[j].descriptor.segment)
-                co_return runtime::failure(
-                  detail::path_error(errc::invalid_argument));
-    }
+    // Bounded before anything is charged.
     if (catalog.size() > maximum_recovery_catalog)
         co_return runtime::failure(detail::path_error(errc::out_of_range));
-    using found_type = std::optional<runtime::result<detail::recovery_found>>;
+    // An entry says once which segment it is.
+    for (const auto& entry : catalog)
+        if (
+          entry.expiring && entry.expiring->segment != entry.descriptor.segment)
+            co_return runtime::failure(
+              detail::path_error(errc::invalid_argument));
+    // And the catalog lists each segment once: in its canonical order, two
+    // entries of one segment lie side by side.
+    if (catalog.size() > 1) {
+        const auto ordered = detail::order_recovery_catalog(catalog, budget);
+        if (!ordered) co_return runtime::failure(ordered.error());
+        const auto segment_of =
+          [&catalog](std::uint32_t index) -> const segment_context& {
+            return catalog[index].descriptor.segment;
+        };
+        if (!detail::segments_distinct(ordered->order, segment_of))
+            co_return runtime::failure(
+              detail::path_error(errc::invalid_argument));
+    }
+    // Each find's outcome, and the device it was reading from.
+    struct find_outcome final {
+        runtime::result<detail::recovery_found> value;
+        std::optional<device_store_id> reading;
+    };
+    using found_type = std::optional<find_outcome>;
+    // The inventory keeps the charge of its entries and its targets while it
+    // lives. The finds' table is freed when this returns, so its charge is
+    // reserved apart, before the table is made, and goes with it on every
+    // way out.
     byte_count total;
     for (const auto element :
-         {sizeof(recovery_entry),
-          sizeof(recovery_target),
-          sizeof(found_type)}) {
+         {sizeof(recovery_entry), sizeof(recovery_target)}) {
         auto charged = chunked_allocation_charge(
           budget, catalog.size(), element);
         if (!charged) co_return runtime::failure(charged.error());
@@ -842,8 +1095,13 @@ seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
             co_return runtime::failure(detail::path_error(errc::out_of_range));
         total = *next;
     }
+    const auto finds = chunked_allocation_charge(
+      budget, catalog.size(), sizeof(found_type));
+    if (!finds) co_return runtime::failure(finds.error());
     auto held = budget.try_reserve(total);
     if (!held) co_return runtime::failure(held.error());
+    const auto finding = budget.try_reserve(*finds);
+    if (!finding) co_return runtime::failure(finding.error());
     recovery_inventory output{std::move(*held), {}, {}};
     output.entries.reserve(catalog.size());
     output.targets.reserve(catalog.size());
@@ -851,7 +1109,10 @@ seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
     found.reserve(catalog.size());
     for (std::size_t i = 0; i != catalog.size(); ++i)
         found.emplace_back();
-    const auto find = [&](std::size_t index, codec::cooperative_work& job) {
+    const auto find = [&](
+                        std::size_t index,
+                        codec::cooperative_work& job,
+                        std::optional<device_store_id>& reading) {
         return detail::find_recovery_segment(
           files,
           ownership,
@@ -859,55 +1120,40 @@ seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
           shard,
           catalog[index],
           decisions,
+          set_aside,
           budget,
           limits,
-          job);
+          job,
+          reading);
     };
-    // Segments are taken in catalog order. Once one fails, no later one is
-    // started: every earlier one already was, so the first failure in
-    // catalog order is the one a single job would return.
-    std::size_t next = 0;
-    bool failed = false;
-    std::exception_ptr thrown;
-    auto worker = [&]() -> seastar::future<> {
-        seastar::abort_source abort;
-        codec::cooperative_work job{work.policy(), abort};
-        while (next < catalog.size() && !failed && !thrown) {
-            const auto index = next++;
-            try {
-                if (auto ready = work.poll(); !ready)
-                    found[index].emplace(
-                      runtime::failure(
-                        detail::path_error(ready.error().code())));
-                else
-                    found[index].emplace(co_await find(index, job));
-                if (
-                  !*found[index]
-                  && !detail::recovery_admission_refused(found[index]->error()))
-                    failed = true;
-            } catch (...) {
-                if (!thrown) thrown = std::current_exception();
-            }
-        }
+    // Each find keeps its own outcome. Segments are taken in catalog order,
+    // and once one fails no later one starts: every earlier one already
+    // did, so the first failure in catalog order is the one a single job
+    // would return.
+    auto attempt = [&](
+                     this auto, std::size_t index, codec::cooperative_work& job)
+      -> seastar::future<runtime::result<void>> {
+        std::optional<device_store_id> reading;
+        auto value = co_await find(index, job, reading);
+        found[index].emplace(find_outcome{std::move(value), reading});
+        if (found[index]->value) co_return runtime::result<void>{};
+        co_return runtime::failure(found[index]->value.error());
     };
-    std::array<std::optional<seastar::future<>>, maximum_recovery_jobs> running;
-    const auto workers = std::min<std::size_t>(jobs, catalog.size());
-    for (std::size_t k = 0; k < workers; ++k)
-        running[k].emplace(worker());
-    for (std::size_t k = 0; k < workers; ++k)
-        co_await std::move(*running[k]);
-    if (thrown) std::rethrow_exception(thrown);
+    auto ran = co_await detail::run_recovery_jobs(
+      catalog.size(),
+      jobs,
+      work,
+      detail::recovery_jobs_order::first_failure,
+      attempt);
+    if (!ran) co_return runtime::failure(ran.error());
+    output.retried = ran->retried;
     for (std::size_t i = 0; i < catalog.size(); ++i) {
         if (!found[i]) break;
-        auto& value = *found[i];
-        if (!value && detail::recovery_admission_refused(value.error())) {
-            // Alone now: a refusal here is the one-at-a-time outcome.
-            if (auto ready = work.poll(); !ready)
-                co_return runtime::failure(
-                  detail::path_error(ready.error().code()));
-            value = co_await find(i, work);
+        auto& value = found[i]->value;
+        if (!value) {
+            if (failed_on) *failed_on = found[i]->reading;
+            co_return runtime::failure(value.error());
         }
-        if (!value) co_return runtime::failure(value.error());
         if (value->target) output.targets.push_back(std::move(*value->target));
         output.entries.push_back(std::move(value->entry));
     }

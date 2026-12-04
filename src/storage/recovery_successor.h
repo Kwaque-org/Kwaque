@@ -7,10 +7,12 @@
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/when_all.hh>
+#include <seastar/coroutine/as_future.hh>
 
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -49,18 +51,26 @@ seastar::future<runtime::result<void>> activate_recovered_wal(
       *wal.predecessor, wal.chain, work);
 }
 
-// Everything a ready plan establishes before the shard is ready, at once:
-// each recovered segment's tail written, its fresh flush and recovering
+// Everything a ready plan establishes before the shard is ready: each
+// recovered segment's tail written, its fresh flush and recovering
 // publication, and the WAL head's successor. They change disjoint state,
 // each segment's own file and publication and the control's WAL head, and
 // the successor leaves every PREPARE a tail is read from where it was. A
 // crash after any subset of their effects leaves a store the next restart
-// recovers to the same boundaries, so neither waits for the other. Each runs
-// under its own cooperative work on `abort`. Both are joined before returning;
-// a publication failure is returned first, then the successor's. A plan that
-// activates no successor, a WAL never activated, is refused before anything
-// starts: its segments are published alone. The shard is ready only once this
-// succeeds with every publication complete.
+// recovers to the same boundaries, so neither has to wait for the other,
+// and both run at once. Admission is refused at once, never waited for: a
+// publication refused beside the others waits for one of them to end and is
+// published again, but the successor is activated once. So when the writer
+// admits from what the publications' `budget` admits from
+// (wal_writer::shares_admission_with), the publications run first and are
+// joined, and only then is the successor activated, which then meets none
+// of their holdings; one order among those running at once allows, so the
+// crash argument holds unchanged. Each runs under its own cooperative work
+// on `abort`. Both are joined before returning; a publication failure is
+// returned first, then the successor's.
+// A plan that activates no successor, a WAL never activated, is refused
+// before anything starts: its segments are published alone. The shard is
+// ready only once this succeeds with every publication complete.
 template<
   runtime::monotonic_clock Clock,
   runtime::file_system_backend Backend,
@@ -91,22 +101,40 @@ establish_recovered_state(
         co_return runtime::failure(detail::path_error(errc::invalid_argument));
     codec::cooperative_work publishing{policy, abort};
     codec::cooperative_work activating{policy, abort};
-    auto [published, activated] = co_await seastar::when_all(
-      publish_recovered_segments<Clock>(
-        files,
-        ownership,
-        devices,
-        shard,
-        plan,
-        inventory,
-        tails,
-        wal,
-        visible,
-        budget,
-        config,
-        limits,
-        publishing),
-      activate_recovered_wal(writer, plan, activating));
+    auto publish = [&] {
+        return publish_recovered_segments<Clock>(
+          files,
+          ownership,
+          devices,
+          shard,
+          plan,
+          inventory,
+          tails,
+          wal,
+          visible,
+          budget,
+          config,
+          limits,
+          publishing);
+    };
+    auto activate = [&] {
+        return activate_recovered_wal(writer, plan, activating);
+    };
+    std::optional<seastar::future<runtime::result<recovered_publications>>>
+      joined;
+    std::optional<seastar::future<runtime::result<void>>> successor_done;
+    if (writer.shares_admission_with(budget)) {
+        joined.emplace(co_await seastar::coroutine::as_future(publish()));
+        successor_done.emplace(
+          co_await seastar::coroutine::as_future(activate()));
+    } else {
+        auto [both_published, both_activated] = co_await seastar::when_all(
+          publish(), activate());
+        joined.emplace(std::move(both_published));
+        successor_done.emplace(std::move(both_activated));
+    }
+    auto& published = *joined;
+    auto& activated = *successor_done;
     std::exception_ptr thrown;
     if (published.failed()) thrown = published.get_exception();
     if (activated.failed()) {

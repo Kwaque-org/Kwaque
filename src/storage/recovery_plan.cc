@@ -45,6 +45,11 @@ runtime::result<recovery_planner> recovery_planner::make(
       [&segments](std::uint32_t a, std::uint32_t b) {
           return segments[a].segment.canonical_less(segments[b].segment);
       });
+    if (!detail::segments_distinct(
+          order, [&segments](std::uint32_t index) -> const segment_context& {
+              return segments[index].segment;
+          }))
+        return runtime::failure(path_error(errc::invalid_argument));
     return recovery_planner{
       std::move(*held),
       std::move(segments),
@@ -97,8 +102,12 @@ plan_recovery_segment(const recovery_segment_report& report) {
     recovery_segment_plan plan{report.segment};
     plan.materialized = report.materialize;
     plan.repaired = report.repaired;
+    plan.rewritten = report.rewritten;
     plan.candidates = report.candidates;
     plan.suffix = report.suffix;
+    plan.discarded = report.discarded;
+    plan.stop = report.stop;
+    plan.first_damage = report.first_damage;
     plan.uncertified_tail = report.scanned
                             && report.stop != segment_scan_stop::end
                             && report.verdict != segment_scan_verdict::corrupt;
@@ -118,6 +127,7 @@ plan_recovery_segment(const recovery_segment_report& report) {
     if (report.boundary) {
         plan.boundary = report.boundary->footer;
         plan.recovered_end = report.boundary->fields.coverage.logical().end();
+        plan.recovered_times = report.boundary->fields.times;
     }
     // The walk starts at the pin, so its boundary is never below it; only a
     // damaged pin, already stopped, could be.

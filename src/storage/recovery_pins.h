@@ -1,6 +1,8 @@
 #pragma once
 
+#include "src/storage/footer_format.h"
 #include "src/storage/local_generation.h"
+#include "src/storage/segment_immutable.h"
 
 #include <seastar/core/coroutine.hh>
 
@@ -9,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace kwaque::storage {
@@ -28,6 +31,10 @@ struct local_recovery_generation final {
     // Only the index is missing or damaged: derived state that can be rebuilt
     // from data. Missing or damaged mandatory evidence is an error instead.
     std::optional<runtime::operation_error> index_rebuild;
+    // A sealed publication's extent and times, read from its sealed root
+    // under the pin the open takes. Absent for any other state.
+    std::optional<segment_immutable_expectation> sealed;
+    std::optional<boundary_times> sealed_times;
 };
 
 namespace detail {
@@ -49,6 +56,66 @@ recovery_root_contexts(
 } // namespace detail
 
 namespace detail {
+// The sealed root `root` names: read once from the segment's data file and
+// verified against its reference under `history`, its handle and file closed
+// whatever the read answers. wrong_context when the root there is not a
+// sealed one.
+template<runtime::file_system_backend Backend>
+seastar::future<runtime::result<sealed_footer>> read_sealed_root(
+  Backend& files,
+  const local_device_spec& spec,
+  std::uint32_t shard,
+  const local_segment_descriptor& descriptor,
+  const segment_history_context& history,
+  const local_footer_reference& root,
+  workload_budget& budget,
+  local_store_io_limits limits,
+  codec::cooperative_work& work) {
+    const auto paths = local_paths::make(spec.root);
+    if (!paths) co_return runtime::failure(paths.error());
+    const auto path = paths->segment_file(
+      shard,
+      {descriptor.segment.segment(), descriptor.segment.generation()},
+      local_segment_file::data);
+    if (!path) co_return runtime::failure(path.error());
+    auto handle = budget.try_reserve(limits.execution_bytes);
+    if (!handle) co_return runtime::failure(handle.error());
+    if (auto held = handle->try_acquire_handles(1); !held)
+        co_return runtime::failure(held.error());
+    if (
+      auto inspected = co_await inspect_local_path(
+        files, spec.root, *path, runtime::file_kind::regular, work);
+      !inspected)
+        co_return runtime::failure(inspected.error());
+    auto opened = co_await files.open(*path, {});
+    if (!opened) co_return runtime::failure(opened.error());
+    auto file = std::move(*opened);
+    std::optional<sealed_footer> sealed;
+    runtime::first_failure failed;
+    try {
+        auto read = co_await read_local_boundary(
+          file, history, root, limits, work);
+        if (!read)
+            failed.observe(read);
+        else if (auto* found = std::get_if<sealed_footer>(&*read))
+            sealed.emplace(std::move(*found));
+        else
+            failed.observe(path_error(errc::wrong_context));
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    try {
+        failed.observe(co_await file.close());
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    if (failed.failed()) {
+        auto error = failed.outcome();
+        co_return runtime::failure(error.error());
+    }
+    co_return std::move(*sealed);
+}
+
 // open_recovery_generation once the segment is loaded and its publication
 // selected: validates the publication's state against its pins and opens
 // them through the generation owner.
@@ -72,10 +139,6 @@ seastar::future<runtime::result<local_recovery_generation>> open_recovery_pins(
     if (auto valid = detail::validate_recovery_publication(publication); !valid)
         co_return runtime::failure(valid.error());
     if (publication.state == local_object_state::deleting) co_return output;
-    const auto paths = local_paths::make(spec.root);
-    if (!paths) co_return runtime::failure(paths.error());
-    const local_segment_name identity{
-      descriptor.segment.segment(), descriptor.segment.generation()};
     // An index is checked against the sealed extent its root names, so that
     // root is read first, under its own pin.
     std::optional<sealed_footer> sealed;
@@ -84,41 +147,18 @@ seastar::future<runtime::result<local_recovery_generation>> open_recovery_pins(
           return root.kind() == local_root_kind::index;
       });
     if (indexed) {
-        auto data_path = paths->segment_file(
-          shard, identity, local_segment_file::data);
-        if (!data_path) co_return runtime::failure(data_path.error());
-        auto handle = budget.try_reserve(limits.execution_bytes);
-        if (!handle) co_return runtime::failure(handle.error());
-        if (auto held = handle->try_acquire_handles(1); !held)
-            co_return runtime::failure(held.error());
-        if (
-          auto inspected = co_await inspect_local_path(
-            files, spec.root, *data_path, runtime::file_kind::regular, work);
-          !inspected)
-            co_return runtime::failure(inspected.error());
-        auto opened = co_await files.open(*data_path, {});
-        if (!opened) co_return runtime::failure(opened.error());
-        auto data = std::move(*opened);
-        runtime::first_failure failed;
-        try {
-            auto boundary = co_await detail::read_local_boundary(
-              data, history, *publication.boundary, limits, work);
-            if (!boundary)
-                failed.observe(boundary);
-            else
-                sealed.emplace(std::move(std::get<sealed_footer>(*boundary)));
-        } catch (...) {
-            failed.observe(std::current_exception());
-        }
-        try {
-            failed.observe(co_await data.close());
-        } catch (...) {
-            failed.observe(std::current_exception());
-        }
-        if (failed.failed()) {
-            auto error = failed.outcome();
-            co_return runtime::failure(error.error());
-        }
+        auto root = co_await read_sealed_root(
+          files,
+          spec,
+          shard,
+          descriptor,
+          history,
+          *publication.boundary,
+          budget,
+          limits,
+          work);
+        if (!root) co_return runtime::failure(root.error());
+        sealed.emplace(std::move(*root));
     }
     auto contexts = detail::recovery_root_contexts(
       spec, shard, history, publication, sealed ? &*sealed : nullptr);
@@ -138,10 +178,27 @@ seastar::future<runtime::result<local_recovery_generation>> open_recovery_pins(
     // closed before the failure leaves.
     runtime::first_failure failed;
     try {
-        if (auto pin = owner->pin(); !pin)
+        if (auto pin = owner->pin(); !pin) {
             failed.observe(pin);
-        else
+        } else {
             rebuild = pin->index_rebuild_reason();
+            // A sealed root's extent and times, under this pin: a caller
+            // that needs them takes no second pin.
+            const auto& boundary = pin->boundary();
+            const bool sealed_root = publication.state
+                                       == local_object_state::sealed
+                                     && boundary;
+            if (
+              const auto* root = sealed_root
+                                   ? std::get_if<sealed_footer>(&*boundary)
+                                   : nullptr) {
+                output.sealed = segment_immutable_expectation{
+                  root->coverage(),
+                  root->extent_digest(),
+                  root->encoded_extent().end()};
+                output.sealed_times = root->times();
+            }
+        }
     } catch (...) {
         failed.observe(std::current_exception());
     }

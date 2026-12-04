@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/storage/fragment_table.h"
 #include "src/storage/local_metadata_file.h"
 
 #include <array>
@@ -9,6 +10,109 @@
 #include <string_view>
 
 namespace kwaque::storage {
+
+// What an interrupted publication left: the temporary of a file it was
+// publishing, named for that file, its generation and its attempt. Where the
+// file lies: the store's identity, a shard's control record, a segment's
+// descriptor, data or publication, one of its objects, or a file of a
+// shard's checkpoints, their evidence, its decisions or its deletions.
+enum class local_temporary_place : std::uint8_t {
+    store,
+    control,
+    descriptor,
+    data,
+    published,
+    object,
+    checkpoint,
+    evidence,
+    decision,
+    deletion
+};
+// One such temporary, by what names it again: its device by its place in
+// the device set, its shard, its place, the segment of a segment's file,
+// the sequence of a sequence file, and its generation and attempt.
+struct local_temporary final {
+    std::uint32_t shard{0};
+    std::uint8_t device{0};
+    local_temporary_place place{local_temporary_place::store};
+    std::uint8_t attempt{0};
+    local_segment_name segment{};
+    std::uint64_t sequence{0};
+    local_publication_generation generation{};
+};
+static_assert(sizeof(local_temporary) == 48);
+// The temporaries one start keeps to remove. Any beyond are counted, left,
+// and removed by the next start.
+inline constexpr std::uint32_t maximum_start_temporaries = 256;
+// Where an inspection keeps the temporaries it accepts, for the device it
+// inspects; nothing is kept without one. WAL temporaries are not kept: the
+// WAL's reclaimer takes each in at a restart.
+struct local_temporary_sink final {
+    fragment_table<local_temporary>* kept{nullptr};
+    std::uint8_t device{0};
+    // Those there was no room to keep.
+    std::uint32_t beyond{0};
+};
+// The path a kept temporary has under `paths`.
+[[nodiscard]] inline runtime::result<runtime::file_path>
+local_temporary_path(const local_paths& paths, const local_temporary& kept) {
+    runtime::result<runtime::file_path> target = runtime::failure(
+      detail::path_error(errc::invalid_argument));
+    switch (kept.place) {
+    case local_temporary_place::store:
+        target = paths.store();
+        break;
+    case local_temporary_place::control:
+        target = paths.control(kept.shard);
+        break;
+    case local_temporary_place::descriptor:
+        target = paths.segment_file(
+          kept.shard, kept.segment, local_segment_file::descriptor);
+        break;
+    case local_temporary_place::data:
+        target = paths.segment_file(
+          kept.shard, kept.segment, local_segment_file::data);
+        break;
+    case local_temporary_place::published:
+        target = paths.segment_file(
+          kept.shard, kept.segment, local_segment_file::published);
+        break;
+    case local_temporary_place::object: {
+        auto sequence = local_object_sequence::make(kept.sequence);
+        if (!sequence)
+            return runtime::failure(detail::path_error(errc::invalid_argument));
+        target = paths.object(kept.shard, kept.segment, *sequence);
+        break;
+    }
+    case local_temporary_place::checkpoint:
+        target = paths.sequence_file(
+          kept.shard, local_sequence_file::checkpoint, kept.sequence);
+        break;
+    case local_temporary_place::evidence:
+        target = paths.sequence_file(
+          kept.shard, local_sequence_file::evidence, kept.sequence);
+        break;
+    case local_temporary_place::decision:
+        target = paths.sequence_file(
+          kept.shard, local_sequence_file::decision, kept.sequence);
+        break;
+    case local_temporary_place::deletion:
+        target = paths.sequence_file(
+          kept.shard, local_sequence_file::deletion, kept.sequence);
+        break;
+    }
+    if (!target) return runtime::failure(target.error());
+    const auto split = target->value().rfind('/');
+    auto leaf = runtime::file_name::make(target->value().substr(split + 1));
+    if (!leaf) return runtime::failure(leaf.error());
+    auto parent = runtime::file_path::make(
+      split == 0 ? "/" : target->value().substr(0, split));
+    if (!parent) return runtime::failure(parent.error());
+    auto name = local_temporary_name(*leaf, kept.generation, kept.attempt);
+    if (!name) return runtime::failure(name.error());
+    return local_child_path(*parent, *name);
+}
+
 namespace detail {
 inline bool initial_control(const local_loaded_metadata& record) {
     const auto& value = std::get<local_shard_control>(record.value.payload());
@@ -84,14 +188,16 @@ public:
       workload_budget& budget,
       local_store_io_limits limits,
       codec::cooperative_work& work,
-      local_store_open_options options)
+      local_store_open_options options,
+      local_temporary_sink* temporaries = nullptr)
       : files_(files)
       , spec_(spec)
       , budget_(budget)
       , limits_(limits)
       , work_(work)
       , options_(options)
-      , paths_(local_paths::make(spec.root).value()) {}
+      , paths_(local_paths::make(spec.root).value())
+      , temporaries_(temporaries) {}
 
     seastar::future<runtime::result<local_store_report>> inspect() {
         auto reservation = budget_.try_reserve(
@@ -350,6 +456,28 @@ private:
                 missing_ = true;
         }
     }
+    // A temporary of a known file, kept for its removal when there is a
+    // place for it.
+    void keep(
+      local_temporary_place place,
+      const frame& at,
+      local_temporary_identity identity,
+      std::uint64_t sequence = 0) noexcept {
+        if (!temporaries_ || !temporaries_->kept) return;
+        if (temporaries_->kept->full()) {
+            ++temporaries_->beyond;
+            return;
+        }
+        temporaries_->kept->push(
+          local_temporary{
+            at.shard,
+            temporaries_->device,
+            place,
+            identity.attempt,
+            at.segment.value_or(local_segment_name{}),
+            sequence,
+            identity.generation});
+    }
     seastar::future<runtime::result<void>>
     entry_at(frame& frame, const runtime::directory_entry& entry) {
         const auto& name = entry.name.value();
@@ -403,6 +531,7 @@ private:
                   != spec_.identity)
                     co_return runtime::failure(path_error(errc::wrong_context));
                 identity_witness_ = true;
+                keep(local_temporary_place::store, frame, *temp);
                 co_return runtime::result<void>{};
             }
             co_return unsupported();
@@ -439,11 +568,15 @@ private:
                 }
                 if (name == "wal-spares")
                     co_return co_await descend(node::wal_spares);
+                // The shard's control reserve, which a start makes again
+                // when it is not whole: zeros, and no payload.
+                if (name == "reserve") co_return regular();
                 if (
                   auto temp = parse_local_temporary_name(
                     name, runtime::file_name::make("control").value());
                   temp) {
                     if (auto valid = regular(); !valid) co_return valid;
+                    keep(local_temporary_place::control, frame, *temp);
                     if (temp->generation.value() != 1) {
                         report_.has_payload = true;
                         zero_prefix_ = false;
@@ -565,11 +698,17 @@ private:
                 co_return regular();
             }
             if (name == "objects") co_return co_await descend(node::objects);
-            for (auto target : {"descriptor", "data", "published"}) {
+            for (const auto& [target, place] :
+                 {std::pair{"descriptor", local_temporary_place::descriptor},
+                  std::pair{"data", local_temporary_place::data},
+                  std::pair{"published", local_temporary_place::published}}) {
                 if (
-                  parse_local_temporary_name(
-                    name, runtime::file_name::make(target).value()))
-                    co_return regular();
+                  auto temp = parse_local_temporary_name(
+                    name, runtime::file_name::make(target).value())) {
+                    if (auto valid = regular(); !valid) co_return valid;
+                    keep(place, frame, *temp);
+                    co_return runtime::result<void>{};
+                }
             }
             co_return unsupported();
         case node::checkpoints:
@@ -594,10 +733,16 @@ private:
             if (name.size() > 24) {
                 auto target = runtime::file_name::make(
                   std::string_view{name}.substr(0, name.size() - 24));
-                if (
-                  target && parse_local_temporary_name(name, *target)
-                  && parse_local_sequence_name(target->value(), metadata))
-                    co_return runtime::result<void>{};
+                if (target) {
+                    const auto temp = parse_local_temporary_name(name, *target);
+                    const auto sequence = parse_local_sequence_name(
+                      target->value(), metadata);
+                    if (temp && sequence) {
+                        keep(
+                          sequence_place(frame.kind), frame, *temp, *sequence);
+                        co_return runtime::result<void>{};
+                    }
+                }
             }
             co_return unsupported();
         }
@@ -615,6 +760,20 @@ private:
         }
         co_return unsupported();
     }
+    static local_temporary_place sequence_place(node kind) noexcept {
+        switch (kind) {
+        case node::objects:
+            return local_temporary_place::object;
+        case node::evidence:
+            return local_temporary_place::evidence;
+        case node::decisions:
+            return local_temporary_place::decision;
+        case node::deletions:
+            return local_temporary_place::deletion;
+        default:
+            return local_temporary_place::checkpoint;
+        }
+    }
     Backend& files_;
     const local_device_spec& spec_;
     workload_budget& budget_;
@@ -622,6 +781,7 @@ private:
     codec::cooperative_work& work_;
     local_store_open_options options_;
     local_paths paths_;
+    local_temporary_sink* temporaries_;
     std::array<frame, 8> frames_;
     std::size_t depth_{0};
     std::bitset<maximum_local_shards> shards_seen_;
@@ -636,6 +796,9 @@ private:
 // Existing is not a
 // recovered-store or checkpoint-proof capability; those owners must still
 // resolve data/catalog/dependency histories before admitting append/read work.
+// Given `temporaries`, it keeps there each temporary of an interrupted
+// publication it accepts, but a WAL file's, and counts those it has no room
+// for; it removes nothing.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<local_store_report>> inspect_local_store(
   Backend& files,
@@ -644,7 +807,8 @@ seastar::future<runtime::result<local_store_report>> inspect_local_store(
   local_store_open_options options,
   workload_budget& budget,
   local_store_io_limits limits,
-  codec::cooperative_work& work) {
+  codec::cooperative_work& work,
+  local_temporary_sink* temporaries = nullptr) {
     if (auto valid = validate_local_device_spec(spec); !valid)
         co_return runtime::failure(valid.error());
     if (auto valid = limits.validate(); !valid)
@@ -657,7 +821,7 @@ seastar::future<runtime::result<local_store_report>> inspect_local_store(
     auto ownership = co_await owner.validate(spec);
     if (!ownership) co_return runtime::failure(ownership.error());
     detail::local_namespace_scan<Backend> scan{
-      files, spec, budget, limits, work, options};
+      files, spec, budget, limits, work, options, temporaries};
     co_return co_await scan.inspect();
 }
 } // namespace kwaque::storage
