@@ -5,7 +5,6 @@
 #include "src/resource/resource_manager.h"
 #include "src/runtime/file.h"
 #include "src/runtime/first_failure.h"
-#include "src/runtime/production/timer.h"
 #include "src/runtime/testing/test_directory.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_engine.h"
@@ -1023,7 +1022,7 @@ struct segment_lifecycle {
         co_await support::with_bench_resources(
           [&](
             resource::resource_manager& manager,
-            runtime::production::timer& timer) -> seastar::future<> {
+            support::native_timer& timer) -> seastar::future<> {
               co_await seastar::tmp_dir::do_with(
                 runtime::testing::test_directory_template(),
                 seastar::coroutine::lambda(

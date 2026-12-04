@@ -1,6 +1,7 @@
 #include "src/base/units.h"
 #include "src/broker/storage_directories.h"
 #include "src/resource/resource_registry.h"
+#include "src/runtime/file_error.h"
 #include "src/runtime/production/file.h"
 #include "src/runtime/testing/test_directory.h"
 #include "src/storage/tests/local_store_contract.h"
@@ -74,6 +75,15 @@ SEASTAR_TEST_CASE(local_store_native_bootstrap_and_control) {
                 const auto invalid = co_await ownership->validate(spec);
                 BOOST_REQUIRE(!invalid);
                 BOOST_CHECK(invalid.error().code() == errc::wrong_context);
+                // A root that is not there at all is the device gone, not
+                // found.
+                std::filesystem::remove(root);
+                const auto gone = co_await ownership->validate(spec);
+                BOOST_REQUIRE(!gone);
+                BOOST_CHECK(gone.error().code() == errc::not_found);
+                BOOST_CHECK(
+                  runtime::file_detail(gone.error())
+                  == runtime::file_failure_detail::device_gone);
             }));
     } catch (...) {
         first = std::current_exception();

@@ -9,10 +9,13 @@
 #include "src/runtime/time.h"
 #include "src/storage/device_placement.h"
 #include "src/storage/format_context.h"
+#include "src/storage/fragment_table.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_engine.h"
 #include "src/storage/local_paths.h"
+#include "src/storage/local_store_bootstrap.h"
 #include "src/storage/local_store_config.h"
+#include "src/storage/local_store_inspection.h"
 #include "src/storage/recovery_inventory.h"
 #include "src/storage/retention.h"
 #include "src/storage/segment_lifecycle.h"
@@ -78,11 +81,10 @@ struct history_cuts final {
 // with the number of the life: as the life's crash is about to be taken,
 // once it has returned, and before the start of a life that follows
 // another. `changes` is the device's count of operations it has applied that
-// may have changed it; a run that is cut needs it. A backend that can be taken
-// down is taken down in after_crash and brought back in before_start: the
-// owners a crash leaves running are still stopped, and change nothing the next
-// start reads. Without after_crash the device crashes once more when they have
-// stopped, which undoes what they left unsynced and nothing they synced.
+// may have changed it; a run that is cut needs it. A crash leaves the device
+// down: the owners it leaves running are still stopped, and change nothing
+// the next start reads; once they have stopped, the run brings the device
+// back for the next start.
 //
 // `told` is given every line the run's ledger writes, as it is told. And
 // `acknowledged` is called each time the run has been told that something is
@@ -99,9 +101,11 @@ using history_hook
   = seastar::noncopyable_function<seastar::future<>(std::uint32_t)>;
 // One thing a run asks of the shard: in which life, and for an operation
 // its place in the history; for a start or a stop, the place of the
-// operation that follows.
+// operation that follows. After a start that follows a crash, the seals of
+// the segments the crash left recovering are asked for as one thing, with
+// the place of the operation that follows.
 struct history_step final {
-    enum class kind : std::uint8_t { start, operation, stop };
+    enum class kind : std::uint8_t { start, operation, stop, seal };
     kind what{kind::operation};
     std::uint32_t life{0};
     std::size_t index{0};
@@ -148,6 +152,12 @@ struct history_report final {
     // cuts are counted, and whether the life's cut came before it ended.
     std::array<std::uint64_t, history_cut_lives> changes{};
     std::array<bool, history_cut_lives> reached{};
+    // Segments a crash left unsealed that were sealed at their recovered
+    // boundaries and read back after it.
+    std::uint32_t recovered_sealed{0};
+    // Temporaries of interrupted publications the starts' store steps
+    // removed.
+    std::uint32_t temporaries{0};
 };
 
 // One run of a history over one shard's storage, with a ledger of what its
@@ -157,7 +167,10 @@ struct history_report final {
 // given the catalog the ledger's own knowledge makes. After every start
 // that follows a life, each segment is looked for under its two names and
 // read back: through a session when the table lets one in, and always as the
-// device holds its data file.
+// device holds its data file. After a start that follows a crash, each
+// segment the crash left unsealed is then sealed at its recovered boundary,
+// as its owner of segments seals it, and read back again through what the
+// seal answered it is opened against.
 //
 // A cut ends the history's operations: the lives after it only start, read
 // back and stop. step(pending) advances one scheduler event and says whether
@@ -298,6 +311,7 @@ private:
             counting_ = false;
             if (life_ != 0) count();
             ++report.lives;
+            const bool after_crash = std::exchange(crashed_, false);
             // What ends this life when it is not a cut.
             auto ended = history_op::settle;
             if (life_ != 0 && hooks_.before_start)
@@ -306,6 +320,10 @@ private:
               {history_step::kind::start, life_, next},
               [this] { return begin(); });
             if (whole && life_ != 0) co_await read_back_all();
+            if (whole && after_crash)
+                whole = co_await asked(
+                  {history_step::kind::seal, life_, next},
+                  [this] { return seal_recovered(); });
             while (whole && next != history.operations.size()) {
                 if (next >= cuts.from) count();
                 const auto index = next;
@@ -345,6 +363,8 @@ private:
         report.verdict = ledger_.first();
         report.about = ledger_.about();
         report.writable = most_writable_;
+        report.recovered_sealed = recovered_sealed_;
+        report.temporaries = temporaries_;
         co_return report;
     }
 
@@ -475,8 +495,28 @@ private:
              reserve_,
              budget_},
             settings_.engine));
-        auto starting = engine_->start(
-          timer_, catalog_, {heard_->sink(), {}, {}});
+        // As a broker's start: the store step first, then the engine. As
+        // the owner of segments: what a segment is opened against from a
+        // publication the shard changed after its seal.
+        // Its closure is the coroutine's own copy: nothing reads the
+        // temporary after the first suspension.
+        auto starting = [this](this auto) -> seastar::future<engine_start> {
+            co_await store_step();
+            co_return co_await engine_->start(
+              timer_,
+              timer_.deadlines(),
+              catalog_,
+              {heard_->sink(),
+               {},
+               {},
+               {},
+               [this](const segment_expectation_report& report) noexcept {
+                   for (auto& segment : segments_)
+                       if (segment.context == report.segment && !segment.gone)
+                           segment.expected = report.expected;
+               }},
+              0);
+        }();
         if (!co_await reach(starting)) {
             abandon(std::move(starting));
             co_return false;
@@ -488,6 +528,48 @@ private:
           "a start did not leave the shard ready");
         sample();
         co_return true;
+    }
+    // The store's inspection over its devices, as a broker's start runs it
+    // before the engine's: it removes what interrupted publications left,
+    // and an inspection after it finds no temporary but a WAL file's, which
+    // the WAL takes in.
+    seastar::future<> store_step() {
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        const local_store_open_options existing{
+          local_store_intent::must_exist, false};
+        const auto made = co_await initialize_local_stores(
+          files_,
+          owner_,
+          std::span<const local_device_spec>{devices_},
+          existing,
+          budget_,
+          store_contract::limits(),
+          work);
+        take(made.failure.outcome());
+        require(
+          made.temporaries_beyond == 0 && made.temporaries_unremoved == 0,
+          "a start left a temporary it found");
+        temporaries_ += made.temporaries_removed;
+        auto left = fragment_table<local_temporary>::make(
+          maximum_start_temporaries);
+        for (std::size_t i = 0; i != devices_.size(); ++i) {
+            local_temporary_sink sink{&left, static_cast<std::uint8_t>(i)};
+            take(
+              co_await inspect_local_store(
+                files_,
+                owner_,
+                devices_[i],
+                existing,
+                budget_,
+                store_contract::limits(),
+                work,
+                &sink));
+            require(
+              left.size() == 0 && sink.beyond == 0,
+              "a temporary an interrupted publication left was there after "
+              "the start removed them");
+        }
     }
     // The sampler's part: the shard may promise this much of its pool.
     void sample() {
@@ -504,7 +586,9 @@ private:
             co_return false;
         }
         take(co_await std::move(stopping));
-        // What was accepted drained through both barriers.
+        // What was accepted drained until each group's result was decided
+        // at its one durability barrier (the WAL's for a WAL-placed group,
+        // its segment's for a segment-placed one).
         for (auto& request : outstanding_) {
             const auto decided = co_await drive_.lifecycle(
               std::move(request.accepted));
@@ -540,8 +624,8 @@ private:
             if (engine_)
                 static_cast<void>(co_await drive_.lifecycle(engine_->stop()));
             close_life();
-            if (!hooks_.after_crash)
-                take(co_await drive_.lifecycle(files_.crash()));
+            files_.power_on();
+            crashed_ = true;
         } else {
             require(false, "a history crashes a device that cannot be crashed");
             co_return;
@@ -847,6 +931,43 @@ private:
         co_return true;
     }
 
+    // Every segment the shard holds as recovering, sealed at its recovered
+    // boundary R under a decision of the run's own, the expectation its seal
+    // answered kept as what it is opened against, and read back. A segment
+    // the start kept for a place is taken in once a seal frees one, so the
+    // segments are gone through again until a pass seals none. False when
+    // the cut came first.
+    seastar::future<bool> seal_recovered() {
+        for (bool sealed_any = true; sealed_any;) {
+            sealed_any = false;
+            for (auto& segment : segments_) {
+                auto* table = engine_->table();
+                const auto boundary = table->recovered_boundary(
+                  segment.context);
+                if (!boundary) continue;
+                ledger_.seal_asked(segment.generation);
+                auto sealing = table->seal_recovered(
+                  segment.context, boundary->file_end, ++decided_);
+                if (!co_await reach(sealing)) {
+                    abandon(std::move(sealing));
+                    co_return false;
+                }
+                const auto sealed = co_await std::move(sealing);
+                require(
+                  !sealed.failure.failed() && sealed.sealed && sealed.expected,
+                  "a segment a crash left unsealed did not seal at its "
+                  "recovered boundary");
+                ledger_.sealed(segment.generation);
+                segment.expected = sealed.expected;
+                ++recovered_sealed_;
+                if (hooks_.acknowledged) co_await hooks_.acknowledged();
+                co_await read_back(segment, true);
+                sealed_any = true;
+            }
+        }
+        co_return true;
+    }
+
     // Every segment the ledger knows: where its directory is, and what is
     // read of it.
     seastar::future<> read_back_all() {
@@ -960,6 +1081,12 @@ private:
     history_hooks hooks_;
     history_settings settings_;
     std::uint32_t most_writable_{0};
+    // The last life ended in a crash; the owner decisions its recovered
+    // seals are made under, one each; and the segments sealed so.
+    bool crashed_{false};
+    std::uint64_t decided_{0};
+    std::uint32_t recovered_sealed_{0};
+    std::uint32_t temporaries_{0};
 };
 
 // One run of `history` over a store that was never used.

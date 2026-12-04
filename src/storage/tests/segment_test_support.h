@@ -195,6 +195,31 @@ inline std::string assigned_wire(
     body += records;
     return frame(std::move(body), 2, h);
 }
+// The submission an assigned child is assigned from: a family-1 envelope
+// whose fixed body lacks the child's 16-byte span, with the same records.
+// Assigning it at the child's base with the child's binding gives the child
+// back, header and checksums included.
+inline std::string submitted_of(std::string_view assigned) {
+    const auto h = static_cast<std::size_t>(get(assigned, 10, 2));
+    std::string body{assigned.substr(h)};
+    // The span assignment writes after the submitted fixed body.
+    body.erase(
+      model::submitted_batch_fixed_bytes.value(),
+      model::assigned_batch_fixed_bytes.value()
+        - model::submitted_batch_fixed_bytes.value());
+    return frame(std::move(body), 1, 32);
+}
+// The binding the fixture children carry, at `generation`.
+inline model::producer_stream_binding
+child_binding(std::uint64_t generation = 1, std::uint8_t segment = 0x30) {
+    return model::producer_stream_binding::make(
+             id<model::topic_id>(0x10),
+             id<model::range_id>(0x20),
+             model::range_routing_epoch::make(1).value(),
+             id<model::segment_id>(segment),
+             model::segment_generation::make(generation).value())
+      .value();
+}
 // The latest record time of an assigned child, read from its records as the
 // record walk defines it: the base timestamp plus the largest delta.
 inline std::int64_t max_record_time(std::string_view child) {

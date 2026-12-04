@@ -448,6 +448,7 @@ kwaque_cc_seastar_gtest(
         "//src/runtime:deadlines",
         "//src/runtime:time",
         "//src/runtime/testing/contracts:contract_backends",
+        "//src/runtime/testing/contracts:hand_alarm",
     ],
 )
 

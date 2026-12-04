@@ -18,6 +18,9 @@ int exercise(std::string_view name) {
     q::observation::require_effective_policy();
     if (name.starts_with("segment-owner-"))
         q::segment_operation(name);
+    else if (
+      name.starts_with("sealed-expectation-") || name == "segment-leaf-fold")
+        q::expectation_operation(name);
     else if (name.starts_with("extent-"))
         q::extent_operation(name);
     else if (

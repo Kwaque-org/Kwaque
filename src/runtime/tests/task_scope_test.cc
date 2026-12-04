@@ -63,7 +63,9 @@ SEASTAR_TEST_CASE(task_scope_aborts_rejects_and_drains_owned_temporary_work) {
 
     bool closed_during_abort = false;
     auto subscription = scope.abort_source().subscribe(
-      [&] noexcept { closed_during_abort = scope.admission_closed(); });
+      [&](const std::optional<std::exception_ptr>&) noexcept {
+          closed_during_abort = scope.admission_closed();
+      });
     auto closing = scope.close();
     BOOST_CHECK(closed_during_abort);
     co_await seastar::yield();
@@ -96,16 +98,17 @@ SEASTAR_TEST_CASE(task_scope_closes_admission_before_separate_abort_and_drain) {
     unsigned abort_notifications = 0;
     unsigned rejected_invocations = 0;
     bool rejected_during_abort = false;
-    auto subscription = scope.abort_source().subscribe([&] noexcept {
-        ++abort_notifications;
-        const auto admitted = scope.spawn([&] {
-            ++rejected_invocations;
-            return seastar::make_ready_future<>();
-        });
-        rejected_during_abort = !admitted.has_value()
-                                && admitted.error().code()
-                                     == kwaque::errc::closed;
-    });
+    auto subscription = scope.abort_source().subscribe(
+      [&](const std::optional<std::exception_ptr>&) noexcept {
+          ++abort_notifications;
+          const auto admitted = scope.spawn([&] {
+              ++rejected_invocations;
+              return seastar::make_ready_future<>();
+          });
+          rejected_during_abort = !admitted.has_value()
+                                  && admitted.error().code()
+                                       == kwaque::errc::closed;
+      });
 
     scope.close_admission();
     scope.close_admission();
@@ -135,15 +138,16 @@ SEASTAR_TEST_CASE(task_scope_abort_alone_preserves_task_admission) {
     bool admitted_during_abort = false;
     bool closed_during_abort = true;
     unsigned abort_work = 0;
-    auto subscription = scope.abort_source().subscribe([&] noexcept {
-        closed_during_abort = scope.admission_closed();
-        admitted_during_abort = scope
-                                  .spawn([&] {
-                                      ++abort_work;
-                                      return seastar::make_ready_future<>();
-                                  })
-                                  .has_value();
-    });
+    auto subscription = scope.abort_source().subscribe(
+      [&](const std::optional<std::exception_ptr>&) noexcept {
+          closed_during_abort = scope.admission_closed();
+          admitted_during_abort = scope
+                                    .spawn([&] {
+                                        ++abort_work;
+                                        return seastar::make_ready_future<>();
+                                    })
+                                    .has_value();
+      });
     scope.request_abort();
     BOOST_CHECK(!closed_during_abort);
     BOOST_CHECK(admitted_during_abort);

@@ -155,12 +155,16 @@ tested removed() { return {storage::testing::removed_history(), 3}; }
 bool whole_sweeps() { return std::getenv("KWAQUE_FULL_SWEEPS") != nullptr; }
 
 // One cut of a sweep: where it was taken, what the crash was taken with and
-// left, and how many changes the start after it took to its stop.
+// left, how many changes the start after it took to its stop, how many
+// segments the crash left unsealed were sealed after it, and how many
+// temporaries the crash left that the start removed.
 struct taken final {
     std::uint64_t cut;
     std::size_t pending;
     std::uint64_t image;
     std::uint64_t after;
+    std::uint32_t sealed;
+    std::uint32_t temporaries;
 };
 // A history's first life cut after its device's changes, from where what it
 // tests begins to the end of its stop. Each cut is a store of its own: the
@@ -196,7 +200,13 @@ seastar::future<std::vector<taken>> sweep(
         BOOST_REQUIRE(
           report.lives == 2 && one.pending.size() == 1
           && one.images.size() == 1);
-        all.push_back({cut, one.pending[0], one.images[0], report.changes[1]});
+        all.push_back(
+          {cut,
+           one.pending[0],
+           one.images[0],
+           report.changes[1],
+           report.recovered_sealed,
+           report.temporaries});
     }
     co_return all;
 }
@@ -324,20 +334,48 @@ SEASTAR_TEST_CASE(engine_history_fake_runs_from_its_bytes) {
 // what it tests begins: with nothing unsynced surviving the crash, with
 // everything surviving, and with about half of the data. After each crash
 // the shard starts with the catalog its owner's knowledge makes, and every
-// segment is found under one of its names and read back. A sample of the
-// cuts by default; all of them, and from each history's first operation,
-// when the whole is asked for.
+// segment is found under one of its names and read back; each segment the
+// crash left unsealed is then sealed at its recovered boundary, and every
+// request reported durable in it is read back through what its seal
+// answered. A sample of the cuts by default; all of them, and from each
+// history's first operation, when the whole is asked for.
 SEASTAR_TEST_CASE(engine_history_fake_crash_at_every_cut) {
     for (const auto& one : {appended(), placed(), rolled(), removed()}) {
         const auto all = co_await sweep(one.history, one.from, 48);
-        // Several changes lie between the first and the last.
+        // Several changes lie between the first and the last, some cut
+        // left a segment unsealed that was then sealed, and some cut left a
+        // temporary of an interrupted publication that the start removed
+        // (no start leaves one: see the history's store step).
         BOOST_CHECK_GT(all.size(), 4U);
+        BOOST_CHECK(std::ranges::any_of(all, [](const taken& cut) {
+            return cut.sealed != 0;
+        }));
+        const auto left = [](const std::vector<taken>& cuts) {
+            return std::ranges::any_of(
+              cuts, [](const taken& cut) { return cut.temporaries != 0; });
+        };
+        bool removed = left(all);
         for (const auto kept :
              {history_survival::all, history_survival::data}) {
             auto history = one.history;
             history.header.survival = kept;
-            co_await sweep(history, one.from, 6);
+            removed = left(co_await sweep(history, one.from, 6)) || removed;
         }
+        BOOST_CHECK(removed);
+    }
+}
+
+// The same histories, cut where a crash keeps everything a device may and
+// lays each write it is still taking with one bit flipped: a start after
+// such a crash finds a damaged write where the WAL or a segment ends, never
+// one it reported, and keeps every request it reported durable. A sample of
+// the cuts by default; all of them when the whole is asked for.
+SEASTAR_TEST_CASE(engine_history_fake_damaged_writes_at_every_cut) {
+    for (const auto& one : {appended(), placed(), rolled(), removed()}) {
+        auto history = one.history;
+        history.header.survival = history_survival::damaged;
+        const auto all = co_await sweep(history, one.from, 48);
+        BOOST_CHECK_GT(all.size(), 4U);
     }
 }
 

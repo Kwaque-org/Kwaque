@@ -3,6 +3,7 @@
 #include "src/base/units.h"
 #include "src/codec/crc32c.h"
 #include "src/storage/tests/segment_writer_contract.h"
+#include "src/storage/tests/segment_writer_test_access.h"
 
 #include <seastar/core/preempt.hh>
 #include <seastar/util/alloc_failure_injector.hh>
@@ -14,29 +15,6 @@
 #include <optional>
 #include <utility>
 #include <vector>
-
-namespace kwaque::storage {
-class segment_writer_test_access final {
-public:
-    template<
-      runtime::file_system_backend Backend,
-      typename Owner,
-      runtime::monotonic_clock Clock>
-    static runtime::file& data(segment_writer<Backend, Owner, Clock>& writer) {
-        return writer.data_.value();
-    }
-    // Ordinary writes completed so far, and how many of them the last flush
-    // covered.
-    template<
-      runtime::file_system_backend Backend,
-      typename Owner,
-      runtime::monotonic_clock Clock>
-    static std::pair<std::uint64_t, std::uint64_t>
-    plain_writes(const segment_writer<Backend, Owner, Clock>& writer) {
-        return {writer.plain_writes_, writer.flushed_plain_writes_};
-    }
-};
-} // namespace kwaque::storage
 
 namespace kwaque::storage::testing::segment_qualification_contract {
 using store_contract::require;
@@ -191,27 +169,38 @@ seastar::future<> age_boundaries(
               std::move(held),
               contract::child_append_time,
               charge)));
+          // Age is judged when a group is prepared: one prepared within the
+          // lifetime freezes after it ends, and later ones roll.
           controlled_clock::current
             = first.checked_add(description.maximum_lifetime).value();
-          const auto rejected = co_await writer.freeze_group(
-            std::move(*prepared.prepared), std::move(children), work);
+          auto late = take(
+            co_await writer.freeze_group(
+              std::move(*prepared.prepared), std::move(children), work));
+          const auto late_cut = late.layout().boundary();
           require(
-            !rejected && rejected.error().code() == errc::timed_out
-              && writer.progress()->reserved == cut.end()
+            writer.progress()->reserved == late_cut.end()
+              && late_cut.end().bytes > cut.end().bytes
               && !writer.failure().failed()
               && writer.first_acceptance() == first
               && take(writer.roll_required()),
-            "expired preflight escaped coordinates, reset age or fenced "
-            "accepted work");
+            "a group prepared within its segment's lifetime was refused at "
+            "its freeze, reset age or fenced accepted work");
+          take(co_await writer.encode_group(late, work));
+          auto late_submitted = take(writer.submit(std::move(late), work));
           const auto done = co_await drive.lifecycle(
             std::move(submitted.written));
           take(done.failure.outcome());
-          const auto synced = co_await drive.lifecycle(writer.barrier(cut));
+          const auto late_done = co_await drive.lifecycle(
+            std::move(late_submitted.written));
+          take(late_done.failure.outcome());
+          const auto synced = co_await drive.lifecycle(
+            writer.barrier(late_cut));
           take(synced.failure.outcome());
           require(
             synced.receipt.has_value(),
             "age expiry revoked accepted durability");
-          auto later = co_await contract::execution_child(101, work);
+          // After the group that froze late.
+          auto later = co_await contract::execution_child(102, work);
           const auto roll = take(
             writer.prepare_group(std::span{&later, 1}, work));
           require(

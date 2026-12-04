@@ -29,7 +29,10 @@ environment_config config(
     values.scheduler.pending_events = 256;
     values.scheduler.events_per_pump = 64;
     values.scheduler.total_events = 10000;
-    values.trace.entries = 2048;
+    // 2,048 after the entry the device records its configuration in, where
+    // the trace-exhaustion case's operations fill it up to one's own
+    // reservation.
+    values.trace.entries = 2049;
     values.trace.encoded_bytes = 512_KiB;
     values.event_log.entries = 32;
     values.event_log.encoded_bytes = 32_KiB;

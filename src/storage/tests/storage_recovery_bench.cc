@@ -7,6 +7,7 @@
 #include "src/runtime/production/clocks.h"
 #include "src/runtime/production/timer.h"
 #include "src/runtime/testing/test_directory.h"
+#include "src/storage/encoded_batch.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/recovery_inventory.h"
@@ -32,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -131,11 +133,12 @@ const char* verdict_name(recovery_store_verdict value) noexcept {
     }
     std::abort();
 }
-constexpr std::array<const char*, 12> classification_names{
+constexpr std::array<const char*, 13> classification_names{
   "satisfied",
   "footer_only",
   "materialize",
   "candidate",
+  "discarded",
   "suffix",
   "conflict",
   "content",
@@ -148,14 +151,25 @@ static_assert(
   static_cast<std::size_t>(recovery_classification::slack) + 1
   == classification_names.size());
 
+// The most requests one segment of this benchmark takes: each is its own
+// group, a unit of 4 KiB at least, in a segment of 64 MiB. The extent
+// fixture makes up to its maximum_batches; a longer segment's later
+// children are made as each is appended (write_store()).
+constexpr std::uint32_t maximum_segment_requests = 8192;
+
 // Request i targets segment i % segments. A wide case takes its segments
-// from KWAQUE_STORAGE_RECOVERY_SEGMENTS, with as many requests each.
+// from KWAQUE_STORAGE_RECOVERY_SEGMENTS, with as many requests each; a case
+// of long tails takes its requests a segment from
+// KWAQUE_STORAGE_RECOVERY_TAIL.
 struct case_shape final {
     const char* name;
     std::size_t payload_bytes{0};
     std::uint32_t requests{0}, segments{0};
     store_state state{store_state::stopped};
-    bool wide{false};
+    bool wide{false}, long_tail{false};
+    // Requests held in their segments as a store holds them by default,
+    // until each run reaches its size, not written at once.
+    bool held{false};
     [[nodiscard]] std::uint32_t per_segment() const noexcept {
         return segments == 0 ? 0 : requests / segments;
     }
@@ -185,6 +199,8 @@ wal_writer_config wal_configuration(const case_shape& selected) {
     wal.capacity_bytes = byte_count{
       std::max<std::uint64_t>(128_MiB, (needed + 1_MiB - 1) / 1_MiB * 1_MiB)};
     if (selected.large()) wal.children.working_bytes = byte_count{16_MiB};
+    // Every request in one file: the fewest kept.
+    wal.retained_files = minimum_retained_wal_files;
     return wal;
 }
 // Each recovering publication opens its segment as the inventory found it.
@@ -208,6 +224,8 @@ struct native_settings final {
     bool memory{false};
     // Both scans' windows and read-ahead, swept by the restart cost model.
     scan_reader_limits reader{};
+    // The most a restart joins into one write of a segment.
+    byte_count write_bytes{storage::detail::recovery_write_bytes};
 };
 // The product's scan bounds; only the metadata reads take the benchmark's
 // allocation charge.
@@ -217,6 +235,7 @@ recovery_merge_limits merge_limits(const native_settings& settings) {
     limits.segment.metadata = store_contract::limits();
     limits.wal.reader = settings.reader;
     limits.segment.reader = settings.reader;
+    limits.write_bytes = settings.write_bytes;
     return limits;
 }
 
@@ -266,7 +285,8 @@ seastar::future<written_store> write_store(
     fixture::shape shape{.name = selected.name};
     shape.payload_bytes = selected.payload_bytes;
     shape.window = 1;
-    shape.groups = std::max<std::uint32_t>(1, selected.per_segment());
+    shape.groups = std::clamp<std::uint32_t>(
+      selected.per_segment(), 1, fixture::maximum_batches);
     shape.blocks = 1;
     seastar::abort_source abort;
     codec::cooperative_work work{fixture::policy(shape), abort};
@@ -321,11 +341,27 @@ seastar::future<written_store> write_store(
         cohort.maximum_wait = runtime::monotonic_duration{0};
         commit = take(wal_group_commit::make(*writer, budget, cohort));
         take(commit->template start<clock>(timer));
+        if (selected.requests != 0) {
+            local_append_config config;
+            config.maximum_requests = 128;
+            config.policy = work.policy();
+            // Every group in the WAL, whose replay this measures, and
+            // written at once unless the case holds its runs.
+            config.segment_placement_bytes = byte_count{
+              std::numeric_limits<std::uint64_t>::max()};
+            if (!selected.held) config.held_run_bytes = byte_count{};
+            append = take(append_type::make(budget, *commit, *writer, config));
+        }
         segments.reserve(selected.segments);
         for (std::uint32_t f = 0; f < selected.segments; ++f) {
             auto config = segment_writer_contract::configuration();
             config.retry_object = local_object_sequence::make(45 + f).value();
             config.policy = work.policy();
+            // Made with its device's latch from the append owner it is
+            // attached to.
+            if (append)
+                config.device_latch = take(
+                  append->device_latch_of(spec.owner.device()));
             config.admission.working_bytes = selected.large()
                                                ? fixture::working_bytes
                                                : byte_count{1_MiB};
@@ -346,15 +382,6 @@ seastar::future<written_store> write_store(
                 [&created, &work] { return created.create_new(work); }));
         }
         if (selected.requests != 0) {
-            local_append_config config;
-            config.maximum_requests = 128;
-            config.policy = work.policy();
-            // Every group in the WAL, whose replay this measures, and
-            // written at once.
-            config.segment_placement_bytes = byte_count{
-              std::numeric_limits<std::uint64_t>::max()};
-            config.held_run_bytes = byte_count{};
-            append = take(append_type::make(budget, *commit, *writer, config));
             std::vector<local_append_target> targets;
             targets.reserve(selected.segments);
             for (auto& segment : segments)
@@ -363,12 +390,25 @@ seastar::future<written_store> write_store(
             // appended, as a serial producer's would.
             for (std::uint32_t i = 0; i < selected.requests; ++i) {
                 const auto f = i % selected.segments;
-                auto& child
-                  = inputs[f].groups[i / selected.segments].children[0];
+                const auto k = i / selected.segments;
+                const auto history = inputs[f].history;
+                // Past the extent's children, one is made as the fixture
+                // makes them, where its segment's last request ended, with
+                // a sequence no other child of the store has.
+                std::optional<encoded_assigned_batch> made;
+                if (k >= inputs[f].groups.size())
+                    made = co_await fixture::make_batch(
+                      shape,
+                      history.segment,
+                      *store.requests[i - selected.segments].logical_end,
+                      std::uint64_t{fixture::maximum_wide_extent_segments}
+                          * fixture::maximum_batches
+                        + std::uint64_t{f} * maximum_segment_requests + k,
+                      work);
+                auto& child = made ? *made : inputs[f].groups[k].children[0];
                 auto& record = store.requests[i];
                 record.child_bytes = child.bytes().size().value();
                 auto backing = take(budget.try_reserve_buffer(child.bytes()));
-                const auto history = inputs[f].history;
                 record.begin = writer->progress()->reserved;
                 auto stages = append->append(
                   targets[f],
@@ -531,6 +571,8 @@ struct expected_segment final {
     // The logical end of the recovered boundary; absent without a boundary.
     std::optional<model::range_logical_end> boundary_end;
     std::uint32_t satisfied{0}, footer_only{0}, materialize{0}, candidates{0};
+    // Found intact above the pin, with their PREPAREs: written again.
+    std::uint32_t rewritten{0};
 };
 struct expectation final {
     std::vector<expected_segment> segments;
@@ -552,8 +594,12 @@ expectation expect(const written_store& store, const case_shape& selected) {
         segment.satisfied = n;
         switch (selected.state) {
         case store_state::stopped:
+            // Every request is its own group under its own footer, above a
+            // pin no checkpoint moved: each is written again.
+            segment.rewritten = n;
             break;
         case store_state::restarted:
+            // The first restart pinned every slot.
             segment.action = recovery_plan_action::retain;
             break;
         case store_state::lost_data:
@@ -564,6 +610,9 @@ expectation expect(const written_store& store, const case_shape& selected) {
             // The damaged block is written again from its PREPARE: under the
             // intact footers after it in the first segment, and under the
             // footer derived after it in the second.
+            // Every slot found intact is written again, but the last
+            // segment's last block, whose PREPARE the cut lost: its run no
+            // PREPARE names.
             if (f == 0 || f == 1) {
                 segment.satisfied = n - 1;
                 segment.materialize = 1;
@@ -571,6 +620,7 @@ expectation expect(const written_store& store, const case_shape& selected) {
                 segment.satisfied = n - 1;
                 segment.footer_only = 1;
             }
+            segment.rewritten = segment.satisfied;
             break;
         }
         result.segments.push_back(segment);
@@ -686,6 +736,10 @@ struct restarted final {
     std::uint64_t unresolved{0}, obligations{0};
     std::uint64_t admission_peak{0}, handle_peak{0};
     std::uint32_t published{0};
+    // Finds and publications made again after a refusal beside another,
+    // and the refusals the restart's budget gave.
+    std::size_t inventory_retried{0}, publications_retried{0};
+    std::uint64_t restart_rejected{0};
     bool publications_complete{false};
     std::optional<local_wal_head> successor;
     std::optional<local_wal_cursor> successor_start;
@@ -742,24 +796,44 @@ struct restart_view final {
             out->reports.push_back(*report);
         else if (std::holds_alternative<recovery_unresolved_report>(item))
             ++out->unresolved;
+        else if (const auto* run = std::get_if<recovery_run_report>(&item))
+            counted(*run);
         else
             ++out->obligations;
         return seastar::make_ready_future<runtime::result<bool>>(true);
+    }
+    // A run a full record pool counted: each of its slots, as its report
+    // would have been counted.
+    void counted(const recovery_run_report& run) const {
+        const auto add = [this](recovery_classification as, std::uint32_t n) {
+            out->slots[static_cast<std::size_t>(as)] += n;
+        };
+        add(recovery_classification::satisfied, run.satisfied);
+        add(recovery_classification::materialize, run.materialize);
+        add(recovery_classification::candidate, run.candidates);
+        add(recovery_classification::conflict, run.conflicts);
+        add(recovery_classification::footer_only, run.footer_only);
+        add(recovery_classification::suffix, run.suffix);
     }
 };
 
 // The restart sequence, read-only until the plan is complete: the device's
 // classification, the control and its head, durable decisions, the
 // catalog's pinned evidence, one merge of the WAL chain with every target,
-// the plan; then, at once, one fresh flush and a recovering publication per
-// recovered segment, and the head closed by a successor. The shard is ready
-// when this returns; the owners it keeps for new appends are not closed
-// here.
+// the plan; then one fresh flush and a recovering publication per recovered
+// segment, and the head closed by a successor. The shard is ready when this
+// returns; the owners it keeps for new appends are not closed here. Each
+// owner runs on the budget a shard's engine gives it: the reads and the
+// publications on `budget`, its maintenance; the control and the ids on
+// `metadata`; the WAL writer on `appends`. Those share no admission, so the
+// publications and the successor run at once, as the engine runs them.
 seastar::future<> run_restart(
   file_system& files,
   owner_type& owner,
   const local_device_spec& spec,
   workload_budget& budget,
+  workload_budget& metadata,
+  workload_budget& appends,
   const written_store& store,
   const case_shape& selected,
   const native_settings& settings,
@@ -790,7 +864,7 @@ seastar::future<> run_restart(
     mark_step();
     owners.control = take(
       co_await control_type::open(
-        files, owner, spec, 0, true, budget, store_contract::limits(), work));
+        files, owner, spec, 0, true, metadata, store_contract::limits(), work));
     const auto fields = take(owners.control->snapshot()).fields;
     mark_step();
     std::vector<recovery_decision_record> decided;
@@ -824,6 +898,7 @@ seastar::future<> run_restart(
         budget,
         store_contract::limits(),
         work));
+    out.inventory_retried = found.retried;
     mark_step();
     out.planner.emplace(take(recovery_planner::make(found.targets, budget)));
     recovery_tails tails;
@@ -841,17 +916,18 @@ seastar::future<> run_restart(
         merge_limits(settings),
         work,
         restart_view{&*out.planner, &out, &budget},
+        recovery_writes::rewrite,
         std::nullopt,
         &tails));
     take(out.planner->finish(out.merged));
     require(out.planner->ready(), "a store's restart plan stopped");
     mark_step();
-    owners.ids = take(allocator_type::make(*owners.control, budget, 4));
+    owners.ids = take(allocator_type::make(*owners.control, metadata, 4));
     owners.writer = take(
       wal_type::make(
         *owners.control,
         *owners.ids,
-        budget,
+        appends,
         wal_configuration(selected),
         wal_start_intent::recovered_head));
     auto published = take(
@@ -872,6 +948,7 @@ seastar::future<> run_restart(
         codec::limits::defaults(),
         abort));
     out.publications_complete = published.complete;
+    out.publications_retried = published.retried;
     for (const auto& segment : published.segments)
         if (segment.published) ++out.published;
     out.successor = owners.writer->prepared_head();
@@ -925,7 +1002,8 @@ void verify(
             && planned.suffix == 0 && report->satisfied == want.satisfied
             && report->materialize == want.materialize
             && report->footer_only == want.footer_only && report->conflicts == 0
-            && report->unresolved == 0,
+            && report->unresolved == 0 && report->rewritten == want.rewritten
+            && planned.rewritten == want.rewritten,
           "a segment was classified otherwise than its store determines");
         if (want.boundary_end)
             require(
@@ -1016,6 +1094,7 @@ void print_measurement(
         child_bytes += record.child_bytes;
     number("window_bytes", settings.reader.window_bytes.value());
     number("read_ahead", settings.reader.read_ahead);
+    number("write_bytes", settings.write_bytes.value());
     number("payload_bytes", selected.payload_bytes);
     number("requests", selected.requests);
     number("segments", selected.segments);
@@ -1030,6 +1109,12 @@ void print_measurement(
     number("runtime_operations", value.runtime_operations);
     number("sampled_admission_peak", out.admission_peak);
     number("sampled_handle_peak", out.handle_peak);
+    // How often the restart's pools tried a job again after a refusal, and
+    // how often its budget refused: they follow the run's timing, not the
+    // store, so they stay out of its classification.
+    number("inventory_retried", out.inventory_retried);
+    number("publications_retried", out.publications_retried);
+    number("restart_rejected", out.restart_rejected);
     flag("timing_only", timing_only);
 #ifdef NDEBUG
     flag("ndebug", true);
@@ -1183,13 +1268,25 @@ struct storage_recovery_bench {
                 selected.requests = selected.segments * per_segment;
             }
         }
+        if (selected.long_tail)
+            if (
+              const auto* chosen = std::getenv(
+                "KWAQUE_STORAGE_RECOVERY_TAIL")) {
+                const auto tail = std::strtoul(chosen, nullptr, 10);
+                require(
+                  tail >= 1 && tail <= maximum_segment_requests,
+                  "a long tail takes from one request a segment to as many "
+                  "as its segment holds");
+                selected.requests = selected.segments
+                                    * static_cast<std::uint32_t>(tail);
+            }
         require(
           selected.segments
               <= (selected.wide ? fixture::maximum_wide_extent_segments
                                 : fixture::maximum_extent_segments)
             && (selected.segments == 0) == (selected.requests == 0)
             && (selected.segments == 0
-                || (selected.requests % selected.segments == 0 && selected.per_segment() <= fixture::maximum_batches))
+                || (selected.requests % selected.segments == 0 && selected.per_segment() <= maximum_segment_requests))
             && (selected.state == store_state::stopped
                 || selected.state == store_state::lost_data
                 || selected.segments >= 3)
@@ -1223,6 +1320,18 @@ struct storage_recovery_bench {
               depth <= maximum_scan_read_ahead,
               "read-ahead exceeds the scan reader's bound");
             settings.reader.read_ahead = static_cast<std::uint32_t>(depth);
+        }
+        if (
+          const auto* chosen = std::getenv(
+            "KWAQUE_STORAGE_RECOVERY_WRITE_BYTES")) {
+            settings.write_bytes = byte_count{
+              std::strtoull(chosen, nullptr, 10)};
+            require(
+              std::has_single_bit(settings.write_bytes.value())
+                && settings.write_bytes >= maximum_segment_alignment_bytes
+                && settings.write_bytes <= runtime::maximum_file_io_bytes,
+              "a restart's write is a power of two from the largest segment "
+              "alignment to one file write");
         }
         const auto config = resource::resource_config::from_total_memory(
                               byte_count{
@@ -1300,18 +1409,36 @@ private:
            .bytes = byte_count{writing_bytes},
            .handles = static_cast<std::uint32_t>(32 + 16 * owners)},
           charge};
-        // Restart is metadata work: up to two segment walks and the WAL
+        // A restart's reads and publications are maintenance work, as a
+        // shard's engine admits them: up to two segment walks and the WAL
         // scan, each with its decode workspace and read-ahead, then eight
         // publications at a time beside the successor; and for each segment
         // its tables, the PREPAREs queued for its walk and its tail, within
-        // the shard's metadata lease.
-        auto metadata = manager.acquire_workload(
-          resource::workload_class::metadata);
-        const auto restart_bytes = std::min<std::uint64_t>(
-          metadata.hard_budget().value(), 64_MiB + owners * 64_KiB);
+        // the shard's maintenance lease.
+        auto maintenance = manager.acquire_workload(
+          resource::workload_class::maintenance);
+        auto restart_bytes = std::min<std::uint64_t>(
+          maintenance.hard_budget().value(), 64_MiB + owners * 64_KiB);
+        // A restart within a smaller shard's maintenance class, on a shard
+        // whose write phase needs this one's memory.
+        if (
+          const auto* chosen = std::getenv(
+            "KWAQUE_STORAGE_RECOVERY_RESTART_BYTES"))
+            restart_bytes = std::min<std::uint64_t>(
+              restart_bytes, std::strtoull(chosen, nullptr, 10));
         workload_budget restarting{
-          std::move(metadata),
+          std::move(maintenance),
           {.tasks = 256, .bytes = byte_count{restart_bytes}, .handles = 64},
+          charge};
+        // The control record and the ids it hands out are metadata work,
+        // which shares no admission with the appends nor the restart's.
+        auto lease = manager.acquire_workload(
+          resource::workload_class::metadata);
+        const auto metadata_bytes = std::min<std::uint64_t>(
+          lease.hard_budget().value(), 32_MiB);
+        workload_budget metadata{
+          std::move(lease),
+          {.tasks = 64, .bytes = byte_count{metadata_bytes}, .handles = 32},
           charge};
         {
             seastar::abort_source abort;
@@ -1337,6 +1464,8 @@ private:
                         owner,
                         spec,
                         restarting,
+                        metadata,
+                        writing,
                         store,
                         selected,
                         settings,
@@ -1375,6 +1504,7 @@ private:
         ready_owners kept;
         measurement result;
         runtime::first_failure execution;
+        const auto rejected = restarting.snapshot().rejected;
         try {
             {
                 measure_scope interval{
@@ -1386,6 +1516,8 @@ private:
                         owner,
                         spec,
                         restarting,
+                        metadata,
+                        writing,
                         store,
                         selected,
                         settings,
@@ -1397,21 +1529,43 @@ private:
                   restarting_files.sample.active() == 0,
                   "timing stopped with native writes or flushes in flight");
             }
+            out.restart_rejected = restarting.snapshot().rejected - rejected;
             verify(store, selected, out, restarting_files, result);
             // A restart that writes the WAL's copies scans the WAL twice,
             // each scan asking for at most a window past each file's end,
-            // and reads each PREPARE twice more at its cursor, to prove it
-            // and to write it, and once more if its segment was refused
-            // admission beside other publication jobs and published again
-            // alone; it writes at least every child it holds back to its
-            // segment.
+            // and reads the union of its tails' spans twice more, to prove
+            // them and to write them, each span here from its segment's
+            // first request to its last: one scan of each interval of them,
+            // two spans in one where they overlap or lie within a read
+            // window of each other, each scan asking for at most a window
+            // more. A publication, made again after a refusal beside
+            // another or not, reads no WAL. It writes at least every child
+            // it holds back to its segment.
             if constexpr (!timing_only)
                 if (selected.state == store_state::lost_data) {
-                    std::uint64_t children = 0, prepares = 0;
-                    for (const auto& record : store.requests) {
+                    std::uint64_t children = 0;
+                    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans(
+                      selected.segments,
+                      {std::numeric_limits<std::uint64_t>::max(), 0});
+                    for (std::size_t i = 0; i < store.requests.size(); ++i) {
+                        const auto& record = store.requests[i];
                         children += record.child_bytes;
-                        prepares += record.end->position().value()
-                                    - record.begin->position().value();
+                        auto& span = spans[i % selected.segments];
+                        span.first = std::min(
+                          span.first, record.begin->position().value());
+                        span.second = std::max(
+                          span.second, record.end->position().value());
+                    }
+                    std::ranges::sort(spans);
+                    const auto window = settings.reader.window_bytes.value();
+                    std::uint64_t tails = 0;
+                    for (std::size_t at = 0; at < spans.size();) {
+                        auto [begin, end] = spans[at];
+                        for (++at; at < spans.size()
+                                   && spans[at].first <= end + window;
+                             ++at)
+                            end = std::max(end, spans[at].second);
+                        tails += end - begin + window;
                     }
                     const auto scans = 2
                                        * (wal_file_bytes
@@ -1422,16 +1576,32 @@ private:
                       = restarting_files.sample[file_kind::wal].read_bytes;
                     const auto written
                       = restarting_files.sample[file_kind::data].bytes;
-                    if (read > scans + 3 * prepares)
+                    if (read > scans + 2 * tails)
                         throw std::runtime_error(
                           "a restart read " + std::to_string(read)
                           + " WAL bytes, more than two scans of "
                           + std::to_string(wal_file_bytes)
-                          + " and three reads of each PREPARE of "
-                          + std::to_string(prepares) + " allow");
+                          + " and two reads of the union of its tails' spans, "
+                          + std::to_string(tails) + ", allow");
                     if (written < children)
                         throw std::runtime_error(
                           "a restart wrote back " + std::to_string(written)
+                          + " bytes, less than its requests hold ("
+                          + std::to_string(children) + ")");
+                }
+            // A restart over a stopped store finds every request intact
+            // above a pin no checkpoint moved, with its PREPARE: it writes
+            // each again, from the bytes it verified, before it publishes.
+            if constexpr (!timing_only)
+                if (selected.state == store_state::stopped) {
+                    std::uint64_t children = 0;
+                    for (const auto& record : store.requests)
+                        children += record.child_bytes;
+                    const auto written
+                      = restarting_files.sample[file_kind::data].bytes;
+                    if (written < children)
+                        throw std::runtime_error(
+                          "a restart wrote again " + std::to_string(written)
                           + " bytes, less than its requests hold ("
                           + std::to_string(children) + ")");
                 }
@@ -1508,6 +1678,40 @@ RESTART_CASE(
   .segments = 8,
   .state = store_state::lost_data,
   .wide = true)
+// Long tails: tiny requests lost, which the restart reads again from the
+// WAL over the union of their segments' spans. One segment, whose span holds
+// nothing else; and eight, interleaved, whose spans each cover the whole
+// WAL. 128 requests a segment unless the run sets the length.
+RESTART_CASE(
+  held_lost_tiny_one,
+  .requests = 128,
+  .segments = 1,
+  .state = store_state::lost_data,
+  .long_tail = true)
+RESTART_CASE(
+  held_lost_tiny_8,
+  .requests = 1024,
+  .segments = 8,
+  .state = store_state::lost_data,
+  .long_tail = true)
+// The same tails in as many segments as the run sets, eight unless it does:
+// every segment's tail interleaved with every other's, the union of their
+// spans the whole WAL.
+RESTART_CASE(
+  held_lost_tiny_wide,
+  .requests = 1024,
+  .segments = 8,
+  .state = store_state::lost_data,
+  .wide = true,
+  .long_tail = true)
+// Held runs: tiny requests, each its own group, held in their segments
+// until each run reaches the default run size, the rest written and synced
+// as the store stops; interleaved across the segments, so that the restart
+// finds every segment part-way through a run at every point of the WAL and
+// writes every run again. 400 requests a segment, eight segments unless the
+// run sets the width.
+RESTART_CASE(
+  held_runs, .requests = 3200, .segments = 8, .wide = true, .held = true)
 #undef RESTART_CASE
 } // namespace
 } // namespace kwaque::storage::testing::storage_recovery_bench_support

@@ -131,7 +131,8 @@ seastar::future<> seed_segment(
           segment_head(),
           budget,
           limits(),
-          work));
+          work,
+          {}));
         take(result.failure.outcome());
     }
     const auto paths = take(local_paths::make(spec.root));
@@ -1163,7 +1164,8 @@ seastar::future<> cold_resolution(
             segment_head(),
             budget,
             limits(),
-            work));
+            work,
+            {}));
         take(published.failure.outcome());
         const auto paths = take(local_paths::make(specs[device].root));
         co_await write_bytes(

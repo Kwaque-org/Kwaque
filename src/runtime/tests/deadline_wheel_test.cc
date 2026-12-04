@@ -1,6 +1,7 @@
 #include "src/runtime/deadline_wheel.h"
 #include "src/runtime/deadlines.h"
 #include "src/runtime/testing/contracts/contract_backends.h"
+#include "src/runtime/testing/contracts/hand_alarm.h"
 #include "src/runtime/time.h"
 
 #include <seastar/core/memory.hh>
@@ -469,13 +470,54 @@ TEST(DeadlineWheelTest, InsertsCancelsAndExpiriesAllocateNothing) {
 #endif
 }
 
+// Segment lifetimes beyond the top level, from just past it to a year: each
+// is parked and placed again on the way, and each ends within a tick after
+// its deadline, having been touched once per level and once per horizon it
+// was parked for.
+TEST(DeadlineWheelTest, ManyLifetimesBeyondTheTopLevelEndWithinOneTick) {
+    current = monotonic_time{987'654'321};
+    deadline_wheel wheel{current};
+    constexpr std::size_t count = 1024;
+    constexpr std::uint64_t shortest = 263 * second;
+    constexpr std::uint64_t longest = std::uint64_t{365} * 24 * 3600 * second;
+    std::vector<probe> lifetimes(count);
+    std::vector<monotonic_time> deadlines;
+    deadlines.reserve(count);
+    std::size_t allowed = 0;
+    for (std::size_t index = 0; index != count; ++index) {
+        // Spread evenly between the shortest and the longest, plus an odd
+        // nanosecond count so no two share a tick boundary.
+        const auto delay = shortest + (longest - shortest) / (count - 1) * index
+                           + index * 7;
+        deadlines.push_back(monotonic_time{current.nanoseconds() + delay});
+        ASSERT_EQ(
+          wheel.insert(
+            lifetimes[index], deadlines.back(), precision::exact, current),
+          insertion::linked);
+        allowed += deadline_wheel::level_count + delay / (262 * second) + 1;
+    }
+    const auto touched = run_until(
+      wheel, monotonic_time{deadlines.back().nanoseconds() + 2 * millisecond});
+    EXPECT_TRUE(wheel.empty());
+    for (std::size_t index = 0; index != count; ++index) {
+        SCOPED_TRACE(index);
+        ASSERT_TRUE(lifetimes[index].ended_at);
+        EXPECT_EQ(lifetimes[index].endings, 1U);
+        EXPECT_GE(*lifetimes[index].ended_at, deadlines[index]);
+        EXPECT_LE(
+          lifetimes[index].ended_at->nanoseconds(),
+          deadlines[index].nanoseconds() + millisecond);
+    }
+    EXPECT_LE(touched, allowed);
+}
+
 // The driver over a manual alarm and clock.
 struct manual_clock final {
     [[nodiscard]] static monotonic_time now() noexcept { return current; }
 };
 
 using test_deadlines = kwaque::runtime::
-  basic_deadlines<kwaque::runtime::testing::contract_alarm, manual_clock>;
+  basic_deadlines<kwaque::runtime::testing::hand_alarm, manual_clock>;
 
 TEST(DeadlinesTest, ArmsForTheNextBucketMovesEarlierAndStopsWhenEmpty) {
     current = at_ms(100);
@@ -505,9 +547,9 @@ TEST(DeadlinesTest, ARingTouchesAtMostItsBudgetAndArmsForNowWhenWorkRemains) {
     EXPECT_EQ(deadlines.armed_at(), at_ms(5));
     current = at_ms(5);
     std::vector<std::size_t> ended_per_ring;
-    while (deadlines.alarm().armed_at()) {
+    while (deadlines.alarm().armed()) {
         // Work left over is resumed at once: the alarm is armed for now.
-        EXPECT_EQ(deadlines.alarm().armed_at(), current);
+        EXPECT_EQ(deadlines.alarm().armed(), current);
         const auto before = deadlines.size();
         deadlines.alarm().ring();
         ended_per_ring.push_back(before - deadlines.size());
@@ -515,6 +557,35 @@ TEST(DeadlinesTest, ARingTouchesAtMostItsBudgetAndArmsForNowWhenWorkRemains) {
     EXPECT_EQ(ended_per_ring, (std::vector<std::size_t>{4, 4, 2}));
     EXPECT_EQ(deadlines.size(), 0U);
     EXPECT_FALSE(deadlines.armed());
+}
+
+// What an owner keeps of its shard's deadlines arms entries on them and reads
+// their clock, and arming and cancelling through it allocate nothing.
+TEST(DeadlinesTest, AHandleArmsOnItsDeadlinesAndAllocatesNothing) {
+    current = at_ms(10);
+    test_deadlines deadlines{256};
+    const kwaque::runtime::deadlines_handle handle{deadlines};
+    EXPECT_EQ(handle.now(), current);
+    std::vector<probe> lifetimes(1024);
+#if !defined(SEASTAR_DEFAULT_ALLOCATOR)
+    const auto before = seastar::memory::stats().mallocs();
+#endif
+    for (std::size_t index = 0; index != lifetimes.size(); ++index)
+        ASSERT_EQ(
+          handle.arm(
+            lifetimes[index],
+            monotonic_time{current.nanoseconds() + (index + 1) * 3600 * second},
+            precision::exact),
+          insertion::linked);
+    EXPECT_EQ(deadlines.size(), lifetimes.size());
+    for (std::size_t index = 0; index < lifetimes.size(); index += 2)
+        EXPECT_TRUE(lifetimes[index].cancel());
+#if !defined(SEASTAR_DEFAULT_ALLOCATOR)
+    EXPECT_EQ(seastar::memory::stats().mallocs() - before, 0U);
+#endif
+    EXPECT_EQ(deadlines.size(), lifetimes.size() / 2);
+    EXPECT_EQ(
+      handle.arm(lifetimes[0], current, precision::exact), insertion::due);
 }
 
 TEST(DeadlinesTest, ADueDeadlineLinksNothingAndArmsNothing) {

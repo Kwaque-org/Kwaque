@@ -10,7 +10,7 @@
 #include "src/runtime/file.h"
 #include "src/runtime/first_failure.h"
 #include "src/runtime/production/clocks.h"
-#include "src/runtime/production/timer.h"
+#include "src/runtime/testing/contracts/native_shard_timer.h"
 #include "src/storage/device_placement.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_engine.h"
@@ -58,6 +58,7 @@ using store_contract::take;
 using clock = runtime::production::monotonic_clock;
 using owner_type = store_contract::ownership_input;
 using engine_type = local_engine<measured::file_system, owner_type, clock>;
+using runtime::testing::native_timer;
 
 // The engine's limits under the tests' allocation profile, for `writable`
 // segments taking appends at once. Identities come from the control record
@@ -96,7 +97,7 @@ struct bench_store final {
     std::span<const local_device_spec> devices;
     workload_budget& appends;
     workload_budget& reserve;
-    runtime::production::timer& timer;
+    native_timer& timer;
     seastar::abort_source& abort;
     local_engine_config config;
     std::unique_ptr<engine_type> engine;
@@ -121,7 +122,11 @@ start(bench_store& store, std::span<const recovery_catalog_entry> catalog) {
          store.appends},
         store.config));
     co_return co_await store.engine->start(
-      store.timer, catalog, {store.heard.sink(), {}, {}});
+      store.timer,
+      store.timer.deadlines(),
+      catalog,
+      {store.heard.sink(), {}, {}},
+      0);
 }
 // The engine's joined stop. Its failure is the caller's.
 inline seastar::future<> stop(bench_store& store) {
@@ -191,7 +196,7 @@ made(std::filesystem::path root) {
 template<typename Func>
 seastar::future<> with_bench_store(
   resource::resource_manager& manager,
-  runtime::production::timer& timer,
+  native_timer& timer,
   store_layout layout,
   bool observe,
   local_engine_config config,
@@ -299,7 +304,8 @@ seastar::future<> with_bench_resources(Func function) {
     resource::resource_registry registry;
     co_await registry.start(config);
     resource::resource_manager manager{registry.handles()};
-    runtime::production::timer timer;
+    runtime::testing::native_shard_timer owned;
+    auto& timer = owned.timer();
     runtime::first_failure failed;
     try {
         co_await manager.start();

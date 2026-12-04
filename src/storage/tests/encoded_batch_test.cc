@@ -93,6 +93,37 @@ TEST(EncodedBatchTest, ReuseNeedsNoNewAliasAndNarrowerPolicyIsRevalidated) {
     EXPECT_EQ(extension.error().code(), errc::resource_exhausted);
 }
 
+// A validation decodes only under limits stricter than the batch was last
+// validated under, in some member; reusing it takes nothing to decode with,
+// and a decode handed no allowance is refused.
+TEST(EncodedBatchTest, NeedsDecodeOnlyUnderStricterLimits) {
+    seastar::abort_source abort;
+    codec::cooperative_work prepare{codec::limits::defaults(), abort};
+    auto config = codec::limits_config{};
+    config.max_record_headers = item_count{
+      config.max_record_headers.value() / 2};
+    const auto narrow = codec::limits::make(config).value();
+    codec::cooperative_work exact{narrow, abort};
+    auto child = checked_child(prepare, true, 40);
+    EXPECT_FALSE(child.needs_decode(codec::limits::defaults()));
+    EXPECT_TRUE(child.needs_decode(narrow));
+    const auto refused
+      = child.validate(batch_expected(), no_decode_allowance(charge), exact)
+          .get();
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().code(), errc::resource_exhausted);
+    EXPECT_TRUE(child.needs_decode(narrow));
+    EXPECT_TRUE(child.validate(batch_expected(), budget(), exact).get());
+    EXPECT_FALSE(child.needs_decode(narrow));
+    EXPECT_FALSE(child.needs_decode(codec::limits::defaults()));
+    EXPECT_TRUE(
+      child.validate(batch_expected(), no_decode_allowance(charge), exact)
+        .get());
+    EXPECT_TRUE(
+      child.validate(batch_expected(), no_decode_allowance(charge), prepare)
+        .get());
+}
+
 TEST(
   EncodedBatchTest, EncodingRawOwnerDoesNotClaimAnUnprovedNarrowRecordLimit) {
     for (const auto encoding :
@@ -207,6 +238,229 @@ TEST(EncodedBatchTest, StaleBodyChecksumCannotCertifyAnImmutableChild) {
             EXPECT_EQ(result.error().code(), errc::corrupt_data);
         }
     }
+}
+
+// A child's submission, verified whole under work's policy.
+model::verified_submitted_envelope verified_submission(
+  std::string_view assigned,
+  codec::cooperative_work& work,
+  std::size_t width = 7) {
+    auto input = buffer(submitted_of(assigned), width);
+    const auto memory = reserve(input, work);
+    return model::verify_submitted_envelope(
+             std::move(input), batch_expected(), memory, work)
+      .get()
+      .value();
+}
+// Limits narrower than the defaults in the record size alone: the fixture
+// child's one record takes 7 bytes.
+codec::limits record_limit(std::uint64_t bytes) {
+    auto config = codec::limits_config{};
+    config.max_record_bytes = byte_count{bytes};
+    return codec::limits::make(config).value();
+}
+
+// A batch made in place is the child decode-then-assign makes at the same
+// base, byte for byte (its records are the client's, under either codec),
+// with the facts its validation would state.
+TEST(EncodedBatchTest, AssignedInPlaceAsItsValidatedChild) {
+    for (const bool compressed : {false, true}) {
+        for (const std::size_t width : {std::size_t{7}, std::size_t{67}}) {
+            seastar::abort_source abort;
+            codec::cooperative_work work{codec::limits::defaults(), abort};
+            const auto wire = assigned_wire(compressed);
+            auto envelope = verified_submission(wire, work, width);
+            auto made = assign_encoded_batch_in_place(
+              std::move(envelope),
+              model::range_logical_end{100},
+              child_binding(),
+              work.policy());
+            ASSERT_TRUE(made.has_value());
+            EXPECT_EQ(flat(made->bytes()), wire);
+            const auto validated = checked_child(work, compressed);
+            EXPECT_EQ(made->info(), validated.info());
+            EXPECT_EQ(
+              made->info().verification,
+              model::batch_fingerprint_verification::recomputed);
+        }
+    }
+}
+
+// Its verification is its validation: under the policy it was verified
+// under, or a narrower one it holds under, it needs no decode allowance; a
+// narrower policy re-decodes the assigned bytes, and refuses them where they
+// do not fit.
+TEST(EncodedBatchTest, InPlaceBatchReusesItsVerification) {
+    for (const bool compressed : {false, true}) {
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        auto made = assign_encoded_batch_in_place(
+                      verified_submission(assigned_wire(compressed), work),
+                      model::range_logical_end{100},
+                      child_binding(),
+                      work.policy())
+                      .value();
+        EXPECT_FALSE(made.needs_decode(work.policy()));
+        EXPECT_TRUE(
+          made.validate(batch_expected(), no_decode_allowance(charge), work)
+            .get());
+        EXPECT_TRUE(
+          made.check(batch_expected(), work.policy(), charge).has_value());
+        codec::cooperative_work exact{record_limit(7), abort};
+        EXPECT_TRUE(made.needs_decode(exact.policy()));
+        const auto unchecked = made.check(
+          batch_expected(), exact.policy(), charge);
+        ASSERT_FALSE(unchecked.has_value());
+        EXPECT_EQ(unchecked.error().code(), errc::invalid_argument);
+        EXPECT_TRUE(made.validate(batch_expected(), budget(), exact).get());
+        EXPECT_FALSE(made.needs_decode(exact.policy()));
+        codec::cooperative_work narrow{record_limit(6), abort};
+        const auto refused
+          = made.validate(batch_expected(), budget(), narrow).get();
+        ASSERT_FALSE(refused.has_value());
+        EXPECT_EQ(refused.error().code(), errc::resource_exhausted);
+        EXPECT_EQ(flat(made.bytes()), assigned_wire(compressed));
+    }
+}
+
+// An envelope verified under limits looser than the policy in any member,
+// a binding other than the expected one and a span past the largest
+// logical end are each refused before anything is written, with the
+// envelope as it was; it then assigns.
+TEST(EncodedBatchTest, InPlaceRefusalsLeaveTheEnvelope) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    const auto wire = assigned_wire();
+    auto envelope = verified_submission(wire, work);
+    const auto submitted = flat(envelope.bytes());
+    const auto refused = [&](auto made, errc code) {
+        return !made.has_value() && made.error().code() == code
+               && flat(envelope.bytes()) == submitted;
+    };
+    // A refused assignment leaves the envelope as it was.
+    // NOLINTBEGIN(bugprone-use-after-move)
+    EXPECT_TRUE(refused(
+      assign_encoded_batch_in_place(
+        std::move(envelope),
+        model::range_logical_end{100},
+        child_binding(),
+        record_limit(7)),
+      errc::invalid_argument));
+    EXPECT_TRUE(refused(
+      assign_encoded_batch_in_place(
+        std::move(envelope),
+        model::range_logical_end{100},
+        child_binding(2),
+        work.policy()),
+      errc::wrong_context));
+    EXPECT_TRUE(refused(
+      assign_encoded_batch_in_place(
+        std::move(envelope),
+        model::range_logical_end{std::numeric_limits<std::uint64_t>::max()},
+        child_binding(),
+        work.policy()),
+      errc::out_of_range));
+    auto made = assign_encoded_batch_in_place(
+      std::move(envelope),
+      model::range_logical_end{100},
+      child_binding(),
+      work.policy());
+    // NOLINTEND(bugprone-use-after-move)
+    ASSERT_TRUE(made.has_value());
+    EXPECT_EQ(flat(made->bytes()), wire);
+}
+
+// A verified submission's assigned form fits the limits it was verified
+// under, its backing included: a fragment the assignment cuts into keeps the
+// whole of its allocation, and the assigned header and fixed body take a
+// fragment of their own. Under every retained cap from below the
+// submission's own backing to above its assigned form's, a submission is
+// verified exactly when that cap holds its assigned form, and what is
+// verified is never refused at acceptance: its check and its synchronous
+// share pass under the same cap. One exact fragment, a fragment four times
+// the envelope's own size (a submission read into a larger buffer) and
+// small fragments, where the assignment drops two whole ones.
+TEST(EncodedBatchTest, VerifiedSubmissionPassesAcceptanceAtTheRetainedCap) {
+    const auto wire = assigned_wire();
+    const auto submitted = submitted_of(wire);
+    for (const std::size_t width :
+         {submitted.size(), std::size_t{4096}, std::size_t{67}}) {
+        SCOPED_TRACE(width);
+        seastar::abort_source abort;
+        codec::cooperative_work loose{codec::limits::defaults(), abort};
+        const auto own
+          = buffer(submitted, width).allocation_cost(charge).value().backing;
+        const auto assigned = assign_encoded_batch_in_place(
+                                verified_submission(wire, loose, width),
+                                model::range_logical_end{100},
+                                child_binding(),
+                                loose.policy())
+                                .value();
+        const auto backing
+          = assigned.bytes().allocation_cost(charge).value().backing;
+        ASSERT_GE(backing, own);
+        for (auto cap = own.value() - 1; cap <= backing.value() + 1; ++cap) {
+            auto config = codec::limits_config{};
+            config.max_retained_bytes = byte_count{cap};
+            codec::cooperative_work work{
+              codec::limits::make(config).value(), abort};
+            auto input = buffer(submitted, width);
+            const auto memory = reserve(input, work);
+            auto verified = model::verify_submitted_envelope(
+                              std::move(input), batch_expected(), memory, work)
+                              .get();
+            const bool held = verified.has_value();
+            if (held) {
+                auto made = assign_encoded_batch_in_place(
+                  std::move(*verified),
+                  model::range_logical_end{100},
+                  child_binding(),
+                  work.policy());
+                ASSERT_TRUE(made.has_value());
+                const auto checked = made->check(
+                  batch_expected(), work.policy(), charge);
+                if (!checked) {
+                    ADD_FAILURE()
+                      << "a verified submission was refused at acceptance "
+                         "under a retained cap of "
+                      << cap << ", its assigned form's backing "
+                      << backing.value();
+                    break;
+                }
+                EXPECT_TRUE(made->share_checked(budget(), work.policy()));
+            } else {
+                EXPECT_EQ(verified.error().code(), errc::resource_exhausted);
+            }
+            if (held != (cap >= backing.value())) {
+                ADD_FAILURE()
+                  << "a submission was " << (held ? "" : "not ")
+                  << "verified under a retained cap of " << cap
+                  << ", its assigned form's backing " << backing.value();
+                break;
+            }
+        }
+    }
+}
+
+// The synchronous share of a batch that needs no decode is the awaited
+// share's: the same bytes, facts and refusals.
+TEST(EncodedBatchTest, CheckedShareAsTheAwaitedShare) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    auto child = checked_child(work, true, 40);
+    const auto refused = child.share_checked({{}, {}, charge}, work.policy());
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(
+      refused.error().code(),
+      child.share({{}, {}, charge}, work).get().error().code());
+    auto shared = child.share_checked(budget(), work.policy());
+    ASSERT_TRUE(shared.has_value());
+    EXPECT_EQ(flat(shared->bytes()), assigned_wire(true, 40));
+    EXPECT_EQ(shared->info(), child.info());
+    EXPECT_FALSE(shared->needs_decode(work.policy()));
+    const auto narrowed = child.share_checked(budget(), record_limit(7));
+    ASSERT_FALSE(narrowed.has_value());
+    EXPECT_EQ(narrowed.error().code(), errc::invalid_argument);
 }
 } // namespace
 } // namespace kwaque::storage

@@ -13,6 +13,7 @@
 
 #include <array>
 #include <exception>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
@@ -536,6 +537,82 @@ SEASTAR_TEST_CASE(checkpoint_pins_name_a_segment_until_a_later_cut) {
         BOOST_CHECK(
           !few.names(segment(1)) && !few.names(segment(3))
           && !few.names(segment(9)));
+    });
+}
+
+// A discard its segment's sealed or deleting publication covered is retired
+// once no durable checkpoint can carry it: at once when no cut took it, and
+// otherwise only after a cut taken since the cover is adopted. One the
+// durable checkpoint carries, or the cut being published may, waits; each is
+// retired once, in sequence order, and the oldest is let go when more wait
+// than the table holds decisions.
+SEASTAR_TEST_CASE(checkpoint_pins_retire_covered_discards) {
+    co_await with_budget([](workload_budget& budget) {
+        const auto shard = owner();
+        const auto none = [](const checkpoint_pins& pins) {
+            return !pins.next_retirable(0).has_value();
+        };
+        auto pins = checkpoint_pins::make(budget, {}).value();
+        const auto live = boundary(2, 8192);
+        ok(pins.observe(live));
+
+        // Held and covered with no cut taken: no checkpoint carries it.
+        ok(pins.hold(discard(5, 3, at(1, 8192))));
+        ok(pins.cover(published(3, local_object_state::sealed)));
+        BOOST_CHECK(pins.next_retirable(0) == std::optional<std::uint64_t>{5});
+        pins.retired(5);
+        BOOST_CHECK(none(pins) && pins.retiring() == 0);
+
+        // Carried by the durable checkpoint, then covered: the next cut
+        // adopted lets it go, not before.
+        const auto carried = discard(6, 1, at(1, 8192));
+        ok(pins.hold(carried));
+        auto first = pins.capture(shard, at(1, 16384)).value();
+        install_all(first, 1);
+        BOOST_REQUIRE(first.entries()[0] == discarded(carried));
+        ok(pins.adopt(std::move(first)));
+        ok(pins.cover(published(1, local_object_state::sealed)));
+        BOOST_CHECK(none(pins) && pins.retiring() == 1);
+        auto second = pins.capture(shard, at(1, 16384)).value();
+        install_all(second, 1);
+        BOOST_CHECK(none(pins));
+        ok(pins.adopt(std::move(second)));
+        BOOST_CHECK(pins.next_retirable(0) == std::optional<std::uint64_t>{6});
+
+        // Covered while a cut that took it is being published: that cut's
+        // adoption carries it, and only the one after lets it go.
+        const auto racing = discard(7, 4, at(1, 8192));
+        ok(pins.hold(racing));
+        auto open = pins.capture(shard, at(1, 16384)).value();
+        install_all(open, 1);
+        BOOST_REQUIRE(
+          std::ranges::count(open.entries(), discarded(racing)) == 1);
+        ok(pins.cover(published(4, local_object_state::deleting)));
+        BOOST_CHECK(pins.next_retirable(6) == std::nullopt);
+        ok(pins.adopt(std::move(open)));
+        BOOST_CHECK(pins.next_retirable(6) == std::nullopt);
+        auto after = pins.capture(shard, at(1, 16384)).value();
+        install_all(after, 1);
+        ok(pins.adopt(std::move(after)));
+        // In sequence order; one gone is asked for no more.
+        BOOST_CHECK(pins.next_retirable(0) == std::optional<std::uint64_t>{6});
+        BOOST_CHECK(pins.next_retirable(6) == std::optional<std::uint64_t>{7});
+        pins.retired(6);
+        pins.retired(7);
+        BOOST_CHECK(none(pins) && pins.retiring() == 0);
+
+        // A table of one decision keeps one waiting: the oldest is let go,
+        // for the next start to retire.
+        auto few = checkpoint_pins::make(
+                     budget, {.segments = 1, .decisions = 1})
+                     .value();
+        ok(few.hold(discard(8, 5, at(1, 8192))));
+        ok(few.cover(published(5, local_object_state::sealed)));
+        ok(few.hold(discard(9, 6, at(1, 8192))));
+        ok(few.cover(published(6, local_object_state::sealed)));
+        BOOST_CHECK(
+          few.retiring() == 1
+          && few.next_retirable(0) == std::optional<std::uint64_t>{9});
     });
 }
 
@@ -1190,5 +1267,104 @@ SEASTAR_TEST_CASE(checkpoint_coverage_oracle_names_what_nothing_covers) {
       at(1, 8192),
       std::vector{pinned(boundary(1, 8192), 1)},
       std::span<const local_object_publication>{}));
+    co_return;
+}
+
+// A process's cuts are numbered above the floor its start was given, so a
+// cut after a restart follows every cut and restart mark of the process
+// before. The floor is set once, before any cut; none is set that no cut can
+// follow.
+SEASTAR_TEST_CASE(checkpoint_cuts_follow_their_floor) {
+    co_await with_budget([](workload_budget& budget) {
+        const auto shard = owner();
+        auto pins = checkpoint_pins::make(budget, {}).value();
+        BOOST_CHECK(
+          code(pins.number_above(std::numeric_limits<std::uint64_t>::max()))
+          == errc::invalid_argument);
+        ok(pins.number_above(41));
+        // Not a cut yet: it may be given again.
+        ok(pins.number_above(6));
+        ok(pins.number_above(41));
+        auto first = pins.capture(shard, at(1, 8192)).value();
+        BOOST_CHECK_EQUAL(first.cut(), 42U);
+        BOOST_CHECK(code(pins.number_above(100)) == errc::invalid_argument);
+        install_all(first, 1);
+        ok(pins.adopt(std::move(first)));
+        auto second = pins.capture(shard, at(1, 12288)).value();
+        BOOST_CHECK_EQUAL(second.cut(), 43U);
+        install_all(second, 1);
+        ok(pins.adopt(std::move(second)));
+    });
+}
+
+// A sealed publication's cover names the cut its restart mark waits for: the
+// next cut captured, while the durable checkpoint or the cut being published
+// may carry an entry of the segment; zero for a segment no checkpoint can
+// carry, one never pinned and with no cut in flight.
+SEASTAR_TEST_CASE(checkpoint_cover_names_the_mark_cut) {
+    co_await with_budget([](workload_budget& budget) {
+        const auto shard = owner();
+        auto pins = checkpoint_pins::make(budget, {}).value();
+        ok(pins.number_above(9));
+        const auto one = boundary(1, 8192);
+        ok(pins.observe(one));
+        auto cut = pins.capture(shard, at(1, 8192)).value();
+        install_all(cut, 1);
+        ok(pins.adopt(std::move(cut)));
+        BOOST_REQUIRE(pins.entries().size() == 1);
+        // Pinned by the durable checkpoint, cut 10: the next cut, 11, is the
+        // first that does not carry it.
+        BOOST_CHECK_EQUAL(
+          pins.cover(published(1, local_object_state::sealed)).value(), 11U);
+        BOOST_CHECK(pins.names(segment(1)));
+        // Never pinned, no cut in flight: nothing can carry it.
+        const auto two = boundary(2, 8192);
+        ok(pins.observe(two));
+        BOOST_CHECK_EQUAL(
+          pins.cover(published(2, local_object_state::sealed)).value(), 0U);
+        // Pending while a cut that took it is published: the cut after it.
+        const auto three = boundary(3, 8192);
+        ok(pins.observe(three));
+        auto racing = pins.capture(shard, at(1, 12288)).value();
+        BOOST_CHECK_EQUAL(racing.cut(), 11U);
+        BOOST_CHECK_EQUAL(
+          pins.cover(published(3, local_object_state::sealed)).value(), 12U);
+        install_all(racing, 2);
+        ok(pins.adopt(std::move(racing)));
+        // Cut 11 is durable: the first segment's entry is gone, the third's
+        // stays named until cut 12 is.
+        BOOST_CHECK(!pins.names(segment(1)) && pins.names(segment(3)));
+        auto next = pins.capture(shard, at(1, 16384)).value();
+        BOOST_CHECK_EQUAL(next.cut(), 12U);
+        install_all(next, 2);
+        ok(pins.adopt(std::move(next)));
+        BOOST_CHECK(!pins.names(segment(3)));
+    });
+}
+
+// A told checkpoint passes a restart mark when its cut and its cutoff are
+// both at least the mark's; a mark whose position is unknown is passed by
+// none.
+SEASTAR_TEST_CASE(checkpoint_mark_passes_restart_marks) {
+    const auto shard = owner();
+    const auto told =
+      [&shard](
+        std::uint64_t cut, local_wal_cursor cutoff, const restart_mark& mark) {
+          return checkpoint_mark{cut, cutoff}.passes(mark, shard);
+      };
+    const restart_mark mark{5, at(2, 8192)};
+    BOOST_CHECK(mark.cut() == 5 && mark.quiet() == std::optional{at(2, 8192)});
+    BOOST_CHECK(told(5, at(2, 8192), mark));
+    BOOST_CHECK(told(9, at(3, 4096), mark));
+    BOOST_CHECK(!told(4, at(3, 4096), mark));
+    BOOST_CHECK(!told(9, at(2, 4096), mark));
+    BOOST_CHECK(!told(9, at(1, 65536), mark));
+    const restart_mark unknown{0, std::nullopt};
+    BOOST_CHECK(!unknown.quiet());
+    BOOST_CHECK(!told(9, at(3, 4096), unknown));
+    // Positions of no one shard have no order.
+    const checkpoint_mark later{9, at(3, 4096)};
+    BOOST_CHECK(!later.passes(mark, owner(local_store_shard)));
+    BOOST_CHECK_EQUAL(sizeof(restart_mark), 32U);
     co_return;
 }

@@ -258,9 +258,14 @@ struct wal_commit_bench {
                       charge};
                     auto writer_config = wal_writer_contract::configuration();
                     writer_config.capacity_bytes = byte_count{128_MiB};
-                    if (zero_written)
+                    // A zero-written file is measured alone, and holds
+                    // the fewest files beside it.
+                    if (zero_written) {
                         writer_config.preallocation_bytes = byte_count{
                           zero_window};
+                        writer_config.retained_files
+                          = minimum_retained_wal_files;
+                    }
                     writer_config.children.working_bytes = byte_count{16_MiB};
                     co_await wal_append_contract::with_writer(
                       files,

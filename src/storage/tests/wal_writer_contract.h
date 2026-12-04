@@ -17,29 +17,61 @@ inline wal_writer_config configuration() {
     config.children.working_bytes = byte_count{2_MiB};
     config.children.charge = charge;
     // These contracts run the writer with nothing that reclaims its files;
-    // one that bounds them says so.
-    config.retained_files = 0;
+    // one that bounds them lower says so.
+    config.retained_files = maximum_retained_wal_files;
     // The profile they were written for: files grow through ordinary
-    // writes, none is kept for reuse and none is made ahead. The defaults
-    // are run by cases of their own (with_defaults()).
+    // writes, so none is held whole or kept for reuse, and none is made
+    // ahead. The defaults are run by cases of their own (with_defaults()).
     config.preallocation_bytes = {};
-    config.spares = 0;
     config.prepare_ahead = false;
     return config;
 }
-// The same writer at the production defaults: whole files zero-written,
-// reclaimed ones kept as spares, each successor made ahead.
+// The same writer at the production defaults: whole files zero-written and
+// held from the first start, reclaimed ones kept as spares, each successor
+// made ahead of a spare. Fewer files than the default are kept, each of
+// configuration()'s 1 MiB: the cases rotate at most twice before a reclaim.
 inline wal_writer_config with_defaults() {
     auto config = configuration();
     const wal_writer_config defaults{config.alignment, config.capacity_bytes};
     config.preallocation_bytes = defaults.preallocation_bytes;
     config.preallocation_extension_bytes
       = defaults.preallocation_extension_bytes;
-    config.spares = defaults.spares;
     config.prepare_ahead = defaults.prepare_ahead;
+    config.retained_files = 4;
     return config;
 }
 
+// How many files a WAL holds on its device, under its own names and among
+// its spares, and their bytes together.
+struct held_files final {
+    std::uint32_t files{0};
+    std::uint64_t bytes{0};
+};
+template<typename Backend, typename Driver>
+seastar::future<held_files>
+wal_files_held(Backend& files, const local_device_spec& spec, Driver drive) {
+    const auto paths = take(local_paths::make(spec.root));
+    held_files held;
+    const auto count =
+      [&](const runtime::file_path& directory) -> seastar::future<> {
+        if (!take(co_await drive.lifecycle(files.exists(directory)))) co_return;
+        const auto listed = take(
+          co_await drive.lifecycle(files.list(directory, {})));
+        for (const auto& entry : listed.entries()) {
+            const auto at = take(local_child_path(directory, entry.name));
+            const auto status = take(co_await drive.lifecycle(files.stat(at)));
+            if (status.kind != runtime::file_kind::regular) continue;
+            ++held.files;
+            held.bytes += status.size.value();
+        }
+    };
+    const auto buckets = take(paths.buckets(0, local_bucket_kind::wal));
+    const auto listed = take(co_await drive.lifecycle(files.list(buckets, {})));
+    for (const auto& bucket : listed.entries())
+        co_await count(take(local_child_path(buckets, bucket.name)));
+    co_await count(take(paths.spares(0, local_spare_kind::wal)));
+    co_return held;
+}
 inline wal_child_expectation child_context(model::cluster_id cluster) {
     auto expected = wal_expected(8192, 16384);
     const auto previous = expected.target.segment();

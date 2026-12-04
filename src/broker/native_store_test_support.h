@@ -9,8 +9,9 @@
 #include "src/runtime/file.h"
 #include "src/runtime/production/clocks.h"
 #include "src/runtime/production/file.h"
-#include "src/runtime/production/timer.h"
+#include "src/runtime/testing/contracts/native_shard_timer.h"
 #include "src/runtime/testing/reactor_tasks.h"
+#include "src/runtime/testing/test_directory.h"
 #include "src/storage/local_store_config.h"
 #include "src/storage/tests/local_store_contract.h"
 #include "src/storage/workload_budget.h"
@@ -21,6 +22,7 @@
 #include <seastar/core/memory.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/util/later.hh>
+#include <seastar/util/tmp_file.hh>
 
 #include <algorithm>
 #include <array>
@@ -36,7 +38,8 @@
 // storage contracts that take two budgets or more than one device, and for
 // whatever else runs a store natively: the shard's resource owners, the
 // directories taken and locked as a broker takes them, a budget for appends
-// and one for what appends must not be able to starve, and a timer.
+// and one for what appends must not be able to starve, and a timer with the
+// shard's deadlines.
 namespace kwaque::broker::testing {
 
 // The clock a store on the production file system runs by.
@@ -193,7 +196,8 @@ seastar::future<> with_native_devices(
           limits.reserve.bytes, lease.hard_budget());
         storage::workload_budget reserve{
           std::move(lease), limits.reserve, bytes::testing::charge};
-        runtime::production::timer timer;
+        runtime::testing::native_shard_timer owned;
+        auto& timer = owned.timer();
         std::exception_ptr failure;
         try {
             co_await function(
@@ -247,6 +251,83 @@ seastar::future<> with_native_store(
             files, owner, devices[0], budget, reserve, drive, timer);
       },
       limits);
+}
+
+// Each operation passed through as it is: the native backend's operations
+// run as their futures resolve, with nothing drained before them.
+struct passing_driver final {
+    template<typename T>
+    seastar::future<T> lifecycle(seastar::future<T> operation) const {
+        return operation;
+    }
+};
+
+// One device in a directory of its own with its whole store on it, and one
+// appends budget of `handles` handle credits, `tasks` tasks and `bytes`:
+// `function(files, owner, spec, budget, drive, timer)`, each operation passed
+// through (passing_driver). The budget holds nothing once it returns.
+template<typename Func>
+seastar::future<> with_append_store(
+  Func function,
+  std::uint32_t handles = 32,
+  std::uint32_t tasks = 128,
+  byte_count bytes = byte_count{48_MiB}) {
+    using storage::testing::store_contract::require;
+    using storage::testing::store_contract::take;
+    auto config = resource::resource_config::from_total_memory(
+                    byte_count{seastar::memory::stats().total_memory()})
+                    .value();
+    resource::resource_registry registry;
+    co_await registry.start(config);
+    resource::resource_manager manager{registry.handles()};
+    std::exception_ptr first;
+    try {
+        co_await manager.start();
+        co_await seastar::tmp_dir::do_with(
+          runtime::testing::test_directory_template(),
+          seastar::coroutine::lambda(
+            [&manager, &function, handles, tasks, bytes](
+              seastar::tmp_dir& directory) -> seastar::future<> {
+                const auto root = directory.get_path() / "store";
+                co_await seastar::recursive_touch_directory(root.string());
+                const auto status = co_await seastar::file_stat(
+                  root.string(), seastar::follow_symlink::no);
+                const auto spec
+                  = storage::testing::store_contract::specification(
+                    take(runtime::file_path::make(root.string())),
+                    {status.device_id, status.inode_number},
+                    68);
+                const std::array specs{spec};
+                auto ownership = take(
+                  co_await broker::storage_directories::acquire(specs));
+                runtime::production::file_system files;
+                storage::workload_budget budget{
+                  manager.acquire_workload(
+                    resource::workload_class::foreground_protocol),
+                  {.tasks = tasks, .bytes = bytes, .handles = handles},
+                  bytes::testing::charge};
+                runtime::testing::native_shard_timer owned;
+                auto& timer = owned.timer();
+                std::exception_ptr failure;
+                try {
+                    co_await function(
+                      files, *ownership, spec, budget, passing_driver{}, timer);
+                } catch (...) {
+                    failure = std::current_exception();
+                }
+                take(co_await timer.stop());
+                if (failure) std::rethrow_exception(failure);
+                require(
+                  budget.snapshot().tasks == 0 && budget.snapshot().bytes == 0
+                    && budget.snapshot().handles == 0,
+                  "a store left a budget charged");
+            }));
+    } catch (...) {
+        first = std::current_exception();
+    }
+    co_await manager.stop();
+    co_await registry.stop();
+    if (first) std::rethrow_exception(first);
 }
 
 } // namespace kwaque::broker::testing

@@ -34,7 +34,7 @@ constexpr std::uint32_t file_trace_entries{1'024};
 constexpr std::uint64_t file_restart_reserve{64};
 constexpr std::uint32_t file_pending_operations{8};
 
-enum class file_case { read, write, flush, crash };
+enum class file_case { read, write, flush, crash, synchronized, sync_names };
 
 runtime::file_path benchmark_path(std::string value) {
     auto made = runtime::file_path::make(std::move(value));
@@ -84,10 +84,13 @@ trace_limits file_trace_limits() {
 }
 
 // A fixed one-file durability fixture. Every invocation begins with durable
-// 'a' bytes; flush and crash receive the same volatile 'b' overwrite. Setup,
-// state restoration, snapshot checks, and bounded trace renewal are excluded
-// from time, allocation, and task measurements by the native timing regions.
-template<file_case Selected>
+// 'a' bytes; flush and crash receive the same volatile 'b' overwrite, and a
+// synchronized write writes 'b' through a handle opened for synchronized
+// writes. A directory sync makes `Names` new names in the file's directory
+// durable, each `NameBytes` long at least. Setup, state restoration,
+// snapshot checks, and bounded trace renewal are excluded from time,
+// allocation, and task measurements by the native timing regions.
+template<file_case Selected, std::uint32_t Names = 0, std::size_t NameBytes = 0>
 class fake_file_fixture {
 public:
     fake_file_fixture() {
@@ -130,8 +133,14 @@ public:
             file_.reset();
         }
         bytes::fragmented_buffer write_input;
-        if constexpr (Selected == file_case::write) {
+        if constexpr (
+          Selected == file_case::write || Selected == file_case::synchronized) {
             write_input = changed_.share();
+        }
+        if constexpr (Selected == file_case::sync_names) {
+            for (std::uint32_t name = 0; name != Names; ++name)
+                require(
+                  fake_file_test_access::create_file(*files_, named(name)));
         }
         require_quiescent();
 
@@ -148,10 +157,16 @@ public:
                       "fake file benchmark read mismatch");
                 }
                 perf_tests::do_not_optimize(read->data().size());
-            } else if constexpr (Selected == file_case::write) {
+            } else if constexpr (
+              Selected == file_case::write
+              || Selected == file_case::synchronized) {
                 require_write(
                   co_await wait(file_->write(
                     runtime::file_position{0}, std::move(write_input))));
+            } else if constexpr (Selected == file_case::sync_names) {
+                require(
+                  co_await wait(
+                    files_->sync_directory(benchmark_path("/kwaque/data"))));
             } else if constexpr (Selected == file_case::flush) {
                 require(co_await wait(file_->flush()));
             } else {
@@ -166,7 +181,18 @@ public:
             std::rethrow_exception(failure);
         }
         if constexpr (Selected == file_case::crash) {
+            // The crash left the device down; the next invocation opens it
+            // again.
+            files_->power_on();
             ++generation_;
+        }
+        if constexpr (Selected == file_case::sync_names) {
+            for (std::uint32_t name = 0; name != Names; ++name)
+                require(
+                  fake_file_test_access::remove_file(*files_, named(name)));
+            require(
+              fake_file_test_access::sync_directory(
+                *files_, named_directory()));
         }
         verify_state();
         co_return std::size_t{1};
@@ -186,6 +212,24 @@ private:
               "fake file benchmark operation failed: "
               + outcome.error().render());
         }
+    }
+
+    canonical_fake_path named_directory() const {
+        auto resolved = fake_file_test_access::resolve(*files_, "/kwaque/data");
+        require(resolved);
+        return std::move(*resolved);
+    }
+
+    canonical_fake_path named(std::uint32_t name) const {
+        auto label = std::to_string(name);
+        label.insert(
+          0,
+          NameBytes > label.size() + 1 ? NameBytes - label.size() - 1 : 0,
+          '0');
+        auto resolved = fake_file_test_access::resolve(
+          *files_, "/kwaque/data/n" + label);
+        require(resolved);
+        return std::move(*resolved);
     }
 
     static void require_write(const runtime::result<byte_count>& written) {
@@ -214,9 +258,11 @@ private:
         faults_ = std::move(*faults);
         fake_file_system_config config;
         config.logical_capacity = byte_count{file_payload_bytes};
-        config.maximum_objects = 4;
+        config.maximum_objects = 4 + Names;
         config.maximum_operation_bytes = byte_count{file_payload_bytes};
-        config.maximum_retained_path_bytes = byte_count{256};
+        // A name is held once while it is volatile and once more when durable.
+        config.maximum_retained_path_bytes = byte_count{
+          256 + 2U * (8U + NameBytes) * Names};
         config.maximum_open_handles = 1;
         config.maximum_pending_operations = file_pending_operations;
         config.maximum_pending_bytes = byte_count{file_payload_bytes * 2U};
@@ -237,7 +283,9 @@ private:
     seastar::future<> open_file(bool create) {
         auto opened = co_await wait(files_->open(
           benchmark_path("/kwaque/data/file"),
-          {.access = runtime::file_access::read_write, .create = create}));
+          {.access = runtime::file_access::read_write,
+           .create = create,
+           .synchronous = Selected == file_case::synchronized}));
         require(opened);
         file_.emplace(std::move(*opened));
     }
@@ -300,9 +348,13 @@ private:
           });
         constexpr char visible = Selected == file_case::write
                                      || Selected == file_case::flush
+                                     || Selected == file_case::synchronized
                                    ? 'b'
                                    : 'a';
-        constexpr char durable = Selected == file_case::flush ? 'b' : 'a';
+        constexpr char durable = Selected == file_case::flush
+                                     || Selected == file_case::synchronized
+                                   ? 'b'
+                                   : 'a';
         if (
           snapshot->objects.size() != 3 || selected == snapshot->objects.end()
           || snapshot->retained_capacity != file_payload_bytes
@@ -399,6 +451,14 @@ using fake_file_read_fixture = fake_file_fixture<file_case::read>;
 using fake_file_write_fixture = fake_file_fixture<file_case::write>;
 using fake_file_flush_fixture = fake_file_fixture<file_case::flush>;
 using fake_file_crash_fixture = fake_file_fixture<file_case::crash>;
+using fake_file_synchronized_fixture
+  = fake_file_fixture<file_case::synchronized>;
+using fake_file_sync_one_name_fixture
+  = fake_file_fixture<file_case::sync_names, 1>;
+using fake_file_sync_64_names_fixture
+  = fake_file_fixture<file_case::sync_names, 64>;
+using fake_file_sync_64_long_names_fixture
+  = fake_file_fixture<file_case::sync_names, 64, 24>;
 
 } // namespace
 
@@ -410,5 +470,18 @@ PERF_TEST_F(fake_file_read_fixture, read4096) { return execute(); }
 PERF_TEST_F(fake_file_write_fixture, overwrite4096) { return execute(); }
 PERF_TEST_F(fake_file_flush_fixture, flush_dirty4096) { return execute(); }
 PERF_TEST_F(fake_file_crash_fixture, discard_volatile4096) { return execute(); }
+PERF_TEST_F(fake_file_synchronized_fixture, synchronized_write4096) {
+    return execute();
+}
+PERF_TEST_F(fake_file_sync_one_name_fixture, directory_sync_one_name) {
+    return execute();
+}
+PERF_TEST_F(fake_file_sync_64_names_fixture, directory_sync_64_names) {
+    return execute();
+}
+PERF_TEST_F(
+  fake_file_sync_64_long_names_fixture, directory_sync_64_long_names) {
+    return execute();
+}
 
 } // namespace kwaque::simulation

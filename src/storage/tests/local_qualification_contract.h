@@ -221,7 +221,7 @@ seastar::future<> root_pressure_and_cancellation(
           "failed root construction leaked a partial reservation");
     }
     released(budget);
-    for (const unsigned count : {0U, 4097U}) {
+    for (const unsigned count : {0U, maximum_reader_pins + 1}) {
         auto rejected = co_await drive.lifecycle(
           local_root_owner::open(
             files,
@@ -254,7 +254,7 @@ seastar::future<> root_pressure_and_cancellation(
           budget,
           limits(),
           work,
-          {.maximum_pins = 4096})));
+          {.maximum_pins = maximum_reader_pins})));
     runtime::first_failure failed;
     try {
         auto pin = take(root->pin());

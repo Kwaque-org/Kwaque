@@ -578,6 +578,8 @@ struct key_bounds final {
     std::uint64_t minimum;
     std::uint64_t maximum;
     bool power_of_two;
+    // Every value is a multiple of this.
+    std::uint64_t multiple{1};
 };
 
 constexpr std::uint64_t mebi = 1'048'576;
@@ -587,6 +589,15 @@ constexpr std::uint64_t no_maximum = 9'223'372'036'854'775'807;
 // contract lists them.
 constexpr std::array frozen_bounds{
   key_bounds{"storage", "metadata_alignment_bytes", 4'096, 512, 65'536, true},
+  key_bounds{
+    "storage",
+    "wal_file_bytes",
+    128 * mebi,
+    16 * mebi,
+    1'024 * mebi,
+    false,
+    mebi},
+  key_bounds{"storage", "wal_retained_files", 8, 2, 64, false},
   key_bounds{"metadata", "ring_size", 256, 1, 4'096, true},
   key_bounds{
     "metadata", "journal_file_bytes", 16 * mebi, mebi, 256 * mebi, false},
@@ -711,6 +722,17 @@ TEST(
             EXPECT_EQ(uneven.error().code, config_errc::invalid_value);
             EXPECT_EQ(uneven.error().field, field);
         }
+        if (entry.multiple > 1) {
+            const auto between = parse_bootstrap_config(one_key(
+              entry.group, entry.key, std::to_string(entry.minimum + 1U)));
+            ASSERT_FALSE(between);
+            EXPECT_EQ(between.error().code, config_errc::invalid_value);
+            EXPECT_EQ(between.error().field, field);
+            EXPECT_NE(
+              between.error().message.find(std::to_string(entry.multiple)),
+              std::string::npos)
+              << between.error().message;
+        }
         // A quoted number, a float and a unit string are not integers.
         for (const auto* written : {"\"64\"", "64.0", "64ms", "1d"}) {
             const auto parsed = parse_bootstrap_config(
@@ -721,6 +743,27 @@ TEST(
             EXPECT_EQ(parsed.error().field, field);
         }
     }
+}
+
+// The WAL's two keys land in their own fields: absent, each is its default;
+// given, each is what was given and the other stays its default. The file
+// size takes any multiple of a MiB, not only a power of two.
+TEST(BootstrapConfigBoundsTest, WalKeysLandInTheirOwnFields) {
+    const auto defaults = parse_with_device(
+      "kwaque: {schema_version: 1, data_directory: /var/lib/kwaque}");
+    ASSERT_TRUE(defaults) << defaults.error().message;
+    EXPECT_EQ(defaults->storage.wal_file_bytes, 128 * mebi);
+    EXPECT_EQ(defaults->storage.wal_retained_files, 8U);
+    const auto sized = parse_bootstrap_config(
+      one_key("storage", "wal_file_bytes", std::to_string(17 * mebi)));
+    ASSERT_TRUE(sized) << sized.error().message;
+    EXPECT_EQ(sized->storage.wal_file_bytes, 17 * mebi);
+    EXPECT_EQ(sized->storage.wal_retained_files, 8U);
+    const auto retained = parse_bootstrap_config(
+      one_key("storage", "wal_retained_files", "9"));
+    ASSERT_TRUE(retained) << retained.error().message;
+    EXPECT_EQ(retained->storage.wal_retained_files, 9U);
+    EXPECT_EQ(retained->storage.wal_file_bytes, 128 * mebi);
 }
 
 TEST(BootstrapConfigBoundsTest, NullMeansUnboundedAndAbsenceMeansDerived) {

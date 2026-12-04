@@ -1,6 +1,7 @@
 #include "src/base/units.h"
 #include "src/bytes/fragmented_buffer.h"
 #include "src/runtime/file.h"
+#include "src/runtime/file_error.h"
 #include "src/runtime/testing/contracts/file_system_contract.h"
 #include "src/runtime/testing/reactor_tasks.h"
 #include "src/simulation/event_trace.h"
@@ -1606,6 +1607,7 @@ SEASTAR_TEST_CASE(fake_partial_resize_obeys_the_flush_crash_boundary) {
     BOOST_REQUIRE(!stale_closed.has_value());
     BOOST_CHECK(stale_closed.error() == partial_result.error());
 
+    environment.files->power_on();
     auto reopening = environment.files->open(
       path("/kwaque/data/file"),
       {.access = kwaque::runtime::file_access::read_write});
@@ -1624,7 +1626,8 @@ SEASTAR_TEST_CASE(fake_partial_resize_obeys_the_flush_crash_boundary) {
     BOOST_CHECK(*persisted_size > 10U);
     BOOST_CHECK(*persisted_size < 100U);
     // The failed truncate fences its handle. A flush covers the file
-    // whichever handle issues it, so another one makes the size durable.
+    // whichever ordinary handle issues it, so another one makes the size
+    // durable; one opened for synchronized writes would make nothing durable.
     auto refused_flush = second_file.flush();
     co_await pump_until(environment.events, refused_flush);
     const auto refused = co_await std::move(refused_flush);
@@ -1726,7 +1729,7 @@ SEASTAR_TEST_CASE(fake_crash_cancels_pending_operations_in_operation_id_order) {
     co_return;
 }
 
-SEASTAR_TEST_CASE(fake_crash_fences_new_admission_until_apply) {
+SEASTAR_TEST_CASE(fake_crash_fences_new_admission_until_power_on) {
     fixture environment;
     auto crashing = environment.files->crash();
     BOOST_CHECK(!crashing.available());
@@ -1756,6 +1759,17 @@ SEASTAR_TEST_CASE(fake_crash_fences_new_admission_until_apply) {
     BOOST_CHECK(
       environment.files->state()
       == kwaque::simulation::fake_file_system_state::open);
+
+    // The crash left the device down: nothing is admitted until it is
+    // powered on.
+    auto down = environment.files->exists(path("/kwaque/after-crash"));
+    co_await drain_reactor_tasks();
+    BOOST_REQUIRE(down.available());
+    const auto refused = co_await std::move(down);
+    BOOST_REQUIRE(!refused.has_value());
+    BOOST_CHECK(refused.error().code() == kwaque::errc::unavailable);
+    BOOST_CHECK(environment.files->pending_operations() == 0U);
+    environment.files->power_on();
 
     auto accepted = environment.files->exists(path("/kwaque/after-crash"));
     BOOST_CHECK(!accepted.available());
@@ -1814,6 +1828,7 @@ SEASTAR_TEST_CASE(fake_crash_restores_only_completed_durable_boundaries) {
     auto stale_close = file.close();
     co_await require_ready_success(stale_close);
 
+    environment.files->power_on();
     auto reopening = environment.files->open(
       path("/kwaque/data/file"),
       {.access = kwaque::runtime::file_access::read_write});
@@ -1839,6 +1854,7 @@ SEASTAR_TEST_CASE(fake_crash_restores_only_completed_durable_boundaries) {
     BOOST_REQUIRE(!crash_closed.has_value());
     BOOST_CHECK(crash_closed.error() == aborted.error());
 
+    environment.files->power_on();
     auto final_open = environment.files->open(
       path("/kwaque/data/file"),
       {.access = kwaque::runtime::file_access::read_write});
@@ -1926,6 +1942,7 @@ SEASTAR_TEST_CASE(fake_synchronous_writes_are_durable_at_completion) {
         co_await require_ready_success(closing);
     }
 
+    environment.files->power_on();
     auto reopening = environment.files->open(
       path("/kwaque/data/file"),
       {.access = kwaque::runtime::file_access::read_write});
@@ -2204,12 +2221,14 @@ SEASTAR_TEST_CASE(fake_read_and_write_latency_are_operation_specific) {
     co_return;
 }
 
+// Seven entries free after the one the device records its configuration
+// in: fewer than a crash reserves.
 SEASTAR_TEST_CASE(fake_crash_trace_reservation_saturation_is_transactional) {
     auto constrained_trace = trace_limits::make(
       trace_limit_values{
-        .entries = 7,
+        .entries = 8,
         .encoded_bytes = kwaque::simulation::canonical_header_encoded_size
-                         + 7U
+                         + 8U
                              * kwaque::simulation::canonical_entry_encoded_size,
         .line_bytes = 1'024,
       });
@@ -2226,7 +2245,10 @@ SEASTAR_TEST_CASE(fake_crash_trace_reservation_saturation_is_transactional) {
     const auto after = fake_file_test_access::snapshot(*environment.files);
     BOOST_REQUIRE(after.has_value());
     BOOST_CHECK(*after == *before);
-    BOOST_CHECK(environment.trace.entries().empty());
+    BOOST_REQUIRE_EQUAL(environment.trace.entries().size(), 1U);
+    BOOST_CHECK(
+      environment.trace.entries().begin()->action
+      == kwaque::simulation::trace_action::storage_configuration);
     BOOST_CHECK(environment.events.pending_events() == 0U);
     auto stopping = environment.files->stop();
     co_await require_ready_success(stopping);
@@ -2294,6 +2316,9 @@ SEASTAR_TEST_CASE(
             script.push_back(command);
             const auto observed = co_await execute_model_command(
               environment, command);
+            // A crash, asked for or injected, leaves the device down; the
+            // next command is the next life's.
+            environment.files->power_on();
             BOOST_TEST_CONTEXT(
               kwaque::simulation::testing::describe(
                 model_seed,
@@ -2696,6 +2721,9 @@ SEASTAR_TEST_CASE(fake_old_handle_close_cannot_release_reopened_generation) {
     co_await pump_until(environment.events, crashed);
     const auto crash_result = co_await std::move(crashed);
     BOOST_REQUIRE(crash_result.has_value());
+    // Brought back while the old handle is still open: its close after the
+    // reopen must not release the new generation.
+    environment.files->power_on();
     auto reopening = environment.files->open(path("/kwaque/value"), {});
     co_await pump_until(environment.events, reopening);
     auto current = (co_await std::move(reopening)).value();
@@ -2897,13 +2925,62 @@ SEASTAR_TEST_CASE(fake_partial_resize_apply_uses_only_prepared_storage) {
     co_await require_ready_success(stopping);
 }
 
+// The fake's objects are its inodes: a sample reports its object bound as
+// the count and what is left of it as free, every file and directory takes
+// one, and a creation once none is left is refused for space, with bytes
+// still free.
+SEASTAR_TEST_CASE(fake_space_counts_its_objects_as_inodes) {
+    fake_file_system_config config;
+    config.maximum_objects = 3;
+    fixture environment{{}, config};
+    auto sampling = environment.files->space(path("/kwaque"));
+    co_await pump_until(environment.events, sampling);
+    const auto before = co_await std::move(sampling);
+    BOOST_REQUIRE(before.has_value());
+    BOOST_CHECK_EQUAL(before->inodes(), 3U);
+    const auto taken = 3U - before->free_inodes();
+    BOOST_CHECK_GE(taken, 1U);
+    std::vector<kwaque::runtime::file> held;
+    for (std::uint32_t made = 0; made + taken != 3U; ++made) {
+        auto opening = environment.files->open(
+          path("/kwaque/file" + std::to_string(made)),
+          {.access = kwaque::runtime::file_access::read_write, .create = true});
+        co_await pump_until(environment.events, opening);
+        auto opened = co_await std::move(opening);
+        BOOST_REQUIRE(opened.has_value());
+        held.push_back(std::move(*opened));
+    }
+    auto full = environment.files->space(path("/kwaque"));
+    co_await pump_until(environment.events, full);
+    const auto after = co_await std::move(full);
+    BOOST_REQUIRE(after.has_value());
+    BOOST_CHECK_EQUAL(after->free_inodes(), 0U);
+    BOOST_CHECK(after->available().value() != 0);
+    auto refused = environment.files->open(
+      path("/kwaque/one-more"),
+      {.access = kwaque::runtime::file_access::read_write, .create = true});
+    co_await pump_until(environment.events, refused);
+    const auto outcome = co_await std::move(refused);
+    BOOST_REQUIRE(!outcome.has_value());
+    const auto detail = kwaque::runtime::file_detail(outcome.error());
+    BOOST_REQUIRE(detail.has_value());
+    BOOST_CHECK(*detail == kwaque::runtime::file_failure_detail::no_space);
+    for (auto& file : held) {
+        auto closing = file.close();
+        co_await pump_until(environment.events, closing);
+        co_await require_ready_success(closing);
+    }
+}
+
 SEASTAR_TEST_CASE(fake_space_samples_are_scheduled_owned_and_independent) {
     fake_file_system_config config;
     config.space_override = kwaque::runtime::file_system_space::make(
                               kwaque::byte_count{1_MiB},
                               kwaque::byte_count{4_KiB},
                               kwaque::byte_count{0},
-                              true)
+                              true,
+                              0,
+                              0)
                               .value();
     config.memory_dma_alignment = 512;
     config.disk_read_dma_alignment = 1024;
@@ -3504,6 +3581,7 @@ SEASTAR_TEST_CASE(
             BOOST_CHECK(!failed);
         }
         static_cast<void>(co_await drive(file.close()));
+        environment.files->power_on();
         auto reopening = co_await drive(
           environment.files->open(path("/kwaque/data/file"), {}));
         BOOST_REQUIRE(reopening);

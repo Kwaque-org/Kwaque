@@ -22,6 +22,7 @@
 #include "src/storage/tests/local_installation_contract.h"
 #include "src/storage/tests/local_storage_bench_file.h"
 #include "src/storage/tests/local_store_contract.h"
+#include "src/storage/tests/seeded_stream.h"
 #include "src/storage/tests/segment_bench_fixture.h"
 #include "src/storage/tests/segment_bench_observer.h"
 #include "src/storage/tests/segment_writer_contract.h"
@@ -585,31 +586,12 @@ seastar::future<block_list> scan_blocks(
     co_return out;
 }
 
-// A seeded stream of choices: the same lookups in every run and on every
-// side.
-class choices final {
-public:
-    explicit choices(std::uint64_t seed) noexcept
-      : state_(seed) {}
-    [[nodiscard]] std::uint64_t next() noexcept {
-        auto value = (state_ += 0x9e3779b97f4a7c15ULL);
-        value = (value ^ (value >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-        value = (value ^ (value >> 27U)) * 0x94d049bb133111ebULL;
-        return value ^ (value >> 31U);
-    }
-    [[nodiscard]] std::uint64_t uniform(std::uint64_t bound) noexcept {
-        return next() % bound;
-    }
-
-private:
-    std::uint64_t state_;
-};
 // Offsets to look up: below the first block, a block's first and last
 // offset, anywhere inside the segment, past its end and at the far end of
 // the offset space.
 std::vector<model::range_logical_offset>
 make_targets(const block_list& blocks, std::uint64_t seed) {
-    choices drawn{seed};
+    seeded_stream drawn{seed};
     const auto first = blocks.front().base, end = blocks.back().next;
     std::vector<model::range_logical_offset> out;
     out.reserve(lookups);
@@ -1414,7 +1396,7 @@ seastar::future<hole_extent> make_holes(
       active_sparse_index::make(every_block, extent.capacity, env.writing)));
     // As a writer admits each group's blocks before they are offered.
     take(extent.memory->admit(count));
-    choices drawn{0x401e};
+    seeded_stream drawn{0x401e};
     auto base = history.logical_origin.value();
     auto ordinal = history.physical_origin.value();
     auto position = history.data_start.value();
@@ -1494,7 +1476,8 @@ seastar::future<hole_extent> make_holes(
         carrier.spare_object(0),
         env.indexing,
         store_contract::limits(),
-        work));
+        work,
+        {}));
     co_return out;
 }
 // Offsets to look up in an extent with holes: below its first batch, at a
@@ -1504,7 +1487,7 @@ seastar::future<hole_extent> make_holes(
 // batches alike.
 std::vector<model::range_logical_offset>
 make_hole_targets(const hole_extent& holes, std::uint64_t seed) {
-    choices drawn{seed};
+    seeded_stream drawn{seed};
     const auto& blocks = holes.blocks;
     const auto first = blocks.front().base, end = blocks.back().next;
     std::vector<model::range_logical_offset> out;
@@ -2023,7 +2006,8 @@ seastar::future<std::size_t> stride_case(environment env) {
             segment.spare_object(1 + nth),
             env.indexing,
             store_contract::limits(),
-            work));
+            work,
+            {}));
         const auto before = env.indexing.snapshot();
         std::unique_ptr<local_root_owner> root;
         codec::testing::allocation_observation open_memory, lookup_memory;
@@ -2366,7 +2350,7 @@ struct search_bench {
         perf_tests::stop_measuring_time();
         return routed.size();
     }
-    choices drawn{0x5eed};
+    seeded_stream drawn{0x5eed};
     std::uint64_t low{0}, span{0}, wide{0};
     std::vector<sparse_index_entry> page;
     std::vector<model::range_logical_offset> separators, targets, routed;
@@ -2655,7 +2639,7 @@ seastar::future<std::size_t> seek_case(environment env, bool cold) {
     codec::cooperative_work work{codec::limits::defaults(), abort};
     auto segment = co_await write_segment(env, {.blocks = chosen.blocks}, work);
     const auto blocks = co_await scan_blocks(env, segment, work);
-    choices drawn{0x5eed};
+    seeded_stream drawn{0x5eed};
     std::vector<std::size_t> wanted;
     wanted.reserve(seeks);
     for (std::uint32_t q = 0; q < seeks; ++q)
@@ -2747,7 +2731,7 @@ seastar::future<std::size_t> read_stride_case(environment env) {
            .stride = sparse_index_stride{byte_count{bytes}, 0}},
           work);
         const auto blocks = co_await scan_blocks(env, segment, work);
-        choices drawn{0x5eed + bytes};
+        seeded_stream drawn{0x5eed + bytes};
         for (const bool scanned : {true, false}) {
             auto world = co_await open_world(
               env, segment, nullptr, sealed_cache(env), work);

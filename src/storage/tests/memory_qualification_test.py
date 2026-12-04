@@ -79,6 +79,9 @@ OWNER_SCENARIOS = (
         "extent-close",
         "segment-owner-completion",
         "segment-owner-pages",
+        "sealed-expectation-encode",
+        "sealed-expectation-decode",
+        "segment-leaf-fold",
     )
 )
 # Decoding compressed maximum data creates ordinary expanded payload; the
@@ -114,6 +117,15 @@ class MemoryQualificationTest(shared.MemoryQualificationTest):
         return self.binary_path
 
     def execution_bounds(self, samples: dict) -> list[dict]:
+        # Encoding a sealed expectation and folding a segment's leaf allocate
+        # nothing; decoding one allocates its roots and their contexts.
+        for name, mallocs in (
+            ("sealed-expectation-encode", 0),
+            ("sealed-expectation-decode", 2),
+            ("segment-leaf-fold", 0),
+        ):
+            if "mallocs" in samples.get(name, {}):
+                self.assertEqual(samples[name]["mallocs"], mallocs, name)
         return self.complete_owner_bounds(
             samples, OWNER_SCENARIOS, frozenset(OWNER_SCENARIOS) - PAYLOAD_PRODUCING
         )

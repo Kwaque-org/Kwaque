@@ -40,7 +40,9 @@ TEST(EngineHistoryTest, EveryByteStringIsAHistory) {
         for (const auto& operation : decoded.operations)
             EXPECT_LT(
               static_cast<std::uint8_t>(operation.op), history_op_count);
-        EXPECT_LT(static_cast<std::uint8_t>(decoded.header.survival), 4U);
+        EXPECT_LT(
+          static_cast<std::uint8_t>(decoded.header.survival),
+          history_survival_count);
         // What it decodes to encodes to a history that decodes the same.
         EXPECT_EQ(decode_history(encode_history(decoded)), decoded);
         bytes.push_back(static_cast<std::uint8_t>(251U * (length + 1U)));

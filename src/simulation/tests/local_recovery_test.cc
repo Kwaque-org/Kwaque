@@ -1,3 +1,6 @@
+#include "src/base/units.h"
+#include "src/bytes/test_allocation_profile.h"
+#include "src/resource/workload_class.h"
 #include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/scheduler_driver.h"
 #include "src/simulation/tests/local_store_environment.h"
@@ -6,12 +9,19 @@
 #include "src/storage/tests/recovery_contract.h"
 #include "src/storage/tests/segment_scan_contract.h"
 #include "src/storage/tests/wal_scan_contract.h"
+#include "src/storage/workload_budget.h"
 
 #include <seastar/testing/test_case.hh>
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace kwaque;
@@ -226,12 +236,65 @@ SEASTAR_TEST_CASE(local_recovery_decision_log_allocations_fake) {
       }));
 }
 
+SEASTAR_TEST_CASE(local_recovery_decision_collection_fake) {
+    // A file for each of the decisions, beside the control's, and room in
+    // the trace for every event.
+    co_await with_store_environment(
+      config(
+        {.long_run = true,
+         .maximum_objects = 2048,
+         .maximum_open_handles = 16}),
+      on_one_device(51, [](auto& files, auto&&... shared) {
+          return storage::testing::recovery_contract::decision_collection(
+            files, shared..., [&files]() -> seastar::future<bool> {
+                // The case makes the next life's owners itself, on a device
+                // powered on again at once.
+                fake_file_test_access::crash(files);
+                files.power_on();
+                return seastar::make_ready_future<bool>(true);
+            });
+      }));
+}
+
 SEASTAR_TEST_CASE(local_recovered_seal_fake) {
     co_await with_store_environment(
-      config(), on_one_device(51, [](auto&&... shared) {
+      config(), on_one_device(51, [](auto& files, auto&&... shared) {
+          // The reads the fake has applied to a file.
+          const auto reads =
+            [&files](
+              const runtime::file_path& path) -> std::optional<std::uint64_t> {
+              const auto found = fake_file_test_access::lookup(
+                files,
+                take(fake_file_test_access::resolve(files, path.value())));
+              if (!found) return std::nullopt;
+              return take(
+                fake_file_test_access::occurrences(
+                  files, *found, runtime::builtin_fault_point::file_read));
+          };
           return storage::testing::recovery_contract::recovered_seal<
-            simulation::monotonic_clock>(shared...);
+            simulation::monotonic_clock>(files, shared..., reads);
       }));
+}
+
+// The writer's budget is the store's, of the metadata class; the other is
+// of the maintenance class, whose admission the writer does not draw on.
+SEASTAR_TEST_CASE(local_recovered_write_staging_held_fake) {
+    co_await with_store_environment(
+      config(), [](auto& env, auto& budget, auto drive) -> seastar::future<> {
+          workload_budget other{
+            env.resource_manager().acquire_workload(
+              resource::workload_class::maintenance),
+            {.tasks = 4, .bytes = byte_count{1_MiB}, .handles = 4},
+            bytes::testing::charge};
+          co_await on_one_device(51, [&other](auto&&... shared) {
+              return storage::testing::recovery_contract::
+                recovered_write_staging_held<simulation::monotonic_clock>(
+                  shared..., other);
+          })(env, budget, drive);
+          require(
+            other.snapshot().tasks == 0 && other.snapshot().bytes == 0,
+            "a refused recovered write left the other budget charged");
+      });
 }
 
 SEASTAR_TEST_CASE(local_recovered_seal_crash_fake) {
@@ -261,7 +324,10 @@ SEASTAR_TEST_CASE(local_recovered_seal_crash_fake) {
                   fake_file_test_access::occurrences(
                     files, object, runtime::builtin_fault_point::file_flush));
             },
-            [&files] { fake_file_test_access::crash(files); });
+            [&files] {
+                fake_file_test_access::crash(files);
+                files.power_on();
+            });
       });
 }
 
@@ -376,18 +442,86 @@ SEASTAR_TEST_CASE(local_recovery_materialization_failure_fake) {
     const auto key = runtime::fault_object_key::from_u64(found.object);
     co_await run(
       config(
-        runtime::builtin_fault_point::file_write,
-        runtime::fault_action::file_failure_before_effect,
-        found.writes + 1,
-        key),
+        {.faults = {fault_at(
+           1,
+           runtime::builtin_fault_point::file_write,
+           key,
+           found.writes + 1,
+           runtime::fault_action::file_failure_before_effect)}}),
       armed);
     co_await run(
       config(
-        runtime::builtin_fault_point::file_flush,
-        runtime::fault_action::file_failure_before_effect,
-        found.flushes + 1,
-        key),
+        {.faults = {fault_at(
+           1,
+           runtime::builtin_fault_point::file_flush,
+           key,
+           found.flushes + 1,
+           runtime::fault_action::file_failure_before_effect)}}),
       armed);
+}
+
+// The merge's write of the second segment's run meets an admission refusal:
+// a first run finds that file's writes, the second refuses its next one with
+// the descriptor limit, which the pool takes for admission. (A file's own
+// admission cannot be injected.)
+SEASTAR_TEST_CASE(local_recovery_merge_write_refused_fake) {
+    const auto run =
+      [](environment_config chosen, auto ready) -> seastar::future<> {
+        co_await with_store_environment(
+          std::move(chosen),
+          [ready](
+            auto& env, auto& budget, auto drive) mutable -> seastar::future<> {
+              auto& files = env.file_system();
+              const auto root = take(runtime::file_path::make("/kwaque/store"));
+              take(co_await drive.lifecycle(files.create_directories(root)));
+              stabilize(files, take(runtime::file_path::make("/kwaque")));
+              const auto spec = specification(root, {1, 1}, 51);
+              const std::array specs{spec};
+              ownership_input owner{specs};
+              co_await storage::testing::recovery_contract::merge_write_refused<
+                simulation::monotonic_clock>(
+                files,
+                owner,
+                spec,
+                budget,
+                drive,
+                [&files, &ready](const runtime::file_path& path) {
+                    return ready(files, path);
+                });
+          });
+    };
+    struct {
+        std::uint64_t object{0}, writes{0};
+    } found;
+    co_await run(
+      config(), [&found](auto& files, const runtime::file_path& path) {
+          const auto object = take(
+            fake_file_test_access::lookup(
+              files,
+              take(fake_file_test_access::resolve(files, path.value()))));
+          found.object = object.value();
+          found.writes = take(
+            fake_file_test_access::occurrences(
+              files, object, runtime::builtin_fault_point::file_write));
+          return false;
+      });
+    BOOST_REQUIRE_NE(found.object, 0U);
+    const auto next = take(runtime::fault_occurrence::make(found.writes + 1));
+    co_await run(
+      config(
+        {.faults = {take(
+           fault_rule::make(
+             take(fault_rule_id::make(1)),
+             runtime::builtin_fault_point::file_write,
+             runtime::fault_object_key::from_u64(found.object),
+             next,
+             next,
+             fault_selector::once(),
+             take(
+               runtime::fault_decision::make_file_failure(
+                 runtime::fault_action::file_failure_before_effect,
+                 runtime::file_failure_detail::descriptor_limit))))}}),
+      [](auto&, const runtime::file_path&) { return true; });
 }
 
 SEASTAR_TEST_CASE(local_recovery_materialization_fake) {
@@ -549,6 +683,7 @@ SEASTAR_TEST_CASE(local_recovery_fresh_flush_fake) {
                   recovering = co_await read_bytes(files, pointer, drive);
               }
               fake_file_test_access::crash(files);
+              files.power_on();
               require(
                 (co_await read_bytes(files, data, drive))
                     == (published ? storage::testing::segment_scan_contract::active_a() : storage::testing::local_fixture::read("data_header_a"))
@@ -617,6 +752,7 @@ SEASTAR_TEST_CASE(local_recovery_decision_barrier_fake) {
                     "the decision was not discovered");
               }
               fake_file_test_access::crash(files);
+              files.power_on();
               require(
                 take(co_await drive.lifecycle(files.exists(path)))
                   == discovered,
@@ -655,10 +791,12 @@ SEASTAR_TEST_CASE(local_recovery_failed_fresh_flush_fake) {
       });
     co_await with_store_environment(
       config(
-        runtime::builtin_fault_point::file_flush,
-        runtime::fault_action::file_failure_before_effect,
-        flushes + 1,
-        runtime::fault_object_key::from_u64(object)),
+        {.faults = {fault_at(
+           1,
+           runtime::builtin_fault_point::file_flush,
+           runtime::fault_object_key::from_u64(object),
+           flushes + 1,
+           runtime::fault_action::file_failure_before_effect)}}),
       [](auto& env, auto& budget, auto drive) -> seastar::future<> {
           auto& files = env.file_system();
           const auto root = take(runtime::file_path::make("/kwaque/store"));
@@ -734,10 +872,12 @@ SEASTAR_TEST_CASE(local_recovery_failed_read_fake) {
           });
         co_await with_store_environment(
           config(
-            runtime::builtin_fault_point::file_read,
-            runtime::fault_action::file_failure_before_effect,
-            reads,
-            runtime::fault_object_key::from_u64(object)),
+            {.faults = {fault_at(
+               1,
+               runtime::builtin_fault_point::file_read,
+               runtime::fault_object_key::from_u64(object),
+               reads,
+               runtime::fault_action::file_failure_before_effect)}}),
           [head](auto& env, auto& budget, auto drive) -> seastar::future<> {
               auto& files = env.file_system();
               const auto root = take(runtime::file_path::make("/kwaque/store"));
@@ -781,10 +921,83 @@ SEASTAR_TEST_CASE(local_recovery_torn_tails_fake) {
       }));
 }
 
+// The contract's `watch`: the writes the fake applies to one file from the
+// call on, answered as whether any reached a span.
+auto watched_spans(fake_file_system& files) {
+    return [&files](const runtime::file_path& path) {
+        const auto resolved = fake_file_test_access::resolve(
+          files, path.value());
+        const auto object = fake_file_test_access::lookup(files, *resolved);
+        auto spans = std::make_shared<
+          std::vector<std::pair<std::uint64_t, std::uint64_t>>>();
+        spans->reserve(64);
+        fake_file_test_access::observe_writes(
+          files,
+          [spans, object = object->value()](
+            fake_object_id id, std::uint64_t at, std::size_t length) noexcept {
+              if (id.value() == object && spans->size() < spans->capacity())
+                  spans->emplace_back(at, at + length);
+          });
+        return [spans](std::uint64_t begin, std::uint64_t end) {
+            return std::optional{
+              std::ranges::any_of(*spans, [begin, end](const auto& span) {
+                  return span.first < end && begin < span.second;
+              })};
+        };
+    };
+}
+
+SEASTAR_TEST_CASE(local_recovery_suspension_pieces_fake) {
+    co_await with_store_environment(
+      config(), [](auto& env, auto& budget, auto drive) -> seastar::future<> {
+          auto& files = env.file_system();
+          const auto root = take(runtime::file_path::make("/kwaque/store"));
+          take(co_await drive.lifecycle(files.create_directories(root)));
+          stabilize(files, take(runtime::file_path::make("/kwaque")));
+          const auto spec = specification(root, {1, 1}, 51);
+          const std::array specs{spec};
+          ownership_input owner{specs};
+          co_await storage::testing::recovery_contract::suspension_pieces(
+            files, owner, spec, budget, drive, watched_spans(files));
+          fake_file_test_access::observe_writes(files, {});
+      });
+}
+
 SEASTAR_TEST_CASE(local_recovery_bounded_scanning_fake) {
     co_await with_store_environment(
       config(), on_one_device(51, [](auto&&... shared) {
           return storage::testing::recovery_contract::bounded_scanning(
+            shared...);
+      }));
+}
+
+SEASTAR_TEST_CASE(local_recovery_tail_pass_serves_fake) {
+    co_await with_store_environment(
+      config(), on_one_device(51, [](auto&&... shared) {
+          return storage::testing::recovery_contract::tail_pass_serves(
+            shared...);
+      }));
+}
+
+SEASTAR_TEST_CASE(local_recovery_folded_stop_fake) {
+    co_await with_store_environment(
+      config(), on_one_device(51, [](auto&&... shared) {
+          return storage::testing::recovery_contract::folded_stop(shared...);
+      }));
+}
+
+SEASTAR_TEST_CASE(local_recovery_sealed_catalog_fake) {
+    co_await with_store_environment(
+      config(), on_one_device(51, [](auto&&... shared) {
+          return storage::testing::recovery_contract::sealed_catalog(shared...);
+      }));
+}
+
+SEASTAR_TEST_CASE(local_recovery_inventory_charge_fake) {
+    // Room in the trace for every event of a thousand finds.
+    co_await with_store_environment(
+      config({.long_run = true}), on_one_device(51, [](auto&&... shared) {
+          return storage::testing::recovery_contract::inventory_charge(
             shared...);
       }));
 }

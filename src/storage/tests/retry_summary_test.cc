@@ -10,8 +10,10 @@
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/memory.hh>
+#include <seastar/core/preempt.hh>
 #include <seastar/testing/test_case.hh>
 #include <seastar/util/alloc_failure_injector.hh>
+#include <seastar/util/later.hh>
 
 #include <boost/test/unit_test.hpp>
 
@@ -513,5 +515,226 @@ SEASTAR_TEST_CASE(retry_summary_allocations_stay_bounded) {
 #if !defined(SEASTAR_DEFAULT_ALLOCATOR)
         BOOST_CHECK_EQUAL(seastar::memory::stats().large_allocations(), before);
 #endif
+    });
+}
+
+namespace {
+// A builder with prefixes made out of order, some whose ring wrapped, and
+// every fact it keeps, with the prefixes they are of.
+struct kept_facts final {
+    std::vector<retry_prefix> prefixes;
+    std::vector<completed_retry> facts;
+};
+kept_facts fill_unordered(retry_summary_builder& builder, std::uint8_t depth) {
+    kept_facts kept;
+    for (const std::uint32_t source :
+         std::array<std::uint32_t, 6>{9, 2, 7, 0, 4, 11}) {
+        const auto batches = std::uint64_t{source % 5 + 1};
+        for (std::uint64_t sequence = 0; sequence != batches; ++sequence)
+            publish(builder, batch(source, 10 + sequence));
+        kept.prefixes.push_back(retry_prefix::of(batch(source, 0)));
+        for (std::uint64_t sequence = batches > depth ? batches - depth : 0;
+             sequence != batches;
+             ++sequence)
+            kept.facts.push_back(
+              fact(batch(source, 10 + sequence), 1010 + sequence));
+    }
+    return kept;
+}
+// Whether `facts` answers as the builder's facts were made: each prefix's
+// entries oldest first, each k-th entry the fact find() makes of it, its
+// last the newest, nothing past its size, and nothing of a prefix it never
+// took.
+template<typename Facts>
+bool answers(const Facts& facts, const kept_facts& kept, std::uint8_t depth) {
+    for (const auto& prefix : kept.prefixes) {
+        std::vector<completed_retry> expected;
+        for (const auto& made : kept.facts)
+            if (retry_prefix::of(made.id()) == prefix) expected.push_back(made);
+        if (facts.size(prefix) != expected.size() || facts.size(prefix) > depth)
+            return false;
+        for (std::uint32_t k = 0; k != facts.size(prefix); ++k) {
+            const auto entry = facts.at(prefix, k);
+            const auto& made = expected[k];
+            if (
+              !entry || entry->sequence != made.id().sequence()
+              || entry->digest != made.submitted_digest()
+              || entry->span != made.returned_span())
+                return false;
+            const auto found = facts.find(
+              model::batch_id::make(
+                prefix.producer, prefix.epoch, prefix.stream, entry->sequence)
+                .value());
+            if (found != std::optional{made}) return false;
+        }
+        if (
+          facts.at(prefix, facts.size(prefix))
+          || facts.last(prefix) != std::optional{expected.back()})
+            return false;
+    }
+    const auto never = retry_prefix::of(batch(5, 0));
+    return facts.size(never) == 0 && !facts.at(never, 0) && !facts.last(never)
+           && !facts.find(batch(5, 0)) && !facts.find(batch(9, 999));
+}
+} // namespace
+
+// The k-th of a prefix's entries is what find() answers for its sequence,
+// for every k below its size, on the builder and on the source taken from
+// it: before its sort, after a sort an abort stopped, and once sorted.
+SEASTAR_TEST_CASE(retry_summary_reads_entries_as_facts) {
+    return with_budget([](workload_budget& budget) -> seastar::future<> {
+        const std::uint8_t depth = 3;
+        auto builder
+          = retry_summary_builder::make(segment(), depth, budget).value();
+        const auto kept = fill_unordered(builder, depth);
+        BOOST_REQUIRE(answers(builder, kept, depth));
+        BOOST_REQUIRE(answers(retry_facts{builder}, kept, depth));
+        auto source = retry_summary_source::take(std::move(builder));
+        BOOST_CHECK(
+          !source.sorted() && source.completed() == kept.facts.size());
+        BOOST_CHECK(answers(source, kept, depth));
+        // A sort an abort stopped leaves every ring where a lookup finds it.
+        {
+            seastar::abort_source stopped;
+            stopped.request_abort();
+            codec::cooperative_work aborted{codec::limits::defaults(), stopped};
+            BOOST_CHECK(!(co_await source.sort(aborted)).has_value());
+            BOOST_CHECK(!source.sorted() && answers(source, kept, depth));
+            auto unread = co_await source.read(0, 1, aborted);
+            BOOST_CHECK(
+              !unread.has_value()
+              && unread.error().code() == errc::wrong_context);
+        }
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        BOOST_REQUIRE((co_await source.sort(work)).has_value());
+        BOOST_CHECK(source.sorted() && answers(source, kept, depth));
+        BOOST_CHECK(answers(retry_facts{source}, kept, depth));
+        BOOST_CHECK(!(co_await source.sort(work)).has_value());
+        // What the seal reads is unchanged by any of it.
+        auto expected = kept.facts;
+        std::ranges::sort(expected, [](const auto& left, const auto& right) {
+            return left.id().canonical_less(right.id());
+        });
+        BOOST_CHECK(co_await read_all(source, 2, work) == expected);
+    });
+}
+
+// Says the task quota is spent for as long as it lives, as the reactor's
+// own monitor says once it is: every checkpoint of cooperative work then
+// yields, in every build, as the debug build's always does.
+class preempting final {
+public:
+    preempting() noexcept
+      : saved_(seastar::internal::get_need_preempt_var()) {
+        monitor_.head.store(1);
+        monitor_.tail.store(0);
+        seastar::internal::get_need_preempt_var() = &monitor_;
+    }
+    preempting(const preempting&) = delete;
+    preempting& operator=(const preempting&) = delete;
+    ~preempting() { seastar::internal::get_need_preempt_var() = saved_; }
+
+private:
+    seastar::internal::preemption_monitor monitor_{};
+    const seastar::internal::preemption_monitor* saved_;
+};
+
+// While a seal sorts the prefix limit of the default depth, one fact each,
+// every prefix it holds is found between the sort's steps. Each step yields
+// here, so lookups are made between them on every host and in every build.
+SEASTAR_TEST_CASE(retry_summary_answers_while_it_sorts) {
+    return with_budget([](workload_budget& budget) -> seastar::future<> {
+        const std::uint8_t depth = 8;
+        const auto limit = retry_summary_builder::prefix_limit(depth);
+        auto builder
+          = retry_summary_builder::make(segment(), depth, budget).value();
+        for (std::uint32_t i = 0; i != limit; ++i)
+            publish(builder, batch((i * 5003U) % limit, 0));
+        auto source = retry_summary_source::take(std::move(builder));
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        std::optional<preempting> yielding{std::in_place};
+        auto sorting = source.sort(work);
+        std::uint64_t looked = 0, wrong = 0;
+        std::uint32_t source_id = 0;
+        while (!sorting.available()) {
+            // A lookup between two of the sort's steps.
+            const auto id = batch(source_id, 0);
+            if (source.find(id) != std::optional{fact(id, 1000)}) ++wrong;
+            source_id = (source_id + 4099U) % limit;
+            // Few enough lookups, each a pass over the prefixes, that the
+            // sort is not starved of the reactor.
+            for (unsigned turn = 0; turn != 8 && !sorting.available(); ++turn)
+                co_await seastar::yield();
+            ++looked;
+        }
+        const auto sorted = co_await std::move(sorting);
+        yielding.reset();
+        BOOST_REQUIRE(sorted.has_value());
+        BOOST_TEST_MESSAGE("lookups while sorting: " << looked);
+        BOOST_REQUIRE_GT(looked, 0U);
+        BOOST_CHECK_EQUAL(wrong, 0U);
+        BOOST_CHECK(source.sorted());
+        for (std::uint32_t i = 0; i < limit; i += 997)
+            BOOST_CHECK(
+              source.find(batch(i, 0))
+              == std::optional{fact(batch(i, 0), 1000)});
+    });
+}
+
+// Reading what a builder or a source keeps allocates nothing, with the
+// allocator's injector armed to fail the first allocation, and the
+// allocator counts none.
+SEASTAR_TEST_CASE(retry_summary_reads_allocate_nothing) {
+    return with_budget([](workload_budget& budget) -> seastar::future<> {
+        const std::uint8_t depth = 3;
+        auto builder
+          = retry_summary_builder::make(segment(), depth, budget).value();
+        const auto kept = fill_unordered(builder, depth);
+        auto& injector = seastar::memory::local_failure_injector();
+        // Every entry of every prefix, each looked up as a fact, and each
+        // prefix's last, inside the window.
+        const auto counted = [&](const auto& facts) {
+            for (const auto& prefix : kept.prefixes) {
+                std::uint64_t found = 0;
+                const auto before = seastar::memory::stats().mallocs();
+                injector.fail_after(0);
+                for (std::uint32_t k = 0; k != facts.size(prefix); ++k) {
+                    const auto entry = facts.at(prefix, k);
+                    if (
+                      entry
+                      && facts.find(
+                        model::batch_id::make(
+                          prefix.producer,
+                          prefix.epoch,
+                          prefix.stream,
+                          entry->sequence)
+                          .value()))
+                        ++found;
+                }
+                if (facts.last(prefix)) ++found;
+                const bool failed = injector.failed();
+                injector.cancel();
+                const auto allocated = seastar::memory::stats().mallocs()
+                                       - before;
+                if (failed || found != facts.size(prefix) + 1) return false;
+#if !defined(SEASTAR_DEFAULT_ALLOCATOR)
+                if (allocated != 0) return false;
+#else
+                static_cast<void>(allocated);
+#endif
+            }
+            return true;
+        };
+        BOOST_CHECK(counted(builder));
+        BOOST_CHECK(counted(retry_facts{builder}));
+        auto source = retry_summary_source::take(std::move(builder));
+        BOOST_CHECK(counted(source));
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        BOOST_REQUIRE((co_await source.sort(work)).has_value());
+        BOOST_CHECK(counted(source));
+        BOOST_CHECK(counted(retry_facts{source}));
     });
 }

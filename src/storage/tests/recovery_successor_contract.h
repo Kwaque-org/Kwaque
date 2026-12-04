@@ -58,7 +58,9 @@ inline segment_writer_config segment_configuration(std::uint64_t retry) {
 // A scan keeps each window it reads as one allocation. The charge model of
 // a build without the native allocator rounds a window of 128 KiB up past
 // what one allocation may be, and a restart over more than one window of a
-// file is refused there: such a build reads windows of half that.
+// file is refused there: such a build reads windows of half that. Decode
+// working sets and a tail pass's window that fit a restart budget of a few
+// MiB.
 inline recovery_merge_limits merge_limits() {
     scan_reader_limits reader{};
     if (!bytes::testing::native_charge_profile)
@@ -68,7 +70,10 @@ inline recovery_merge_limits merge_limits() {
       {store_contract::limits(), reader, byte_count{4_MiB}, byte_count{64_KiB}},
       2,
       16,
-      8};
+      8,
+      byte_count{storage::detail::recovery_write_bytes},
+      2048,
+      byte_count{1_MiB}};
 }
 struct chain_link final {
     model::wal_incarnation_id incarnation;
@@ -275,6 +280,7 @@ seastar::future<> recovered_successor(
             merge_limits(),
             work,
             restart_view{&planner, &rows},
+            recovery_writes::rewrite,
             std::nullopt,
             &tails)));
         take(planner.finish(merged));
@@ -594,6 +600,13 @@ seastar::future<> recovered_successor(
         require(pins_wal(), "a restored candidate did not pin its WAL file");
 
         // The recovered generation is roll-required; appends use a new one.
+        // Each is made with its device's latch from the append owner.
+        const auto latched_config = [&](std::uint64_t retry_object) {
+            auto config = segment_configuration(retry_object);
+            config.device_latch = take(
+              append->device_latch_of(spec.owner.device()));
+            return config;
+        };
         recovered = take(
           co_await drive.lifecycle(
             segment_type::open_existing(
@@ -610,7 +623,7 @@ seastar::future<> recovered_successor(
                append_contract::segment_origin(),
                {}},
               budget,
-              segment_configuration(46),
+              latched_config(46),
               work)));
         require(
           take(recovered->roll_required()) && !append->attach(*recovered),
@@ -624,7 +637,7 @@ seastar::future<> recovered_successor(
             described(2),
             append_contract::segment_origin(),
             budget,
-            segment_configuration(47)));
+            latched_config(47)));
         take(co_await drive.lifecycle(fresh->create_new(work)));
         const auto target = take(append->attach(*fresh));
         auto outcome = co_await append_contract::settle(
@@ -975,7 +988,8 @@ seastar::future<> recovered_successor(
         co_await append_contract::covered<Clock>(*append, drive, timer);
         // A hold keeps the cutoff, as for a scan that reads from it.
         {
-            const auto hold = take(checkpoint->hold_cutoff());
+            const auto hold = take(
+              co_await drive.lifecycle(checkpoint->hold_cutoff()));
             const auto held_run = take(
               co_await drive.lifecycle(checkpoint->request()));
             require(
@@ -1035,7 +1049,8 @@ seastar::future<> recovered_successor(
         co_await append_contract::covered<Clock>(*append, drive, timer);
         {
             auto racing = checkpoint->request();
-            const auto hold = take(checkpoint->hold_cutoff());
+            const auto hold = take(
+              co_await drive.lifecycle(checkpoint->hold_cutoff()));
             const auto lost = co_await drive.lifecycle(std::move(racing));
             require(
               !lost && lost.error().code() == errc::queue_full
@@ -1100,7 +1115,8 @@ seastar::future<> recovered_successor(
                 pages,
                 ready,
                 budget,
-                work));
+                work,
+                {}));
             require(
               published.reference == reference,
               "a well-formed bundle was not published");
@@ -1652,6 +1668,7 @@ seastar::future<> repeated_restarts(
                 merge_limits(),
                 work,
                 restart_view{&planner, &rows},
+                recovery_writes::rewrite,
                 std::nullopt,
                 &tails)));
             take(planner.finish(merged));
@@ -1732,7 +1749,11 @@ seastar::future<> repeated_restarts(
             && (co_await append_contract::read_segment(files, spec, 1, drive))
                  == damaged,
           "a restart wrote the recovered head or segment");
-        if constexpr (crashable) take(co_await drive.lifecycle(files.crash()));
+        if constexpr (crashable) {
+            // Every owner closed first: the next restart is the next life's.
+            take(co_await drive.lifecycle(files.crash()));
+            files.power_on();
+        }
     }
 }
 
@@ -1779,7 +1800,9 @@ seastar::future<bool> checkpoint_crash(
       budget,
       drive,
       timer,
-      {.wal_capacity = byte_count{24_KiB}, .fenced = 1, .tolerate_close = true},
+      {.wal_capacity = byte_count{24_KiB},
+       .fenced = 1,
+       .tolerate_close = local_append_contract::tolerated_close::any},
       [&](
         auto& append,
         auto& writer,
@@ -1868,9 +1891,11 @@ seastar::future<bool> checkpoint_crash(
     std::optional<local_wal_cursor> reopened;
     std::uint64_t leftover = 0;
     for (unsigned restart = 0; restart != 2; ++restart) {
-        // The owners above kept running after the first crash; only what
-        // survives another one is what a restart sees.
-        take(co_await drive.lifecycle(files.crash()));
+        // The device stayed down from the first crash while the owners above
+        // were joined and closed, so the first restart sees what that crash
+        // left; the second follows a crash of the first restart's process.
+        if (restart != 0) take(co_await drive.lifecycle(files.crash()));
+        files.power_on();
         seastar::abort_source abort;
         codec::cooperative_work work{codec::limits::defaults(), abort};
         auto control = take(
@@ -2303,7 +2328,8 @@ seastar::future<> checkpoint_regressions(
                       runtime::result<void>{});
                 },
                 budget,
-                work));
+                work,
+                {}));
             require(
               published.reference == reference,
               "a well-formed bundle was not published");
@@ -2389,7 +2415,8 @@ seastar::future<> checkpoint_regressions(
                 budget,
                 merge_limits(),
                 work,
-                restart_view{&planner, &rows})));
+                restart_view{&planner, &rows},
+                recovery_writes::none)));
             take(planner.finish(merged));
             co_return planned{planner.segments()[0], merged.wal.prepares};
         };
@@ -2937,7 +2964,8 @@ seastar::future<> retained_wal_pressure(
               {
                   // A held cutoff: the file it lies in stays, and at the
                   // limit there is no segment to name.
-                  const auto hold = take(checkpoint->hold_cutoff());
+                  const auto hold = take(
+                    co_await drive.lifecycle(checkpoint->hold_cutoff()));
                   for (std::uint64_t logical = 105; logical != 108; ++logical)
                       co_await request(logical);
                   const auto held_back = co_await settled(108);

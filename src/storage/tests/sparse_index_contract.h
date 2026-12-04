@@ -10,11 +10,16 @@
 #include "src/storage/segment_format.h"
 #include "src/storage/sparse_index.h"
 #include "src/storage/sparse_index_owner.h"
+#include "src/storage/tests/seeded_stream.h"
 #include "src/storage/tests/segment_writer_contract.h"
+
+#include <seastar/core/memory.hh>
 
 #include <algorithm>
 #include <array>
+#include <cinttypes>
 #include <cstdint>
+#include <cstdio>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -1547,7 +1552,8 @@ seastar::future<> resident_roots(
                     sequence(50 + i),
                     resources,
                     store_contract::limits(),
-                    work))));
+                    work,
+                    {}))));
                 open_index(unnamed.back(), std::nullopt);
             }
         }
@@ -1846,7 +1852,8 @@ seastar::future<> scanned_lookups(
                     sequence(50 + variant),
                     resources,
                     store_contract::limits(),
-                    work)));
+                    work,
+                    {})));
             }
             require(
               variant == 0   ? chosen.size() == count
@@ -2105,7 +2112,9 @@ seastar::future<> replaced_under_readers(
         }
         // Reported wrong while it is being named. It stops answering at
         // once and is not built again under the publication that is
-        // encoding it; it is named all the same, and is still owed.
+        // encoding it; it is named all the same, and is still owed. A
+        // rebuild asked meanwhile waits for that publication to end, and
+        // then builds the index again.
         {
             index->owe(wrong);
             take(co_await drive.lifecycle(index->rebuild(staying)));
@@ -2114,24 +2123,24 @@ seastar::future<> replaced_under_readers(
             auto naming = index->publish(writer, sequence(51), work);
             index->owe(wrong);
             const auto source = index->source();
-            // Both are decided where they are asked, before the publication
-            // goes on.
             auto asked = index->rebuild(staying);
+            const bool waited = !asked.available() && rebuilds.running() == 0;
             auto looked = index->find(second, looking);
-            const auto early = co_await drive.lifecycle(std::move(asked));
             const auto distrusted = co_await drive.lifecycle(std::move(looked));
             require(
               source == sparse_index_source::owed && !distrusted
-                && distrusted.error() == wrong && !early
-                && early.error().code() == errc::queue_full,
+                && distrusted.error() == wrong && waited,
               "an index reported wrong went on answering, or was built "
               "again under its publication");
             const auto sixth = take(
               co_await drive.lifecycle(std::move(naming)));
             require(
-              index->named() == std::optional{sixth}
-                && index->source() == sparse_index_source::owed,
-              "an index reported wrong while it was named is not owed");
+              index->named() == std::optional{sixth},
+              "an index reported wrong was not named all the same");
+            take(co_await drive.lifecycle(std::move(asked)));
+            require(
+              index->source() == sparse_index_source::memory,
+              "a rebuild asked during a publication was not built after it");
             take(co_await drive.lifecycle(index->rebuild(staying)));
             take(
               co_await drive.lifecycle(
@@ -2183,24 +2192,6 @@ seastar::future<> replaced_under_readers(
       "a closed index left its root open");
 }
 
-// A seeded stream of choices, so one seed replays one index exactly.
-class anchor_choices final {
-public:
-    explicit anchor_choices(std::uint64_t seed) noexcept
-      : state_(seed) {}
-    // Uniform in [0, bound).
-    std::uint64_t uniform(std::uint64_t bound) noexcept {
-        state_ += 0x9e3779b97f4a7c15ULL;
-        auto z = state_;
-        z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-        z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
-        return (z ^ (z >> 31U)) % bound;
-    }
-
-private:
-    std::uint64_t state_;
-};
-
 // An index of several pages, published and read back. Its anchors are chosen
 // at random, a few offsets and a few blocks apart, with bases on both sides
 // of 2^32. No data stands behind them: what is checked is the index's own
@@ -2242,7 +2233,7 @@ seastar::future<> paged_lookups(
     try {
         const auto described = segments::descriptor();
         const auto unit = described.alignment.bytes().value();
-        anchor_choices choices{7};
+        seeded_stream choices{7};
         std::map<std::uint64_t, std::uint64_t> placed;
         // Every base is at least one past the last, so they end above 2^32.
         std::uint64_t base = (std::uint64_t{1} << 32) - anchors / 2;
@@ -2313,7 +2304,8 @@ seastar::future<> paged_lookups(
             sequence(60),
             resources,
             store_contract::limits(),
-            work)));
+            work,
+            {})));
         index = owned_index(
           files,
           owner,
@@ -2457,7 +2449,7 @@ seastar::future<> cached_lookups(
     try {
         const auto described = segments::descriptor();
         const auto unit = described.alignment.bytes().value();
-        anchor_choices choices{11};
+        seeded_stream choices{11};
         std::map<std::uint64_t, std::uint64_t> placed;
         std::uint64_t base = (std::uint64_t{1} << 32) - anchors / 2;
         std::uint64_t position = unit;
@@ -2525,7 +2517,8 @@ seastar::future<> cached_lookups(
             sequence(60),
             resources,
             store_contract::limits(),
-            work)));
+            work,
+            {})));
         const auto open_index = [&](page_cache* kept) {
             return take(
               index_type::make(
@@ -2883,22 +2876,33 @@ seastar::future<> located_index(
           "an answer its block did not bear out is not owed, or is still "
           "kept");
         {
-            // Three readers of the owed index: one rebuild. One of them
-            // leaves, alone; the others are answered from memory.
+            // A hundred readers of the owed index: one rebuild, which each
+            // waits for in its own frame. One of them leaves, alone; the
+            // others are all answered from memory.
+            constexpr std::size_t readers = 100;
             seastar::abort_source leaving;
-            auto one = index->locate(second, asking);
-            auto two = index->locate(second, leaving);
-            auto three = index->locate(second, asking);
+            std::vector<seastar::future<runtime::result<sparse_index_answer>>>
+              waiting;
+            waiting.reserve(readers);
+            for (std::size_t n = 0; n != readers; ++n)
+                waiting.push_back(
+                  index->locate(second, n == 1 ? leaving : asking));
             require(
               rebuilds.running() == 1,
               "readers of an owed index did not share one rebuild");
             leaving.request_abort();
-            const auto left = co_await drive.lifecycle(std::move(two));
-            const auto first = take(co_await drive.lifecycle(std::move(one)));
-            const auto third = take(co_await drive.lifecycle(std::move(three)));
+            const auto left = co_await drive.lifecycle(std::move(waiting[1]));
+            const auto first = take(
+              co_await drive.lifecycle(std::move(waiting[0])));
+            std::size_t same = 0;
+            for (std::size_t n = 2; n != readers; ++n)
+                if (
+                  take(co_await drive.lifecycle(std::move(waiting[n])))
+                  == first)
+                    ++same;
             require(
               !left && left.error().code() == errc::aborted && leads(first)
-                && first == third && !first.through
+                && same == readers - 2 && !first.through
                 && index->source() == sparse_index_source::memory
                 && rebuilds.running() == 0 && index->loads() == 1,
               "readers of an owed index were not answered from the one index "
@@ -3154,4 +3158,160 @@ seastar::future<> sealed_data(
     segment.writer.reset();
     take(failed.outcome());
 }
+
+#if !defined(SEASTAR_DEFAULT_ALLOCATOR)
+// Waiting for an index root's open allocates nothing: callers that arrive
+// while it is being opened wait for it in their own frames, allocating what
+// callers turned away at once allocate, and once it is open each takes its
+// pin as a caller that found it open does. Counted by Seastar's allocator,
+// each index opening its root once, after every path has run once; the
+// opens are counted at their fewest of several.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver>
+seastar::future<> root_open_joined(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& resources,
+  Driver drive) {
+    constexpr std::size_t callers = 32;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    seastar::abort_source gone;
+    gone.request_abort();
+    codec::cooperative_work refused_work{codec::limits::defaults(), gone};
+    co_await installation::bootstrap(
+      files, owner, spec, resources, work, drive);
+    const sparse_index_stride stride{byte_count{0}};
+    auto segment = co_await seal_segment<Clock>(
+      files,
+      owner,
+      spec,
+      resources,
+      work,
+      drive,
+      2,
+      stride,
+      local_object_sequence::make(46).value());
+    const auto mallocs = [] { return seastar::memory::stats().mallocs(); };
+    sparse_index_residency residency;
+    sparse_index_rebuild_limit rebuilds;
+    std::vector<std::unique_ptr<sealed_sparse_index<Backend, Owner>>> indexes;
+    std::vector<local_root_pin> held;
+    held.reserve(4 * callers + 4);
+    std::vector<seastar::future<runtime::result<local_root_pin>>> asked;
+    asked.reserve(callers + 1);
+    runtime::first_failure failed;
+    try {
+        const auto fresh = [&] {
+            indexes.push_back(owned_index(
+              files,
+              owner,
+              spec,
+              segment.history(),
+              segment.context(),
+              stride,
+              segment.sealed.index,
+              std::nullopt,
+              residency,
+              rebuilds,
+              resources,
+              work));
+            return indexes.back().get();
+        };
+        // One index opening its root, with `joining` callers arriving while
+        // it opens: what all of them allocate, and what the joiners
+        // allocated on arriving.
+        struct counted final {
+            std::uint64_t all, arriving;
+        };
+        const auto opened =
+          [&](std::size_t joining) -> seastar::future<counted> {
+            auto* index = fresh();
+            const auto before = mallocs();
+            asked.push_back(index->pin(work));
+            const auto opening = mallocs();
+            for (std::size_t n = 0; n != joining; ++n)
+                asked.push_back(index->pin(work));
+            const auto arrived = mallocs() - opening;
+            for (auto& one : asked)
+                held.push_back(take(co_await drive.lifecycle(std::move(one))));
+            const auto all = mallocs() - before;
+            asked.clear();
+            held.clear();
+            require(index->loads() == 1, "a root was opened more than once");
+            co_return counted{all, arrived};
+        };
+        // Callers turned away at once, and callers that find the root open.
+        const auto at_once =
+          [&](auto* index, bool open) -> seastar::future<std::uint64_t> {
+            const auto before = mallocs();
+            for (std::size_t n = 0; n != callers; ++n) {
+                if (open)
+                    held.push_back(
+                      take(co_await drive.lifecycle(index->pin(work))));
+                else
+                    require(
+                      !co_await drive.lifecycle(index->pin(refused_work)),
+                      "a caller already released was given a pin");
+            }
+            const auto all = mallocs() - before;
+            held.clear();
+            co_return all;
+        };
+        static_cast<void>(co_await opened(callers));
+        auto* warm = indexes.back().get();
+        static_cast<void>(co_await at_once(warm, true));
+        static_cast<void>(co_await at_once(warm, false));
+        // An open yields to the reactor, and each admission or checkpoint
+        // of its cooperative work that finds the task quota spent makes a
+        // frame to yield in: other work only adds to an open's count, so
+        // the fewest of each kind is what an open and its joiners allocate.
+        // Arriving never yields, and is the same each time.
+        constexpr std::size_t rounds = 8;
+        std::uint64_t alone = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t together = alone;
+        std::uint64_t arriving = 0;
+        for (std::size_t round = 0; round != rounds; ++round) {
+            const auto lone = co_await opened(0);
+            const auto joined = co_await opened(callers);
+            alone = std::min(alone, lone.all);
+            together = std::min(together, joined.all);
+            arriving = std::max(arriving, joined.arriving);
+        }
+        auto* open = indexes.back().get();
+        const auto pinned = co_await at_once(open, true);
+        const auto turned = co_await at_once(open, false);
+        std::printf(
+          "a root open's joiners: %" PRIu64 " allocations arriving, %" PRIu64
+          " turned away at once; %" PRIu64 " in all beyond the open, %" PRIu64
+          " for pins of an open root\n",
+          arriving,
+          turned,
+          together - alone,
+          pinned);
+        require(
+          arriving == turned && together - alone == pinned,
+          "a caller that waited for a root's open allocated for its wait");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    held.clear();
+    for (auto& index : indexes)
+        failed.observe(co_await drive.lifecycle(index->close()));
+    indexes.clear();
+    while (co_await drive.lifecycle(residency.evict())) {
+    }
+    try {
+        static_cast<void>(co_await drive.lifecycle(segment.writer->close()));
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    segment.writer.reset();
+    take(failed.outcome());
+}
+#endif
 } // namespace kwaque::storage::testing::sparse_index_contract
