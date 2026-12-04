@@ -201,6 +201,11 @@ struct checked_segment_block final {
   const encoded_assigned_batch& batch,
   const segment_write_context& current) noexcept;
 
+// Where a segment's data begins: after its extension-free header, padded to
+// the next boundary of `alignment`, as encode_segment_header() lays it out.
+[[nodiscard]] result<runtime::file_position> segment_data_start(
+  storage_alignment alignment, const codec::limits& policy) noexcept;
+
 // Current writer uses an extension-free header. parent_remaining excludes
 // other live/native/frame owners and includes all new encoded staging.
 [[nodiscard]] seastar::future<codec::result<kwaque::bytes::fragmented_buffer>>

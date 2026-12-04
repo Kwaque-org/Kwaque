@@ -1,8 +1,12 @@
 #pragma once
 
+#include "src/base/units.h"
 #include "src/codec/digest.h"
+#include "src/codec/envelope.h"
+#include "src/storage/format_context.h"
 #include "src/storage/segment_format.h"
 
+#include <cstdint>
 #include <optional>
 #include <utility>
 
@@ -13,6 +17,45 @@ class footer_codec;
 }
 
 inline constexpr byte_count durable_footer_fixed_bytes{216};
+// A footer's body and its whole encoding are each at most 64 KiB, whatever the
+// policy's page bound: what the writer plans and what it encodes take the same.
+inline constexpr codec::envelope_extent_limits durable_footer_limits{
+  byte_count{64_KiB}, byte_count{64_KiB}};
+
+namespace detail {
+// Whether every footer fits at `alignment`: one that ends a byte past a
+// boundary pads alignment - 1 bytes to the next.
+[[nodiscard]] constexpr bool footer_fits(std::uint64_t alignment) noexcept {
+    const auto body = durable_footer_fixed_bytes.value() + alignment - 1;
+    return body <= durable_footer_limits.max_body_bytes.value()
+           && codec::envelope_prefix_bytes + body
+                <= durable_footer_limits.max_encoded_bytes.value();
+}
+[[nodiscard]] constexpr std::uint64_t largest_footer_alignment() noexcept {
+    std::uint64_t alignment = minimum_storage_alignment_bytes;
+    while (footer_fits(alignment * 2))
+        alignment *= 2;
+    return alignment;
+}
+} // namespace detail
+
+// The largest alignment a segment may have: at any larger power of two, a
+// footer that pads to the next boundary can outgrow its cap, and the group it
+// closes could be written but never footed.
+inline constexpr byte_count maximum_segment_alignment_bytes{
+  detail::largest_footer_alignment()};
+static_assert(maximum_segment_alignment_bytes.value() == 32_KiB);
+static_assert(detail::footer_fits(maximum_segment_alignment_bytes.value()));
+static_assert(
+  !detail::footer_fits(2 * maximum_segment_alignment_bytes.value()));
+// Whether a segment may have `alignment`: its every footer then fits its own
+// cap. A policy whose body bound is narrower than that cap refuses more: the
+// writer's bounds and capacity constants refuse an alignment whose footer
+// that pads the most does not fit the policy.
+[[nodiscard]] constexpr bool
+segment_alignment_fits(storage_alignment alignment) noexcept {
+    return alignment.bytes() <= maximum_segment_alignment_bytes;
+}
 
 // Independently supplied file namespace, layout and original empty boundary.
 // data_start is the checked end of the segment header, not a diagnostic origin.

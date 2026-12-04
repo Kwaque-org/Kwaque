@@ -392,9 +392,7 @@ encode_padded_owned(
                 failed = ready.error();
                 break;
             }
-            codec::crc32c header_checksum;
-            header_checksum.extend(std::span<const char>{*header});
-            seastar::write_le(header->data() + 28, header_checksum.value());
+            codec::complete_envelope_header_crc(*header);
             std::copy(header->begin(), header->end(), fixed_prefix.begin());
             if (
               auto ready = co_await work.admit(

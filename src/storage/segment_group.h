@@ -69,6 +69,11 @@ public:
     runtime::first_failure write_failure;
     std::uint32_t gathered{0};
     codec::limits policy;
+    // Whether working holds a decode allowance, which its encodings and the
+    // extent walk then draw on; without one, each encoding may stage at most
+    // `staging` beyond its child's own bytes, and nothing decodes.
+    bool decodes{false};
+    byte_count staging{};
     seastar::promise<segment_write_completion> completion;
     seastar::gate execution;
     runtime::first_failure failure;

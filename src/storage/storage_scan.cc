@@ -177,7 +177,10 @@ scan_reader::share(runtime::file_position at, byte_count length) {
 seastar::future<runtime::result<scan_slot>>
 scan_reader::next(codec::cooperative_work& work) {
     if (closed_) co_return runtime::failure(path_error(errc::closed));
-    if (broken_) co_return runtime::failure(path_error(errc::io_failure));
+    // Asked again after a failure it answered, which every caller stops at:
+    // no fact of the device.
+    if (broken_)
+        co_return runtime::failure(path_error(errc::invariant_violation));
     if (current_) co_return *current_;
     if (auto ready = co_await detail::path_checkpoint(work); !ready)
         co_return runtime::failure(ready.error());

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "src/base/allocation.h"
 #include "src/base/units.h"
 #include "src/bytes/fragmented_buffer.h"
 #include "src/codec/cooperative.h"
@@ -36,11 +37,15 @@
 
 namespace kwaque::storage {
 
-// One block of a run: what it covers, and where in the run it and the encoded
-// batch it carries lie.
+// One block of a run: what it covers, when it was appended, and where in the
+// run it and the encoded batch it carries lie. Its records begin where the
+// block before it ends them, or where the run begins them: only their end is
+// kept, and segment_run::physical() says the span.
 struct segment_run_block final {
     model::range_logical_span logical;
-    model::segment_relative_span physical;
+    model::segment_relative_end physical_end;
+    // The broker time its block is stamped with.
+    runtime::wall_time append_time;
     // From the run's first byte to the block's.
     std::uint64_t offset;
     // The block as it lies in the file, padding included.
@@ -57,6 +62,10 @@ struct segment_run_block final {
 // often. And the most parts a run that is fed is built from.
 inline constexpr std::uint32_t maximum_run_blocks = maximum_anchor_blocks;
 inline constexpr std::uint32_t maximum_run_parts = 64;
+// A full table is one allocation, less what a charge profile adds to it.
+static_assert(
+  std::size_t{maximum_run_blocks} * sizeof(segment_run_block)
+  <= maximum_contiguous_allocation_bytes - 64);
 
 // What reading and checking a run may take.
 struct segment_run_limits final {
@@ -127,6 +136,9 @@ public:
     // every block ends at or before it.
     [[nodiscard]] std::size_t
     seek(model::range_logical_offset target) const noexcept;
+    // Where block `at`'s records lie among the segment's.
+    [[nodiscard]] model::segment_relative_span
+    physical(std::size_t at) const noexcept;
     // Where block `at` begins, and where whatever follows it does: the next
     // block of this run, or the block that begins where the run ends.
     // Nothing when no offset can follow it.
@@ -145,6 +157,8 @@ private:
         mutable bytes::fragmented_buffer bytes;
     };
     runtime::file_position begin_;
+    // Where its first block's records begin among the segment's.
+    model::segment_relative_end physical_begin_{};
     std::uint64_t size_{0};
     std::uint64_t charge_{0};
     std::vector<part> parts_;
@@ -166,8 +180,11 @@ public:
     // parts before them end. Its blocks are added with block() before the
     // next part.
     [[nodiscard]] runtime::result<void> part(bytes::fragmented_buffer bytes);
-    // One block of the part appended last.
-    [[nodiscard]] runtime::result<void> block(segment_run_block described);
+    // One block of the part appended last, whose records lie at `physical`
+    // among the segment's: where the block before it ends them, which a
+    // block that does not refuses as wrong_context.
+    [[nodiscard]] runtime::result<void>
+    block(segment_run_block described, model::segment_relative_span physical);
     // The run ends at `size` bytes from its first: the end of the last
     // complete object in it.
     void end_at(std::uint64_t size) noexcept { run_.size_ = size; }
@@ -284,9 +301,8 @@ struct segment_runs_config final {
     seastar::noncopyable_function<runtime::monotonic_time() noexcept> now{};
     // Told of a read of the segment that failed for the segment's own
     // reasons, each kind once: the first time a read finds its committed
-    // data not what a barrier made durable there, and the first time its
-    // device fails a read (an I/O error, a read-only filesystem, a device
-    // that is gone).
+    // data not what a barrier made durable there, and the first time a read
+    // fails for its device (fails_device()).
     seastar::noncopyable_function<void(
       const runtime::operation_error&) noexcept>
       failed{};
@@ -294,6 +310,15 @@ struct segment_runs_config final {
     // at least three quarters of the allocation it keeps alive is shared,
     // and only the others are copied.
     bool copy_fed{false};
+    // Where the shard counts every read of the device into a tail a
+    // segment's writer feeds, beside each segment's own count: see
+    // segment_runs::tail_device_reads(). It outlives the runs, so what a
+    // segment counted stays counted once it is sealed or closed.
+    std::uint64_t* tail_device_reads{nullptr};
+    // Told each time where its writer's bytes end in the file moves on, by
+    // how many bytes, so that the shard can sum what its segments left
+    // unsealed hold. It allocates nothing and does not suspend.
+    seastar::noncopyable_function<void(std::uint64_t) noexcept> wrote{};
 };
 
 // The cached runs of one segment, and the tail its writer feeds.
@@ -523,6 +548,7 @@ private:
     struct noted_block final {
         coverage records;
         aligned_envelope_layout envelope;
+        runtime::wall_time append_time;
         bool chosen;
     };
     struct fed_group final {

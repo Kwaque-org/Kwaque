@@ -2,12 +2,70 @@
 
 #include "src/storage/local_publication.h"
 #include "src/storage/local_store_config.h"
+#include "src/storage/local_types.h"
 #include "src/storage/retry_format.h"
 #include "src/storage/segment_immutable.h"
+#include "src/storage/segment_leaf.h"
 
+#include <compare>
 #include <concepts>
+#include <cstdint>
+#include <optional>
 
 namespace kwaque::storage {
+// When no later start of its shard names a sealed segment: once a durable
+// checkpoint whose cut is at least `cut()` and whose cutoff is at least
+// `quiet()` has been told. `cut()` is the first checkpoint cut captured
+// after the segment's sealed publication covered it, when the durable
+// checkpoint, or the cut being published, may carry an entry of it; zero
+// when no checkpoint can. `quiet()` is the WAL position above its last
+// PREPARE, and none when nothing says where: such a mark is passed by no
+// checkpoint of this process. Cuts are numbered above the floor its owner
+// of segments hands each start, so marks compare across starts.
+class restart_mark final {
+public:
+    restart_mark() noexcept = default;
+    restart_mark(
+      std::uint64_t cut, std::optional<local_wal_cursor> quiet) noexcept
+      : cut_(cut) {
+        if (quiet) {
+            incarnation_ = quiet->incarnation();
+            position_ = quiet->position();
+        }
+    }
+    [[nodiscard]] std::uint64_t cut() const noexcept { return cut_; }
+    [[nodiscard]] std::optional<local_wal_cursor> quiet() const noexcept {
+        if (incarnation_.is_nil()) return std::nullopt;
+        // A cursor made it: it makes one again.
+        const auto made = local_wal_cursor::make(incarnation_, position_);
+        return made ? std::optional{*made} : std::nullopt;
+    }
+    bool operator==(const restart_mark&) const noexcept = default;
+
+private:
+    std::uint64_t cut_{0};
+    // Nil when no position is known.
+    model::wal_incarnation_id incarnation_{};
+    runtime::file_position position_{};
+};
+
+// What a checkpoint tells once it is durable: its cut and where its cutoff
+// lies in the WAL.
+struct checkpoint_mark final {
+    std::uint64_t cut;
+    local_wal_cursor cutoff;
+    // Whether no start after it names the segment `mark` is of: both of its
+    // positions have passed the mark's. `owner` is the WAL's.
+    [[nodiscard]] bool passes(
+      const restart_mark& mark,
+      const local_store_context& owner) const noexcept {
+        const auto quiet = mark.quiet();
+        if (cut < mark.cut() || !quiet) return false;
+        const auto order = cutoff.compare(owner, *quiet, owner);
+        return order && *order != std::strong_ordering::less;
+    }
+};
+
 struct segment_seal_outcome {
     runtime::first_failure failure;
     // Present together only after durable sealed-pointer publication. These
@@ -19,6 +77,15 @@ struct segment_seal_outcome {
     // given no index, the extent is empty, or the index could not be
     // published: the segment is sealed all the same and is indexed later.
     std::optional<local_root_reference> index;
+    // With the extent: the times its sealed root carries, all zero for an
+    // extent with no block.
+    std::optional<boundary_times> times;
+    // The content leaf of the sealed extent's batches, from whoever saw
+    // them: the append owner as each was published durable, or the walk
+    // that verified the extent for a seal of a segment no live writer
+    // sealed. None when this seal saw none of them, as a seal that found
+    // the segment already sealed.
+    std::optional<segment_content_leaf> leaf;
 };
 struct segment_seal_progress final {
     bool data_synced{false}, root_written{false}, root_synced{false};
@@ -76,7 +143,8 @@ struct segment_retry_pages final {
     local_store_io_limits limits;
     byte_count retained_refs;
     std::uint32_t first{0}, ordinal{0};
-    std::optional<model::batch_id> previous;
+    // The identities the page encoded last begins and ends with.
+    std::optional<model::batch_id> began, previous;
     std::optional<page_ref> last;
 
     seastar::future<runtime::result<std::optional<bytes::fragmented_buffer>>>
@@ -107,6 +175,7 @@ struct segment_retry_pages final {
           limits.operation_bytes.checked_sub(*used).value(),
           limits.charge);
         if (!page) co_return runtime::failure(path_error(page.error().code()));
+        began = entries->front().id();
         previous = entries->back().id();
         first += count;
         ++ordinal;

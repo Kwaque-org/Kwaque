@@ -4,6 +4,9 @@
 #include "src/storage/local_namespace.h"
 #include "src/storage/local_segment.h"
 
+#include <algorithm>
+#include <span>
+
 namespace kwaque::storage {
 struct local_record_expectation final {
     local_metadata_expectation record;
@@ -394,7 +397,9 @@ seastar::future<runtime::result<local_located_segment>> resolve_local_segment(
 // under its deleting name. The name alone says so: nothing inside the
 // directory is read. None when no data device holds it under either name. A
 // device whose root is not there says nothing of what it holds, so it fails
-// the answer; a segment found under more than one name is wrong_context.
+// the answer, but for a data device named in `set_aside`, one a start could
+// not read, which is not looked at; a segment found under more than one name
+// is wrong_context.
 struct segment_directory final {
     device_store_id device;
     bool marked{false};
@@ -407,12 +412,17 @@ find_segment_directory(
   std::span<const local_device_spec> devices,
   std::uint32_t shard,
   const segment_context& segment,
-  codec::cooperative_work& work) {
+  codec::cooperative_work& work,
+  std::span<const device_store_id> set_aside = {}) {
     using output = runtime::result<std::optional<segment_directory>>;
     std::optional<segment_directory> found;
     const local_segment_name name{segment.segment(), segment.generation()};
     for (const auto& spec : devices) {
-        if (!spec.stores_data()) continue;
+        if (
+          !spec.stores_data()
+          || std::find(set_aside.begin(), set_aside.end(), spec.owner.device())
+               != set_aside.end())
+            continue;
         const auto paths = local_paths::make(spec.root);
         if (!paths) co_return output{runtime::failure(paths.error())};
         if (

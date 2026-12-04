@@ -2,6 +2,7 @@
 
 #include "src/base/units.h"
 #include "src/runtime/first_failure.h"
+#include "src/storage/device_latch.h"
 #include "src/storage/local_metadata.h"
 #include "src/storage/local_metadata_file.h"
 #include "src/storage/local_paths.h"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 namespace kwaque::storage {
 using local_bundle_context = std::
@@ -148,6 +150,9 @@ struct local_bundle_publication final {
 // segment/object parent creation belongs to its descriptor/publication owner.
 // A prepared publisher must match the exact target and remains caller-owned
 // through joined close. Its reserved working set includes the streamed page.
+// One made here keeps its failures in `latch`, the latch of spec's device
+// (latched()); a prepared one keeps them in its owner's, given to it before.
+// None for an owner that holds no latch.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
@@ -166,7 +171,8 @@ seastar::future<local_bundle_publication> publish_local_bundle(
   Dependencies dependencies,
   workload_budget& budget,
   codec::cooperative_work& work,
-  local_file_publisher<Backend>* prepared = nullptr) {
+  device_latch_ptr latch,
+  std::type_identity_t<local_file_publisher<Backend>>* prepared = nullptr) {
     static_assert(sizeof(Source) + sizeof(Dependencies) <= 8_KiB);
     local_bundle_publication output;
     auto path = bundle.path(spec, shard);
@@ -214,7 +220,10 @@ seastar::future<local_bundle_publication> publish_local_bundle(
         co_return output;
     }
     std::optional<local_file_publisher<Backend>> owned;
-    if (!prepared) owned.emplace(files, budget, target);
+    if (!prepared) {
+        owned.emplace(files, budget, target);
+        owned->share_device_latch(std::move(latch));
+    }
     auto& publisher = prepared ? *prepared : *owned;
     // Named callback/captures remain in this frame across every suspension.
     auto writer =

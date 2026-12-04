@@ -9,7 +9,7 @@
 #include "src/codec/error.h"
 #include "src/codec/format_registry.h"
 #include "src/codec/transaction.h"
-#include "src/runtime/file_error.h"
+#include "src/storage/device_placement.h"
 #include "src/storage/format_context.h"
 #include "src/storage/segment_format.h"
 
@@ -109,31 +109,6 @@ shared_or_copied(bytes::fragmented_buffer bytes) {
     if (!made) return std::nullopt;
     return std::move(*made);
 }
-// Whether a read failed because its device did: an I/O error, a read-only
-// filesystem, a device that is gone.
-bool device_failed(const runtime::operation_error& why) noexcept {
-    const auto detail = runtime::file_detail(why);
-    if (!detail) return false;
-    switch (*detail) {
-    case runtime::file_failure_detail::device_io:
-    case runtime::file_failure_detail::read_only:
-    case runtime::file_failure_detail::device_gone:
-        return true;
-    case runtime::file_failure_detail::unknown:
-    case runtime::file_failure_detail::no_space:
-    case runtime::file_failure_detail::descriptor_limit:
-    case runtime::file_failure_detail::permission:
-    case runtime::file_failure_detail::admission_not_dispatched:
-    case runtime::file_failure_detail::quota:
-        return false;
-    }
-    return false;
-}
-// Whether the cache answered that it does not keep a run: there was no room
-// for it, or it is more than the cache keeps in one value.
-bool unkept(errc code) noexcept {
-    return code == errc::queue_full || code == errc::out_of_range;
-}
 // A failed extent check on these fields leaves the header's length usable,
 // so the header's checksum still decides between damage and a limit.
 bool body_extent_field(const codec::error& error) noexcept {
@@ -176,13 +151,21 @@ segment_run::seek(model::range_logical_offset target) const noexcept {
     return static_cast<std::size_t>(found - blocks_.begin());
 }
 
+model::segment_relative_span
+segment_run::physical(std::size_t at) const noexcept {
+    const auto begin = at == 0 ? physical_begin_ : blocks_[at - 1].physical_end;
+    // The builder took each block where the one before it ended.
+    return model::segment_relative_span::make(begin, blocks_[at].physical_end)
+      .value();
+}
+
 segment_run_start segment_run::at(std::size_t at) const noexcept {
     const auto& block = blocks_[at];
     return segment_run_start{
       runtime::file_position{begin_.value() + block.offset},
       // A block's first record has an offset, so its begin is one.
       model::range_logical_offset::make(block.logical.begin().value()).value(),
-      block.physical.begin()};
+      physical(at).begin()};
 }
 
 std::optional<segment_run_start>
@@ -192,7 +175,7 @@ segment_run::after(std::size_t at) const noexcept {
     const auto base = model::range_logical_offset::make(
       last.logical.end().value());
     if (!base) return std::nullopt;
-    return segment_run_start{end(), *base, last.physical.end()};
+    return segment_run_start{end(), *base, last.physical_end};
 }
 
 runtime::result<bytes::fragmented_buffer>
@@ -246,10 +229,17 @@ segment_run_builder::part(bytes::fragmented_buffer bytes) {
     return price();
 }
 
-runtime::result<void> segment_run_builder::block(segment_run_block described) {
+runtime::result<void> segment_run_builder::block(
+  segment_run_block described, model::segment_relative_span physical) {
     auto& blocks = run_.blocks_;
     if (run_.parts_.empty() || blocks.size() == maximum_run_blocks)
         return runtime::failure(run_error(errc::out_of_range));
+    // Only where its records end is kept: they begin where the block before
+    // them ends them.
+    if (
+      physical.end() != described.physical_end
+      || (!blocks.empty() && physical.begin() != blocks.back().physical_end))
+        return runtime::failure(run_error(errc::wrong_context));
     try {
         if (blocks.size() == blocks.capacity())
             blocks.reserve(
@@ -260,6 +250,7 @@ runtime::result<void> segment_run_builder::block(segment_run_block described) {
         return runtime::failure(run_error(errc::resource_exhausted));
     }
     described.part = static_cast<std::uint32_t>(run_.parts_.size() - 1);
+    if (blocks.empty()) run_.physical_begin_ = physical.begin();
     blocks.push_back(described);
     return price();
 }
@@ -435,7 +426,8 @@ seastar::future<runtime::result<checked_segment_run>> check_segment_run(
         blocks.push_back(
           segment_run_block{
             .logical = covered.logical(),
-            .physical = covered.physical(),
+            .physical_end = covered.physical().end(),
+            .append_time = (*checked)->stamps.append_time,
             .offset = offset,
             .bytes = static_cast<std::uint32_t>(length),
             .batch_offset = static_cast<std::uint32_t>(
@@ -452,9 +444,18 @@ seastar::future<runtime::result<checked_segment_run>> check_segment_run(
     segment_run_builder builder{start.position, budget};
     if (auto added = builder.part(std::move(bytes)); !added)
         co_return output{runtime::failure(added.error())};
-    for (const auto& block : blocks)
-        if (auto added = builder.block(block); !added)
+    // Each block's records begin where the one before it ends them, as the
+    // walk checked.
+    auto records = start.physical;
+    for (const auto& block : blocks) {
+        const auto spanned = model::segment_relative_span::make(
+          records, block.physical_end);
+        if (!spanned)
+            co_return output{runtime::failure(run_error(errc::wrong_context))};
+        if (auto added = builder.block(block, *spanned); !added)
             co_return output{runtime::failure(added.error())};
+        records = block.physical_end;
+    }
     builder.end_at(offset);
     co_return output{checked_segment_run{std::move(builder).finish(), cut}};
 }
@@ -547,7 +548,7 @@ void segment_runs::read_failed(const runtime::operation_error& why) noexcept {
     // barrier made them durable.
     const bool damage = why.code() == errc::corrupt_data
                         || why.code() == errc::malformed_data;
-    const bool device = !damage && device_failed(why);
+    const bool device = !damage && fails_device(why);
     if (!damage && !device) return;
     auto& told = damage ? damage_told_ : device_told_;
     if (told) return;
@@ -699,7 +700,8 @@ seastar::future<runtime::result<cache_ref<segment_run>>> segment_runs::fetch(
       nullptr,
       readers);
     if (
-      loaded || lender == nullptr || closing_ || !unkept(loaded.error().code()))
+      loaded || lender == nullptr || closing_
+      || !page_cache::unkept(loaded.error().code()))
         co_return loaded;
     // No room for it as the cache's own: under its reader's reservation,
     // which holds what the run is estimated at and what its buffers'
@@ -707,7 +709,9 @@ seastar::future<runtime::result<cache_ref<segment_run>>> segment_runs::fetch(
     std::optional<runtime::result<workload_reservation>> funding;
     try {
         funding.emplace(lender->try_reserve(
-          byte_count{admitted->value() + admitted->value() / 8 + 4_KiB}));
+          byte_count{
+            admitted->value() + admitted->value() / 8
+            + page_cache::lent_entry_bytes}));
     } catch (const std::bad_alloc&) {
         co_return loaded;
     }
@@ -932,7 +936,10 @@ segment_runs::observer(active_sparse_index& index) noexcept {
       },
       &wanted_};
     told.written = [this](runtime::file_position end) noexcept {
+        const auto before = written_.value_or(history_.data_start);
         written_ = end;
+        if (config_.wrote && end > before)
+            config_.wrote(end.value() - before.value());
     };
     told.reported = [this, &index](runtime::file_position end) noexcept {
         reported_ = end;
@@ -955,7 +962,8 @@ void segment_runs::note(
         if (!wanted_ || torn_) continue;
         try {
             noted_.push_back(
-              noted_block{block.records, block.envelope, chosen});
+              noted_block{
+                block.records, block.envelope, block.append_time, chosen});
         } catch (...) {
             torn_ = true;
         }
@@ -1022,8 +1030,10 @@ void segment_runs::readable(active_sparse_index& index) noexcept {
 }
 
 void segment_runs::device_read(runtime::file_position at) noexcept {
-    if (!pending_.empty() && at >= pending_.front()->building.run().begin())
+    if (!pending_.empty() && at >= pending_.front()->building.run().begin()) {
         ++tail_device_reads_;
+        if (config_.tail_device_reads) ++*config_.tail_device_reads;
+    }
 }
 
 void segment_runs::abandon() noexcept {
@@ -1125,7 +1135,8 @@ bool segment_runs::append(
         if (!filling.building.block(
               segment_run_block{
                 .logical = block.records.logical(),
-                .physical = block.records.physical(),
+                .physical_end = block.records.physical().end(),
+                .append_time = block.append_time,
                 .offset = bytes.begin().value() - run.begin().value(),
                 .bytes = static_cast<std::uint32_t>(bytes.size().value()),
                 .batch_offset = static_cast<std::uint32_t>(header),
@@ -1133,7 +1144,8 @@ bool segment_runs::append(
                   block.envelope.body_bytes().value()
                   - segment_block_fixed_bytes.value()
                   - block.envelope.padding_bytes().value()),
-                .part = 0}))
+                .part = 0},
+              block.records.physical()))
             return false;
     }
     return filling.load.resize(run.charge()).has_value();

@@ -4,6 +4,8 @@
 #include "src/base/invariant.h"
 #include "src/base/units.h"
 #include "src/runtime/task_scope.h"
+#include "src/runtime/waiting.h"
+#include "src/storage/device_latch.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_bundle.h"
 #include "src/storage/local_generation.h"
@@ -18,6 +20,9 @@
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/shared_future.hh>
 #include <seastar/core/with_scheduling_group.hh>
+#include <seastar/util/noncopyable_function.hh>
+
+#include <boost/intrusive/list.hpp>
 
 #include <algorithm>
 #include <array>
@@ -62,7 +67,12 @@ namespace kwaque::storage {
 
 inline constexpr std::uint32_t maximum_checkpoint_segments
   = 2 * maximum_local_append_segments;
-inline constexpr std::uint32_t maximum_checkpoint_decisions = 1024;
+inline constexpr std::uint32_t maximum_checkpoint_decisions
+  = maximum_recovery_discard_decisions;
+// A shard's seal decisions: one for each segment a restart would take in
+// unsealed, at most twice what one append owner attaches.
+static_assert(
+  maximum_recovery_seal_decisions == 2 * maximum_local_append_segments);
 // The most segments a pin table counts as covered since the durable
 // checkpoint was cut. They are held in one allocation made with the table,
 // so that covering a segment and adopting a cut allocate nothing; with more
@@ -122,7 +132,7 @@ struct checkpoint_resume final {
 [[nodiscard]] runtime::result<checkpoint_resume> resume_from_checkpoint(
   const seastar::chunked_vector<local_checkpoint_entry>& table,
   recovery_inventory& inventory,
-  std::span<const recovery_decision_record> decisions);
+  table_view<recovery_decision_record> decisions);
 
 // One cut of the pin table: where the checkpoint ends, the entries carried
 // into it unchanged, the discards its end passed, and the footers still to
@@ -155,6 +165,8 @@ public:
     [[nodiscard]] bool complete() const noexcept {
         return installed_ == refresh_.size();
     }
+    // Its number among the shard's cuts.
+    [[nodiscard]] std::uint64_t cut() const noexcept { return cut_; }
     // Installs the pin read for refresh()[installed()]: it replaces the
     // segment's carried boundary entry or adds its first. The reference must
     // name that footer's exact span. A native allocation failure throws,
@@ -179,6 +191,11 @@ private:
     seastar::chunked_vector<local_durable_boundary> refresh_;
     std::size_t installed_{0};
 };
+
+// Told on the shard each time a checkpoint becomes durable, with its cut and
+// its cutoff. It must not throw.
+using checkpoint_sink
+  = seastar::noncopyable_function<void(const checkpoint_mark&) noexcept>;
 
 // The pins a shard's checkpoints carry in place of reclaimed WAL: for each
 // unsealed segment, the newest durable footer that covers its PREPAREs below
@@ -249,9 +266,32 @@ public:
     // The segment's own durable publication takes over from its entries. A
     // sealed or deleting one releases its boundary and its discards; a
     // recovering one releases the boundary only when it pins at least the
-    // segment's newest known footer. The caller holds the publication.
-    [[nodiscard]] runtime::result<void>
+    // segment's newest known footer. The caller holds the publication. The
+    // answer is the cut a restart mark of the segment names: the next cut
+    // captured, when the durable checkpoint or the cut being published may
+    // still carry an entry of it, and zero when neither can.
+    [[nodiscard]] runtime::result<std::uint64_t>
     cover(const local_object_publication& publication);
+    // Before the first cut and any restore: this process's cuts are
+    // numbered above `floor`, the newest any earlier start of the shard
+    // told or marked, so they compare across starts. Refused once a cut was
+    // taken, and for a floor no cut can follow.
+    [[nodiscard]] runtime::result<void> number_above(std::uint64_t floor);
+
+    // The discard decisions a sealed or deleting publication covered, to be
+    // retired once no durable checkpoint can carry them: at once for one no
+    // cut could carry, and for any other once a cut taken after its cover is
+    // adopted. They are kept by their decision sequences, as many as the
+    // decisions the table holds; with more, the oldest is let go, for the
+    // next start to retire.
+    // The smallest such sequence above `after` that may be retired now.
+    [[nodiscard]] std::optional<std::uint64_t>
+    next_retirable(std::uint64_t after) const noexcept;
+    // Its file is gone.
+    void retired(std::uint64_t sequence) noexcept;
+    [[nodiscard]] std::size_t retiring() const noexcept {
+        return retiring_.size();
+    }
 
     // Cuts the table for a checkpoint that ends at `end`, in one synchronous
     // step. Entries are copied unchanged; nothing is read here. The copy is
@@ -290,18 +330,28 @@ private:
         // The append owner released that PREPARE by this decision.
         bool released{false};
     };
+    struct retiring_discard final {
+        std::uint64_t sequence;
+        // The first cut whose adoption lets it go; zero for one that no cut
+        // could carry.
+        std::uint64_t after_cut;
+    };
     checkpoint_pins(
       workload_budget& budget,
       checkpoint_pin_limits limits,
       workload_reservation held,
-      std::vector<segment_context> covered) noexcept
+      std::vector<segment_context> covered,
+      std::vector<retiring_discard> retiring) noexcept
       : held_(std::move(held))
       , budget_(&budget)
       , limits_(limits)
-      , covered_(std::move(covered)) {}
+      , covered_(std::move(covered))
+      , retiring_(std::move(retiring)) {}
     // The table lets go of entries of `segment` that the durable checkpoint
     // carries, or that the cut being published does.
     void linger(const segment_context& segment) noexcept;
+    // A covered discard waits to be retired after `after_cut`.
+    void retire_after(std::uint64_t sequence, std::uint64_t after_cut) noexcept;
 
     // Declared first: released after the tables they admitted. The second
     // came with the adopted cut and covers the table.
@@ -324,8 +374,13 @@ private:
     // segment is taken to be one.
     std::vector<segment_context> covered_;
     bool uncounted_{false};
-    // The latest cut issued, and whether it is still to be adopted.
-    std::uint64_t cut_{0};
+    // Discards covered and not yet retired, oldest first. Reserved when the
+    // owner is made, for its limit of decisions, so a cover allocates
+    // nothing.
+    std::vector<retiring_discard> retiring_;
+    // The latest cut issued, whether it is still to be adopted, and the
+    // latest adopted. Cuts are numbered above the floor.
+    std::uint64_t floor_{0}, cut_{0}, adopted_{0};
     bool cut_open_{false};
     std::optional<local_root_reference> continues_;
 };
@@ -740,9 +795,10 @@ struct checkpoint_outcome final {
 };
 
 // Keeps the cutoff where it is for as long as it lives. A WAL scan takes one
-// for its duration, since it reads from the cutoff, and so does a recovered
-// seal from the pass that classifies its suffix plan until its seal is
-// published: that plan is identified from the cutoff. The owner outlives it.
+// for its duration, since it reads from the cutoff, and so does a seal that
+// reads the WAL, from the pass that classifies its suffix plan until its seal
+// is published: that plan is identified from the cutoff. A seal whose plan
+// places nothing from the WAL takes none. The owner outlives it.
 class checkpoint_hold final {
 public:
     checkpoint_hold(checkpoint_hold&& other) noexcept
@@ -791,8 +847,9 @@ private:
 // until the new head is durable: only then does the cut become the pin
 // table and the previous bundle go. A run that fails changes nothing durable
 // that anything depends on. Then the WAL files below the cutoff's file go,
-// oldest first. Removing a file or an old bundle waits for no directory sync:
-// one that reappears after a crash is below the cutoff or the head,
+// oldest first, and the discard decisions no durable checkpoint carries any
+// more. Removing a file, an old bundle or a decision waits for no directory
+// sync: one that reappears after a crash is below the cutoff or the head,
 // referenced by nothing, and removed again at the next open.
 // An uncertain head update fences the control, and this owner with it.
 //
@@ -913,7 +970,8 @@ public:
                     return seastar::current_exception_as_future<
                       runtime::result<void>>();
                 }
-            }});
+            },
+            [self = made.get()]() noexcept { self->release_marks(); }});
         KWAQUE_INVARIANT(
           invariant_id{"KQ-CHECKPOINT-BOUND"},
           bound.has_value(),
@@ -944,10 +1002,15 @@ public:
         assert_current();
         return running_;
     }
-    // Scans and pending recovered seals holding the cutoff.
+    // Scans and seals that read the WAL holding the cutoff; and whether the
+    // cutoff is kept where it is until this owner closes (keep_cutoff()).
     [[nodiscard]] std::uint32_t holds() const noexcept {
         assert_current();
         return holds_;
+    }
+    [[nodiscard]] bool kept() const noexcept {
+        assert_current();
+        return kept_;
     }
     // The first failure that ends this owner: a fenced control.
     [[nodiscard]] const runtime::first_failure& failure() const& noexcept {
@@ -978,11 +1041,49 @@ public:
         if (closing_ || closed_) return runtime::failure(error(errc::closed));
         return pins_.hold(decision);
     }
-    [[nodiscard]] runtime::result<void>
+    [[nodiscard]] runtime::result<std::uint64_t>
     cover(const local_object_publication& publication) {
         assert_current();
         if (closing_ || closed_) return runtime::failure(error(errc::closed));
         return pins_.cover(publication);
+    }
+    // Before the first run and any restore: see checkpoint_pins.
+    [[nodiscard]] runtime::result<void> number_above(std::uint64_t floor) {
+        assert_current();
+        if (closing_ || closed_ || running_)
+            return runtime::failure(error(errc::closed));
+        return pins_.number_above(floor);
+    }
+    // The store context the shard's WAL cursors are of.
+    [[nodiscard]] const local_store_context& owner() const noexcept {
+        return owner_;
+    }
+    // Tells `sink`, in the run that made it so and once for each, every
+    // checkpoint that becomes durable: its cut and its cutoff. Bound
+    // before the first run; it outlives joined close().
+    void tell_checkpoints(checkpoint_sink sink) noexcept {
+        assert_current();
+        checkpointed_ = std::move(sink);
+    }
+    // Retires through `log`, in each run, the discard decisions that no
+    // durable checkpoint carries any more since their segment's publication
+    // covered them (see checkpoint_pins::next_retirable()). Until it is
+    // bound, they wait. Bound before the first run; it outlives joined
+    // close().
+    void retire_decisions(recovery_decision_log<Backend, Owner>& log) noexcept {
+        assert_current();
+        decisions_ = &log;
+    }
+    // Shares `latch`, the latch of the control record's device, with the
+    // owners there (device_latch), once they run: what a run's bundle, its
+    // unlinks and its reclaim of the WAL meet that fails the device is kept
+    // in it, and a run after a failure kept there publishes no bundle and
+    // fails with it, since a device that failed an I/O is trusted for no
+    // later proof; the head's update refuses it too (local_control_owner).
+    // A start's runs, before then, have none.
+    void share_device_latch(device_latch_ptr latch) noexcept {
+        assert_current();
+        latch_ = std::move(latch);
     }
 
     // Whether a restart of this shard would still look for a segment that
@@ -1042,14 +1143,43 @@ public:
         return pins_.restore(std::move(durable));
     }
 
-    // Holds the cutoff. It is refused while a run is replacing the head:
-    // the cutoff is then moving, and the caller asks again.
-    [[nodiscard]] runtime::result<checkpoint_hold> hold_cutoff() {
+    // Holds the cutoff. While a run is replacing the head the cutoff may be
+    // moving, so the hold waits, in arrival order with the others asked
+    // meanwhile, until the replacement ends; `abort` ends the wait, and so
+    // does close(), each with nothing held.
+    [[nodiscard]] seastar::future<runtime::result<checkpoint_hold>>
+    hold_cutoff(seastar::abort_source* abort = nullptr) {
         assert_current();
+        using output = runtime::result<checkpoint_hold>;
+        while (publishing_) {
+            if (closing_ || closed_ || first_.failed())
+                co_return output{runtime::failure(error(errc::closed))};
+            runtime::waiter<void> replaced;
+            if (
+              auto told = co_await replaced.enlist(
+                holding_,
+                abort,
+                static_cast<runtime::no_deadlines*>(nullptr),
+                std::nullopt);
+              !told)
+                co_return output{runtime::failure(told.error())};
+        }
         if (closing_ || closed_ || first_.failed())
-            return runtime::failure(error(errc::closed));
-        if (publishing_) return runtime::failure(error(errc::queue_full));
-        return checkpoint_hold{holds_, head_.checkpoint_end()};
+            co_return output{runtime::failure(error(errc::closed))};
+        co_return output{checkpoint_hold{holds_, head_.checkpoint_end()}};
+    }
+    // Keeps the cutoff where it is now until this owner closes, after the
+    // last run of the process: a seal decision that reads the WAL and is not
+    // carried out in this process, because its device failed or was not
+    // found, is carried out by the next start from the same cutoff, which
+    // its plan was classified from. A run that moves no cutoff still
+    // publishes, and its tell passes the restart marks below the kept
+    // cutoff; a seal made after it stays named until the process ends, so
+    // once the restart catalog's headroom is taken every seal waits for a
+    // place, as appends wait once the WAL reaches its retained ceiling.
+    void keep_cutoff() noexcept {
+        assert_current();
+        kept_ = true;
     }
 
     // Runs a checkpoint, or joins the one that follows the run in flight.
@@ -1069,6 +1199,17 @@ public:
         assert_current();
         if (!closing_ && !closed_ && !first_.failed()) letting_go_ = true;
         return ask(false);
+    }
+    // A run nobody waits for, now in this owner's own group or after the
+    // one in flight, that is published though its cutoff stands still and
+    // the durable checkpoint carries nothing a publication covered: its
+    // cut is new, so its tell passes the restart marks of sealed segments
+    // no start names any more, which an unchanged checkpoint never tells.
+    void release_marks() noexcept {
+        assert_current();
+        if (closing_ || closed_ || first_.failed()) return;
+        releasing_ = true;
+        demand();
     }
 
     // Lets this owner reclaim the append owner's WAL on its own. From then
@@ -1105,6 +1246,9 @@ public:
             first_.observe(std::current_exception());
             ended();
         }
+        // Every run has ended: no hold waits, and what was kept is let go.
+        tell_holding();
+        kept_ = false;
         closed_ = true;
         co_return runtime::result<void>{};
     }
@@ -1151,21 +1295,18 @@ private:
     static runtime::operation_error error(errc code) noexcept {
         return detail::path_error(code);
     }
+    // Tells every hold that waits for a head replacement to end.
+    void tell_holding() noexcept {
+        while (!holding_.empty())
+            static_cast<void>(holding_.front().tell({}));
+    }
     // The failure that ends this owner is told once, after it is kept.
     void ended() noexcept {
         if (ended_told_ || !first_.failed() || !failures_) return;
         ended_told_ = true;
-        auto detail = runtime::file_failure_detail::unknown;
-        if (first_.error())
-            if (const auto found = runtime::file_detail(*first_.error()))
-                detail = *found;
         failures_(
           local_storage_failure{
-            local_storage_path::control,
-            std::nullopt,
-            first_,
-            detail,
-            std::nullopt});
+            local_storage_path::control, std::nullopt, first_});
     }
     // A detaching segment's final footer, from the append owner.
     runtime::result<void>
@@ -1250,9 +1391,11 @@ private:
     seastar::future<runtime::result<void>> relieve() {
         const auto ran = co_await ask(true);
         if (!ran) co_return runtime::failure(ran.error());
+        // Files left below the cutoff are left by a failure the reclaim
+        // kept (reclaim_wal_prefix()): none kept is no fact of the device.
         if (ran->wal_owed != 0)
             co_return runtime::failure(
-              ran->wal_failed.value_or(error(errc::io_failure)));
+              ran->wal_failed.value_or(error(errc::invariant_violation)));
         co_return runtime::result<void>{};
     }
 
@@ -1260,7 +1403,8 @@ private:
     // until no request arrived during a run.
     seastar::future<> serve() {
         while (serving_) {
-            output outcome = runtime::failure(error(errc::io_failure));
+            // Replaced by the run's outcome, or not given for its exception.
+            output outcome = runtime::failure(error(errc::invariant_violation));
             std::exception_ptr thrown;
             try {
                 outcome = co_await run();
@@ -1290,9 +1434,10 @@ private:
     }
 
     seastar::future<output> run() {
-        // Whoever asked for covered entries to be let go is served by the
-        // run that starts after it asked.
+        // Whoever asked for covered entries to be let go, or for marks to be
+        // released, is served by the run that starts after it asked.
         const bool letting_go = std::exchange(letting_go_, false);
+        const bool releasing = std::exchange(releasing_, false);
         if (first_.failed()) co_return runtime::failure(error(errc::closed));
         // The cut, in one synchronous step: the cutoff, each attachment's
         // newest durable footer and the table as it stands.
@@ -1311,7 +1456,7 @@ private:
             co_return runtime::failure(error(errc::wrong_context));
         const auto begin = head_.checkpoint_end().value_or(origin_);
         std::optional<local_wal_cursor> held;
-        if (holds_ != 0) held = begin;
+        if (holds_ != 0 || kept_) held = begin;
         const auto end = checkpoint_cutoff(owner_, *obligations, held, begin);
         if (!end) co_return runtime::failure(end.error());
         runtime::first_failure observed;
@@ -1324,10 +1469,12 @@ private:
         // The cutoff stands still: what the durable checkpoint pins already
         // covers everything below it. Removals still owed are tried again.
         // Unless it also carries what a publication has covered since, and
-        // someone waits for that to go: then the table is published as it
-        // is, from and to the same cutoff.
-        if (*end == begin && !(letting_go && pins_.lingering())) {
+        // someone waits for that to go, or sealed segments' marks wait for a
+        // cut: then the table is published as it is, from and to the same
+        // cutoff.
+        if (*end == begin && !(letting_go && pins_.lingering()) && !releasing) {
             co_await settle_debts();
+            co_await retire_discards();
             checkpoint_outcome idle{begin, false, 0, unretired()};
             co_await reclaim(idle);
             co_return idle;
@@ -1358,11 +1505,7 @@ private:
                 damage.observe(pinned.error());
                 failures_(
                   local_storage_failure{
-                    local_storage_path::damage,
-                    unpinned_,
-                    damage,
-                    runtime::file_failure_detail::unknown,
-                    std::nullopt});
+                    local_storage_path::damage, unpinned_, damage});
             }
             co_return runtime::failure(pinned.error());
         }
@@ -1389,7 +1532,12 @@ private:
           limits_.metadata,
           execution_);
         if (!bundle) co_return runtime::failure(bundle.error());
-        // Every pinned footer was read back above: the file may be exposed.
+        // Every pinned footer was read back above: the file may be exposed,
+        // unless the device failed since (share_device_latch()).
+        const auto exposed = [this](codec::cooperative_work&) {
+            return seastar::make_ready_future<runtime::result<void>>(
+              latch_proof(latch_));
+        };
         auto published = co_await publish_local_bundle(
           files_,
           ownership_,
@@ -1397,31 +1545,70 @@ private:
           shard_,
           std::move(*bundle),
           pages,
-          [](codec::cooperative_work&) {
-              return seastar::make_ready_future<runtime::result<void>>(
-                runtime::result<void>{});
-          },
+          exposed,
           budget_,
-          execution_);
+          execution_,
+          latch_);
+        // Refused for want of space with nothing of it visible: the same
+        // bundle is made and published once more at once, once the control
+        // reserve was given up for it (local_control_owner::space_given()).
+        // A refusal that stands leaves the run failed and nothing changed,
+        // and the next run asked for tries again.
+        if (
+          co_await head_.space_given(
+            published.publication.space_refused, latch_)) {
+            auto again = co_await detail::encode_checkpoint_root(
+              pages, begin, *end, execution_);
+            // The root encoded again is the one this run names, owes and
+            // installs below (`reference`); one that is not publishes
+            // nothing.
+            if (again && again->reference == reference) {
+                auto remade = co_await local_bundle::make(
+                  reference,
+                  std::move(again->expected),
+                  std::move(again->bytes),
+                  budget_,
+                  limits_.metadata,
+                  execution_);
+                if (remade) {
+                    published = local_bundle_publication{};
+                    published = co_await publish_local_bundle(
+                      files_,
+                      ownership_,
+                      control_,
+                      shard_,
+                      std::move(*remade),
+                      pages,
+                      exposed,
+                      budget_,
+                      execution_,
+                      latch_);
+                }
+            }
+        }
         if (!published.reference) {
             // Its name may be there all the same, as after a rename whose
             // directory sync failed; nothing will ever reference it.
             owe(reference.sequence());
+            // Named whenever nothing failed (publish_local_bundle()).
             if (!published.publication.failure.failed())
-                co_return runtime::failure(error(errc::io_failure));
+                co_return runtime::failure(error(errc::invariant_violation));
             co_return runtime::failure(
               published.publication.failure.outcome().error());
         }
 
         // The head moves only now that its bundle is durable, and only from
-        // the head this cut was taken under. A hold taken meanwhile wins.
+        // the head this cut was taken under. A hold taken meanwhile wins over
+        // a cut whose cutoff moved; one whose cutoff stands still keeps it.
         const auto replaced = previous->fields.checkpoint;
+        const bool moved = *end != begin;
         auto updated = co_await head_.update(
-          [this, replaced, reference](
+          [this, replaced, reference, moved](
             local_shard_control& fields) -> runtime::result<void> {
               if (fields.checkpoint != replaced)
                   return runtime::failure(error(errc::wrong_context));
-              if (holds_ != 0) return runtime::failure(error(errc::queue_full));
+              if (moved && (holds_ != 0 || kept_))
+                  return runtime::failure(error(errc::queue_full));
               fields.checkpoint = reference;
               publishing_ = true;
               return {};
@@ -1435,6 +1622,8 @@ private:
           },
           execution_);
         publishing_ = false;
+        // Whoever asked for a hold meanwhile is told: the head stands.
+        tell_holding();
         if (
           updated.failure.failed()
           || updated.disposition != local_publication_disposition::durable) {
@@ -1448,21 +1637,27 @@ private:
               updated.disposition == local_publication_disposition::untouched
               && !head_.fenced() && !co_await retire(reference.sequence()))
                 owe(reference.sequence());
+            // Durable or failed, as every publication is.
             if (!updated.failure.failed())
-                co_return runtime::failure(error(errc::io_failure));
+                co_return runtime::failure(error(errc::invariant_violation));
             co_return runtime::failure(updated.failure.outcome().error());
         }
 
         // Durable: the cut is the table, and what only the previous
-        // checkpoint kept may go.
+        // checkpoint kept may go. Whoever keeps what a start names is told
+        // in the same step.
         const auto entries = static_cast<std::uint32_t>(cut->entries().size());
+        const checkpoint_mark told{cut->cut(), *end};
         if (auto adopted = pins_.adopt(std::move(*cut)); !adopted) {
             first_.observe(adopted.error());
             ended();
-        } else
+        } else {
             pins_.continue_from(reference);
+            if (checkpointed_) checkpointed_(told);
+        }
         if (replaced) owe(replaced->sequence());
         co_await settle_debts();
+        co_await retire_discards();
         checkpoint_outcome done{*end, true, entries, unretired()};
         co_await reclaim(done);
         co_return done;
@@ -1477,7 +1672,7 @@ private:
         const auto cutoff = head_.checkpoint_end();
         if (!cutoff) co_return;
         const auto reclaimed = co_await reclaim_wal_prefix(
-          files_, control_, shard_, *cutoff, append_);
+          files_, control_, shard_, *cutoff, append_, latch_);
         run.wal_removed = reclaimed.removed;
         run.wal_recycled = reclaimed.recycled;
         run.wal_owed = reclaimed.owed;
@@ -1505,21 +1700,37 @@ private:
         }
         debts_ = kept;
     }
+    // Retires, in sequence order, the discard decisions no durable
+    // checkpoint carries any more, through the log that holds them: each
+    // file is unlinked with no directory sync, and one a crash brings back
+    // is carried by no checkpoint, so the next start retires it. One that
+    // cannot be unlinked waits for the next run.
+    seastar::future<> retire_discards() {
+        if (!decisions_) co_return;
+        std::uint64_t after = 0;
+        while (const auto next = pins_.next_retirable(after)) {
+            after = *next;
+            const auto sequence = local_decision_sequence::make(*next);
+            if (!sequence) {
+                pins_.retired(*next);
+                continue;
+            }
+            // retire() answers every failure under its unlink itself, and
+            // keeps a defect for the log's close: nothing is thrown here.
+            if (co_await decisions_->retire(*sequence)) pins_.retired(*next);
+        }
+    }
     // Unlinks one checkpoint bundle, with no directory sync. True when it
     // is gone.
     seastar::future<bool> retire(local_object_sequence sequence) {
-        const auto paths = local_paths::make(control_.root);
-        if (!paths) co_return false;
-        const auto path = paths->sequence_file(
-          shard_, local_sequence_file::checkpoint, sequence.value());
-        if (!path) co_return false;
-        try {
-            auto removed = co_await files_.remove_file(*path);
-            co_return removed.has_value()
-              || removed.error().code() == errc::not_found;
-        } catch (...) {
-            co_return false;
-        }
+        co_return bool(latched(
+          latch_,
+          co_await detail::unlink_sequence_file(
+            files_,
+            control_.root,
+            shard_,
+            local_sequence_file::checkpoint,
+            sequence.value())));
     }
 
     // Declared first: released after everything it admitted.
@@ -1545,13 +1756,25 @@ private:
     std::optional<seastar::shared_promise<output>> serving_, next_;
     std::array<std::uint64_t, 8> debt_{};
     std::uint32_t debts_{0}, holds_{0};
+    // The cutoff stays where it is until close(): see keep_cutoff().
+    bool kept_{false};
+    // Holds asked while a run replaced the head: each a node in its
+    // caller's frame, told when the replacement ends and at close().
+    boost::intrusive::
+      list<runtime::waiter<void>, boost::intrusive::constant_time_size<false>>
+        holding_;
     runtime::first_failure first_;
     local_failure_sink failures_;
+    checkpoint_sink checkpointed_;
+    recovery_decision_log<Backend, Owner>* decisions_{nullptr};
+    // See share_device_latch().
+    device_latch_ptr latch_;
     bool ended_told_{false}, damage_told_{false};
     std::optional<segment_context> unpinned_;
     bool running_{false}, publishing_{false}, closing_{false}, closed_{false};
-    // A run was asked for that publishes for covered entries alone.
-    bool letting_go_{false};
+    // A run was asked for that publishes for covered entries alone, and one
+    // that publishes whatever it finds.
+    bool letting_go_{false}, releasing_{false};
     // Recovery's publications were handed over; see recovered().
     bool recovered_{false};
     // The runs; joined by close().

@@ -8,6 +8,7 @@
 #include "src/runtime/file.h"
 #include "src/runtime/first_failure.h"
 #include "src/runtime/shard_affinity.h"
+#include "src/runtime/waiting.h"
 #include "src/storage/footer_format.h"
 #include "src/storage/local_bundle.h"
 #include "src/storage/local_generation.h"
@@ -25,7 +26,6 @@
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/gate.hh>
-#include <seastar/core/shared_future.hh>
 #include <seastar/core/with_scheduling_group.hh>
 #include <seastar/coroutine/as_future.hh>
 #include <seastar/util/defer.hh>
@@ -118,18 +118,23 @@ struct resident_index_root final {
 // needs a place, a root its index gave up goes first, and then the open root
 // pinned longest ago, of those nothing reads through. A root something reads
 // through is never taken, so with every place read through a request is
-// refused.
+// refused. A shard that holds an index for each of its open sealed segments
+// has twice as many places as those: each index reads through its open root
+// and at most one it gave up, so no request of its is refused for a place.
 //
 // A root that gives its place up is closed by whoever needed the place: the
 // request of another index, or a caller of evict(). The files and the budget
-// outlive every such call, and its failure is kept here.
-inline constexpr std::uint32_t default_resident_index_roots = 16;
-inline constexpr std::uint32_t maximum_resident_index_roots = 256;
+// outlive every such call, and its failure is kept here. Every root opened
+// here takes at most `readers` pins.
+inline constexpr std::uint32_t default_resident_index_roots = 128;
+inline constexpr std::uint32_t maximum_resident_index_roots = 512;
 class sparse_index_residency final {
 public:
     explicit sparse_index_residency(
-      std::uint32_t most = default_resident_index_roots) noexcept
-      : most_(std::min(most, maximum_resident_index_roots)) {}
+      std::uint32_t most = default_resident_index_roots,
+      local_reader_limits readers = {}) noexcept
+      : most_(std::min(most, maximum_resident_index_roots))
+      , readers_(readers) {}
     sparse_index_residency(const sparse_index_residency&) = delete;
     sparse_index_residency& operator=(const sparse_index_residency&) = delete;
     ~sparse_index_residency();
@@ -137,6 +142,9 @@ public:
     // Open roots, one that is being closed included.
     [[nodiscard]] std::uint32_t resident() const noexcept { return resident_; }
     [[nodiscard]] std::uint32_t most() const noexcept { return most_; }
+    [[nodiscard]] local_reader_limits readers() const noexcept {
+        return readers_;
+    }
     // The first failure to close a root that gave its place up.
     [[nodiscard]] const runtime::first_failure& failure() const& noexcept {
         return failed_;
@@ -178,6 +186,7 @@ private:
 
     list open_;
     std::uint32_t most_;
+    local_reader_limits readers_;
     std::uint32_t resident_{0};
     runtime::first_failure failed_;
 };
@@ -336,6 +345,14 @@ public:
         assert_current();
         return loads_;
     }
+    // Pins of its open roots, the one given up included.
+    [[nodiscard]] std::uint32_t root_pins() const noexcept {
+        assert_current();
+        std::uint32_t pinned = 0;
+        for (const auto& held : roots_)
+            if (held.root) pinned += held.root->pins();
+        return pinned;
+    }
 
     // The frozen index its segment's writer fed, for a segment whose seal
     // could not publish it: it answers from memory until publish() names it,
@@ -359,11 +376,12 @@ public:
     }
 
     // A pin of the root the publication names, opened first if it is not
-    // open. Whoever arrives while it is being opened waits for that open and
-    // shares its outcome. Everything read through one pin is of one root,
-    // whatever is published meanwhile. Refused with what is owed while the
-    // root cannot answer, and with queue_full when no place can be made for
-    // it.
+    // open. Whoever arrives while it is being opened waits for that open, in
+    // its own frame, and shares its outcome. Everything read through one pin
+    // is of one root, whatever is published meanwhile. Refused with what is
+    // owed while the root cannot answer, and with queue_full when no place
+    // can be made for it, which a shard whose residency holds two places for
+    // each of its open sealed segments never meets.
     [[nodiscard]] seastar::future<runtime::result<local_root_pin>>
     pin(codec::cooperative_work& work) {
         using output = runtime::result<local_root_pin>;
@@ -382,7 +400,13 @@ public:
             if (auto pinned = open_pin()) co_return std::move(*pinned);
             auto& held = roots_[live_];
             if (opening_) {
-                const auto opened = co_await opening_->get_shared_future();
+                joining joined;
+                const auto opened = co_await joined.enlist(
+                  opened_,
+                  nullptr,
+                  static_cast<runtime::no_deadlines*>(nullptr),
+                  std::nullopt);
+                if (joined.thrown) std::rethrow_exception(joined.thrown);
                 if (!opened) co_return output{runtime::failure(opened.error())};
                 continue;
             }
@@ -395,10 +419,11 @@ public:
                     continue;
                 }
             }
-            opening_.emplace();
+            opening_ = true;
             const auto reference = *named_;
+            // Replaced on every path below.
             runtime::result<std::unique_ptr<local_root_owner>> opened
-              = runtime::failure(error(errc::io_failure));
+              = runtime::failure(error(errc::invariant_violation));
             auto attempt = co_await seastar::coroutine::as_future(
               seastar::futurize_invoke(
                 [this, &held, reference] { return open(held, reference); }));
@@ -409,9 +434,11 @@ public:
                     // An exception of no expected family is no fault of the
                     // root: everyone waiting for this open is given it as
                     // it is, and nothing is counted against the root.
-                    auto waiting = std::move(*opening_);
-                    opening_.reset();
-                    waiting.set_exception(thrown);
+                    // Each waiter rethrows the exception before it reads
+                    // the outcome.
+                    opened_by(
+                      runtime::failure(error(errc::invariant_violation)),
+                      thrown);
                     std::rethrow_exception(std::move(thrown));
                 }
                 opened = runtime::failure(*code);
@@ -434,9 +461,7 @@ public:
             }
             // Otherwise the root that did not open was replaced meanwhile,
             // which says nothing of the one named now: everyone looks again.
-            auto waiting = std::move(*opening_);
-            opening_.reset();
-            waiting.set_value(outcome);
+            opened_by(outcome);
             if (!outcome) co_return output{runtime::failure(outcome.error())};
         }
     }
@@ -494,9 +519,7 @@ public:
     // owed at once, and so does an index object that could not be read
     // sparse_index_read_failures times running. An owed index whose data
     // could not be walked fails every lookup with what the walk found, and
-    // is not walked again. A lookup may also be refused, with queue_full,
-    // while the rebuilds of the shard or the waiters of this one are at
-    // their bound.
+    // is not walked again.
     [[nodiscard]] seastar::future<runtime::result<sparse_index_answer>> locate(
       model::range_logical_offset target,
       seastar::abort_source& caller,
@@ -541,7 +564,7 @@ public:
                 auto loaded = co_await routes_of(held, reference, caller);
                 if (moved_on(reference)) continue;
                 if (!loaded) {
-                    if (!unkept(loaded.error().code()))
+                    if (!page_cache::unkept(loaded.error().code()))
                         co_return output{runtime::failure(loaded.error())};
                     auto read = co_await read_through(target, caller);
                     if (moved_on(reference)) continue;
@@ -559,7 +582,7 @@ public:
                 auto loaded = co_await anchors_of(held, routes, *page, caller);
                 if (moved_on(reference)) continue;
                 if (!loaded) {
-                    if (!unkept(loaded.error().code()))
+                    if (!page_cache::unkept(loaded.error().code()))
                         co_return output{runtime::failure(loaded.error())};
                     auto read = co_await read_through(target, caller);
                     if (moved_on(reference)) continue;
@@ -577,7 +600,7 @@ public:
                   held, routes, *page + 1, caller);
                 if (moved_on(reference)) continue;
                 if (!following) {
-                    if (!unkept(following.error().code()))
+                    if (!page_cache::unkept(following.error().code()))
                         co_return output{runtime::failure(following.error())};
                     auto read = co_await read_through(target, caller);
                     if (moved_on(reference)) continue;
@@ -694,20 +717,35 @@ public:
     }
 
     // Builds the owed index again from the segment's data: one bounded walk
-    // that everyone who asks meanwhile waits for, among a bounded number on
-    // the shard, in the scheduling group of the budget that funds it.
-    // `caller` releases this caller alone. Returns at once when nothing is
-    // owed or an index already answers from memory. A walk that finds other
-    // data than the publication sealed fails and builds nothing. While an
-    // index reported wrong is still being published the request is asked to
-    // come back: that index goes when its publication ends.
+    // that everyone who asks meanwhile waits for, each in its own frame, and
+    // that waits its turn among the shard's rebuilds, in the scheduling
+    // group of the budget that funds it. `caller` releases this caller
+    // alone. Returns at once when nothing is owed or an index already
+    // answers from memory. A walk that finds other data than the publication
+    // sealed fails and builds nothing. While an index reported wrong is still
+    // being published the request waits for that publication to end, when
+    // that index goes, and then asks again.
     [[nodiscard]] seastar::future<runtime::result<void>>
     rebuild(seastar::abort_source& caller) {
         assert_current();
         if (closing_) co_return runtime::failure(error(errc::closed));
         if (!owed_ || answering()) co_return runtime::result<void>{};
-        if (memory_) co_return runtime::failure(error(errc::queue_full));
         const auto holder = operations_.hold();
+        while (memory_) {
+            if (caller.abort_requested())
+                co_return runtime::failure(error(errc::aborted));
+            runtime::waiter<void> ended;
+            if (
+              auto told = co_await ended.enlist(
+                published_,
+                &caller,
+                static_cast<runtime::no_deadlines*>(nullptr),
+                std::nullopt);
+              !told)
+                co_return runtime::failure(error(errc::aborted));
+            if (closing_) co_return runtime::failure(error(errc::closed));
+            if (!owed_ || answering()) co_return runtime::result<void>{};
+        }
         co_return co_await rebuilder_.run(
           [this](seastar::abort_source& stop) {
               return seastar::with_scheduling_group(
@@ -742,6 +780,9 @@ public:
         const auto idle = seastar::defer([this] noexcept {
             publishing_ = false;
             if (std::exchange(distrusted_, false)) memory_.reset();
+            // Whoever waited for it to end asks again.
+            while (!published_.empty())
+                static_cast<void>(published_.front().tell({}));
         });
         const auto named = co_await segment.publish_index(
           sparse_index_seal{&*memory_, object}, work);
@@ -778,6 +819,28 @@ public:
     }
 
 private:
+    // A caller that waits for the open in flight: told its outcome, and
+    // handed an exception of no expected family beside it.
+    struct joining final : runtime::waiter<void> {
+        std::exception_ptr thrown;
+    };
+    using joining_list = boost::intrusive::
+      list<joining, boost::intrusive::constant_time_size<false>>;
+    using waiter_list = boost::intrusive::
+      list<runtime::waiter<void>, boost::intrusive::constant_time_size<false>>;
+    // The open in flight ended: everyone who waited for it is told, and
+    // resumes later on its own task.
+    void opened_by(
+      const runtime::result<void>& outcome,
+      const std::exception_ptr& thrown = {}) noexcept {
+        opening_ = false;
+        while (!opened_.empty()) {
+            auto& told = opened_.front();
+            told.thrown = thrown;
+            static_cast<void>(told.tell(outcome));
+        }
+    }
+
     // What the cache holds of one index root: its routes, and a place for
     // each of its pages. Lookups in flight share it, so it stays where it is
     // until the last of them has returned, whatever becomes of its index
@@ -871,12 +934,6 @@ private:
     moved_on(const local_root_reference& began) const noexcept {
         return closing_ || owed_ || named_ != std::optional{began};
     }
-    // Whether a load ended without a value because the cache had no room for
-    // it: that lookup reads through the root.
-    [[nodiscard]] static bool unkept(errc code) noexcept {
-        return code == errc::queue_full || code == errc::out_of_range;
-    }
-
     // What the cache holds of the root named now, made when first asked for.
     // Nothing when it cannot be made.
     [[nodiscard]] seastar::lw_shared_ptr<cached_root> cached() {
@@ -929,15 +986,8 @@ private:
           byte_count{
             std::uint64_t{routes->entries[page]} * sizeof(sparse_index_entry)});
         if (!charge) co_return output{runtime::failure(charge.error())};
-        auto loaded = co_await held->pages[page].fetch(
-          *cache_, *charge, anchors_loader(routes, page), caller);
-        if (loaded || !unkept(loaded.error().code())) co_return loaded;
-        // No room for it in the cache: read all the same, for whoever asks
-        // meanwhile and for as long as one of them holds it.
-        const auto funding = lent(*charge);
-        if (!funding) co_return loaded;
-        co_return co_await held->pages[page].fetch(
-          *cache_, *charge, anchors_loader(routes, page), caller, &*funding);
+        co_return co_await held->pages[page].fetch_or_lend(
+          *cache_, *charge, anchors_loader(routes, page), caller, budget_);
     }
     // The routes of the root `reference`, held, in the same way.
     seastar::future<runtime::result<cache_ref<sparse_index_routes>>> routes_of(
@@ -947,27 +997,8 @@ private:
         using output = runtime::result<cache_ref<sparse_index_routes>>;
         const auto charge = routes_charge(reference.pages().value());
         if (!charge) co_return output{runtime::failure(charge.error())};
-        auto loaded = co_await held->routes.fetch(
-          *cache_, *charge, routes_loader(reference), caller);
-        if (loaded || !unkept(loaded.error().code())) co_return loaded;
-        const auto funding = lent(*charge);
-        if (!funding) co_return loaded;
-        co_return co_await held->routes.fetch(
-          *cache_, *charge, routes_loader(reference), caller, &*funding);
-    }
-    // What funds a value of `charge` bytes that the cache has no room for,
-    // and the entry that holds it: taken from what readers of the index are
-    // funded by, afresh for each such value, and held by the value alone.
-    // The entry itself is charged less than this allows for it.
-    static constexpr std::uint64_t lent_entry_bytes = 4096;
-    [[nodiscard]] runtime::result<workload_reservation>
-    lent(byte_count charge) noexcept {
-        try {
-            return budget_.try_reserve(
-              byte_count{charge.value() + lent_entry_bytes});
-        } catch (const std::bad_alloc&) {
-            return runtime::failure(error(errc::resource_exhausted));
-        }
+        co_return co_await held->routes.fetch_or_lend(
+          *cache_, *charge, routes_loader(reference), caller, budget_);
     }
 
     // What a lookup finds in one page of anchors: the anchor at or before
@@ -1173,9 +1204,12 @@ private:
             observe(co_await residency_.release(held));
         }
         for (;;) {
+            // Every place read through: never met where the residency holds
+            // two places for each open sealed segment's index.
             if (!co_await residency_.admit())
                 co_return output{runtime::failure(error(errc::queue_full))};
-            output opened = runtime::failure(error(errc::io_failure));
+            // Replaced by the open below.
+            output opened = runtime::failure(error(errc::invariant_violation));
             {
                 // The place is given back unless a root takes it, however
                 // the open ends.
@@ -1190,7 +1224,8 @@ private:
                   local_bundle_context{context_},
                   budget_,
                   limits_,
-                  execution_);
+                  execution_,
+                  residency_.readers());
                 if (opened) {
                     place.cancel();
                     co_return opened;
@@ -1252,8 +1287,13 @@ private:
     std::array<detail::resident_index_root, 2> roots_;
     std::uint32_t live_{0};
     std::uint64_t loads_{0};
-    // The open in flight, shared by everyone who arrived during it.
-    std::optional<seastar::shared_promise<runtime::result<void>>> opening_;
+    // An open is in flight; those who arrived during it wait for it here,
+    // each in its own frame.
+    bool opening_{false};
+    joining_list opened_;
+    // Rebuilds asked while an index reported wrong was being published,
+    // told when its publication ends.
+    waiter_list published_;
     sparse_index_rebuilder rebuilder_;
     workload_budget& budget_;
     workload_budget& rebuilding_;

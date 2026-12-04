@@ -2,6 +2,8 @@
 
 #include "src/base/invariant.h"
 #include "src/base/units.h"
+#include "src/storage/device_latch.h"
+#include "src/storage/device_placement.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/workload_budget.h"
 
@@ -18,6 +20,11 @@
 namespace kwaque::storage {
 template<runtime::file_system_backend Backend>
 class local_file_publisher;
+// The temporaries one publication of a generation tries, each under its own
+// attempt number: one an interrupted attempt left is passed over for the
+// next, so a publication whose every attempt was left is refused until a
+// start removes them.
+inline constexpr std::uint8_t local_publication_attempts = 64;
 enum class local_publication_stage : std::uint8_t {
     none,
     parent_open,
@@ -57,6 +64,13 @@ struct local_publication_outcome final {
     // Explicit pressure at the producer entrance, before starting operations.
     // The first error alone cannot establish this after native I/O or cleanup.
     bool admission_rejected{false};
+    // Refused for want of space or quota before its temporary was written
+    // whole, with no rename attempted, and with the temporary it made
+    // unlinked: nothing of it is visible and the target is untouched, so the
+    // publisher is not fenced, and the same publication asked again once
+    // there is room publishes as though this attempt never was. A temporary
+    // a crash brings back is removed by the next start, as any other.
+    bool space_refused{false};
     // Publication may have created a temp that survives/reappears after a
     // crash, including when exclusive open returned an error. A visible unlink
     // alone does not discharge this debt. Collisions are not owned temps.
@@ -165,6 +179,17 @@ public:
       byte_count working_bytes,
       local_publication_limits limits = {}) {
         return local_publication_charge(budget, working_bytes, limits);
+    }
+    // The latch of the target's device that its owner shares with every
+    // owner there (device_latch): from here each write-side step of a
+    // publication that fails the device, the temporary's making, its write,
+    // its sync, the rename, the directory's sync and the temporary's
+    // unlink, is kept there in the step that observes it. The inspections
+    // and the directory's open are reads, and a failed read loses nothing
+    // the device took.
+    void share_device_latch(device_latch_ptr latch) noexcept {
+        assert_current();
+        latch_ = std::move(latch);
     }
 
     // Reserve before accepting work that must later publish. The namespace
@@ -583,7 +608,9 @@ private:
                     parent.emplace(std::move(*directory));
                 }
                 output.stage = local_publication_stage::parent_open;
-                for (std::uint8_t attempt = 0; attempt != 64; ++attempt) {
+                for (std::uint8_t attempt = 0;
+                     attempt != local_publication_attempts;
+                     ++attempt) {
                     auto room = co_await execution.admit(
                       byte_count{16_KiB}, item_count{16});
                     if (!room) {
@@ -614,11 +641,13 @@ private:
                                   .value();
                     started = true;
                     output.temporary_may_exist = true;
-                    auto opened = co_await files_.open(
-                      *temp_path,
-                      {.access = runtime::file_access::read_write,
-                       .create = true,
-                       .exclusive = true});
+                    auto opened = latched(
+                      latch_,
+                      co_await files_.open(
+                        *temp_path,
+                        {.access = runtime::file_access::read_write,
+                         .create = true,
+                         .exclusive = true}));
                     if (!opened) {
                         if (opened.error().code() == errc::already_exists) {
                             output.temporary_may_exist = false;
@@ -690,7 +719,8 @@ private:
                     break;
                 }
                 barrier.emplace(std::move(*unit));
-                auto written = co_await writer(*temporary, execution);
+                auto written = latched(
+                  latch_, co_await writer(*temporary, execution));
                 if (!written) {
                     output.failure.observe(written);
                     break;
@@ -708,7 +738,8 @@ private:
                     }
                 }
                 output.stage = local_publication_stage::written;
-                auto synced = co_await temporary->flush(*barrier);
+                auto synced = latched(
+                  latch_, co_await temporary->flush(*barrier));
                 if (!synced) {
                     output.failure.observe(synced);
                     break;
@@ -729,8 +760,9 @@ private:
                 }
                 rename_attempted = true;
                 output.disposition = local_publication_disposition::uncertain;
-                auto renamed = co_await files_.rename(
-                  *temp_path, final, target_.policy);
+                auto renamed = latched(
+                  latch_,
+                  co_await files_.rename(*temp_path, final, target_.policy));
                 if (!renamed) {
                     const auto detail = runtime::file_detail(renamed.error());
                     if ((detail && *detail == runtime::file_failure_detail::admission_not_dispatched)
@@ -741,8 +773,11 @@ private:
                     break;
                 }
                 output.stage = local_publication_stage::renamed;
-                synced = co_await (
-                  prepared_parent_ ? prepared_parent_->sync() : parent->sync());
+                synced = latched(
+                  latch_,
+                  co_await (
+                    prepared_parent_ ? prepared_parent_->sync()
+                                     : parent->sync()));
                 if (!synced) {
                     output.failure.observe(synced);
                     break;
@@ -763,9 +798,12 @@ private:
                 output.failure.observe(std::current_exception());
             }
         }
+        bool removed_temp = !owned_temp;
         if (owned_temp && !rename_attempted) {
             try {
-                auto removed = co_await files_.remove_file(*temp_path);
+                auto removed = latched(
+                  latch_, co_await files_.remove_file(*temp_path));
+                removed_temp = removed.has_value();
                 output.failure.observe(removed);
             } catch (...) {
                 output.failure.observe(std::current_exception());
@@ -778,7 +816,21 @@ private:
                 output.failure.observe(std::current_exception());
             }
         }
-        if (started && output.failure.failed()) fenced_ = true;
+        // A refusal for want of space at the temporary's making or in its
+        // write, before it was written whole and with no rename attempted,
+        // left nothing visible once the temporary is unlinked: no sync was
+        // asked of it and the target was not touched, so there is nothing a
+        // later sync could fail to make good. Any other failure once a
+        // temporary may exist fences, since the target's state is no longer
+        // known here.
+        output.space_refused = started && !rename_attempted && removed_temp
+                               && output.stage
+                                    < local_publication_stage::written
+                               && !output.failure.exception()
+                               && output.failure.error()
+                               && refuses_space(*output.failure.error());
+        if (started && output.failure.failed() && !output.space_refused)
+            fenced_ = true;
         co_await admission.drain_inline(
           admission.byte_quantum(), admission.item_quantum());
         // Failures retain their typed error/exception alongside confirmed
@@ -789,6 +841,8 @@ private:
     workload_budget& budget_;
     local_publication_target target_;
     local_publication_limits limits_;
+    // See share_device_latch().
+    device_latch_ptr latch_;
     std::optional<workload_reservation> prepared_;
     std::optional<typename Backend::directory_cursor_type> prepared_parent_;
     byte_count prepared_working_{};

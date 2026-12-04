@@ -3,8 +3,10 @@
 #include "src/base/error.h"
 #include "src/base/invariant.h"
 #include "src/base/units.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/error.h"
 #include "src/runtime/shard_affinity.h"
+#include "src/runtime/waiting.h"
 #include "src/storage/cache_policy.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/workload_budget.h"
@@ -15,7 +17,6 @@
 #include <seastar/core/gate.hh>
 #include <seastar/core/preempt.hh>
 #include <seastar/core/scheduling.hh>
-#include <seastar/core/semaphore.hh>
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/with_scheduling_group.hh>
 #include <seastar/coroutine/as_future.hh>
@@ -25,6 +26,7 @@
 #include <boost/intrusive/list.hpp>
 
 #include <concepts>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -73,6 +75,8 @@ template<typename Value>
 class cache_slot;
 template<typename Key, typename Value>
 class cache_index;
+template<typename Value>
+class cache_join;
 class page_cache;
 
 namespace detail {
@@ -291,24 +295,11 @@ struct cached : cache_entry {
     cached(cache_admission&& admitted, const cache_entry_kind& kind) noexcept
       : cache_entry(std::move(admitted), kind) {}
 
-    // Waits for the load in flight and holds what it loaded.
-    seastar::future<runtime::result<cache_ref<Value>>>
-    join(seastar::abort_source& caller) {
-        using output = runtime::result<cache_ref<Value>>;
-        // Held and listed before anything suspends: the waiter needs no
-        // second lookup, whatever becomes of the entry meanwhile.
-        cache_ref<Value> held{*this};
-        cache_waiter waiting;
-        enlist(waiting);
-        // A waiter the load has told already is past leaving.
-        const auto leaving = caller.subscribe([&waiting]() noexcept {
-            if (!waiting.is_linked()) return;
-            waiting.unlink();
-            waiting.told.set_value(cache_error(errc::aborted));
-        });
-        const auto failed = co_await waiting.told.get_future();
-        if (failed) co_return output{runtime::failure(*failed)};
-        co_return output{std::move(held)};
+    // Waits for the load in flight and holds what it loaded: see
+    // cache_join.
+    [[nodiscard]] cache_join<Value>
+    join(seastar::abort_source& caller) noexcept {
+        return cache_join<Value>{*this, caller};
     }
 
     std::optional<Value> value;
@@ -411,6 +402,7 @@ private:
     friend struct detail::cached<Value>;
     friend class cache_slot<Value>;
     friend class cache_load<Value>;
+    friend class cache_join<Value>;
     template<typename Key, typename Other>
     friend class cache_index;
     explicit cache_ref(detail::cached<Value>& held) noexcept
@@ -418,6 +410,73 @@ private:
         held.hold();
     }
     detail::cached<Value>* entry_{nullptr};
+};
+
+// One caller's wait for a load in flight, co_awaited where it is made: the
+// caller's frame holds it while it waits, so waiting allocates nothing, and
+// it is neither copied nor moved. It holds the entry from when it is made,
+// and is on the load's list from then on: a load that ends before it is
+// awaited has told it already. It ends with the value, held, or with why
+// there is none; an exception of no expected family the load ended with is
+// thrown as it is. `caller` releases this caller alone, with `aborted`, and
+// a caller the load has told already is past leaving. One made with an
+// outcome waits for nothing.
+template<typename Value>
+class [[nodiscard]] cache_join final {
+public:
+    using output = runtime::result<cache_ref<Value>>;
+
+    cache_join(const cache_join&) = delete;
+    cache_join& operator=(const cache_join&) = delete;
+    cache_join(cache_join&&) = delete;
+    cache_join& operator=(cache_join&&) = delete;
+    ~cache_join() = default;
+
+    [[nodiscard]] bool await_ready() const noexcept {
+        return !told_ || told_->await_ready();
+    }
+    template<typename Promise>
+    void await_suspend(std::coroutine_handle<Promise> caller) noexcept {
+        told_->await_suspend(caller);
+    }
+    output await_resume() {
+        if (!told_) return std::move(*answered_);
+        if (const auto failed = told_->await_resume())
+            return output{runtime::failure(*failed)};
+        return output{std::move(held_)};
+    }
+
+private:
+    friend struct detail::cached<Value>;
+    friend class cache_slot<Value>;
+    template<typename Key, typename Other>
+    friend class cache_index;
+
+    explicit cache_join(output answered) noexcept
+      : answered_(std::move(answered)) {}
+    cache_join(
+      detail::cached<Value>& loading, seastar::abort_source& caller) noexcept
+      : held_(loading) {
+        // Held and listed before anything suspends: the waiter needs no
+        // second lookup, whatever becomes of the entry meanwhile.
+        loading.enlist(waiting_);
+        told_.emplace(waiting_.told.get_future());
+        leaving_ = runtime::subscribe(
+          caller, [this](const std::optional<std::exception_ptr>&) noexcept {
+              if (!waiting_.is_linked()) return;
+              waiting_.unlink();
+              waiting_.told.set_value(detail::cache_error(errc::aborted));
+          });
+    }
+
+    std::optional<output> answered_;
+    cache_ref<Value> held_;
+    // Before what waits on it: a promise outlives its future here.
+    detail::cache_waiter waiting_;
+    std::optional<seastar::internal::
+                    awaiter<false, std::optional<runtime::operation_error>>>
+      told_;
+    seastar::optimized_optional<seastar::abort_source::subscription> leaving_;
 };
 
 // An entry, held for what it is charged and not for its value: what keeps a
@@ -575,12 +634,37 @@ public:
     // holds lives on with its charge until it is released. Called once.
     [[nodiscard]] seastar::future<> stop();
 
+    // Whether a load was refused because the cache has no room for its
+    // value as its own: queue_full when no room can be made now, and
+    // out_of_range for more than the cache keeps in one value (see admit()).
+    // Its reader may then load it under a reservation of its own.
+    [[nodiscard]] static constexpr bool unkept(errc code) noexcept {
+        return code == errc::queue_full || code == errc::out_of_range;
+    }
+    // What a reservation lent for a value of `backing` takes beyond it: the
+    // value's entry, which is at most 2 KiB (see cache_slot::fetch_or_lend())
+    // and so is charged within this in every charge profile: at most twice
+    // its next power of two, or that power of two after a 32-byte overhead.
+    static constexpr std::uint64_t lent_entry_bytes = 4096;
+    // A reservation from `lender` for a value of `backing` the cache has no
+    // room for, and for its entry.
+    [[nodiscard]] static runtime::result<workload_reservation>
+    lend(workload_budget& lender, byte_count backing) noexcept {
+        try {
+            return lender.try_reserve(
+              byte_count{backing.value() + lent_entry_bytes});
+        } catch (const std::bad_alloc&) {
+            return runtime::failure(
+              detail::cache_error(errc::resource_exhausted));
+        }
+    }
+
 private:
     template<typename Value>
     friend class cache_slot;
     template<typename Key, typename Value>
     friend class cache_index;
-    using slot = seastar::semaphore_units<>;
+    using slot = runtime::unit_queue::units;
     page_cache(
       workload_budget& budget,
       seastar::lw_shared_ptr<detail::cache_account> account,
@@ -600,10 +684,8 @@ private:
 
     [[nodiscard]] std::optional<slot> try_slot() noexcept {
         if (stopped_) return std::nullopt;
-        return seastar::try_get_units(slots_, 1);
+        return runtime::try_get_units(slots_, 1);
     }
-    [[nodiscard]] seastar::future<runtime::result<slot>>
-    wait_slot(seastar::abort_source& caller);
 
     // The value at `place`, held: from the load in flight, or from a load
     // this starts as the cache's own.
@@ -629,17 +711,26 @@ private:
                   runtime::failure(detail::cache_error(errc::closed))};
             auto taken = try_slot();
             if (!taken) {
-                auto waited = co_await wait_slot(caller);
-                if (!waited) co_return output{runtime::failure(waited.error())};
-                taken.emplace(std::move(*waited));
+                // Not stopped: stop() closes loads_, which this caller just
+                // entered, in the same step as it sets stopped_. In arrival
+                // order, as a node in this frame: the wait ends
+                // without a slot when its caller leaves or the cache stops.
+                if (auto waited = co_await slots_.wait(1, &caller); !waited)
+                    co_return output{runtime::failure(
+                      detail::cache_error(
+                        caller.abort_requested() ? errc::aborted
+                                                 : errc::closed))};
+                taken.emplace(slots_, 1);
+                // A caller released as the slot came gives it back.
+                if (caller.abort_requested())
+                    co_return output{
+                      runtime::failure(detail::cache_error(errc::aborted))};
                 // Whoever was let in meanwhile may have loaded it.
                 if (auto hit = place.get()) co_return output{std::move(hit)};
             }
             if (!place.loading()) {
                 auto led = place.lead(*this, backing, std::nullopt, readers);
-                if (
-                  !led && funding != nullptr
-                  && (led.error().code() == errc::queue_full || led.error().code() == errc::out_of_range))
+                if (!led && funding != nullptr && unkept(led.error().code()))
                     led = place.lead(*this, backing, funding->share(), 0);
                 if (!led) co_return output{runtime::failure(led.error())};
                 // Listed before the load starts: a load that ends at once
@@ -647,7 +738,7 @@ private:
                 auto waiting = place.wait(caller);
                 start(std::move(*led), std::move(loader), std::move(*taken));
                 entered.reset();
-                co_return co_await std::move(waiting);
+                co_return co_await waiting;
             }
             // The slot goes back here: another caller's load is in flight.
         }
@@ -739,7 +830,7 @@ private:
     workload_budget& budget_;
     seastar::lw_shared_ptr<detail::cache_account> account_;
     seastar::scheduling_group group_;
-    seastar::semaphore slots_;
+    runtime::unit_queue slots_;
     seastar::gate loads_;
     // Requested at stop, and by nothing else: a load is no caller's to end.
     seastar::abort_source stop_;
@@ -806,6 +897,30 @@ public:
         return cache.fetch(
           place{*this}, backing, std::move(loader), caller, funding, readers);
     }
+    // As fetch() with no funding, and when the cache has no room for the
+    // value as its own (page_cache::unkept()), loaded all the same under a
+    // reservation `lender` lends it (page_cache::lend()), for whoever asks
+    // meanwhile and for as long as one of them holds it. `loader` is copied
+    // for the first try.
+    template<typename Loader>
+    requires detail::cache_loader<Loader, Value>
+             && std::copy_constructible<Loader>
+    [[nodiscard]] seastar::future<runtime::result<cache_ref<Value>>>
+    fetch_or_lend(
+      page_cache& cache,
+      byte_count backing,
+      Loader loader,
+      seastar::abort_source& caller,
+      workload_budget& lender) {
+        static_assert(2 * sizeof(entry) <= page_cache::lent_entry_bytes);
+        auto loaded = co_await fetch(cache, backing, loader, caller);
+        if (loaded || !page_cache::unkept(loaded.error().code()))
+            co_return loaded;
+        const auto funding = page_cache::lend(lender, backing);
+        if (!funding) co_return loaded;
+        co_return co_await fetch(
+          cache, backing, std::move(loader), caller, &*funding);
+    }
 
     // Starts the load of an empty slot, for a value that will hold `backing`.
     // The cost is taken here, before any work, and a refusal changes
@@ -850,22 +965,22 @@ public:
     }
 
     // The value, held, after the load in flight if there is one: a load
-    // takes any number of callers. This is a use of the value. `caller`
-    // releases this caller alone, with `aborted`, and the load goes on for
-    // the others. Refused with not_found when the slot is empty.
-    [[nodiscard]] seastar::future<runtime::result<cache_ref<Value>>>
-    join(seastar::abort_source& caller) {
+    // takes any number of callers, each waiting in its own frame (see
+    // cache_join). This is a use of the value. `caller` releases this
+    // caller alone, with `aborted`, and the load goes on for the others.
+    // Refused with not_found when the slot is empty.
+    [[nodiscard]] cache_join<Value>
+    join(seastar::abort_source& caller) noexcept {
         using output = runtime::result<cache_ref<Value>>;
-        const auto refused = [](errc code) {
-            return seastar::make_ready_future<output>(
-              runtime::failure(detail::cache_error(code)));
-        };
-        if (empty()) return refused(errc::not_found);
+        if (empty())
+            return cache_join<Value>{
+              output{runtime::failure(detail::cache_error(errc::not_found))}};
         entry_->hook.touch();
         if (!entry_->loading())
-            return seastar::make_ready_future<output>(
-              cache_ref<Value>{*entry_});
-        if (caller.abort_requested()) return refused(errc::aborted);
+            return cache_join<Value>{output{cache_ref<Value>{*entry_}}};
+        if (caller.abort_requested())
+            return cache_join<Value>{
+              output{runtime::failure(detail::cache_error(errc::aborted))}};
         return entry_->join(caller);
     }
 
@@ -1032,20 +1147,19 @@ public:
     }
 
     // As cache_slot::join(), for the key.
-    [[nodiscard]] seastar::future<runtime::result<cache_ref<Value>>>
-    join(const Key& key, seastar::abort_source& caller) {
+    [[nodiscard]] cache_join<Value>
+    join(const Key& key, seastar::abort_source& caller) noexcept {
         using output = runtime::result<cache_ref<Value>>;
-        const auto refused = [](errc code) {
-            return seastar::make_ready_future<output>(
-              runtime::failure(detail::cache_error(code)));
-        };
         const auto found = entries_.find(key);
         if (found == entries_.end() || (!found->loading() && !found->value))
-            return refused(errc::not_found);
+            return cache_join<Value>{
+              output{runtime::failure(detail::cache_error(errc::not_found))}};
         found->hook.touch();
         if (!found->loading())
-            return seastar::make_ready_future<output>(cache_ref<Value>{*found});
-        if (caller.abort_requested()) return refused(errc::aborted);
+            return cache_join<Value>{output{cache_ref<Value>{*found}}};
+        if (caller.abort_requested())
+            return cache_join<Value>{
+              output{runtime::failure(detail::cache_error(errc::aborted))}};
         return found->join(caller);
     }
 

@@ -14,6 +14,13 @@ struct segment_immutable_expectation final {
     bool operator==(const segment_immutable_expectation&) const = default;
 };
 
+// Whether a pinned sealed root is the extent `expected` names: its coverage
+// and digest, its place at the coverage's end, and where its encoding ends.
+// What the root says of itself, read with no walk.
+[[nodiscard]] bool sealed_root_matches(
+  const sealed_footer& root,
+  const segment_immutable_expectation& expected) noexcept;
+
 // The caller retains the checked read-only file and reserves the decode budget
 // plus native/frame costs before entry. One complete bounded object is decoded
 // at a time; fixed-prefix fields only bound the read, never prove its contents.

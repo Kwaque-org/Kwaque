@@ -3,6 +3,7 @@
 #include "src/storage/page_internal.h"
 
 #include <compare>
+#include <limits>
 #include <new>
 
 namespace kwaque::storage {
@@ -240,17 +241,25 @@ checkpoint_pins::make(workload_budget& budget, checkpoint_pin_limits limits) {
     const auto covered = budget.allocation_charge(
       byte_count{counted * sizeof(segment_context)});
     if (!covered) return runtime::failure(covered.error());
-    const auto whole = charge->checked_add(*covered);
+    // And the discards covered and not yet retired, in one more.
+    const auto retiring = budget.allocation_charge(
+      byte_count{limits.decisions * sizeof(retiring_discard)});
+    if (!retiring) return runtime::failure(retiring.error());
+    const auto both = covered->checked_add(*retiring);
+    const auto whole = both ? charge->checked_add(*both) : std::nullopt;
     if (!whole) return runtime::failure(detail::path_error(errc::out_of_range));
     auto held = budget.try_reserve(*whole);
     if (!held) return runtime::failure(held.error());
     std::vector<segment_context> kept;
+    std::vector<retiring_discard> waiting;
     try {
         kept.reserve(counted);
+        waiting.reserve(limits.decisions);
     } catch (const std::bad_alloc&) {
         return runtime::failure(detail::path_error(errc::resource_exhausted));
     }
-    return checkpoint_pins{budget, limits, std::move(*held), std::move(kept)};
+    return checkpoint_pins{
+      budget, limits, std::move(*held), std::move(kept), std::move(waiting)};
 }
 
 bool checkpoint_pins::names(const segment_context& segment) const noexcept {
@@ -259,6 +268,36 @@ bool checkpoint_pins::names(const segment_context& segment) const noexcept {
     return (first != entries_.end() && first->segment == segment) || uncounted_
            || std::find(covered_.begin(), covered_.end(), segment)
                 != covered_.end();
+}
+
+void checkpoint_pins::retire_after(
+  std::uint64_t sequence, std::uint64_t after_cut) noexcept {
+    // Reserved for the limit, so nothing here allocates; the oldest is let
+    // go when it is full.
+    if (retiring_.size() == retiring_.capacity()) {
+        if (retiring_.empty()) return;
+        retiring_.erase(retiring_.begin());
+    }
+    retiring_.push_back({sequence, after_cut});
+}
+
+std::optional<std::uint64_t>
+checkpoint_pins::next_retirable(std::uint64_t after) const noexcept {
+    std::optional<std::uint64_t> next;
+    for (const auto& waiting : retiring_)
+        if (
+          (waiting.after_cut == 0 || waiting.after_cut <= adopted_)
+          && waiting.sequence > after && (!next || waiting.sequence < *next))
+            next = waiting.sequence;
+    return next;
+}
+
+void checkpoint_pins::retired(std::uint64_t sequence) noexcept {
+    const auto gone = std::remove_if(
+      retiring_.begin(), retiring_.end(), [sequence](const auto& waiting) {
+          return waiting.sequence == sequence;
+      });
+    retiring_.erase(gone, retiring_.end());
 }
 
 void checkpoint_pins::linger(const segment_context& segment) noexcept {
@@ -367,8 +406,23 @@ runtime::result<void> checkpoint_pins::discharge(
     return {};
 }
 
-runtime::result<void>
+runtime::result<void> checkpoint_pins::number_above(std::uint64_t floor) {
+    if (
+      cut_ != floor_ || cut_open_ || table_held_
+      || floor == std::numeric_limits<std::uint64_t>::max())
+        return runtime::failure(detail::path_error(errc::invalid_argument));
+    floor_ = floor;
+    cut_ = floor;
+    return {};
+}
+
+runtime::result<std::uint64_t>
 checkpoint_pins::cover(const local_object_publication& publication) {
+    // What a restart mark of the segment names once the cover is done: the
+    // next cut captured, while a checkpoint may still carry an entry of it.
+    const auto marked = [this, &publication]() noexcept -> std::uint64_t {
+        return names(publication.segment) ? cut_ + 1 : 0;
+    };
     const auto& segment = publication.segment;
     const auto first = std::lower_bound(
       entries_.begin(), entries_.end(), segment, segment_less{});
@@ -383,15 +437,15 @@ checkpoint_pins::cover(const local_object_publication& publication) {
     case local_object_state::recovering: {
         // The publication takes over only a boundary it pins at least as
         // far as the segment's newest known footer.
-        if (!publication.boundary || (!pinned && !stale)) return {};
+        if (!publication.boundary || (!pinned && !stale)) return marked();
         const auto newest = stale ? pending->footer.begin().value()
                                   : first->locator;
-        if (publication.boundary->position().value() < newest) return {};
+        if (publication.boundary->position().value() < newest) return marked();
         if (pinned || cut_open_) linger(segment);
         if (stale) erase_range(pending_, pending, pending + 1);
         if (pinned) erase_range(entries_, first, first + 1);
         --segments_;
-        return {};
+        return marked();
     }
     case local_object_state::sealed:
     case local_object_state::deleting: {
@@ -401,6 +455,18 @@ checkpoint_pins::cover(const local_object_publication& publication) {
             ++last;
         const auto carried = static_cast<std::uint32_t>(last - first)
                              - (pinned ? 1U : 0U);
+        // Its discards are decided by this publication. One the durable
+        // checkpoint carries, or the cut being published may, is retired
+        // once a cut taken after this one is adopted; one no cut took, at
+        // once.
+        for (auto at = first; at != last; ++at)
+            if (
+              at->disposition
+              == local_checkpoint_disposition::authorized_discard)
+                retire_after(at->locator, cut_ + 1);
+        for (const auto& held : discards_)
+            if (held.pin.segment == segment)
+                retire_after(held.pin.locator, cut_open_ ? cut_ + 1 : 0);
         erase_range(entries_, first, last);
         const auto kept = std::remove_if(
           discards_.begin(), discards_.end(), [&segment](const auto& held) {
@@ -415,7 +481,7 @@ checkpoint_pins::cover(const local_object_publication& publication) {
         // took of it.
         if (pinned || carried != 0 || (cut_open_ && (stale || held != 0)))
             linger(segment);
-        return {};
+        return marked();
     }
     case local_object_state::active:
         break;
@@ -449,6 +515,9 @@ runtime::result<checkpoint_capture> checkpoint_pins::capture(
             return runtime::failure(detail::path_error(errc::out_of_range));
         charge = *both;
     }
+    // No cut follows the last number a cut can have.
+    if (cut_ == std::numeric_limits<std::uint64_t>::max())
+        return runtime::failure(detail::path_error(errc::out_of_range));
     auto held = budget_->try_reserve(charge);
     if (!held) return runtime::failure(held.error());
     checkpoint_capture output{std::move(*held), end, cut_ + 1};
@@ -547,13 +616,14 @@ runtime::result<void> checkpoint_pins::adopt(checkpoint_capture&& cut) {
     drop_last(discards_, static_cast<std::size_t>(discards_.end() - waiting));
     entries_ = std::move(table);
     table_held_.emplace(std::move(adopted.held_));
+    adopted_ = adopted.cut_;
     return {};
 }
 
 runtime::result<void> checkpoint_pins::restore(loaded_checkpoint&& durable) {
     if (
-      !entries_.empty() || !pending_.empty() || !discards_.empty() || cut_ != 0
-      || table_held_ || !budget_->owns(durable.held))
+      !entries_.empty() || !pending_.empty() || !discards_.empty()
+      || cut_ != floor_ || table_held_ || !budget_->owns(durable.held))
         return runtime::failure(detail::path_error(errc::wrong_context));
     std::uint32_t segments = 0, decisions = 0;
     const local_checkpoint_entry* previous = nullptr;
@@ -588,7 +658,7 @@ runtime::result<void> checkpoint_pins::restore(loaded_checkpoint&& durable) {
 runtime::result<checkpoint_resume> resume_from_checkpoint(
   const seastar::chunked_vector<local_checkpoint_entry>& table,
   recovery_inventory& inventory,
-  std::span<const recovery_decision_record> decisions) {
+  table_view<recovery_decision_record> decisions) {
     checkpoint_resume output;
     // A segment's entries are adjacent, so each segment is located once.
     recovery_entry* found = nullptr;
