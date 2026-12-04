@@ -4,6 +4,8 @@
 #include "src/model/position.h"
 #include "src/runtime/error.h"
 #include "src/runtime/file_position.h"
+#include "src/runtime/waiting.h"
+#include "src/storage/device_latch.h"
 #include "src/storage/format_context.h"
 #include "src/storage/local_bundle.h"
 #include "src/storage/local_generation.h"
@@ -20,12 +22,14 @@
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/future.hh>
-#include <seastar/core/shared_future.hh>
 #include <seastar/coroutine/as_future.hh>
+
+#include <boost/intrusive/list.hpp>
 
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <new>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -379,6 +383,8 @@ struct sparse_index_pages final {
 // in the segment's publication; until a publication names it the bundle is
 // referenced by nothing. A refusal or failure changes nothing a reader can
 // see: the index is derived, and its segment is then indexed again later.
+// The bundle's publisher keeps its failures in `latch`, the latch of spec's
+// device (latched()); none for an owner that holds no latch.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<local_root_reference>> publish_sparse_index(
   Backend& files,
@@ -390,7 +396,8 @@ seastar::future<runtime::result<local_root_reference>> publish_sparse_index(
   local_object_sequence object,
   workload_budget& budget,
   local_store_io_limits limits,
-  codec::cooperative_work& work) {
+  codec::cooperative_work& work,
+  device_latch_ptr latch) {
     if (!index.frozen() || index.empty() || !object.is_valid())
         co_return runtime::failure(detail::path_error(errc::invalid_argument));
     if (
@@ -456,13 +463,16 @@ seastar::future<runtime::result<local_root_reference>> publish_sparse_index(
             runtime::result<void>{});
       },
       budget,
-      work);
+      work,
+      std::move(latch));
     if (published.publication.failure.failed()) {
         const auto failed = published.publication.failure.outcome();
         co_return runtime::failure(failed.error());
     }
+    // Named whenever nothing failed (publish_local_bundle()).
     if (!published.reference)
-        co_return runtime::failure(detail::path_error(errc::io_failure));
+        co_return runtime::failure(
+          detail::path_error(errc::invariant_violation));
     co_return *published.reference;
 }
 
@@ -620,44 +630,51 @@ seastar::future<runtime::result<active_sparse_index>> rebuild_sparse_index(
 
 // How many index rebuilds one shard runs at once, at most
 // maximum_sparse_index_rebuilds whatever is asked. Every segment's rebuilder
-// on the shard shares one, which outlives them. With none allowed, every
-// rebuild is refused.
+// on the shard shares one, which outlives them. A rebuild beyond them waits
+// for one of them to end, in the order they were asked for.
 inline constexpr std::uint32_t default_sparse_index_rebuilds = 2;
 inline constexpr std::uint32_t maximum_sparse_index_rebuilds = 8;
 class sparse_index_rebuild_limit final {
 public:
     explicit sparse_index_rebuild_limit(
       std::uint32_t most = default_sparse_index_rebuilds) noexcept
-      : most_(std::min(most, maximum_sparse_index_rebuilds)) {}
+      : most_(std::min(most, maximum_sparse_index_rebuilds))
+      , units_(most_) {}
     sparse_index_rebuild_limit(const sparse_index_rebuild_limit&) = delete;
     sparse_index_rebuild_limit&
     operator=(const sparse_index_rebuild_limit&) = delete;
     ~sparse_index_rebuild_limit();
+    // Rebuilds whose walk runs now; those waiting for a unit are waiting().
     [[nodiscard]] std::uint32_t running() const noexcept { return running_; }
+    // Rebuilds that began their walk, since this was made.
+    [[nodiscard]] std::uint64_t walks() const noexcept { return walks_; }
+    [[nodiscard]] std::size_t waiting() const noexcept {
+        return units_.waiters();
+    }
     [[nodiscard]] std::uint32_t most() const noexcept { return most_; }
 
 private:
     friend class sparse_index_rebuilder;
     std::uint32_t most_;
     std::uint32_t running_{0};
+    std::uint64_t walks_{0};
+    runtime::unit_queue units_;
 };
 
 // One segment's rebuild. At most one runs; whoever asks while it runs waits
-// for the same outcome. This owner holds the work, not the caller that
-// started it, so a caller that stops waiting leaves alone: the rebuild goes
-// on for the others, and only stop() ends it. A rebuild that fails tells
+// for the same outcome, each in its own frame, so a rebuild takes any number
+// of callers and waiting allocates nothing. This owner holds the work, not
+// the caller that started it: the rebuild is made when it is first asked
+// for, and waits for one of the shard's rebuilds itself, so a caller that
+// stops waiting leaves alone. The rebuild goes on for the others, and only
+// stop() ends it, or its wait for the shard. A rebuild that fails tells
 // everyone waiting then and is forgotten, so the next request starts
-// another. At the shard's limit, or with every waiter's place taken, a
-// request is refused; it is never run beside the limit.
+// another.
 //
 // The work starts in the scheduling group of the caller that started it.
 // Work that belongs to another group moves there itself.
 class sparse_index_rebuilder final {
 public:
-    // The most callers that wait for one rebuild. A caller that left still
-    // counts until that rebuild ends.
-    static constexpr std::uint32_t maximum_waiters = 16;
-
     explicit sparse_index_rebuilder(sparse_index_rebuild_limit& shard) noexcept
       : shard_(shard) {}
     sparse_index_rebuilder(const sparse_index_rebuilder&) = delete;
@@ -665,8 +682,13 @@ public:
     ~sparse_index_rebuilder();
 
     [[nodiscard]] bool running() const noexcept { return flight_.has_value(); }
+    // Callers waiting for the rebuild in flight.
     [[nodiscard]] std::uint32_t waiters() const noexcept {
-        return flight_ ? flight_->waiters : 0;
+        std::uint32_t count = 0;
+        if (flight_)
+            for ([[maybe_unused]] const auto& waiting : flight_->waiters)
+                ++count;
+        return count;
     }
 
     // Waits for the rebuild in flight, or starts `work` when none runs and
@@ -684,14 +706,24 @@ public:
 
     // The owner's alone, and called once: asks a rebuild in flight to end,
     // joins it, and starts no other. Its waiters receive whatever the work
-    // then returns.
+    // then returns, and a rebuild still waiting for the shard ends closed.
     seastar::future<> stop() noexcept;
 
 private:
-    struct flight final {
-        seastar::shared_promise<runtime::result<void>> done;
-        std::uint32_t waiters{0};
+    // One caller waiting for the rebuild, in its frame: told the outcome,
+    // and handed an exception of no expected family beside it.
+    struct waiting final : runtime::waiter<void> {
+        std::exception_ptr thrown;
+        bool left{false};
     };
+    using waiting_list = boost::intrusive::
+      list<waiting, boost::intrusive::constant_time_size<false>>;
+    struct flight final {
+        waiting_list waiters;
+    };
+    static void left(runtime::waiter<void>& gone, void*) noexcept {
+        static_cast<waiting&>(gone).left = true;
+    }
     template<typename Work>
     seastar::future<> drive(Work work);
 
@@ -713,35 +745,24 @@ sparse_index_rebuilder::run(Work work, seastar::abort_source& caller) {
         co_return runtime::failure(detail::path_error(errc::aborted));
     if (stopped_) co_return runtime::failure(detail::path_error(errc::closed));
     const bool starts = !flight_;
-    if (starts) {
-        if (shard_.running_ >= shard_.most_)
-            co_return runtime::failure(detail::path_error(errc::queue_full));
-        // The shard's place is given back if the flight cannot be made.
-        ++shard_.running_;
-        try {
-            flight_.emplace();
-        } catch (...) {
-            --shard_.running_;
-            co_return runtime::failure(detail::recognized_or_rethrown());
-        }
-    } else if (flight_->waiters == maximum_waiters)
-        co_return runtime::failure(detail::path_error(errc::queue_full));
-    ++flight_->waiters;
-    // Taken before the work starts: work that finishes at once has already
+    if (starts) flight_.emplace();
+    waiting joined;
+    joined.on_departure(&left, nullptr);
+    // Listed before the work starts: work that finishes at once has already
     // told everyone who was waiting.
-    auto joined = flight_->done.get_shared_future(caller);
+    auto told = joined.enlist(
+      flight_->waiters,
+      &caller,
+      static_cast<runtime::no_deadlines*>(nullptr),
+      std::nullopt);
     if (starts) running_ = drive(std::move(work));
-    auto waited = co_await seastar::coroutine::as_future(std::move(joined));
-    if (waited.failed()) {
-        // This caller's release, or work that threw an exception of no
-        // expected family, which every waiter is given as it is.
-        if (caller.abort_requested()) {
-            waited.ignore_ready_future();
-            co_return runtime::failure(detail::path_error(errc::aborted));
-        }
-        std::rethrow_exception(waited.get_exception());
-    }
-    co_return waited.get();
+    auto outcome = co_await std::move(told);
+    // Work that threw an exception of no expected family: every waiter is
+    // given it as it is.
+    if (joined.thrown) std::rethrow_exception(joined.thrown);
+    if (joined.left)
+        co_return runtime::failure(detail::path_error(errc::aborted));
+    co_return outcome;
 }
 
 template<typename Work>
@@ -751,24 +772,40 @@ seastar::future<> sparse_index_rebuilder::drive(Work work) {
     // of an expected family as its code, and any other as itself.
     runtime::result<void> outcome{};
     std::exception_ptr thrown;
-    auto worked = co_await seastar::coroutine::as_future(
-      seastar::futurize_invoke(work, stop_));
-    if (worked.failed()) {
-        thrown = worked.get_exception();
-        if (const auto code = detail::recognized(thrown)) {
-            outcome = runtime::failure(*code);
-            thrown = nullptr;
+    {
+        // The flight's own turn among the shard's rebuilds, in the order
+        // they were asked for: no caller's leaving ends this wait.
+        std::optional<runtime::unit_queue::units> unit;
+        if (auto turned = co_await shard_.units_.wait(1, &stop_); !turned) {
+            outcome = runtime::failure(detail::path_error(errc::closed));
+        } else {
+            unit.emplace(shard_.units_, 1);
+            ++shard_.running_;
+            ++shard_.walks_;
+            auto worked = co_await seastar::coroutine::as_future(
+              seastar::futurize_invoke(work, stop_));
+            if (worked.failed()) {
+                thrown = worked.get_exception();
+                if (const auto code = detail::recognized(thrown)) {
+                    outcome = runtime::failure(*code);
+                    thrown = nullptr;
+                }
+            } else {
+                outcome = worked.get();
+            }
+            --shard_.running_;
         }
-    } else {
-        outcome = worked.get();
     }
-    auto done = std::move(flight_->done);
+    // Each waiter resumes later, on its own task: none runs here.
+    auto& waiters = flight_->waiters;
+    while (!waiters.empty()) {
+        auto& told = waiters.front();
+        told.thrown = thrown;
+        static_cast<void>(told.tell(
+          thrown ? runtime::failure(detail::path_error(errc::aborted))
+                 : outcome));
+    }
     flight_.reset();
-    --shard_.running_;
-    if (thrown)
-        done.set_exception(std::move(thrown));
-    else
-        done.set_value(std::move(outcome));
 }
 
 // Reads of an index object that may fail one after another, for a reason
@@ -831,7 +868,14 @@ struct sparse_index_seal final {
     active_sparse_index* index;
     local_object_sequence object;
 
+    // As a writer's group admits what its blocks may need before they are
+    // offered: a chunk that cannot be admitted costs anchors, never the
+    // walk.
     void block(const complete_block_descriptor& described) noexcept {
+        try {
+            static_cast<void>(index->admit(1));
+        } catch (const std::bad_alloc&) {
+        }
         index->written(described.coverage());
     }
 
@@ -844,7 +888,8 @@ struct sparse_index_seal final {
       const sparse_index_context& context,
       workload_budget& budget,
       const local_store_io_limits& limits,
-      codec::cooperative_work& work) {
+      codec::cooperative_work& work,
+      device_latch_ptr latch) {
         if (!index->frozen()) {
             index->durable(context.coverage().bytes().end());
             index->freeze();
@@ -859,7 +904,8 @@ struct sparse_index_seal final {
           object,
           budget,
           limits,
-          work);
+          work,
+          std::move(latch));
     }
 };
 

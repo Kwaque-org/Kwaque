@@ -12,6 +12,7 @@ kwaque_cc_library(
         "//src/base:error",
         "//src/base:invariant",
         "//src/bytes:fragmented_buffer",
+        "//src/bytes:fragmented_buffer_builder",
         "//src/bytes:fragmented_buffer_parser",
         "//src/codec:cooperative",
         "//src/codec:digest",
@@ -159,7 +160,10 @@ kwaque_cc_library(
         "retry_format.h",
         "sealed_format.h",
     ],
-    visibility = ["//src/storage/tests:__pkg__"],
+    visibility = [
+        "//src/simulation/tests:__pkg__",
+        "//src/storage/tests:__pkg__",
+    ],
     deps = [
         ":completed_retry",
         ":format_context",
@@ -230,6 +234,7 @@ kwaque_cc_library(
     hdrs = ["sparse_index.h"],
     visibility = ["//src/storage/tests:__pkg__"],
     deps = [
+        ":device_latch",
         ":format_context",
         ":local_bundle",
         ":local_generation",
@@ -255,6 +260,8 @@ kwaque_cc_library(
         "//src/runtime:error",
         "//src/runtime:file",
         "//src/runtime:file_position",
+        "//src/runtime:waiting",
+        "@boost//:intrusive",
         "@seastar",
     ],
 )
@@ -286,6 +293,7 @@ kwaque_cc_library(
         "//src/runtime:file",
         "//src/runtime:first_failure",
         "//src/runtime:shard_affinity",
+        "//src/runtime:waiting",
         "@boost//:intrusive",
         "@seastar",
     ],
@@ -422,8 +430,10 @@ kwaque_cc_library(
         "//src/base",
         "//src/base:error",
         "//src/base:invariant",
+        "//src/runtime:abort_subscription",
         "//src/runtime:error",
         "//src/runtime:shard_affinity",
+        "//src/runtime:waiting",
         "@boost//:intrusive",
         "@seastar",
     ],
@@ -449,6 +459,7 @@ kwaque_cc_library(
         ":workload_budget",
         "//src/base",
         "//src/base:invariant",
+        "//src/runtime:abort_subscription",
         "//src/runtime:error",
         "//src/runtime:first_failure",
         "//src/runtime:shard_affinity",
@@ -614,6 +625,8 @@ kwaque_cc_library(
         "//src/storage/tests:__pkg__",
     ],
     deps = [
+        ":device_latch",
+        ":device_placement",
         ":local_paths",
         ":local_types",
         ":workload_budget",
@@ -689,6 +702,7 @@ kwaque_cc_library(
         "//src/storage/tests:__pkg__",
     ],
     deps = [
+        ":fragment_table",
         ":local_metadata",
         ":local_metadata_file",
         ":local_paths",
@@ -715,6 +729,8 @@ kwaque_cc_library(
         "//src/storage/tests:__pkg__",
     ],
     deps = [
+        ":device_latch",
+        ":fragment_table",
         ":local_metadata",
         ":local_metadata_file",
         ":local_paths",
@@ -742,6 +758,7 @@ kwaque_cc_library(
         "//src/storage/tests:__pkg__",
     ],
     deps = [
+        ":device_latch",
         ":local_metadata",
         ":local_metadata_file",
         ":local_paths",
@@ -782,6 +799,8 @@ kwaque_cc_library(
         "//src/codec:cooperative",
         "//src/runtime:file",
         "//src/runtime:shard_affinity",
+        "//src/runtime:waiting",
+        "@boost//:intrusive",
         "@seastar",
     ],
 )
@@ -796,6 +815,8 @@ kwaque_cc_library(
         "//src/storage/tests:__pkg__",
     ],
     deps = [
+        ":device_latch",
+        ":footer_format",
         ":local_metadata",
         ":local_metadata_file",
         ":local_paths",
@@ -825,6 +846,7 @@ kwaque_cc_library(
         "//src/storage/tests:__pkg__",
     ],
     deps = [
+        ":device_latch",
         ":footer_format",
         ":local_metadata",
         ":local_metadata_file",
@@ -968,6 +990,19 @@ kwaque_cc_library(
 )
 
 kwaque_cc_library(
+    name = "fragment_table",
+    hdrs = ["fragment_table.h"],
+    visibility = ["//src/storage/tests:__pkg__"],
+    deps = [
+        ":workload_budget",
+        "//src/base",
+        "//src/base:error",
+        "//src/base:invariant",
+        "//src/runtime:error",
+    ],
+)
+
+kwaque_cc_library(
     name = "table_view",
     hdrs = ["table_view.h"],
     visibility = [
@@ -986,9 +1021,11 @@ kwaque_cc_library(
         "//src/storage/tests:__pkg__",
     ],
     deps = [
+        ":device_latch",
         ":local_paths",
         ":local_store_bootstrap",
         ":local_store_config",
+        ":retained_wal",
         "//src/base",
         "//src/base:error",
         "//src/codec:cooperative",
@@ -1006,6 +1043,7 @@ kwaque_cc_library(
     hdrs = ["wal_reclaimer.h"],
     visibility = ["//src/storage/tests:__pkg__"],
     deps = [
+        ":device_latch",
         ":local_control",
         ":local_discovery",
         ":local_metadata",
@@ -1120,6 +1158,8 @@ kwaque_cc_library(
     ],
     deps = [
         ":completion_resources",
+        ":device_latch",
+        ":device_placement",
         ":format_context",
         ":format_size",
         ":local_control",
@@ -1149,6 +1189,7 @@ kwaque_cc_library(
         "//src/codec:envelope",
         "//src/codec:integer",
         "//src/codec:limits",
+        "//src/runtime:abort_subscription",
         "//src/runtime:file",
         "//src/runtime:first_failure",
         "//src/runtime:shard_affinity",
@@ -1198,6 +1239,7 @@ kwaque_cc_library(
         "//src/base:invariant",
         "//src/codec:cooperative",
         "//src/model:position",
+        "//src/runtime:abort_subscription",
         "//src/runtime:error",
         "//src/runtime:file",
         "//src/runtime:first_failure",
@@ -1281,6 +1323,22 @@ kwaque_cc_library(
 )
 
 kwaque_cc_library(
+    name = "device_latch",
+    hdrs = ["device_latch.h"],
+    visibility = ["//src/storage/tests:__pkg__"],
+    deps = [
+        ":device_placement",
+        ":local_paths",
+        ":local_store_config",
+        ":local_types",
+        "//src/base:error",
+        "//src/runtime:error",
+        "//src/runtime:shard_affinity",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
     name = "device_placement",
     hdrs = ["device_placement.h"],
     visibility = [
@@ -1295,6 +1353,8 @@ kwaque_cc_library(
         ":local_types",
         "//src/base",
         "//src/base:error",
+        "//src/runtime:deadline_wheel",
+        "//src/runtime:deadlines",
         "//src/runtime:error",
         "//src/runtime:file_error",
         "//src/runtime:shard_affinity",
@@ -1318,13 +1378,38 @@ kwaque_cc_library(
         ":local_store_config",
         "//src/base",
         "//src/base:error",
+        "//src/base:invariant",
+        "//src/runtime:deadline_wheel",
+        "//src/runtime:deadlines",
         "//src/runtime:error",
         "//src/runtime:file",
         "//src/runtime:first_failure",
         "//src/runtime:shard_affinity",
         "//src/runtime:time",
-        "//src/runtime:timer",
         "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "sealed_expectation",
+    srcs = ["sealed_expectation.cc"],
+    hdrs = ["sealed_expectation.h"],
+    visibility = ["//src/storage/tests:__pkg__"],
+    deps = [
+        ":footer_format",
+        ":format_context",
+        ":format_internal",
+        ":local_bundle",
+        ":local_metadata",
+        ":local_types",
+        ":page_internal",
+        ":segment_immutable",
+        ":sparse_index_format",
+        "//src/codec:digest",
+        "//src/codec:error",
+        "//src/codec:format_registry",
+        "//src/codec:integer",
+        "//src/runtime:file_position",
     ],
 )
 
@@ -1339,10 +1424,12 @@ kwaque_cc_library(
     ],
     deps = [
         ":checkpoint",
+        ":device_latch",
         ":device_placement",
         ":footer_format",
         ":format_context",
         ":format_size",
+        ":fragment_table",
         ":local_append",
         ":local_control",
         ":local_discovery",
@@ -1355,7 +1442,9 @@ kwaque_cc_library(
         ":page_cache",
         ":recovery",
         ":retention",
+        ":retry_lookup",
         ":retry_summary",
+        ":sealed_expectation",
         ":segment_data",
         ":segment_immutable",
         ":segment_reader",
@@ -1366,6 +1455,7 @@ kwaque_cc_library(
         ":sparse_index",
         ":sparse_index_owner",
         ":storage_scan",
+        ":unsealed_bytes",
         ":workload_budget",
         "//src/base",
         "//src/base:error",
@@ -1373,6 +1463,8 @@ kwaque_cc_library(
         "//src/codec:cooperative",
         "//src/codec:limits",
         "//src/model:position",
+        "//src/runtime:deadline_wheel",
+        "//src/runtime:deadlines",
         "//src/runtime:error",
         "//src/runtime:file",
         "//src/runtime:file_error",
@@ -1382,6 +1474,7 @@ kwaque_cc_library(
         "//src/runtime:task_scope",
         "//src/runtime:time",
         "//src/runtime:timer",
+        "//src/runtime:waiting",
         "@boost//:intrusive",
         "@seastar",
     ],
@@ -1400,6 +1493,7 @@ kwaque_cc_library(
         ":checkpoint",
         ":device_placement",
         ":format_context",
+        ":fragment_table",
         ":local_append",
         ":local_control",
         ":local_id_allocator",
@@ -1408,6 +1502,7 @@ kwaque_cc_library(
         ":page_cache",
         ":recovery",
         ":retention",
+        ":sealed_expectation",
         ":segment_lifecycle",
         ":segment_writer",
         ":segment_writer_state",
@@ -1417,16 +1512,20 @@ kwaque_cc_library(
         ":wal_reclaimer",
         ":wal_writer",
         ":workload_budget",
+        "//src/base",
         "//src/base:error",
         "//src/base:invariant",
         "//src/codec:cooperative",
         "//src/codec:limits",
+        "//src/runtime:deadlines",
         "//src/runtime:error",
         "//src/runtime:file",
         "//src/runtime:first_failure",
         "//src/runtime:shard_affinity",
         "//src/runtime:time",
         "//src/runtime:timer",
+        "//src/runtime:waiting",
+        "@boost//:intrusive",
         "@seastar",
     ],
 )
@@ -1454,9 +1553,17 @@ kwaque_cc_library(
         "//src/model:position",
         "//src/runtime:error",
         "//src/runtime:file_position",
+        "//src/runtime:time",
         "@boost//:intrusive",
         "@seastar",
     ],
+)
+
+kwaque_cc_library(
+    name = "unsealed_bytes",
+    hdrs = ["unsealed_bytes.h"],
+    visibility = ["//src/storage/tests:__pkg__"],
+    deps = ["//src/base"],
 )
 
 kwaque_cc_library(
@@ -1465,6 +1572,7 @@ kwaque_cc_library(
     hdrs = ["segment_run.h"],
     visibility = ["//src/storage/tests:__pkg__"],
     deps = [
+        ":device_placement",
         ":footer_format",
         ":format_context",
         ":local_generation",
@@ -1576,6 +1684,7 @@ kwaque_cc_library(
     name = "segment_immutable",
     srcs = ["segment_immutable.cc"],
     hdrs = ["segment_immutable.h"],
+    visibility = ["//src/storage/tests:__pkg__"],
     deps = [
         ":footer_format",
         ":local_metadata",
@@ -1595,8 +1704,22 @@ kwaque_cc_library(
 )
 
 kwaque_cc_library(
+    name = "segment_leaf",
+    srcs = ["segment_leaf.cc"],
+    hdrs = ["segment_leaf.h"],
+    visibility = ["//src/storage/tests:__pkg__"],
+    deps = [
+        ":format_internal",
+        "//src/codec:digest",
+        "//src/codec:xxh3",
+        "//src/model:position",
+    ],
+)
+
+kwaque_cc_library(
     name = "segment_seal",
     hdrs = ["segment_seal.h"],
+    visibility = ["//src/storage/tests:__pkg__"],
     deps = [
         ":completed_retry",
         ":footer_format",
@@ -1605,6 +1728,7 @@ kwaque_cc_library(
         ":local_types",
         ":page_ref",
         ":segment_immutable",
+        ":segment_leaf",
         "//src/base",
         "//src/base:error",
         "//src/bytes:fragmented_buffer",
@@ -1620,6 +1744,7 @@ kwaque_cc_library(
     visibility = ["//src/storage/tests:__pkg__"],
     deps = [
         ":completion_resources",
+        ":device_latch",
         ":footer_format",
         ":local_bundle",
         ":local_generation",
@@ -1631,6 +1756,7 @@ kwaque_cc_library(
         ":local_spares",
         ":local_store_config",
         ":local_types",
+        ":retry_lookup",
         ":segment_data",
         ":segment_format",
         ":segment_group",
@@ -1655,6 +1781,8 @@ kwaque_cc_library(
         "//src/runtime:first_failure",
         "//src/runtime:shard_affinity",
         "//src/runtime:time",
+        "//src/runtime:waiting",
+        "@boost//:intrusive",
         "@seastar",
     ],
 )
@@ -1732,9 +1860,14 @@ kwaque_cc_library(
     ],
     visibility = ["//src/storage/tests:__pkg__"],
     deps = [
+        ":device_latch",
+        ":device_placement",
+        ":footer_format",
+        ":fragment_table",
         ":local_discovery",
         ":local_generation",
         ":local_id_allocator",
+        ":local_metadata",
         ":local_metadata_file",
         ":local_publication",
         ":local_store_inspection",
@@ -1744,17 +1877,23 @@ kwaque_cc_library(
         ":retention",
         ":retry_summary",
         ":segment_format",
+        ":segment_immutable",
+        ":segment_leaf",
         ":segment_writer",
         ":segment_writer_state",
         ":storage_scan",
         ":table_view",
         ":wal_format",
         ":wal_writer",
+        ":workload_budget",
         "//src/base",
         "//src/base:error",
         "//src/base:invariant",
         "//src/bytes:fragmented_buffer_builder",
         "//src/codec:xxh3",
+        "//src/runtime:file_error",
+        "//src/runtime:waiting",
+        "@boost//:intrusive",
         "@seastar",
     ],
 )
@@ -1786,12 +1925,15 @@ kwaque_cc_library(
     ],
     deps = [
         ":completed_retry",
+        ":device_latch",
+        ":device_placement",
         ":encoded_batch",
         ":format_context",
         ":local_append_verdict",
         ":placement_statistics",
         ":retry_summary",
         ":segment_group",
+        ":segment_leaf",
         ":segment_writer",
         ":segment_writer_state",
         ":table_view",
@@ -1807,6 +1949,9 @@ kwaque_cc_library(
         "//src/codec:cooperative",
         "//src/codec:limits",
         "//src/model:position",
+        "//src/runtime:abort_subscription",
+        "//src/runtime:deadline_wheel",
+        "//src/runtime:deadlines",
         "//src/runtime:error",
         "//src/runtime:file",
         "//src/runtime:file_error",
@@ -1814,7 +1959,8 @@ kwaque_cc_library(
         "//src/runtime:shard_affinity",
         "//src/runtime:task_scope",
         "//src/runtime:time",
-        "//src/runtime:timer",
+        "//src/runtime:waiting",
+        "@boost//:intrusive",
         "@seastar",
     ],
 )
@@ -1825,6 +1971,7 @@ kwaque_cc_library(
     hdrs = ["checkpoint.h"],
     visibility = ["//src/storage/tests:__pkg__"],
     deps = [
+        ":device_latch",
         ":footer_format",
         ":format_context",
         ":local_append",
@@ -1861,6 +2008,8 @@ kwaque_cc_library(
         "//src/runtime:shard_affinity",
         "//src/runtime:task_scope",
         "//src/runtime:time",
+        "//src/runtime:waiting",
+        "@boost//:intrusive",
         "@seastar",
     ],
 )
@@ -1878,11 +2027,13 @@ kwaque_cc_library(
         ":local_paths",
         ":local_root",
         ":local_types",
+        ":page_cache",
         ":page_ref",
         ":workload_budget",
         "//src/base",
         "//src/base:error",
         "//src/codec:cooperative",
+        "//src/codec:limits",
         "//src/model:batch_identity",
         "//src/runtime:error",
         "@seastar",

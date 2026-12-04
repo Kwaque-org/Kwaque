@@ -70,6 +70,14 @@ parse_local_sequence_name(std::string_view, bool metadata);
 validate_local_path(const runtime::file_path&);
 [[nodiscard]] runtime::result<runtime::file_path>
 local_child_path(const runtime::file_path&, const runtime::file_name&);
+// The directory that holds `path`: all of it before its last '/'. Every path
+// a store names below its root has one.
+[[nodiscard]] inline runtime::file_path
+local_parent_path(const runtime::file_path& path) {
+    return runtime::file_path::make(
+             path.value().substr(0, path.value().rfind('/')))
+      .value();
+}
 [[nodiscard]] runtime::result<runtime::file_name> local_temporary_name(
   const runtime::file_name&,
   local_publication_generation,
@@ -119,6 +127,11 @@ public:
     spare(std::uint32_t shard, model::wal_incarnation_id) const;
     [[nodiscard]] runtime::result<runtime::file_path>
     spare(std::uint32_t shard, local_segment_name) const;
+    // A shard's reserve on the device that holds its control record, beside
+    // that record: bytes held for its control and decision publications on
+    // a device with no room left (see local_control_owner::reserve()).
+    [[nodiscard]] runtime::result<runtime::file_path>
+    reserve(std::uint32_t shard) const;
 
 private:
     explicit local_paths(runtime::file_path root) noexcept
@@ -198,6 +211,41 @@ path_checkpoint(codec::cooperative_work& work) {
     const auto ready = work.poll();
     if (!ready) co_return runtime::failure(path_error(ready.error().code()));
     co_return runtime::result<void>{};
+}
+// Unlinks the file at `path` with no directory sync: one a crash brings
+// back is removed again by whoever lists its directory next. Succeeds when
+// it is gone, or was already. Its failure is answered, and so is an
+// exception of a family an operation expects, as its code (see
+// recognized()); any other is a defect, and leaves as itself. It is a
+// write-side step: an owner that shares its device's latch keeps the
+// failure there (latched()), as for any other.
+template<runtime::file_system_backend Backend>
+seastar::future<runtime::result<void>>
+unlink_file(Backend& files, runtime::file_path path) {
+    runtime::result<void> removed{};
+    try {
+        removed = co_await files.remove_file(path);
+    } catch (...) {
+        removed = runtime::failure(recognized_or_rethrown());
+    }
+    if (!removed && removed.error().code() == errc::not_found)
+        co_return runtime::result<void>{};
+    co_return removed;
+}
+// Unlinks one file of a shard's sequence directory of `kind` under `root`,
+// as unlink_file() does.
+template<runtime::file_system_backend Backend>
+seastar::future<runtime::result<void>> unlink_sequence_file(
+  Backend& files,
+  runtime::file_path root,
+  std::uint32_t shard,
+  local_sequence_file kind,
+  std::uint64_t sequence) {
+    const auto paths = local_paths::make(std::move(root));
+    if (!paths) co_return runtime::failure(paths.error());
+    auto path = paths->sequence_file(shard, kind, sequence);
+    if (!path) co_return runtime::failure(path.error());
+    co_return co_await unlink_file(files, std::move(*path));
 }
 } // namespace detail
 

@@ -11,8 +11,11 @@
 
 namespace kwaque::storage {
 storage_metrics::storage_metrics(
-  std::span<const metric_source> sources, placement_reader placement)
-  : placement_(std::move(placement)) {
+  std::span<const metric_source> sources,
+  placement_reader placement,
+  tail_reads_reader tail_reads)
+  : placement_(std::move(placement))
+  , tail_reads_(std::move(tail_reads)) {
     if (sources.empty() || sources.size() > sources_.size())
         throw std::invalid_argument("invalid storage metric source count");
     for (const auto& source : sources) {
@@ -41,7 +44,7 @@ void storage_metrics::start() {
     try {
         metrics_.emplace();
         std::vector<metrics::metric_definition> definitions;
-        definitions.reserve(placement_ ? 30 : 11);
+        definitions.reserve(11 + (placement_ ? 19 : 0) + (tail_reads_ ? 1 : 0));
         const std::vector<metrics::label> aggregate{metrics::shard_label};
         const auto gauge = [&](metric_id id, auto read) {
             const auto& descriptor = *descriptor_for(id);
@@ -174,6 +177,19 @@ void storage_metrics::start() {
             placed(
               metric_id::storage_unsynced_wal_files,
               [](const auto& placed) { return placed.unsynced_files; });
+        }
+        if (tail_reads_) {
+            const auto& descriptor = *descriptor_for(
+              metric_id::storage_tail_device_reads_total);
+            definitions.emplace_back(
+              metrics::make_counter(
+                seastar::sstring{descriptor.name},
+                [this] {
+                    assert_current();
+                    return tail_reads_();
+                },
+                metrics::description(seastar::sstring{descriptor.help}))
+                .aggregate(aggregate));
         }
         metrics_->add_group(
           seastar::sstring{descriptor_for(metric_id::storage_active)->group},

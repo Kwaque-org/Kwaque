@@ -94,10 +94,6 @@ void write_local_cursor(
     write_id<Offset>(out, cursor.incarnation());
     store<Offset + 16>(out, cursor.position().value());
 }
-[[nodiscard]] codec::result<local_root_reference>
-read_local_root(const std::array<char, 60>&, codec::field_context);
-void write_local_root(
-  std::array<char, 60>&, const local_root_reference&) noexcept;
 template<std::size_t Offset, std::size_t N>
 void write_local_footer(
   std::array<char, N>& out, const local_footer_reference& footer) noexcept {

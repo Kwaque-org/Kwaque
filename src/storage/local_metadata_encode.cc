@@ -58,16 +58,9 @@ public:
         return value.predecessor ? wal<true>(value) : wal<false>(value);
     }
     auto operator()(const local_segment_descriptor& value) {
-        detail::write_sc<72>(fixed_, value.segment);
-        store<152>(fixed_, value.physical_origin.value());
-        store<160>(
-          fixed_, static_cast<std::uint32_t>(value.alignment.bytes().value()));
-        store<164>(fixed_, static_cast<std::uint16_t>(value.profile));
-        store<166>(fixed_, value.record_profile);
-        store<168>(fixed_, static_cast<std::uint8_t>(value.layout));
-        store<169>(fixed_, value.retry_depth);
-        store<176>(fixed_, value.maximum_data_bytes.value());
-        store<184>(fixed_, value.maximum_lifetime.nanoseconds());
+        std::array<char, detail::local_descriptor_payload_bytes> raw{};
+        detail::write_local_descriptor(raw, value);
+        std::copy(raw.begin(), raw.end(), fixed_.begin() + 72);
         return scalar<192>();
     }
     auto operator()(const local_object_publication& value) {

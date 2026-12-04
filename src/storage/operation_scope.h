@@ -3,6 +3,7 @@
 
 #include "src/base/invariant.h"
 #include "src/base/units.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/first_failure.h"
 #include "src/runtime/task_scope.h"
 #include "src/storage/statistics.h"
@@ -119,8 +120,10 @@ public:
             request_stop();
             return {};
         }
-        shutdown_subscription_ = source.subscribe(
-          [this] noexcept { request_stop(); });
+        shutdown_subscription_ = runtime::subscribe(
+          source, [this](const std::optional<std::exception_ptr>&) noexcept {
+              request_stop();
+          });
         shutdown_bound_ = true;
         if (!shutdown_subscription_ && source.abort_requested()) request_stop();
         return {};

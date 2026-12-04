@@ -6,6 +6,7 @@
 #include "src/model/position.h"
 #include "src/runtime/error.h"
 #include "src/runtime/file_position.h"
+#include "src/runtime/time.h"
 #include "src/storage/page_cache.h"
 #include "src/storage/segment_run.h"
 #include "src/storage/sparse_index.h"
@@ -141,14 +142,16 @@ struct segment_reader_config final {
 };
 
 // One batch, whole: the bytes of its encoded form as they were written, a
-// share of the run they were read in. `held` keeps those bytes where they
-// are for as long as the batch lives, whatever becomes of the session, of
-// the run's place in the cache, or of the cache; it is not a way to the run.
-// `charged` is the batch's part in what its read's reader is charged: see
-// segment_read.
+// share of the run they were read in, and the broker time its block was
+// stamped with when it was appended, which never decreases along a range's
+// batches. `held` keeps those bytes where they are for as long as the batch
+// lives, whatever becomes of the session, of the run's place in the cache,
+// or of the cache; it is not a way to the run. `charged` is the batch's part
+// in what its read's reader is charged: see segment_read.
 struct segment_read_batch final {
     model::range_logical_span logical;
     model::segment_relative_span physical;
+    runtime::wall_time append_time;
     bytes::fragmented_buffer bytes;
     cache_hold<segment_run> held;
     std::optional<workload_reservation> charged{};
@@ -250,6 +253,21 @@ public:
 
     // Sessions in the list.
     [[nodiscard]] std::size_t size() const noexcept { return open_.size(); }
+    // Sessions in the list that are in use: in a read, or opened and not
+    // yet asked for one, which their holder is about to ask for. An owner
+    // none of whose sessions is may let them go at once, see revoke().
+    [[nodiscard]] std::size_t in_use() const noexcept {
+        return reading_ + fresh_;
+    }
+    // `idle` is told, with `context`, each time the last session in use in
+    // the list stops being so, and each time a session in the list is
+    // destroyed by its holder. It must not throw, and is told from inside
+    // the read, or the destructor: it may wake a waiter and do nothing
+    // more.
+    void watch(void (*idle)(void*) noexcept, void* context) noexcept {
+        idle_ = idle;
+        idle_context_ = context;
+    }
 
     // The segment was sealed at `end` in its file, where its records end at
     // `records`. From here on every session in the list reads through its
@@ -289,6 +307,9 @@ private:
       boost::intrusive::
         member_hook<link, boost::intrusive::list_member_hook<>, &link::listed>>
       open_;
+    std::size_t reading_{0}, fresh_{0};
+    void (*idle_)(void*) noexcept {nullptr};
+    void* idle_context_{nullptr};
 };
 
 // One reader's session on one segment: it reads whole batches forward from
@@ -355,15 +376,16 @@ public:
 
     // The bounds the reads after this take, which a read in flight does
     // not: as a stream's reader stays open and is given a new upper bound
-    // for each read. `durable` and `visible` never move back. `sealed` is
-    // given once, at or past every batch the session returned, and fixes
-    // `durable` from then on. For a segment still appended to, `durable`
-    // is never past what its runs say is durable in at least one place.
-    // Refused with invalid_argument, and nothing changed, for bounds that
-    // break any of that, and for a session whose bound was cut to what its
-    // copy holds; with closed for one that was revoked.
+    // for each read. What its caller may see becomes `visible`, which never
+    // moves back. Where what is durable in at least one place ends is not
+    // the caller's to say: for a segment still appended to it is what its
+    // runs say now, and a sealed session reads to its sealed end, which its
+    // segment's owner gave it. Neither moves back. Refused with
+    // invalid_argument, and nothing changed, for a `visible` below the
+    // session's, and for a session whose bound was cut to what its copy
+    // holds; with closed for one that was revoked. Nothing is allocated.
     [[nodiscard]] runtime::result<void>
-    extend(const segment_read_bounds& bounds) noexcept;
+    extend(model::range_logical_end visible) noexcept;
 
     // Batches from the one a reader that wants the request's offset is
     // given, in order, while they lie below the session's bounds and fit

@@ -235,24 +235,9 @@ seastar::future<codec::result<void>> validate_local_payload(
     } else if (
       const auto* value = std::get_if<local_segment_descriptor>(&payload)) {
         if (
-          auto code = scalar_code(
-            static_cast<std::uint16_t>(value->profile), 1, c);
-          !code)
-            co_return code;
-        if (auto code = scalar_code(value->record_profile, 1, c); !code)
-            co_return code;
-        if (
-          auto code = scalar_code(
-            static_cast<std::uint8_t>(value->layout), 2, c);
-          !code)
-            co_return code;
-        if (segment_alignment && value->alignment != *segment_alignment)
-            co_return wrong();
-        if (value->maximum_lifetime.nanoseconds() == 0 || value->maximum_data_bytes.value()
-            < value->alignment.bytes().value() * (value->layout == local_layout_kind::initial ? 4U : 2U)
-            || (value->layout == local_layout_kind::initial && value->physical_origin.value() != 0)
-            || value->retry_depth == 0 || value->retry_depth > maximum_retry_depth)
-            co_return bad();
+          auto valid = validate_local_descriptor(*value, segment_alignment, c);
+          !valid)
+            co_return valid;
     } else if (
       const auto* value = std::get_if<local_object_publication>(&payload)) {
         if (
@@ -585,6 +570,79 @@ read_local_root(const std::array<char, 60>& raw, codec::field_context c) {
         *pages,
         codec::immutable_object_digest{*digest}),
       c);
+}
+void write_local_descriptor(
+  std::array<char, local_descriptor_payload_bytes>& out,
+  const local_segment_descriptor& value) noexcept {
+    write_sc<0>(out, value.segment);
+    store<80>(out, value.physical_origin.value());
+    store<88>(out, static_cast<std::uint32_t>(value.alignment.bytes().value()));
+    store<92>(out, static_cast<std::uint16_t>(value.profile));
+    store<94>(out, value.record_profile);
+    store<96>(out, static_cast<std::uint8_t>(value.layout));
+    store<97>(out, value.retry_depth);
+    store<104>(out, value.maximum_data_bytes.value());
+    store<112>(out, value.maximum_lifetime.nanoseconds());
+}
+codec::result<local_segment_descriptor> read_local_descriptor(
+  const std::array<char, local_descriptor_payload_bytes>& raw,
+  codec::field_context c) {
+    auto sc = read_local_segment<0>(raw, c);
+    if (!sc) return codec::failure(sc.error());
+    auto alignment = page_wire(
+      storage_alignment::make(byte_count{load<88, std::uint32_t>(raw)}), c, 88);
+    if (!alignment) return codec::failure(alignment.error());
+    if (load<72, std::uint64_t>(raw) != 0)
+        return codec::failure(page_error(errc::malformed_data, c, 72));
+    const auto depth = load<97, std::uint8_t>(raw);
+    if (depth == 0 || depth > maximum_retry_depth)
+        return codec::failure(page_error(errc::malformed_data, c, 97));
+    if (!std::all_of(
+          raw.begin() + 98, raw.begin() + 104, [](char b) { return b == 0; }))
+        return codec::failure(page_error(errc::malformed_data, c, 98));
+    return local_segment_descriptor{
+      *sc,
+      model::segment_relative_end{load<80, std::uint64_t>(raw)},
+      *alignment,
+      static_cast<storage_profile>(load<92, std::uint16_t>(raw)),
+      load<94, std::uint16_t>(raw),
+      static_cast<local_layout_kind>(load<96, std::uint8_t>(raw)),
+      depth,
+      byte_count{load<104, std::uint64_t>(raw)},
+      runtime::monotonic_duration{load<112, std::uint64_t>(raw)}};
+}
+codec::result<void> validate_local_descriptor(
+  const local_segment_descriptor& value,
+  std::optional<storage_alignment> segment_alignment,
+  codec::field_context c) {
+    if (
+      auto code = scalar_code(static_cast<std::uint16_t>(value.profile), 1, c);
+      !code)
+        return code;
+    if (auto code = scalar_code(value.record_profile, 1, c); !code) return code;
+    if (
+      auto code = scalar_code(static_cast<std::uint8_t>(value.layout), 2, c);
+      !code)
+        return code;
+    if (segment_alignment && value.alignment != *segment_alignment)
+        return codec::failure(page_error(errc::wrong_context, c));
+    if (
+      value.maximum_lifetime.nanoseconds() == 0
+      || value.maximum_data_bytes.value()
+           < value.alignment.bytes().value()
+               * (value.layout == local_layout_kind::initial ? 4U : 2U)
+      || (value.layout == local_layout_kind::initial && value.physical_origin.value() != 0)
+      || value.retry_depth == 0 || value.retry_depth > maximum_retry_depth)
+        return codec::failure(page_error(errc::malformed_data, c));
+    return {};
+}
+void write_local_footer_reference(
+  std::array<char, 48>& out, const local_footer_reference& footer) noexcept {
+    write_local_footer<0>(out, footer);
+}
+codec::result<local_footer_reference> read_local_footer_reference(
+  const std::array<char, 48>& raw, codec::field_context c) {
+    return read_local_footer<0>(raw, c);
 }
 void write_local_root(
   std::array<char, 60>& out, const local_root_reference& ref) noexcept {

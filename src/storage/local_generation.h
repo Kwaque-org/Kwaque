@@ -106,6 +106,11 @@ public:
     local_generation_owner& operator=(const local_generation_owner&) = delete;
     ~local_generation_owner();
     [[nodiscard]] runtime::result<local_generation_pin> pin();
+    // Pins alive now, shared ones and the copies data reads hold included;
+    // and those of the root of `kind` it holds open, none when it holds
+    // none.
+    [[nodiscard]] std::uint32_t pins() const noexcept;
+    [[nodiscard]] std::uint32_t root_pins(local_root_kind kind) const noexcept;
     void retire() noexcept;
     [[nodiscard]] seastar::future<runtime::result<void>> close();
     template<runtime::file_system_backend Backend, local_directory_owner Owner>

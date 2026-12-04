@@ -1,7 +1,10 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/runtime/waiting.h"
 #include "src/storage/local_control.h"
+
+#include <boost/intrusive/list.hpp>
 
 namespace kwaque::storage {
 namespace detail {
@@ -115,24 +118,52 @@ private:
       codec::cooperative_work& work) {
         assert_current();
         using result_type = runtime::result<detail::local_id_type<High>>;
-        auto reject = [](runtime::operation_error error) {
+        if (auto admitted = admits(work); !admitted)
             return seastar::make_ready_future<result_type>(
-              runtime::failure(error));
-        };
-        if (closing_ || closed_)
-            return reject(detail::path_error(errc::closed));
-        // Cached IDs remain reserved, but a fenced/closed control cannot admit
-        // further work, including the allocation fast path.
-        if (auto state = control_.snapshot(); !state)
-            return reject(state.error());
-        if (auto ready = work.poll(); !ready)
-            return reject(detail::path_error(ready.error().code()));
+              runtime::failure(admitted.error()));
         // A range with IDs left serves them while another range refills:
-        // the refill edits its own high mark only. One refill at a time.
+        // the refill edits its own high mark only. One refill at a time: an
+        // allocation that finds one in flight joins it and asks again once
+        // it ends.
         if (range.remaining != 0)
             return seastar::make_ready_future<result_type>(serve(range));
-        if (busy_) return reject(detail::path_error(errc::queue_full));
+        if (busy_) return after_refill(range, member, work, operations_.hold());
         return refill(range, member, work, operations_.hold());
+    }
+    // Whether an allocation is admitted: the allocator open and its control
+    // and `work` too. Cached IDs remain reserved, but a fenced/closed
+    // control cannot admit further work, including the allocation fast path.
+    [[nodiscard]] runtime::result<void>
+    admits(codec::cooperative_work& work) const {
+        if (closing_ || closed_)
+            return runtime::failure(detail::path_error(errc::closed));
+        if (auto state = control_.snapshot(); !state)
+            return runtime::failure(state.error());
+        if (auto ready = work.poll(); !ready)
+            return runtime::failure(detail::path_error(ready.error().code()));
+        return {};
+    }
+    // The joiner holds the gate as the refill does, so a close returns only
+    // once every allocation that joined has resumed and left. Once no refill
+    // runs it is admitted again, then served from its range or refills it
+    // itself: one wait for each refill that ran before it, and no frame
+    // more.
+    template<typename High>
+    seastar::future<runtime::result<detail::local_id_type<High>>> after_refill(
+      detail::local_id_range<High>& range,
+      High local_shard_control::* member,
+      codec::cooperative_work& work,
+      seastar::gate::holder holder) {
+        while (busy_) {
+            runtime::waiter<void> refilled;
+            runtime::no_deadlines* none = nullptr;
+            static_cast<void>(
+              co_await refilled.enlist(refilled_, nullptr, none, std::nullopt));
+        }
+        if (auto admitted = admits(work); !admitted)
+            co_return runtime::failure(admitted.error());
+        if (range.remaining != 0) co_return serve(range);
+        co_return co_await refill(range, member, work, std::move(holder));
     }
     template<typename High>
     seastar::future<runtime::result<detail::local_id_type<High>>> refill(
@@ -141,7 +172,11 @@ private:
       codec::cooperative_work& work,
       seastar::gate::holder holder) {
         busy_ = true;
-        auto idle = seastar::defer([this] noexcept { busy_ = false; });
+        auto idle = seastar::defer([this] noexcept {
+            busy_ = false;
+            while (!refilled_.empty())
+                static_cast<void>(refilled_.front().tell({}));
+        });
         static_cast<void>(holder);
         High start{};
         std::uint32_t count = block_size_;
@@ -165,8 +200,10 @@ private:
           work);
         if (auto done = result.failure.outcome(); !done)
             co_return runtime::failure(done.error());
+        // Durable or failed, as every publication is.
         if (result.disposition != local_publication_disposition::durable)
-            co_return runtime::failure(detail::path_error(errc::io_failure));
+            co_return runtime::failure(
+              detail::path_error(errc::invariant_violation));
         // A failed/ambiguous publication never installs a serveable range.
         range = {start, count};
         co_return serve(range);
@@ -179,6 +216,10 @@ private:
     detail::local_id_range<local_decision_high> decision_;
     detail::local_id_range<local_deletion_high> deletion_;
     seastar::gate operations_;
+    // Allocations that joined the refill in flight.
+    boost::intrusive::
+      list<runtime::waiter<void>, boost::intrusive::constant_time_size<false>>
+        refilled_;
     bool busy_{false}, closing_{false}, closed_{false};
 };
 } // namespace kwaque::storage

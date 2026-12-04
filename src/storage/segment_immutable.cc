@@ -4,6 +4,15 @@
 #include "src/storage/local_paths.h"
 
 namespace kwaque::storage {
+bool sealed_root_matches(
+  const sealed_footer& root,
+  const segment_immutable_expectation& expected) noexcept {
+    return root.coverage() == expected.coverage
+           && root.extent_digest() == expected.digest
+           && root.location().position == expected.coverage.bytes().end()
+           && root.encoded_extent().end() == expected.file_end;
+}
+
 seastar::future<runtime::result<verified_extent>> verify_segment_immutable(
   runtime::file& file,
   const sealed_footer& root,
@@ -17,10 +26,7 @@ seastar::future<runtime::result<verified_extent>> verify_segment_immutable(
       || limits.metadata_remaining > limits.operation_remaining)
         co_return runtime::failure(detail::path_error(errc::invalid_argument));
     if (
-      root.coverage() != expected.coverage
-      || root.extent_digest() != expected.digest
-      || root.location().position != expected.coverage.bytes().end()
-      || root.encoded_extent().end() != expected.file_end
+      !sealed_root_matches(root, expected)
       || (layout != local_layout_kind::initial && layout != local_layout_kind::rewrite))
         co_return runtime::failure(detail::path_error(errc::wrong_context));
     auto size = co_await file.size();

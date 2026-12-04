@@ -8,6 +8,8 @@
 #include "src/storage/local_metadata_layout.h"
 #include "src/storage/local_types.h"
 
+#include <array>
+#include <cstddef>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -381,4 +383,32 @@ probe_local_metadata(
   codec::cooperative_work&,
   codec::field_context = {},
   codec::input_boundary = codec::input_boundary::open);
+
+namespace detail {
+// Members of these records, written and read here for whatever else keeps
+// one of them: the segment descriptor's payload as its descriptor file holds
+// it, and a publication's footer and root references. Each read checks what
+// the record's reader checks of that member; a descriptor read checks its
+// wire fields, and validate_local_descriptor() its values.
+inline constexpr std::size_t local_descriptor_payload_bytes{120};
+void write_local_descriptor(
+  std::array<char, local_descriptor_payload_bytes>&,
+  const local_segment_descriptor&) noexcept;
+[[nodiscard]] codec::result<local_segment_descriptor> read_local_descriptor(
+  const std::array<char, local_descriptor_payload_bytes>&,
+  codec::field_context);
+// `segment_alignment`, when given, is the one the descriptor must have.
+[[nodiscard]] codec::result<void> validate_local_descriptor(
+  const local_segment_descriptor&,
+  std::optional<storage_alignment> segment_alignment,
+  codec::field_context);
+void write_local_footer_reference(
+  std::array<char, 48>&, const local_footer_reference&) noexcept;
+[[nodiscard]] codec::result<local_footer_reference>
+read_local_footer_reference(const std::array<char, 48>&, codec::field_context);
+[[nodiscard]] codec::result<local_root_reference>
+read_local_root(const std::array<char, 60>&, codec::field_context);
+void write_local_root(
+  std::array<char, 60>&, const local_root_reference&) noexcept;
+} // namespace detail
 } // namespace kwaque::storage

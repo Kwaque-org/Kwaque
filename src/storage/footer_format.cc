@@ -8,8 +8,6 @@ namespace kwaque::storage {
 namespace {
 using detail::load;
 using detail::store;
-constexpr codec::envelope_extent_limits footer_limits{
-  byte_count{64_KiB}, byte_count{64_KiB}};
 using footer_fixed = std::array<char, durable_footer_fixed_bytes.value()>;
 codec::error at(
   errc code,
@@ -274,7 +272,7 @@ seastar::future<codec::result<encoded_durable_footer>> encode_durable_footer(
       envelope_placement::ends_span,
       expected.history.alignment,
       work.policy(),
-      footer_limits);
+      durable_footer_limits);
     if (!layout)
         co_return codec::failure(
           codec::detail::allocation_cost_error(
@@ -434,7 +432,7 @@ struct footer_reader final {
             envelope_placement::ends_span,
             expected.history.alignment,
             work.policy(),
-            footer_limits),
+            durable_footer_limits),
           context,
           footer_field::padding,
           212);
@@ -485,7 +483,7 @@ seastar::future<codec::result<durable_footer>> decode_durable_footer(
     return codec::decode_envelope<durable_footer>(
       input,
       codec::format_family::durable_boundary_footer,
-      footer_limits,
+      durable_footer_limits,
       memory,
       work,
       footer_reader{expected, *start},

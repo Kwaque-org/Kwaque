@@ -1,9 +1,24 @@
 #pragma once
 
+#include "src/base/units.h"
+#include "src/runtime/file.h"
+#include "src/storage/device_latch.h"
 #include "src/storage/local_store_bootstrap.h"
 #include "src/storage/segment_format.h"
 
 namespace kwaque::storage {
+// The least alignment a data device's segments take: a 512e device writes a
+// 4 KiB physical block whole, so a footer that shares one with the next
+// group's write would be rewritten under it.
+inline constexpr byte_count minimum_device_segment_alignment_bytes{4_KiB};
+// The alignment of segments on a data device whose files report `geometry`:
+// the largest of its write, read and overwrite DMA alignments, at least 4 KiB.
+// A device whose files need more than every footer can pad to
+// (maximum_segment_alignment_bytes) is refused as unsupported_format, with
+// the limit and the alignment it needs; its caller names the device.
+[[nodiscard]] runtime::result<storage_alignment>
+device_segment_alignment(const runtime::file_geometry& geometry) noexcept;
+
 // These common fields must agree. Physical origin, layout, record profile and
 // lifetime/size policy remain independently supplied descriptor facts; the
 // segment header has no representation of them.
@@ -22,6 +37,8 @@ struct local_loaded_segment final {
 // identity. Installs only the descriptor; data creation and append admission
 // remain the segment owner's responsibility after successful durability.
 // Existing final names, including byte-identical ones, are never overwritten.
+// Its directories and its publication keep their failures in `latch`, the
+// latch of spec's device (latched()); none for an owner that holds no latch.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<local_publication_outcome> publish_local_segment_descriptor(
   Backend& files,
@@ -32,7 +49,8 @@ seastar::future<local_publication_outcome> publish_local_segment_descriptor(
   segment_header header,
   workload_budget& budget,
   local_store_io_limits limits,
-  codec::cooperative_work& work) {
+  codec::cooperative_work& work,
+  device_latch_ptr latch) {
     local_publication_outcome output;
     auto valid = validate_local_segment(spec, shard, descriptor, header);
     if (!valid) {
@@ -103,13 +121,13 @@ seastar::future<local_publication_outcome> publish_local_segment_descriptor(
     // Required parent exists from bootstrap. Each introduced edge receives a
     // checked parent barrier before a descriptor can depend on it.
     valid = co_await detail::ensure_local_directory(
-      files, spec, segments, leaf(bucket), work);
+      files, spec, segments, leaf(bucket), work, latch);
     if (!valid) {
         output.failure.observe(valid);
         co_return output;
     }
     valid = co_await detail::ensure_local_directory(
-      files, spec, bucket, leaf(directory), work);
+      files, spec, bucket, leaf(directory), work, latch);
     if (!valid) {
         output.failure.observe(valid);
         co_return output;
@@ -119,7 +137,8 @@ seastar::future<local_publication_outcome> publish_local_segment_descriptor(
       spec,
       directory,
       runtime::file_name::make("objects").value(),
-      work);
+      work,
+      latch);
     if (!valid) {
         output.failure.observe(valid);
         co_return output;
@@ -138,6 +157,7 @@ seastar::future<local_publication_outcome> publish_local_segment_descriptor(
        leaf(*path),
        runtime::file_rename_policy::no_replace,
        {}}};
+    publisher.share_device_latch(std::move(latch));
     try {
         output = co_await publisher.publish(
           {metadata_header.owner(), metadata_header.generation(), {}},

@@ -26,6 +26,18 @@ codec::error at(
 }
 constexpr codec::envelope_extent_limits header_limits{
   byte_count{64_KiB}, byte_count{64_KiB}};
+// A segment header's layout: its fixed body padded to the alignment, where
+// the segment's data starts.
+result<aligned_envelope_layout> header_layout(
+  storage_alignment alignment, const codec::limits& policy) noexcept {
+    return aligned_envelope_layout::make(
+      {byte_count{codec::envelope_prefix_bytes},
+       segment_header_fixed_bytes,
+       {}},
+      alignment,
+      policy,
+      header_limits);
+}
 codec::envelope_extent_limits block_limits(const codec::limits& policy) {
     const auto config = policy.config();
     return {
@@ -340,6 +352,13 @@ result<void> validate_initial_append(
     return {};
 }
 
+result<runtime::file_position> segment_data_start(
+  storage_alignment alignment, const codec::limits& policy) noexcept {
+    const auto layout = header_layout(alignment, policy);
+    if (!layout) return failure(layout.error());
+    return runtime::file_position{layout->encoded_bytes().value()};
+}
+
 seastar::future<codec::result<fragmented_buffer>> encode_segment_header(
   segment_header header,
   codec::cooperative_work& work,
@@ -355,13 +374,7 @@ seastar::future<codec::result<fragmented_buffer>> encode_segment_header(
         co_return codec::failure(ready.error());
     if (auto ready = work.poll(anchor); !ready)
         co_return codec::failure(ready.error());
-    const auto layout = aligned_envelope_layout::make(
-      {byte_count{codec::envelope_prefix_bytes},
-       segment_header_fixed_bytes,
-       {}},
-      header.alignment(),
-      work.policy(),
-      header_limits);
+    const auto layout = header_layout(header.alignment(), work.policy());
     if (!layout)
         co_return codec::failure(
           codec::detail::allocation_cost_error(

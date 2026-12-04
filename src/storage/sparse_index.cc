@@ -151,7 +151,7 @@ sparse_index_scrub::finish(std::uint32_t anchors) const noexcept {
 sparse_index_rebuild_limit::~sparse_index_rebuild_limit() {
     KWAQUE_INVARIANT(
       invariant_id{"KQ-INDEX-REBUILD-JOINED"},
-      running_ == 0,
+      running_ == 0 && units_.waiters() == 0,
       "index rebuild limit destroyed before its rebuilds were joined");
 }
 

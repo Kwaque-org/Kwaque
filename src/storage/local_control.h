@@ -1,9 +1,12 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/storage/device_latch.h"
+#include "src/storage/local_paths.h"
 #include "src/storage/local_store_bootstrap.h"
 
 #include <seastar/core/semaphore.hh>
+#include <seastar/core/shared_future.hh>
 #include <seastar/util/defer.hh>
 
 #include <memory>
@@ -155,9 +158,7 @@ public:
             auto failure = confirmed.failure.outcome();
             co_return runtime::failure(failure.error());
         }
-        auto parent = runtime::file_path::make(
-                        path->value().substr(0, path->value().rfind('/')))
-                        .value();
+        auto parent = local_parent_path(*path);
         co_return std::unique_ptr<local_control_owner>{new local_control_owner(
           files,
           owner,
@@ -291,6 +292,100 @@ public:
         assert_current();
         return fenced_;
     }
+    // Shares `latch`, the latch of the device the record is on, with the
+    // owners there (device_latch), once the shard's owners of that device
+    // run: what its publication meets that fails the device is kept in it,
+    // and an update after a failure kept there is refused with it before
+    // anything is touched, since a device that failed an I/O is trusted for
+    // no later proof. A start's updates, before then, have none.
+    void share_device_latch(device_latch_ptr latch) noexcept {
+        assert_current();
+        publisher_.share_device_latch(latch);
+        latch_ = std::move(latch);
+    }
+    // The shard's reserve on this record's device while it holds one: the
+    // bytes of the file the WAL writer keeps beside its own (see
+    // wal_writer_config::control_reserve_bytes). Nothing before a start
+    // made it, or once it was given up.
+    [[nodiscard]] std::optional<byte_count> reserve() const noexcept {
+        assert_current();
+        return reserve_;
+    }
+    // Gives the reserve up for a publication on this record's device that
+    // was refused for want of space with nothing of it visible
+    // (local_publication_outcome::space_refused): its file is unlinked and
+    // its directory synced, so that the file system may give its blocks to
+    // that publication, which its owner then asks once more, at once
+    // (space_given()). True when its bytes were given back, by this call or
+    // by one in flight it joined; false when none is held or its release
+    // failed, and then the refusal stands. What the release meets that
+    // fails the device is kept in the latch. Only the next start makes it
+    // again. Whoever joined a release is told its answer on every path out
+    // of it.
+    [[nodiscard]] seastar::future<bool> release_reserve() {
+        assert_current();
+        if (releasing_) co_return co_await releasing_->get_shared_future();
+        if (!reserve_ || closing_ || closed_) co_return false;
+        const auto holder = operations_.hold();
+        // Made before the reserve is let go: a release that cannot be
+        // joined leaves the reserve held.
+        releasing_.emplace();
+        reserve_.reset();
+        bool released = false;
+        const auto told = seastar::defer([this, &released] noexcept {
+            auto ended = std::move(*releasing_);
+            releasing_.reset();
+            ended.set_value(released);
+        });
+        try {
+            auto path = reserve_path();
+            const bool gone
+              = path
+                && latched(latch_, co_await detail::unlink_file(files_, *path));
+            if (gone) {
+                // A file system that frees an unlinked file's blocks once
+                // its removal is committed gives them back here.
+                auto parent = co_await files_.open_directory(
+                  local_parent_path(*path));
+                if (parent) {
+                    runtime::first_failure failed;
+                    try {
+                        failed.observe(
+                          latched(latch_, co_await parent->sync()));
+                    } catch (...) {
+                        failed.observe(std::current_exception());
+                    }
+                    // Closed whatever the sync did.
+                    try {
+                        static_cast<void>(co_await parent->close());
+                    } catch (...) {
+                        failed.observe(std::current_exception());
+                    }
+                    if (failed.exception())
+                        std::rethrow_exception(failed.exception());
+                    released = !failed.failed();
+                }
+            }
+        } catch (...) {
+            static_cast<void>(detail::recognized_or_rethrown());
+        }
+        co_return released;
+    }
+    // Whether a publication on this record's device that was refused for
+    // want of space with nothing of it visible (`space_refused`, see
+    // local_publication_outcome::space_refused) is asked once more, at
+    // once: the reserve, while one is held, is given up for it
+    // (release_reserve()), and no failure of the device was kept in `latch`
+    // since, the release's own included, since a device that failed an I/O
+    // is trusted for no later proof. Its owner then encodes it again and
+    // publishes it once. Every owner that publishes on this record's device
+    // asks here.
+    [[nodiscard]] seastar::future<bool>
+    space_given(bool space_refused, const device_latch_ptr& latch) {
+        assert_current();
+        if (!space_refused || !co_await release_reserve()) co_return false;
+        co_return latch_proof(latch).has_value();
+    }
     // Updates waiting for their turn behind the one in flight.
     [[nodiscard]] std::uint32_t waiting() const noexcept {
         assert_current();
@@ -306,6 +401,12 @@ public:
 private:
     friend class local_id_allocator<Backend, Owner>;
     friend class wal_writer<Backend, Owner>;
+    // Where the reserve is: beside this record, in the shard's directory.
+    [[nodiscard]] runtime::result<runtime::file_path> reserve_path() const {
+        auto paths = local_paths::make(spec_.root);
+        if (!paths) return runtime::failure(paths.error());
+        return paths->reserve(shard_);
+    }
     local_control_owner(
       Backend& files,
       Owner& owner,
@@ -466,10 +567,36 @@ private:
                     output.failure.observe(checked);
                     break;
                 }
+                // The device's failure kept since is this update's, and
+                // nothing is touched (share_device_latch()).
+                if (auto proved = latch_proof(latch_); !proved) {
+                    output.failure.observe(proved.error());
+                    break;
+                }
                 output = co_await publisher_.publish(
                   {header.owner(), *generation, current_.generation},
                   std::move(encoded->bytes),
                   work);
+                // Refused for want of space with nothing of it visible:
+                // asked once more at once, encoded again, once the reserve
+                // was given up for it (space_given()). A refusal with nothing
+                // visible does not fence the publisher, and only this
+                // owner's one update at a time publishes through it.
+                if (co_await space_given(output.space_refused, latch_)) {
+                    auto again = co_await encode_local_metadata(
+                      {header, spec_.identity.metadata_alignment},
+                      payload,
+                      work,
+                      limits_.operation_bytes,
+                      limits_.charge);
+                    if (again) {
+                        output = local_publication_outcome{};
+                        output = co_await publisher_.publish(
+                          {header.owner(), *generation, current_.generation},
+                          std::move(again->bytes),
+                          work);
+                    }
+                }
                 if (
                   output.disposition
                   == local_publication_disposition::durable) {
@@ -500,6 +627,12 @@ private:
     // Where the durable checkpoint ends, from its root.
     std::optional<local_wal_cursor> checkpoint_end_;
     local_file_publisher<Backend> publisher_;
+    // See share_device_latch().
+    device_latch_ptr latch_;
+    // See reserve() and release_reserve(): the bytes held, set by the WAL
+    // writer that made or found the file at a start; the release in flight.
+    std::optional<byte_count> reserve_;
+    std::optional<seastar::shared_promise<bool>> releasing_;
     seastar::gate operations_;
     // One update at a time, in call order.
     seastar::semaphore turn_{1};

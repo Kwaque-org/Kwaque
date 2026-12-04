@@ -108,6 +108,7 @@ enum class metric_id : std::uint16_t {
     storage_unsynced_bytes = 79,
     storage_unsynced_wal_files = 80,
     observability_events_suppressed_total = 81,
+    storage_tail_device_reads_total = 82,
 };
 
 struct metric_descriptor final {
@@ -122,7 +123,7 @@ struct metric_descriptor final {
     bool operator==(const metric_descriptor&) const = default;
 };
 
-inline constexpr std::size_t metric_inventory_size{81};
+inline constexpr std::size_t metric_inventory_size{82};
 inline constexpr std::string_view metric_workload_label{"workload"};
 inline constexpr std::array<std::string_view, 8> metric_workload_label_values{
   "foreground_protocol",
@@ -175,7 +176,7 @@ inline constexpr std::array<std::string_view, 21> metric_refusal_label_values{
   "closed",
   "unknown_producer",
 };
-inline constexpr std::size_t metric_series_per_shard{109};
+inline constexpr std::size_t metric_series_per_shard{110};
 
 // What one broker shard may register, as a share of the admin scrape caps:
 // three quarters of them, so a scrape never nears a cap. Seastar's own

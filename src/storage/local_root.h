@@ -8,11 +8,20 @@
 #include <memory>
 
 namespace kwaque::storage {
+// The most consume streams one shard serves at once.
+inline constexpr std::uint32_t maximum_consume_streams = 1'000'000;
+// The most pins of one root or generation any configuration allows: what a
+// shard serving the most streams derives, with its page cache running the
+// most loads (64) at once. A pin is a count and a reservation, with no
+// table, so the bound costs nothing until pins are held.
+inline constexpr std::uint32_t maximum_reader_pins
+  = 2 * (maximum_consume_streams + 64) + 8;
 struct local_reader_limits final {
     // Includes shared descendants retained by in-flight/returned page reads.
+    // Nothing waits for a pin: a shard sizes this so that no read meets it.
     std::uint32_t maximum_pins{64};
     [[nodiscard]] runtime::result<void> validate() const noexcept {
-        if (maximum_pins == 0 || maximum_pins > 4096)
+        if (maximum_pins == 0 || maximum_pins > maximum_reader_pins)
             return runtime::failure(detail::path_error(errc::invalid_argument));
         return {};
     }

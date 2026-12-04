@@ -662,6 +662,14 @@ constexpr std::array descriptors{
     metric_value_kind::counter,
     metric_label_domain::none,
     true},
+  metric_descriptor{
+    metric_id::storage_tail_device_reads_total,
+    "storage",
+    "tail_device_reads_total",
+    "Reads of the device into a tail a segment's writer was feeding",
+    metric_value_kind::counter,
+    metric_label_domain::none,
+    true},
 };
 
 [[nodiscard]] consteval bool valid_name(std::string_view name) {

@@ -9,6 +9,7 @@
 #include <seastar/util/noncopyable_function.hh>
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <span>
 
@@ -21,15 +22,22 @@ struct metric_source final {
 // scrape.
 using placement_reader
   = seastar::noncopyable_function<local_append_statistics() noexcept>;
+// What the shard's segment table counts of every segment it made runs for:
+// see segment_table::tail_device_reads(). Read at each scrape.
+using tail_reads_reader
+  = seastar::noncopyable_function<std::uint64_t() noexcept>;
 
 // One registration per shard, aggregated over a bounded startup-bound set,
-// and the shard's placement when a reader is given. No path, object identity
-// or unbounded device labels. Sources outlive this object; its destructor
-// unregisters all callbacks before destroying captures.
+// and the shard's placement and its reads into a tail when a reader of each
+// is given. No path, object identity or unbounded device labels. Sources
+// outlive this object; its destructor unregisters all callbacks before
+// destroying captures.
 class storage_metrics final : public runtime::shard_affine {
 public:
     explicit storage_metrics(
-      std::span<const metric_source> sources, placement_reader placement = {});
+      std::span<const metric_source> sources,
+      placement_reader placement,
+      tail_reads_reader tail_reads);
     storage_metrics(const storage_metrics&) = delete;
     storage_metrics& operator=(const storage_metrics&) = delete;
     ~storage_metrics() { stop(); }
@@ -56,6 +64,7 @@ private:
     std::array<metric_source, 64> sources_{};
     std::size_t count_{0};
     placement_reader placement_;
+    tail_reads_reader tail_reads_;
     std::optional<seastar::metrics::metric_groups> metrics_;
 };
 } // namespace kwaque::storage
