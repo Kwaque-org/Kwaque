@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/base/invariant.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/deadline_wheel.h"
 #include "src/runtime/error.h"
 #include "src/runtime/shard_affinity.h"
@@ -77,8 +78,8 @@ public:
 
     // Follows `parent`: its abort aborts this operation.
     void follow(seastar::abort_source& parent) {
-        parent_subscription_ = parent.subscribe(
-          [this](const std::optional<std::exception_ptr>&) noexcept {
+        parent_subscription_ = runtime::subscribe(
+          parent, [this](const std::optional<std::exception_ptr>&) noexcept {
               source_.request_abort();
           });
         if (parent.abort_requested()) {
@@ -174,7 +175,8 @@ public:
         }
         owner.push_back(static_cast<typename List::value_type&>(*this));
         if (abort != nullptr) {
-            subscription_ = abort->subscribe(
+            subscription_ = runtime::subscribe(
+              *abort,
               [this](const std::optional<std::exception_ptr>& reason) noexcept {
                   on_abort(reason);
               });
@@ -408,6 +410,11 @@ public:
     ~units() { return_all(); }
 
     [[nodiscard]] std::size_t count() const noexcept { return count_; }
+
+    // Keeps the units lent: nothing is returned to the queue, now or when
+    // this is dropped. Whoever took them gives them back with signal().
+    // How many.
+    std::size_t release() noexcept { return std::exchange(count_, 0); }
 
     void return_all() noexcept {
         if (count_ != 0) {

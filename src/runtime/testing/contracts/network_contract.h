@@ -3,6 +3,7 @@
 
 #include "src/base/units.h"
 #include "src/bytes/fragmented_buffer_builder.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/network.h"
 #include "src/runtime/testing/contracts/cleanup.h"
 
@@ -210,7 +211,11 @@ template<network_backend Backend>
 class scenario_owner final {
 public:
     explicit scenario_owner(seastar::abort_source& cancel)
-      : subscription_(cancel.subscribe([this] noexcept { request_abort(); })) {
+      : subscription_(
+          runtime::subscribe(
+            cancel, [this](const std::optional<std::exception_ptr>&) noexcept {
+                request_abort();
+            })) {
         if (cancel.abort_requested()) {
             request_abort();
         }

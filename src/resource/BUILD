@@ -61,6 +61,7 @@ kwaque_cc_library(
         "//src/base",
         "//src/base:error",
         "//src/base:invariant",
+        "//src/runtime:abort_subscription",
         "//src/runtime:error",
         "//src/runtime:shard_affinity",
         "//src/runtime:task_scope",

@@ -7,6 +7,7 @@
 #include "src/runtime/deadlines.h"
 #include "src/runtime/environment.h"
 #include "src/runtime/shard_identity.h"
+#include "src/runtime/testing/contracts/hand_alarm.h"
 
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/coroutine.hh>
@@ -66,27 +67,6 @@ public:
     }
     void request_abort() noexcept {}
     seastar::future<result<void>> stop() { return detail::success(); }
-};
-
-// Records the time it is armed for; a contract test rings it by hand.
-class contract_alarm final {
-public:
-    explicit contract_alarm(alarm_callback callback) noexcept
-      : callback_(std::move(callback)) {}
-
-    void arm(monotonic_time at) noexcept { armed_at_ = at; }
-    void cancel() noexcept { armed_at_.reset(); }
-    void ring() noexcept {
-        armed_at_.reset();
-        callback_();
-    }
-    [[nodiscard]] std::optional<monotonic_time> armed_at() const noexcept {
-        return armed_at_;
-    }
-
-private:
-    alarm_callback callback_;
-    std::optional<monotonic_time> armed_at_;
 };
 
 // One shard: every call names it and runs inline, as Seastar runs a call to
@@ -639,7 +619,7 @@ public:
     using random_type = contract_random;
     using identity_entropy_type = contract_identity_entropy;
     using deadlines_type
-      = basic_deadlines<contract_alarm, contract_monotonic_clock>;
+      = basic_deadlines<hand_alarm, contract_monotonic_clock>;
     using shard_set_type = contract_shard_set;
     using file_system_type = contract_file_system;
     using network_type = contract_network;

@@ -92,6 +92,7 @@ kwaque_cc_library(
     name = "file_error_internal",
     hdrs = ["file_error_internal.h"],
     visibility = [
+        "//src/broker:__pkg__",
         "//src/runtime/production:__pkg__",
         "//src/runtime/tests:__pkg__",
         "//src/simulation:__pkg__",
@@ -239,11 +240,19 @@ kwaque_cc_library(
 )
 
 kwaque_cc_library(
+    name = "abort_subscription",
+    hdrs = ["abort_subscription.h"],
+    visibility = ["//visibility:public"],
+    deps = ["@seastar"],
+)
+
+kwaque_cc_library(
     name = "waiting",
     srcs = ["waiting.cc"],
     hdrs = ["waiting.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":abort_subscription",
         ":deadline_wheel",
         ":error",
         ":shard_affinity",
@@ -361,6 +370,7 @@ kwaque_cc_library(
     hdrs = ["task_scope.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":abort_subscription",
         ":error",
         ":shard_affinity",
         "@seastar",

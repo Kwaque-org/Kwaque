@@ -6,6 +6,7 @@
 #include "src/base/units.h"
 #include "src/resource/resource_manager.h"
 #include "src/resource/workload_class.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/error.h"
 #include "src/runtime/shard_affinity.h"
 #include "src/runtime/task_scope.h"
@@ -687,8 +688,11 @@ private:
                   queue_failure_kind::consumer_waiters_exhausted,
                   byte_count{}));
             }
-            auto subscription = abort_source.subscribe(
-              [this] noexcept { consumer_condition_.broadcast(); });
+            auto subscription = runtime::subscribe(
+              abort_source,
+              [this](const std::optional<std::exception_ptr>&) noexcept {
+                  consumer_condition_.broadcast();
+              });
             if (abort_source.abort_requested()) {
                 continue;
             }
@@ -812,11 +816,23 @@ private:
           bounded_work_queue& queue, seastar::abort_source& caller)
           : queue_(queue)
           , caller_subscription_(
-              caller.subscribe([this] noexcept { combined_.request_abort(); }))
-          , queue_subscription_(queue_.producer_abort_.subscribe(
-              [this] noexcept { combined_.request_abort(); }))
-          , wakeup_subscription_(combined_.subscribe(
-              [this] noexcept { queue_.producer_condition_.broadcast(); })) {
+              runtime::subscribe(
+                caller,
+                [this](const std::optional<std::exception_ptr>&) noexcept {
+                    combined_.request_abort();
+                }))
+          , queue_subscription_(
+              runtime::subscribe(
+                queue_.producer_abort_,
+                [this](const std::optional<std::exception_ptr>&) noexcept {
+                    combined_.request_abort();
+                }))
+          , wakeup_subscription_(
+              runtime::subscribe(
+                combined_,
+                [this](const std::optional<std::exception_ptr>&) noexcept {
+                    queue_.producer_condition_.broadcast();
+                })) {
             if (
               caller.abort_requested()
               || queue_.producer_abort_.abort_requested()) {

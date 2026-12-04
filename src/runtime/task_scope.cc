@@ -1,5 +1,7 @@
 #include "src/runtime/task_scope.h"
 
+#include "src/runtime/abort_subscription.h"
+
 #include <seastar/core/coroutine.hh>
 
 #include <utility>
@@ -19,8 +21,10 @@ task_scope::task_scope(seastar::abort_source& parent, failure_notifier notifier)
         return;
     }
 
-    parent_subscription_ = parent.subscribe(
-      [this] noexcept { request_abort_unchecked(); });
+    parent_subscription_ = runtime::subscribe(
+      parent, [this](const std::optional<std::exception_ptr>&) noexcept {
+          request_abort_unchecked();
+      });
     if (!parent_subscription_ && parent.abort_requested()) {
         request_abort_unchecked();
     }
