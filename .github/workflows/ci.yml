@@ -379,6 +379,8 @@ jobs:
         run: bazel run --lockfile_mode=error //tools:check_bazel_package_cycles
       - name: Check cross-shard ownership
         run: bazel run --lockfile_mode=error //tools:check_cross_shard_usage
+      - name: Check abort subscriptions
+        run: bazel run --lockfile_mode=error //tools:check_abort_subscriptions
       - name: Check runtime dependency boundaries
         run: bazel run --lockfile_mode=error //tools:check_runtime_boundaries
       - name: Check deterministic source boundaries

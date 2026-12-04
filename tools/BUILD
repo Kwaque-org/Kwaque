@@ -137,6 +137,20 @@ py_binary(
 )
 
 py_binary(
+    name = "check_abort_subscriptions",
+    srcs = ["check_abort_subscriptions.py"],
+    main = "check_abort_subscriptions.py",
+    visibility = ["//visibility:public"],
+    deps = [":cross_shard_usage_lib"],
+)
+
+py_library(
+    name = "abort_subscriptions_lib",
+    srcs = ["check_abort_subscriptions.py"],
+    deps = [":cross_shard_usage_lib"],
+)
+
+py_binary(
     name = "check_runtime_boundaries",
     srcs = ["check_runtime_boundaries.py"],
     main = "check_runtime_boundaries.py",
@@ -327,6 +341,14 @@ py_test(
     srcs = ["check_cross_shard_usage_test.py"],
     main = "check_cross_shard_usage_test.py",
     deps = [":cross_shard_usage_lib"],
+)
+
+py_test(
+    name = "check_abort_subscriptions_test",
+    size = "small",
+    srcs = ["check_abort_subscriptions_test.py"],
+    main = "check_abort_subscriptions_test.py",
+    deps = [":abort_subscriptions_lib"],
 )
 
 py_test(

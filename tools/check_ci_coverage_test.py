@@ -262,6 +262,7 @@ def analysis_coverage_errors(workflow: str) -> list[str]:
         errors.append("keep fuzz analysis in its own build configuration")
     integrity = run_commands(jobs.get("repository-checks", ""))
     for target in (
+        "//tools:check_abort_subscriptions",
         "//tools:check_cross_shard_usage",
         "//tools:check_determinism",
         "//tools:check_package_edges",
