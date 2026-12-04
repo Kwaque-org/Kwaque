@@ -3,10 +3,44 @@
 #include "src/bytes/fragmented_buffer.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/digest.h"
+#include "src/codec/xxh3.h"
 #include "src/model/batch_context.h"
 #include "src/model/checkpoint.h"
 
+#include <span>
+#include <utility>
+
 namespace kwaque::model {
+
+// The original semantic digest computed incrementally: the fixed 127-byte
+// prefix of `context` when made, then the record bytes in order, every size
+// prefix included, in pieces of any size. The digest equals
+// compute_submitted_fingerprint over the same records however they are cut,
+// so a walk over windows hashes each window as it passes. The native hash
+// state lives inside; nothing allocates or suspends, and the caller bounds
+// each update's work.
+class submitted_fingerprint_hasher final {
+public:
+    explicit submitted_fingerprint_hasher(
+      submitted_batch_context context) noexcept;
+    submitted_fingerprint_hasher(const submitted_fingerprint_hasher&) = delete;
+    submitted_fingerprint_hasher&
+    operator=(const submitted_fingerprint_hasher&) = delete;
+    submitted_fingerprint_hasher(submitted_fingerprint_hasher&&) = delete;
+    submitted_fingerprint_hasher&
+    operator=(submitted_fingerprint_hasher&&) = delete;
+    ~submitted_fingerprint_hasher() = default;
+
+    void update(std::span<const char> records) noexcept {
+        hasher_.update(records.data(), records.size());
+    }
+    [[nodiscard]] codec::semantic_batch_digest final() && noexcept {
+        return codec::semantic_batch_digest{std::move(hasher_).final()};
+    }
+
+private:
+    codec::xxh3_128_hasher hasher_;
+};
 
 // Computes the original semantic projection, not a validation certificate.
 // records must be the complete validated canonical original stream for context;

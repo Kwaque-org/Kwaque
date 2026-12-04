@@ -88,6 +88,10 @@ struct envelope_prefix_fields final {
   field_context context = {},
   input_boundary boundary = input_boundary::open);
 
+// Writes a prefix's header CRC into its own slot: the CRC of its 32 bytes,
+// the body CRC in place and the header CRC's slot zero.
+void complete_envelope_header_crc(encoded_envelope_prefix& prefix) noexcept;
+
 // Returns an inline, owning 32-byte prefix. No builder, payload or partial
 // envelope is published. The context origin names this prefix's first output
 // byte and its family is a trusted diagnostic ID; this codec selects the field.

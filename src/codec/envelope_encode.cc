@@ -149,11 +149,9 @@ seastar::future<result<fragmented_buffer>> encode_owned(
         co_return codec::failure(ready.error());
     }
     // Retain native placeholder completion on PRIVATE inline bytes. The body
-    // CRC is part of the header checksum; its own slot is still four zeros.
+    // CRC is part of the header checksum.
     seastar::write_le(prefix->data() + 24, *body_checksum);
-    crc32c header_checksum;
-    header_checksum.extend(std::span<const char>{*prefix});
-    seastar::write_le(prefix->data() + 28, header_checksum.value());
+    complete_envelope_header_crc(*prefix);
     if (
       auto admitted = admit_header_owner(
         byte_count{envelope_prefix_bytes},

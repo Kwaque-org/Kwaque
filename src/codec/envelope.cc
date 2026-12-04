@@ -2,6 +2,7 @@
 
 #include "src/base/error.h"
 #include "src/base/invariant.h"
+#include "src/codec/crc32c.h"
 
 #include <seastar/core/byteorder.hh>
 
@@ -215,6 +216,13 @@ result<encoded_envelope_prefix> encode_envelope_prefix(
     seastar::write_le(encoded.data() + 24, fields.body_crc32c);
     seastar::write_le(encoded.data() + 28, fields.header_crc32c);
     return encoded;
+}
+
+void complete_envelope_header_crc(encoded_envelope_prefix& prefix) noexcept {
+    seastar::write_le(prefix.data() + 28, std::uint32_t{0});
+    crc32c checksum;
+    checksum.extend(std::span<const char>{prefix});
+    seastar::write_le(prefix.data() + 28, checksum.value());
 }
 
 } // namespace kwaque::codec
