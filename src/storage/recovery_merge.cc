@@ -38,8 +38,7 @@ bool valid_recovery_write_bytes(byte_count bytes) noexcept {
 }
 runtime::result<void>
 validate_recovery_targets(table_view<recovery_target> targets) noexcept {
-    for (std::size_t i = 0; i < targets.size(); ++i) {
-        const auto& target = targets[i];
+    for (const auto& target : targets) {
         const auto& segment = target.descriptor.segment;
         if (
           target.header.context() != segment
