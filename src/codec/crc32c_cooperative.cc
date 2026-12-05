@@ -30,7 +30,7 @@ seastar::future<result<crc32c::value_type>> crc32c_cooperatively(
                                  : work.item_quantum();
     co_await work.drain_inline(cleanup_bytes, cleanup_items);
     // Release the bounded input before the final poll: a native owner may
-    // request abort while being destroyed. Preserve an earlier failure.
+    // request abort while being destroyed.
     input = bytes::fragmented_buffer{};
     if (failure) {
         std::rethrow_exception(failure);

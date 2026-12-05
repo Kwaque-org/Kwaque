@@ -379,9 +379,9 @@ seastar::future<codec::result<decoded_control>> make_control(
         if (auto ready = work.poll(anchor); !ready) failed = ready.error();
     }
     if (failed || exception) {
-        // Invalid caller-owned vectors may exceed the accepted set caps. The
-        // native vector destructor walks elements even when they are trivial
-        // in debug builds; shrink those rejected owners in shared-work batches.
+        // Invalid caller-owned vectors may exceed the set caps, and the native
+        // destructor walks every element in debug builds: shrink them in
+        // shared-work batches.
         control_capabilities* caps = nullptr;
         if (auto* request = std::get_if<handshake_request>(&*value))
             caps = &request->capabilities;

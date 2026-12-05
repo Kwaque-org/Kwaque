@@ -47,9 +47,8 @@ inspect_frame_in_transaction(
   codec::input_boundary boundary,
   std::uint64_t start);
 
-// Called only after the temporary payload parser has died. Both remainders
-// were derived from the same normalized input budget. Restore its descriptors,
-// preserving every charge still held by the result and original input owner.
+// Called only after the temporary payload parser has died: restores its
+// descriptors, keeping every charge the result and input owner still hold.
 [[nodiscard]] codec::decode_budget release_payload_parser_charge(
   codec::decode_budget original,
   codec::decode_budget child,
@@ -73,12 +72,9 @@ concept frame_payload_decoder = requires(
     } -> std::same_as<seastar::future<codec::result<T>>>;
 };
 
-// Private static composition only: one parent transaction, an exact child,
-// frame-owned callback, joined cleanup, then final poll/commit. Callbacks must
-// leave child extent/marks intact, consume it exactly on success, and report
-// persistent result charges relative to the supplied residual. No callback may
-// access the parent or publish state. Direct type checks cannot inspect borrows
-// hidden inside aggregates; owning consumers are reviewed with their adapters.
+// Private static composition: one parent transaction, an exact child, joined
+// cleanup, then final poll/commit. Callbacks must consume the child exactly on
+// success and may not access the parent or publish state.
 template<typename T, typename Decoder>
 requires frame_payload_decoder<T, Decoder>
 [[nodiscard]] seastar::future<frame_read_result<T>> decode_frame_payload(

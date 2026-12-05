@@ -70,15 +70,11 @@ struct segment_writer_positions final {
     segment_writer_position reserved, written, durable, reported;
 };
 
-// What a reader of a segment that is still written is given: the right to
-// read its data, the segment it is of, and how far it may read. `durable` is
-// where the segment's durable bytes ended when this was asked for: a
-// snapshot, which later appends do not move. Bytes below it never change,
-// so they are read without their writer and stay readable when the segment
-// is sealed. A reader that wants what was appended since asks again.
-// `written` is where its bytes in the file ended then, and `reported` where
-// what its owner published ended, as far as the groups made then reach:
-// the bytes between the two are only in the writer's memory and its WAL.
+// What a reader of a segment that is still written is given. `durable` is a
+// snapshot of where its durable bytes ended: bytes below it never change, so
+// they are read without their writer and stay readable when the segment is
+// sealed. Between `written` and `reported` the bytes are only in the writer's
+// memory and its WAL.
 struct segment_data_view final {
     segment_data_pin pin;
     segment_history_context history;
@@ -167,7 +163,6 @@ struct segment_barrier_outcome final {
 struct segment_block_layout final {
     coverage records;
     aligned_envelope_layout envelope;
-    // The broker time its block is stamped with.
     runtime::wall_time append_time{};
 };
 // Follows a segment's blocks, on the owner's shard, for state derived from
@@ -184,14 +179,11 @@ struct segment_block_observer final {
     // Every block that begins below this position is durable.
     seastar::noncopyable_function<void(runtime::file_position) noexcept>
       durable;
-    // The bytes of the group `blocks` was just told of, its blocks and the
-    // footer after them if it has one, as they will lie in the file from the
-    // position given, for whoever keeps them for those reading behind the
-    // writer. Called only while `*wanted` is true, which costs a segment
-    // nobody reads one branch. The bytes are borrowed for the call and may
-    // be shared: nothing here waits, copies or fails. The reservation is
-    // what the bytes are charged to: whoever keeps a share of them keeps a
-    // share of it, so that they stay charged for as long as they live.
+    // The bytes of the group `blocks` was just told of, as they will lie in the
+    // file from the position given; called only while `*wanted` is true.
+    // Borrowed for the call and may be shared: nothing here waits, copies or
+    // fails, and whoever keeps a share of them keeps a share of the
+    // reservation.
     seastar::noncopyable_function<void(
       runtime::file_position,
       bytes::fragmented_buffer&,
@@ -294,7 +286,6 @@ enum class segment_roll_reason : std::uint8_t {
     // at least minimum_restart_roll_bytes.
     restart_bound,
 };
-// Any of them together.
 class segment_roll_reasons final {
 public:
     constexpr segment_roll_reasons() noexcept = default;
@@ -312,7 +303,6 @@ public:
         bits_ = static_cast<std::uint8_t>(bits_ | more.bits_);
         return *this;
     }
-    // These, less those of `other`.
     [[nodiscard]] constexpr segment_roll_reasons
     without(segment_roll_reasons other) const noexcept {
         segment_roll_reasons rest;
@@ -336,17 +326,13 @@ private:
 // segments reads it to make the successor before the room is gone. Nothing
 // here is reserved: a request is decided when it is made.
 struct segment_left final {
-    // Encoded bytes of blocks its next group may hold, after the footer
-    // that follows them and the root its seal writes. A group of one block
-    // of exactly this size is taken, and one byte more is not; a group of
-    // more blocks may find less, since the root grows with their facts.
+    // Encoded bytes of blocks its next group may hold, after the footer that
+    // follows them and the root its seal writes.
     byte_count bytes;
     // Blocks it may still take, by its counts; none when it has no byte for
     // one.
     std::uint32_t blocks{0};
-    // Completed-retry entries its seal can still publish. A batch takes one
-    // while its stream holds fewer than the retry depth, so a stream that
-    // is new to the segment needs one.
+    // Completed-retry entries its seal can still publish.
     std::uint32_t retry_entries{0};
     // When its lifetime ends. None before its first accepted group.
     std::optional<runtime::monotonic_time> deadline;
@@ -382,11 +368,10 @@ struct segment_capacity_plan final {
     segment_roll_reasons reasons{};
 };
 
-// Pure, bounded lookahead. Borrow exact children only for this call. Neither
-// this value nor its projected positions freeze coordinates, validate children
+// Pure, bounded lookahead: it does not freeze coordinates, validate children
 // under a new policy, or authorize an append. `retry_entries` is how many
-// completed-retry entries the group adds to the seal, at most one per full
-// batch/BID whatever records it retains; absent, each batch adds one.
+// completed-retry entries the group adds to the seal; absent, each batch adds
+// one.
 [[nodiscard]] runtime::result<segment_capacity_plan> plan_segment_capacity(
   const local_segment_descriptor&,
   runtime::file_position data_start,
@@ -399,14 +384,9 @@ struct segment_capacity_plan final {
   byte_count finalization_bytes,
   std::optional<std::uint32_t> retry_entries = std::nullopt);
 
-// The most a segment of this descriptor may come to hold on its device: its
-// whole extent, and the retry bundle of a seal that holds as many facts as
-// its extent has room for blocks. A segment is admitted against this before
-// it is created, so that the space it was promised is there when it writes.
-// What else it writes is small and is the device's floor's: its descriptor,
-// its pointers, its index bundle and temporaries. Refused invalid_argument at
-// an alignment above the largest, or whose footer that pads the most does not
-// fit the policy.
+// The most a segment of this descriptor may come to hold on its device. A
+// segment is admitted against this before it is created, so that the space it
+// was promised is there when it writes.
 [[nodiscard]] runtime::result<byte_count> segment_disk_bound(
   const local_segment_descriptor&,
   segment_admission_limits,
@@ -414,19 +394,10 @@ struct segment_capacity_plan final {
   bytes::allocation_charge_fn,
   byte_count finalization_bytes);
 
-// The largest encoded batch an empty segment of this descriptor takes: the
-// batch whose one block (a block envelope's header and fixed body before
-// it, laid out as aligned_envelope_layout lays it) is the room a fresh
-// writer has at its data start with nothing reserved, segment_left::bytes,
-// which is what is left after the footer that follows the block and the
-// root of a seal of one entry (see detail::segment_room()). Its unit is the
-// batch's own encoded bytes; its block adds the envelope. Refused when the
-// empty segment could not be sealed (detail::validate_empty_segment_seal()),
-// and as segment_disk_bound() refuses an alignment; zero when no block fits.
-// Not capped by a topic policy's batch bound, which is compared with it.
-// Exactly this batch is planned to fit an empty segment and one byte more is
-// not; a batch it admits may still be refused for its counts, its fragments or
-// the group's budget, which other checks bound. Pure, and allocates nothing.
+// The largest encoded batch an empty segment of this descriptor takes, in the
+// batch's own encoded bytes; zero when no block fits. A batch it admits may
+// still be refused for its counts, its fragments or the group's budget. Pure,
+// and allocates nothing.
 [[nodiscard]] runtime::result<byte_count> empty_segment_admits(
   const local_segment_descriptor&,
   segment_admission_limits,
@@ -458,21 +429,14 @@ struct segment_plan_input final {
 plan_input(const encoded_assigned_batch&) noexcept;
 
 // Where the descending search of a retry projection's page capacities may
-// begin, for a count of at least `entries`: below every capacity whose page
-// references or page memory did not fit a smaller count's search, which
-// therefore fit no larger count either.
+// begin, for a count of at least `entries`.
 struct retry_search_start final {
     std::uint64_t entries{0};
     std::uint32_t capacity{std::numeric_limits<std::uint32_t>::max()};
 };
 
 // The part of a plan fixed by one owner's descriptor, data start, limits,
-// policy, charge and alignments: the footer, publication-pointer, descriptor
-// and retry-page shapes. It is computed once per owner instead of per plan.
-// The retry projection of a fresh segment depends only on the batch count
-// and is cached per count on first use; the projection a join plans with
-// begins its search where the last one with no larger a count left it.
-// Refused, as segment_disk_bound() refuses an alignment.
+// policy, charge and alignments, computed once per owner instead of per plan.
 struct segment_capacity_constants final {
     [[nodiscard]] static runtime::result<segment_capacity_constants> make(
       const local_segment_descriptor&,
@@ -485,12 +449,11 @@ struct segment_capacity_constants final {
     // Root bytes of a fresh segment's retry projection for this many batches,
     // absent when no projection fits.
     [[nodiscard]] std::optional<byte_count> fresh_root(std::size_t batches);
-    // Entries per retry page when sealing this many completed facts, absent
-    // when no projection fits.
+    // Entries per retry page when sealing this many completed facts.
     [[nodiscard]] std::optional<std::uint32_t>
     seal_page_entries(std::uint64_t entries) const;
-    // Root bytes of a segment sealed with this many completed facts, absent
-    // when no projection fits. The answer for the count last asked is kept.
+    // Root bytes of a segment sealed with this many completed facts. The answer
+    // for the count last asked is kept.
     [[nodiscard]] std::optional<byte_count> sealed_root(std::uint64_t entries);
 
     local_segment_descriptor descriptor;
@@ -502,11 +465,9 @@ struct segment_capacity_constants final {
     // Work limits admit no group at all.
     bool tiny{false};
     codec::envelope_extent_limits block_limits{};
-    // A durable footer's bytes before the padding that ends its span, and
-    // the most a footer's staging costs, wherever it begins. Constants are
-    // refused at an alignment whose footer that pads the most does not fit
-    // the policy, so both are absent only under work limits too small for
-    // any group.
+    // A durable footer's bytes before the padding that ends its span, and the
+    // most a footer's staging costs; absent only under work limits too small
+    // for any group.
     std::optional<byte_count> footer_bytes;
     std::optional<byte_count> closing_staging;
     // Absent unless every publication-pointer shape fits its workspace.
@@ -521,11 +482,8 @@ struct segment_capacity_constants final {
     std::optional<byte_count> root_kept;
     retry_search_start joined_search;
 };
-// A plan's running part, from where its group begins: what the footer that
-// closes a run held open there and the blocks so far add up to, and where
-// they end. A plan is this cursor over its batches, then its tail, so a
-// group that gains one batch is planned from its kept cursor in constant
-// work and exactly as a plan of the whole group.
+// A plan's running part, from where its group begins, so a group that gains one
+// batch is planned from its kept cursor in constant work.
 struct segment_plan_cursor final {
     segment_writer_position current;
     bool open{false};
@@ -536,13 +494,8 @@ struct segment_plan_cursor final {
     byte_count closing, blocks, staging;
 };
 // What a segment has room for before its next group, from where its
-// reservations end, as segment_left says: the encoded bytes of blocks after
-// which the footer that follows them and the root of a seal holding one
-// entry more while it can take one, which begins on the boundary after that
-// footer, still fit; the blocks its counts take; the entries its seal can
-// still publish. `open`: a run held open there is closed by its own footer
-// first, which pads to the boundary after it. Nothing when no block fits.
-// No deadline.
+// reservations end, as segment_left says. `open`: a run held open there is
+// closed by its own footer first. Nothing when no block fits.
 [[nodiscard]] segment_left segment_room(
   segment_capacity_constants&,
   const segment_writer_position& reserved,
@@ -560,8 +513,6 @@ struct segment_plan_cursor final {
   const segment_capacity_constants&,
   segment_plan_cursor&,
   const encoded_assigned_batch&);
-// The plan of a cursor's batches: the footer after them, the checks and the
-// decision, with `retry_entries` as below.
 [[nodiscard]] segment_capacity_plan plan_tail(
   segment_capacity_constants&,
   const segment_plan_cursor&,
@@ -605,9 +556,8 @@ public:
         return plan_;
     }
     const segment_capacity_plan& plan() const&& = delete;
-    // The bytes its freeze would take: from the reserved end it was
-    // measured at to the end of its footer's padding, with the footer that
-    // closes a run held open there.
+    // The bytes its freeze would take, with the footer that closes a run held
+    // open there.
     [[nodiscard]] model::file_byte_span extent() const noexcept {
         return model::file_byte_span::make(base_.end().bytes, plan_.end->bytes)
           .value();
@@ -617,7 +567,6 @@ public:
     [[nodiscard]] model::range_logical_end logical_end() const noexcept {
         return plan_.end->logical;
     }
-    // Its batches.
     [[nodiscard]] std::size_t blocks() const noexcept { return inputs_.size(); }
 
 private:
@@ -664,7 +613,6 @@ private:
     // Staging plus the children's retained bytes the freeze adds as pending.
     byte_count retained_;
     codec::limits policy_;
-    // Completed-retry entries the group adds to the seal.
     std::uint32_t retry_entries_;
     // Where its plan's blocks end, from which a batch that joins is planned,
     // and the fragments its node lists.
@@ -675,12 +623,9 @@ private:
     bool decodes_;
 };
 
-// One more batch for a forming set's preparation, planned and reserved but
-// not taken: for the set's first batch a whole preparation, for a later one
-// the plan of the larger group and what it reserves beyond what the kept
-// preparation holds. Nothing is admitted to whoever keeps the blocks until
-// the segment writer takes it into the preparation; dropped, it returns
-// what it reserved and the kept preparation is as it was.
+// One more batch for a forming set's preparation, planned and reserved but not
+// taken. Dropped, it returns what it reserved and the kept preparation is as it
+// was.
 class segment_group_step final {
 public:
     segment_group_step(segment_group_step&&) noexcept = default;
@@ -738,13 +683,11 @@ private:
 struct segment_group_stepped final {
     segment_capacity_decision decision;
     std::optional<segment_group_step> step;
-    // Every reason a roll_required decision has; none otherwise.
     segment_roll_reasons reasons{};
 };
 struct segment_group_preparation final {
     segment_capacity_decision decision;
     std::optional<segment_prepared_group> prepared;
-    // Every reason a roll_required decision has; none otherwise.
     segment_roll_reasons reasons{};
 };
 } // namespace kwaque::storage

@@ -9,9 +9,8 @@
 #include <limits>
 
 namespace kwaque::bytes::testing {
-// Shared test-only capacity bound. Native allocation qualification compares
-// these charges with malloc_usable_size under each selected allocator profile.
-// The system profile includes header/alignment slack before rounding.
+// Shared test-only capacity bound; native qualification compares it with
+// malloc_usable_size under each allocator profile.
 inline byte_count charge(byte_count request) noexcept {
     if (request.value() == 0) return {};
     if (request.value() > (std::uint64_t{1} << 62U))
@@ -30,9 +29,7 @@ inline byte_count charge(byte_count request) noexcept {
 #endif
 }
 
-// Whether charge() models the native allocator. An owner that packs pieces
-// into one allocation only when that is no dearer than the pieces can decide
-// differently under the system model, whose per-allocation slack is smaller.
+// Whether charge() models the native allocator.
 inline constexpr bool native_charge_profile =
 #if defined(SEASTAR_DEFAULT_ALLOCATOR)
   false;

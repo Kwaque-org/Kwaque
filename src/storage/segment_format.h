@@ -35,8 +35,7 @@ enum class segment_field : std::uint16_t {
     certified_end,
 };
 
-// The file's identity and layout. It names no logical origin: a segment can
-// be created before the offset it starts at is known, and its owner's
+// The file's identity and layout. It names no logical origin: its owner's
 // activation record supplies that origin.
 class segment_header final {
 public:
@@ -86,10 +85,7 @@ struct segment_block_stamps final {
     // segment's blocks.
     runtime::wall_time append_time;
     // Where the file's certified prefix ended when the block's group formed:
-    // every byte below it was covered by a completed barrier. It lies on an
-    // alignment boundary between the data start and the block, and the data
-    // start claims nothing. A block made from a PREPARE carries the PREPARE's
-    // target stamp.
+    // every byte below it was covered by a completed barrier.
     runtime::file_position certified_end;
     bool operator==(const segment_block_stamps&) const noexcept = default;
 };
@@ -180,9 +176,8 @@ struct decoded_segment_block final {
     codec::decode_budget remaining;
 };
 
-// What check_segment_block() leaves of a block: where it lies, what it
-// covers, and where in it its child envelope lies. It owns no bytes and
-// proves nothing about a buffer other than the one that was checked.
+// What check_segment_block() leaves of a block. It owns no bytes and proves
+// nothing about a buffer other than the one that was checked.
 struct checked_segment_block final {
     storage::coverage coverage;
     // From the block's first byte to its child's.
@@ -194,7 +189,6 @@ struct checked_segment_block final {
     bool operator==(const checked_segment_block&) const noexcept = default;
 };
 
-// Pure initial-append check, separate from relocation/format acceptance.
 // Requires dense original data and matching original/current topic, range,
 // segment and generation. It neither grants a lease nor performs an append.
 [[nodiscard]] result<void> validate_initial_append(
@@ -216,11 +210,9 @@ encode_segment_header(
   kwaque::bytes::allocation_charge_fn charge,
   codec::field_context context = {});
 
-// expected is independently pinned, including the profile.
 // The caller supplies the actual file position; only zero is valid for a
-// header. Reserve the input once before entry. Shared work/abort/input remain
-// alive, unmoved and exclusive until joined completion. Failure restores
-// cursor/marks.
+// header. Shared work/abort/input remain alive, unmoved and exclusive until
+// joined completion. Failure restores cursor/marks.
 [[nodiscard]] seastar::future<codec::result<decoded_segment_header>>
 decode_segment_header(
   kwaque::bytes::fragmented_buffer_parser& input,
@@ -231,11 +223,8 @@ decode_segment_header(
   codec::field_context context = {},
   codec::input_boundary boundary = codec::input_boundary::open);
 
-// Consumes the child before the first await, including rejection/abort; outer
-// frame allocation failure precedes transfer. parent_remaining includes this
-// child's backing/metadata and new fixed/padding/envelope staging. Other live
-// owners and verified native/frame costs are excluded. Exact child bytes pass
-// through unchanged; narrower semantic policy revalidates without re-encoding.
+// Consumes the child before the first await, including rejection/abort.
+// parent_remaining includes this child's backing/metadata and new staging.
 // A block never pads: the envelope after it in its write starts where it ends.
 [[nodiscard]] seastar::future<codec::result<segment_block>>
 encode_segment_block(
@@ -247,14 +236,10 @@ encode_segment_block(
   kwaque::bytes::allocation_charge_fn charge,
   codec::field_context context = {});
 
-// Validates one object speculatively through the public envelope/model codecs,
-// then admits/retains its exact immutable bytes and advances without
-// suspension. Uses two free parent checkpoint slots; temporary inner parsers
-// have their own marks. memory excludes the input's already reserved
-// backing/metadata and all other live/native/frame costs. remaining charges the
-// returned alias metadata; keep the original backing reservation until all
-// aliases die. No partial descriptor/bytes escape, including after inner
-// success during cleanup.
+// Validates one object, then admits/retains its exact immutable bytes and
+// advances without suspension. memory excludes the input's already reserved
+// backing/metadata; keep the original backing reservation until all aliases
+// die. No partial descriptor/bytes escape.
 [[nodiscard]] seastar::future<codec::result<decoded_segment_block>>
 decode_segment_block(
   kwaque::bytes::fragmented_buffer_parser& input,
@@ -265,19 +250,10 @@ decode_segment_block(
   codec::input_boundary boundary = codec::input_boundary::open);
 
 // Checks one block where it lies, for bytes read back below a boundary their
-// segment's owner pinned: bytes that owner validated before it wrote them.
-// The envelope's header and body checksums, which cover the child's exact
-// bytes; the segment, the position and the physical begin against what the
-// caller independently expects; the child's length and the zero padding; and
-// the child's own fixed header against the block: its topic and range, its
-// logical span, and its retained count against the block's physical span. No
-// record is walked and nothing is decompressed, so this is not what decodes
-// bytes whose history is unknown: decode_segment_block() is.
-//
-// The same borrow, reservation and transaction contract as
-// decode_segment_block(), with nothing retained: success consumes exactly
-// this block and returns no alias of it, and failure restores the cursor and
-// its marks.
+// segment's owner pinned. No record is walked and nothing is decompressed,
+// so this is not what decodes bytes whose history is unknown:
+// decode_segment_block() is. The same borrow, reservation and transaction
+// contract as decode_segment_block(), with nothing retained.
 [[nodiscard]] seastar::future<codec::result<checked_segment_block>>
 check_segment_block(
   kwaque::bytes::fragmented_buffer_parser& input,
@@ -288,12 +264,10 @@ check_segment_block(
   codec::input_boundary boundary = codec::input_boundary::open);
 
 // The stamps of a block where only its position is known: after a segment's
-// first damage, where the physical begin of what follows is not. The
-// envelope's checksums first, then that the block names `segment` and lies at
-// `position`, then its stamps against the data start and that position. No
-// child byte is decoded. Wrong context means another segment's or another
-// position's block, which is no evidence of this segment's. The same borrow
-// and transaction contract as decode_segment_block().
+// first damage. No child byte is decoded. Wrong context means another
+// segment's or another position's block, which is no evidence of this
+// segment's. The same borrow and transaction contract as
+// decode_segment_block().
 [[nodiscard]] seastar::future<codec::result<segment_block_stamps>>
 peek_segment_block_stamps(
   kwaque::bytes::fragmented_buffer_parser& input,

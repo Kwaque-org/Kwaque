@@ -11,24 +11,16 @@
 
 namespace kwaque::model {
 
-// The outcome registry: every answer of a metadata command, a proposal, an
-// append, a resolve and a read stop, each with a frozen u16 value. The
-// hundreds of a value name its domain, so one value never means two
-// outcomes, and zero is never an outcome. The values are serialized (a
-// metadata group's result window keeps its result as a u16, and the wire
-// will carry the rest): append a code after its domain's last one and move
-// the domain's marker; never renumber, rename or remove a code.
+// The outcome registry, each outcome with a frozen u16 value. The hundreds of
+// a value name its domain, and zero is never an outcome. The values are
+// serialized: append a code after its domain's last one and move the domain's
+// marker; never renumber, rename or remove a code.
 
 enum class outcome_domain : std::uint8_t {
-    // 1 to 99.
     metadata = 0,
-    // 100 to 199.
     proposer = 1,
-    // 200 to 299.
     append = 2,
-    // 300 to 399.
     resolve = 3,
-    // 400 to 499.
     read_stop = 4,
 };
 
@@ -55,10 +47,8 @@ inline constexpr metadata_result metadata_result_last
   = metadata_result::same_request;
 
 // The proposer's own answers, never persisted. Acceptance is the hand-off of
-// the command to the journal's writer: a proposal that ends before it was
-// refused, and one that ends after it, even while the write is in flight,
-// may still be applied, so its caller resolves it by the request's identity
-// (a retry with the same request ID answers from it).
+// the command to the journal's writer: a proposal that ends after it may
+// still be applied, so its caller resolves it by the request's identity.
 enum class proposer_outcome : std::uint16_t {
     concurrent_init = 100,
     timed_out_before_acceptance = 101,
@@ -105,7 +95,6 @@ enum class append_outcome : std::uint16_t {
 inline constexpr append_outcome append_outcome_last
   = append_outcome::storage_uncertain;
 
-// The answer to a stream resolve.
 enum class resolve_code : std::uint16_t {
     active = 300,
     sealed = 301,
@@ -119,7 +108,6 @@ enum class resolve_code : std::uint16_t {
 };
 inline constexpr resolve_code resolve_code_last = resolve_code::generation_lost;
 
-// Why a consume stream stopped pushing.
 enum class read_stop_code : std::uint16_t {
     window = 400,
     caught_up = 401,
@@ -139,7 +127,6 @@ inline constexpr read_stop_code read_stop_code_last
 
 // What an outcome says about the effect of the request it answers.
 enum class outcome_effect : std::uint8_t {
-    // Definite: the effect happened.
     happened,
     // Definite: the effect did not happen and never will.
     refused,
@@ -157,34 +144,24 @@ enum class outcome_retry : std::uint8_t {
     none,
     // The same request cannot succeed.
     never,
-    // The same request may succeed later.
     later,
     // After reading the current epoch or version.
     after_reread,
-    // After a range is sealed or deleted.
     after_seal_or_delete,
-    // After retention removes segments.
     after_retention,
-    // After resending from the expected sequence.
     after_resend,
     // Continue on the successor: an append resends on the successor stream,
     // a read opens the successor ranges.
     on_successor,
-    // Resolve the stream, then continue on its successor.
     resolve_then_successor,
     // Resend the records to the ranges their keys route to.
     reroute,
-    // Initialize the producer again.
     reinitialize,
     // Resolve by the request's identity.
     resolve,
-    // Resolve once the segment is sealed.
     resolve_after_seal,
-    // Reopen the read at the range's start.
     reopen_at_start,
-    // Reopen the read past the lost span.
     reopen_past_lost,
-    // Reopen the read.
     reopen,
 };
 
@@ -210,12 +187,10 @@ enum class outcome_payload : std::uint8_t {
     floor,
     // The next sequence the stream admits.
     expected_sequence,
-    // The largest floor seen and the window.
     floor_and_window,
     // The committed point, the successors and the granted window.
     seal_notice,
     committed_point,
-    // Which stream bound was reached.
     stream_bound,
     record_index,
     current_leaf,
@@ -223,12 +198,9 @@ enum class outcome_payload : std::uint8_t {
     next_sample,
     // The refused field and its offset.
     codec_error,
-    // The stream binding and the sequence to resolve.
     binding_and_sequence,
-    // The committed point and the next sequence the stream admits.
     committed_and_next,
     committed_and_successors,
-    // The range's end and its successors.
     end_and_successors,
     range_start,
     // The lost span [from, to); the read reopens at `to`.
@@ -240,8 +212,7 @@ struct outcome_entry final {
     std::string_view name;
     outcome_effect effect;
     // A resolve answer no later resolve changes, or a read stop that ends the
-    // read. Every metadata, proposer and append outcome is its request's one
-    // answer, so it is final.
+    // read. Every metadata, proposer and append outcome is final.
     bool final_answer;
     outcome_retry retry;
     outcome_payload payload;
@@ -292,7 +263,6 @@ happened(std::uint16_t code, std::string_view name, outcome_payload payload) {
     constexpr bool final_answer = true;
     constexpr bool continues = false;
     return std::to_array<outcome_entry>({
-      // Metadata results.
       happened(1, "applied", carries::command_value),
       refused(2, "stale_epoch", retry::after_reread, carries::current_version),
       refused(3, "illegal_transition", retry::never, carries::current_state),
@@ -313,7 +283,6 @@ happened(std::uint16_t code, std::string_view name, outcome_payload payload) {
       refused(14, "producer_fenced", retry::never, carries::current_epoch),
       refused(15, "epoch_exhausted", retry::never),
       happened(16, "same_request", carries::original_object),
-      // Proposer outcomes.
       refused(100, "concurrent_init", retry::later),
       refused(101, "timed_out_before_acceptance", retry::later),
       refused(102, "closed_before_acceptance", retry::later),
@@ -323,7 +292,6 @@ happened(std::uint16_t code, std::string_view name, outcome_payload payload) {
       indefinite(105, "closed_after_acceptance", retry::resolve, carries::none),
       indefinite(
         106, "aborted_after_acceptance", retry::resolve, carries::none),
-      // Append outcomes.
       happened(200, "committed", carries::span),
       happened(201, "duplicate", carries::span),
       happened(202, "duplicate_outside_window", carries::none),
@@ -368,7 +336,6 @@ happened(std::uint16_t code, std::string_view name, outcome_payload payload) {
         "storage_uncertain",
         retry::resolve_after_seal,
         carries::binding_and_sequence),
-      // Resolve answers.
       answer(
         300, "active", continues, retry::none, carries::committed_and_next),
       answer(
@@ -384,7 +351,6 @@ happened(std::uint16_t code, std::string_view name, outcome_payload payload) {
       answer(306, "retry_window_expired", final_answer),
       answer(307, "unavailable", continues, retry::later),
       answer(308, "generation_lost", final_answer),
-      // Read stops.
       answer(400, "window", continues),
       answer(401, "caught_up", continues),
       answer(
@@ -554,7 +520,6 @@ concept request_outcome_code = std::same_as<Code, metadata_result>
                                || std::same_as<Code, proposer_outcome>
                                || std::same_as<Code, append_outcome>;
 
-// Whether the outcome settles its request's effect.
 template<request_outcome_code Code>
 [[nodiscard]] constexpr bool is_definite(Code code) noexcept {
     const auto* entry = find_outcome(code);

@@ -171,8 +171,7 @@ TEST(BootstrapConfigTest, RejectsInvalidConfiguration) {
 }
 
 TEST(BootstrapConfigTest, AcceptsOnlyCanonicalUntaggedIntegers) {
-    // YAML 1.1 reads 010000 as octal 4096 while YAML 1.2 reads 10000; prefixes,
-    // signs and quoting are rejected rather than resolved either way.
+    // YAML 1.1 reads 010000 as octal 4096 while YAML 1.2 reads 10000.
     for (const auto* port :
          {"010000",
           "0x1F",
@@ -200,7 +199,6 @@ TEST(BootstrapConfigTest, AcceptsOnlyCanonicalUntaggedIntegers) {
         ASSERT_FALSE(configuration.has_value());
         EXPECT_EQ(configuration.error().code, config_errc::invalid_type);
     }
-    // A canonical integer reaches its range check.
     const auto range_checked = parse_bootstrap_config(
       "kwaque: {schema_version: 1, developer_mode: true, admin: {port: 0}}");
     ASSERT_FALSE(range_checked.has_value());
@@ -240,7 +238,6 @@ TEST(BootstrapConfigTest, AcceptsOnlyCoreSchemaBooleans) {
 }
 
 TEST(BootstrapConfigTest, ResolvesStringScalarsByTheYaml12CoreSchema) {
-    // Plain text that the 1.2 core schema keeps as a string is accepted;
     // YAML 1.1 would have read these as booleans.
     for (const auto* path : {"yes", "off", "/srv/on"}) {
         SCOPED_TRACE(path);
@@ -334,8 +331,7 @@ TEST(BootstrapConfigTest, RejectsUnsupportedFutureSchemaVersion) {
 }
 
 TEST(BootstrapConfigTest, ReportsAFutureVersionBeforeItsNewKeys) {
-    // A newer configuration has keys this binary does not know; the version
-    // is the diagnosis, not the first unknown key.
+    // The version is the diagnosis, not the first unknown key.
     for (const auto* yaml :
          {"kwaque: {schema_version: 2, future_setting: 1}",
           "kwaque: {schema_version: 2}\nfuture_root: 1",
@@ -362,8 +358,7 @@ TEST(BootstrapConfigTest, RejectsMoreThanOneDocument) {
 }
 
 TEST(BootstrapConfigTest, BoundsNestingBeforeTheParserRecursesDeeply) {
-    // The broker parses on a small reactor thread stack; nesting is refused
-    // at the schema's depth bound, far below the parser's own recursion guard.
+    // The broker parses on a small reactor thread stack.
     for (const std::size_t depth :
          {kwaque::config::max_bootstrap_config_depth + 1,
           std::size_t{501},
@@ -411,8 +406,7 @@ TEST(BootstrapConfigTest, RejectsInputThatIsNotPrintableUtf8) {
 }
 
 TEST(BootstrapConfigTest, RendersEverySchemaKey) {
-    // Rendering is an allowlist; a new key must be rendered explicitly or it
-    // would silently vanish from the startup record.
+    // Rendering is an allowlist; a new key must be rendered explicitly.
     const auto parsed = parse_with_device(
       "kwaque: {schema_version: 1, developer_mode: true}");
     ASSERT_TRUE(parsed) << parsed.error().message;
@@ -457,7 +451,6 @@ TEST(BootstrapConfigTest, RendersEverySchemaKey) {
               << key;
         }
     }
-    // Derived and unbounded values say so.
     EXPECT_NE(
       rendered.find("topic_defaults.retention_bytes=derived"),
       std::string::npos);
@@ -578,7 +571,6 @@ struct key_bounds final {
     std::uint64_t minimum;
     std::uint64_t maximum;
     bool power_of_two;
-    // Every value is a multiple of this.
     std::uint64_t multiple{1};
 };
 
@@ -733,7 +725,6 @@ TEST(
               std::string::npos)
               << between.error().message;
         }
-        // A quoted number, a float and a unit string are not integers.
         for (const auto* written : {"\"64\"", "64.0", "64ms", "1d"}) {
             const auto parsed = parse_bootstrap_config(
               one_key(entry.group, entry.key, written));
@@ -745,9 +736,7 @@ TEST(
     }
 }
 
-// The WAL's two keys land in their own fields: absent, each is its default;
-// given, each is what was given and the other stays its default. The file
-// size takes any multiple of a MiB, not only a power of two.
+// The file size takes any multiple of a MiB, not only a power of two.
 TEST(BootstrapConfigBoundsTest, WalKeysLandInTheirOwnFields) {
     const auto defaults = parse_with_device(
       "kwaque: {schema_version: 1, data_directory: /var/lib/kwaque}");
@@ -780,7 +769,6 @@ TEST(BootstrapConfigBoundsTest, NullMeansUnboundedAndAbsenceMeansDerived) {
     EXPECT_NE(
       render_config(*unbounded).find("topic_defaults.retention_ms=null"),
       std::string::npos);
-    // Only a key that may be unbounded takes a null.
     const auto refused = parse_bootstrap_config(
       one_key("range", "stop_deadline_ms", "null"));
     ASSERT_FALSE(refused);
@@ -833,7 +821,6 @@ TEST(BootstrapConfigBoundsTest, TheDeviceListKeepsItsRules) {
     const std::vector<refused_case> refused{
       {"[]", false, "kwaque.storage.devices"},
       {nine, false, "kwaque.storage.devices"},
-      // No control device, and two.
       {"[{path: /d0, role: data}]", false, "kwaque.storage.devices"},
       {"[{path: /d0, role: all}, {path: /d1, role: wal_control}]",
        false,
@@ -862,7 +849,6 @@ TEST(BootstrapConfigBoundsTest, TheDeviceListKeepsItsRules) {
     }
     // A relative path is a developer's.
     EXPECT_TRUE(devices("[{path: d0, role: all}]", true));
-    // The list is required, and so is each device's path and role.
     const auto missing = parse_bootstrap_config(
       "kwaque: {schema_version: 1, data_directory: /var/lib/kwaque}");
     ASSERT_FALSE(missing);
@@ -922,7 +908,7 @@ TEST(BootstrapConfigBoundsTest, UnknownAndDuplicateKeysAreRefusedAtEveryLevel) {
 }
 
 // Retention and the retry window are bounded together, since a window may not
-// exceed retention, so they are checked here rather than one key at a time.
+// exceed retention.
 TEST(
   BootstrapConfigBoundsTest, RetentionAndTheRetryWindowRefusePastTheirBounds) {
     const auto parse = [](std::string_view keys) {
@@ -1049,6 +1035,5 @@ TEST(BootstrapConfigBoundsTest, TheFuzzDictionaryAndCorpusCoverEveryKey) {
           dictionary.find("\"" + std::string{word} + "\""), std::string::npos)
           << word;
     }
-    // The complete file parses.
     EXPECT_TRUE(parse_bootstrap_config(complete));
 }

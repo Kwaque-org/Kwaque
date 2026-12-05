@@ -50,20 +50,14 @@ enum class scan_slot_kind : std::uint8_t {
 struct scan_slot final {
     scan_slot_kind kind;
     runtime::file_position position;
-    // An object's header-verified fixed prefix.
     std::optional<codec::unverified_envelope_prefix> prefix;
     // The codec finding behind a corrupt or malformed slot.
     std::optional<codec::error> cause;
 };
 
-// One sequential pass over [begin, end) of a file the caller keeps open,
-// alive and unmoved until close() completes. Aligned windows are read ahead
-// in file order and objects are examined in place, never with a read of
-// their own. Classifying a slot never moves the cursor; advance() does, by
-// the header-verified length, once the caller's decoder has accepted the
-// object. A failed or short read is returned as an error, never as an end or
-// a torn tail. Buffered and in-flight bytes are admitted from the budget.
-// One operation at a time: close() only when no next() is pending.
+// One sequential pass over [begin, end) of a file kept open until close().
+// Objects are examined in place; a failed or short read is an error, never an
+// end or a torn tail. One operation at a time.
 class scan_reader final {
 public:
     [[nodiscard]] static runtime::result<std::unique_ptr<scan_reader>> make(
@@ -86,16 +80,13 @@ public:
     // next() returned an object and before advance() or close().
     [[nodiscard]] runtime::result<bytes::fragmented_buffer> object();
     [[nodiscard]] runtime::result<void> advance();
-    // Moves the cursor forward to `at`, at or before the scan end, without
-    // examining what lies between: for a probe after damage, which goes on
-    // where a write can begin. The bytes between are still read, once, in
-    // order.
+    // Moves the cursor to `at` without examining what lies between, for a probe
+    // after damage; those bytes are still read once.
     [[nodiscard]] runtime::result<void> skip_to(runtime::file_position at);
     [[nodiscard]] runtime::file_position position() const noexcept {
         return cursor_;
     }
     [[nodiscard]] runtime::file_position end() const noexcept { return end_; }
-    // Joins every outstanding read and releases the buffered bytes.
     [[nodiscard]] seastar::future<> close() noexcept;
 
 private:

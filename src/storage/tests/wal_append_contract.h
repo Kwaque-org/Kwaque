@@ -105,8 +105,7 @@ inline seastar::future<wal_group> offer(
     co_return std::move(group);
 }
 // One PREPARE at `position`. It states `certified`, where the file's last
-// completed barrier ended when the writer encoded it (the data start, 8192,
-// before one has), and pads to the next boundary when it ends its write.
+// completed barrier ended when the writer encoded it.
 inline std::string prepare_bytes(
   std::string child,
   local_wal_head head,
@@ -134,8 +133,6 @@ inline std::string prepare_bytes(
         e.target_data_start,
         runtime::file_position{certified}});
 }
-// One group's PREPAREs back to back from `position`; the last ends the write
-// and pads it to the next boundary. Each states `certified`.
 inline std::string group_bytes(
   std::span<const std::string> children,
   local_wal_head head,
@@ -240,11 +237,8 @@ seastar::future<> exercise(
           auto group = co_await offer(
             budget, spec.owner.cluster(), work, records);
           auto accepted = take(co_await writer.submit(std::move(group), work));
-          // An entered group is transferred to the writer.
           // NOLINTNEXTLINE(bugprone-use-after-move)
           require(group.size() == 0, "entered group did not transfer");
-          // Both members lie back to back from 8192; the second pads the
-          // write to the next boundary.
           const auto cut = accepted.boundary;
           require(
             cut.cursor().position().value() == 16384,
@@ -313,8 +307,7 @@ seastar::future<> exercise(
 }
 
 // A zero-written file: every small group is a synchronized write, durable at
-// completion, so neither barriers nor close flush. The range keeps moving
-// ahead of the reservations, frames stay exact and the file ends in zeros.
+// completion, so neither barriers nor close flush.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> zero_written(
   Backend& files,
@@ -394,10 +387,8 @@ seastar::future<> zero_written(
       "zero-written WAL frames are not exact or its tail is not zeros");
 }
 
-// At the production defaults a file is zero-written to its end when it is
-// made, and its successor is made beside it: every group of up to 1 MiB is
-// a synchronized write, durable at completion, so neither a barrier nor
-// close flushes, and the file ends in zeros at its capacity.
+// At the production defaults every group of up to 1 MiB is a synchronized
+// write, durable at completion, so neither a barrier nor close flushes.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> zero_written_by_default(
   Backend& files,
@@ -469,10 +460,7 @@ seastar::future<> zero_written_by_default(
 }
 
 // Groups of 1, 2, 3 and 64 PREPAREs whose unpadded end lands one byte
-// short of a boundary, on it, and one byte past it. Each group's PREPAREs
-// lie back to back from its aligned start, only the last sets ends_write
-// and pads, and the next group begins on the boundary that pad reached. The
-// file holds exactly the independent PREPAREs.
+// short of a boundary, on it, and one byte past it.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> packed_groups(
   Backend& files,
@@ -556,7 +544,6 @@ seastar::future<> certified_stamps(
           auto expected = wal_writer_contract::header_bytes(
             spec, 0, head.incarnation);
           const std::array records{assigned_wire(), assigned_wire(true, 48)};
-          // Submits one group and awaits its write; it states `certified`.
           const auto group = [&](std::uint64_t certified)
             -> seastar::future<wal_captured_boundary> {
               const auto start = writer.progress()->reserved.position();

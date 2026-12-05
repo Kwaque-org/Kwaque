@@ -71,9 +71,7 @@ std::optional<staging_allocation> staging_cost(
     if (!tail) return std::nullopt;
     const auto minimum_retained = backing.checked_add(*tail);
     const auto minimum_operation = extra.checked_add(*tail);
-    // The caller owns the input. Bound only new staging here; the consuming
-    // codec validates input accounting under its policy. Lookahead must not
-    // rescan every fragment in every offered child.
+    // The caller owns the input; bound only new staging here.
     if (
       !minimum_operation || !minimum_retained
       || *minimum_operation > policy.config().max_operation_bytes
@@ -83,13 +81,9 @@ std::optional<staging_allocation> staging_cost(
       extra, backing, static_cast<std::uint32_t>(nodes)};
 }
 
-// The staging of the footer that pads the most at `alignment`: one whose
-// fixed part ends a byte past a boundary pads `alignment` - 1 bytes. Laid out
-// and staged as every footer is, under the footer's own cap and `policy`,
-// whose body bound caps every envelope's body. None when it does not fit:
-// a segment of that alignment is then refused under that policy, as one
-// above the largest alignment is, since a group whose blocks end there could
-// be written but never footed.
+// The staging of the footer that pads the most at `alignment`. None when it
+// does not fit: a segment of that alignment is then refused, since a group
+// whose blocks end there could be written but never footed.
 std::optional<byte_count> worst_footer_staging(
   storage_alignment alignment,
   const codec::limits& policy,
@@ -158,9 +152,8 @@ bool object_fits_workspace(
       || !policy.validate_allocation(descriptors)
       || !policy.validate_allocation(controls))
         return false;
-    // encode_entries owns one tail; encode_padded overlaps its bookkeeping
-    // with the final descriptors. Also cover decoded entries and two parser
-    // alias sets for the existing contextual validation path.
+    // encode_entries owns one tail; also cover decoded entries and two parser
+    // alias sets for contextual validation.
     const byte_count retained{extra->backing.value() + backing.value()};
     const byte_count metadata{
       decoded.value() + 3 * (descriptors.value() + nodes * controls.value())};
@@ -204,10 +197,8 @@ std::optional<retry_projection> project_retries(
     const auto metadata = std::min(
       limits.metadata_bytes, config.max_metadata_bytes);
     // Intersect wire capacity with the served vector allocation and root refs.
-    // The page cap is at most 408 entries, so this bounded descending search
-    // cannot scale with the segment's record history. A count no smaller
-    // than the one `start` was left at begins below every capacity known to
-    // fail it.
+    // The page cap is at most 408 entries, so this descending search is
+    // bounded.
     const bool hinted = start != nullptr && entries >= start->entries;
     auto from = std::min(
       wire_capacity,
@@ -307,15 +298,8 @@ std::optional<retry_projection> project_retries(
           disk};
         break;
     }
-    // Every capacity from where the search began down to the first whose
-    // page references and page memory fit failed one of those two charges.
-    // Both only grow with the count: more entries take as many pages or
-    // more, so more references and less room for the page, and an
-    // allocation charge never falls as what it prices grows. So none of
-    // those capacities fits a larger count either, and a later search for
-    // one begins below them. A capacity above where this one began was
-    // excluded for such counts before, or lies above the count itself,
-    // whose own capacity failed a charge and so fails it with more entries.
+    // Both charges only grow with the count, so no capacity that failed fits a
+    // larger count: a later search for one begins below them.
     if (hinted && charged < from) *start = {entries, charged};
     return found;
 }
@@ -567,11 +551,8 @@ detail::segment_capacity_constants::make(
           config.max_encoded_body_bytes.value()
           + config.max_header_bytes.value()}}};
     if (output.tiny) return output;
-    // A footer pads from wherever its group's blocks end, so every plan lays
-    // out its own; the one that pads the most fits, or the alignment was
-    // refused above, so no footer is ever the reason a group cannot be
-    // planned. Here the bytes of one that begins on a boundary, and the
-    // staging of the one that pads the most.
+    // The footer that pads the most fits, or the alignment was refused above,
+    // so no footer is ever the reason a group cannot be planned.
     auto footer = aligned_envelope_layout::make(
       {byte_count{codec::envelope_prefix_bytes},
        durable_footer_fixed_bytes,
@@ -719,11 +700,8 @@ segment_left detail::segment_room(
     const auto facts = std::min<std::uint64_t>(
       limits.maximum_retry_entries,
       fixed.policy.config().max_object_entries.value());
-    // As its next group's plan counts them: the footer after its blocks,
-    // padded to the boundary, and the root of a seal holding one entry
-    // more while it can take one, which begins on that boundary. A segment
-    // whose seal takes no more entries still takes batches of the streams
-    // it holds the depth of.
+    // As its next group's plan counts them: the footer after its blocks, padded
+    // to the boundary, and the root of a seal holding one entry more.
     const auto entries = std::uint64_t{reserved.retry_entries};
     const auto root = fixed.sealed_root(
       entries < facts ? entries + 1 : entries);
@@ -766,8 +744,7 @@ std::optional<detail::segment_plan_cursor> detail::plan_start(
     cursor.open = open;
     cursor.logical = current.logical;
     // The span's blocks lie back to back from its aligned start; only the
-    // footer after them pads, to the next boundary. A run held open before
-    // the group is closed by its own footer first.
+    // footer after them pads, to the next boundary.
     cursor.position = current.bytes;
     if (open) {
         if (!fixed.footer_bytes) return std::nullopt;

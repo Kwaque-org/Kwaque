@@ -23,9 +23,8 @@ using namespace kwaque::storage::testing::store_contract;
 using namespace kwaque::simulation::testing::local_store_fixture;
 namespace contract = kwaque::storage::testing::local_append_contract;
 
-// A file of the fixture and the flushes it has had once the fixture is
-// attached. Creation order is deterministic, so a second environment with
-// the same segments reproduces both.
+// A file of the fixture and its flushes; creation order is deterministic, so a
+// second environment with the same segments reproduces both.
 struct flush_target final {
     std::uint64_t object{0};
     std::uint64_t flushes{0};
@@ -34,9 +33,8 @@ struct flush_targets final {
     flush_target wal;
     std::array<flush_target, 2> segments;
 };
-// The fixture's store, which holds the WAL and the control record, and a
-// data device of its own beside it, which holds the segments: `body` runs
-// on them as (files, owner, spec, data, budget, drive, timer).
+// The fixture's store, which holds the WAL and the control record, and a data
+// device of its own that holds the segments.
 template<typename Body>
 seastar::future<>
 on_data_device(Body body, std::vector<fault_rule> faults = {}) {
@@ -62,9 +60,8 @@ on_data_device(Body body, std::vector<fault_rule> faults = {}) {
       },
       {.faults = std::move(faults)});
 }
-// The same with two data devices beside the fixture's store, each holding
-// one segment: `body` runs on them as (files, owner, spec, data, second,
-// budget, drive, timer).
+// The same with two data devices beside the fixture's store, each holding one
+// segment.
 template<typename Body>
 seastar::future<>
 on_data_devices(Body body, std::vector<fault_rule> faults = {}) {
@@ -121,10 +118,8 @@ flush_target written(fake_file_system& files, const runtime::file_path& path) {
     return occurred(files, path, runtime::builtin_fault_point::file_write);
 }
 
-// Where the fixture's segments are: on the device that holds the WAL; both
-// on a data device of their own, as on_data_device() lays them out; the
-// first with the WAL and the second on that data device; or each on a data
-// device of its own, as on_data_devices() lays them out.
+// Where the fixture's segments are: with the WAL, both on a data device, split,
+// or each on a data device of its own.
 enum class layout : std::uint8_t { shared, separate, split, apart };
 
 seastar::future<flush_targets>
@@ -139,7 +134,6 @@ calibrate(std::uint32_t segments, layout where = layout::shared) {
                        auto& budget,
                        auto drive,
                        auto& timer) -> seastar::future<> {
-        // The device of each segment, as the cases lay them out.
         using devices = std::array<const local_device_spec*, 2>;
         const auto on = where == layout::shared     ? devices{}
                         : where == layout::separate ? devices{data, data}
@@ -254,7 +248,6 @@ runtime::fault_decision held_write() {
       runtime::monotonic_duration{30'000'000'000});
 }
 
-// The flushes the fake counted for one file.
 struct flush_count final {
     fake_file_system* files;
     std::optional<std::uint64_t>
@@ -341,8 +334,7 @@ SEASTAR_TEST_CASE(local_append_fake_placement_by_size) {
     });
 }
 
-// The same requests at three thresholds, each in a store of its own, with
-// nothing held and with a hold, and the segments' flushes counted.
+// The same requests at three thresholds, with nothing held and with a hold.
 SEASTAR_TEST_CASE(local_append_fake_placement_ends) {
     for (const auto hold : {byte_count{}, byte_count{64_KiB}})
         co_await contract::placement_ends(
@@ -477,9 +469,8 @@ SEASTAR_TEST_CASE(local_checkpoint_fake_retained_limit_pressure) {
     });
 }
 
-// A checkpoint run cut after every number of scheduler events, once with
-// unsynced names reverting at the crash and once with all of them surviving.
-// Each cut is its own store, so no history depends on the one before it.
+// A checkpoint cut after every number of scheduler events, with unsynced names
+// reverting or all surviving.
 SEASTAR_TEST_CASE(local_checkpoint_fake_crash_at_every_cut) {
     for (const auto survive : {false, true}) {
         const auto crash = survive ? std::optional{fake_crash_policy{
@@ -513,7 +504,6 @@ SEASTAR_TEST_CASE(local_checkpoint_fake_crash_at_every_cut) {
               },
               {.crash = crash});
         BOOST_REQUIRE(finished);
-        // Several operations lie between the first and the last effect.
         BOOST_CHECK(cut > 8);
     }
 }
@@ -525,7 +515,6 @@ SEASTAR_TEST_CASE(local_recovery_repeated_restarts_fake) {
     });
 }
 
-// At every placement and hold.
 SEASTAR_TEST_CASE(local_append_fake_close_drains_accepted) {
     for (const auto profile : contract::placement_profiles)
         co_await with_local_store([profile](auto&&... shared) {
@@ -534,7 +523,6 @@ SEASTAR_TEST_CASE(local_append_fake_close_drains_accepted) {
         });
 }
 
-// At every placement and hold.
 SEASTAR_TEST_CASE(local_append_fake_quiesce_drains_one_attachment) {
     for (const auto profile : contract::placement_profiles)
         co_await with_local_store([profile](auto&&... shared) {
@@ -712,10 +700,8 @@ SEASTAR_TEST_CASE(local_append_fake_wal_failure_after_segment) {
     }
 }
 
-// The second segment's request is in flight, its write delayed, when the
-// WAL's extension of its window fails for its device while no group waits
-// on the WAL. A run with nothing failing finds the second segment's writes
-// first, and then the WAL's head and the extension's flush, its latest.
+// The WAL's window extension fails for its device while a segment's request is
+// in flight and no group waits on the WAL.
 SEASTAR_TEST_CASE(local_append_fake_segment_receipt_after_wal_failure) {
     std::vector<flush_target> found;
     co_await with_local_store([&found](auto& files, auto&&... shared) {
@@ -749,9 +735,7 @@ SEASTAR_TEST_CASE(local_append_fake_segment_receipt_after_wal_failure) {
            held_write())}});
 }
 
-// The same with the extension's truncate of the WAL file failing for its
-// device instead of its flush; a run with nothing failing finds that
-// truncate, the head's latest, first.
+// The same with the extension's truncate failing instead of its flush.
 SEASTAR_TEST_CASE(local_append_fake_segment_receipt_after_wal_truncate) {
     std::vector<flush_target> found;
     co_await with_local_store([&found](auto& files, auto&&... shared) {
@@ -795,9 +779,8 @@ SEASTAR_TEST_CASE(local_append_fake_segment_receipt_after_wal_truncate) {
            held_write())}});
 }
 
-// The first segment's sealed publication meets the sync of its directory
-// failing for the device that holds the WAL and both segments; a run with
-// nothing failing finds that directory and its syncs first.
+// The first segment's sealed publication meets its directory's sync failing for
+// the device that holds the WAL and both segments.
 SEASTAR_TEST_CASE(local_append_fake_segment_receipt_after_publication_failure) {
     flush_target found;
     co_await with_local_store([&found](auto& files, auto&&... shared) {
@@ -839,9 +822,7 @@ SEASTAR_TEST_CASE(local_append_fake_seal_withheld_before_bundle) {
     });
 }
 
-// The same latched while the sealed publication's temporary is written: a
-// run with nothing failing finds that temporary, the seal's last write,
-// first, and the next run delays its write.
+// The same latched while the sealed publication's temporary is written.
 SEASTAR_TEST_CASE(local_append_fake_seal_withheld_before_publication) {
     // Each new object's first write, at its start, in submission order.
     std::vector<std::uint64_t> objects;
@@ -886,8 +867,7 @@ SEASTAR_TEST_CASE(local_append_fake_seal_withheld_before_publication) {
 }
 
 // The first segment's barrier flush fails for the device that holds the WAL;
-// the second segment is on a data device of its own. A run with nothing
-// failing finds the first segment's file and its flushes first.
+// the second segment is on a data device of its own.
 SEASTAR_TEST_CASE(local_append_fake_wal_receipt_after_segment_failure) {
     flush_target found;
     co_await on_data_device([&found](
@@ -940,9 +920,8 @@ SEASTAR_TEST_CASE(local_append_fake_wal_receipt_after_segment_failure) {
         failed_flush(runtime::fault_action::file_failure_before_effect))});
 }
 
-// The second segment's barrier flush fails for its data device, apart from
-// the device that holds the WAL and the first segment. A run with nothing
-// failing finds the second segment's file and its flushes first.
+// The second segment's barrier flush fails for its data device, apart from the
+// device that holds the WAL.
 SEASTAR_TEST_CASE(local_append_fake_device_failure_kept_to_its_device) {
     flush_target found;
     co_await on_data_device([&found](
@@ -1094,7 +1073,6 @@ SEASTAR_TEST_CASE(local_append_fake_crash_histories) {
         }
 }
 
-// At every placement and hold.
 SEASTAR_TEST_CASE(local_append_fake_concurrent_pipeline) {
     for (const auto profile : contract::placement_profiles)
         co_await with_local_store([profile](auto&&... shared) {
@@ -1189,8 +1167,6 @@ SEASTAR_TEST_CASE(local_append_fake_freeze_moves_the_assigned_end) {
     });
 }
 
-// Seeded rounds of requests holding units overlapping in acceptance across
-// two segments.
 SEASTAR_TEST_CASE(local_append_fake_overlapping_submissions) {
     for (std::uint64_t seed = 1; seed != 33; ++seed)
         co_await with_local_store([seed](auto&&... shared) {
@@ -1241,8 +1217,6 @@ SEASTAR_TEST_CASE(local_append_fake_identity_and_rejections) {
     });
 }
 
-// A relief at the retained limit refused for want of space, with requests
-// holding units forming.
 SEASTAR_TEST_CASE(local_append_fake_relief_refused_for_space) {
     co_await with_reserved_store([](auto&&... shared) {
         return contract::relief_refused_for_space<simulation::monotonic_clock>(
@@ -1263,9 +1237,7 @@ SEASTAR_TEST_CASE(local_append_fake_waiters_refused_at_stop) {
         });
 }
 
-// The first request's WAL write is delayed and its WAL flush fails for the
-// device. A run with nothing failing finds the WAL's head and its writes and
-// flushes so far, first.
+// The first request's WAL write is delayed and its WAL flush fails.
 SEASTAR_TEST_CASE(local_append_fake_wal_failure_while_holders_form) {
     std::optional<std::pair<flush_target, flush_target>> found;
     co_await on_data_device([&found](
@@ -1324,7 +1296,6 @@ SEASTAR_TEST_CASE(local_append_fake_wal_failure_while_holders_form) {
          held_write())});
 }
 
-// The WAL's flush of a group with a member on each device fails.
 SEASTAR_TEST_CASE(local_append_fake_wal_group_failure_across_devices) {
     const auto targets = co_await calibrate(2, layout::split);
     co_await on_data_device(
@@ -1347,7 +1318,6 @@ SEASTAR_TEST_CASE(local_append_fake_wal_group_failure_across_devices) {
         failed_flush(runtime::fault_action::file_failure_after_effect))});
 }
 
-// The group commit's stop while requests holding units form.
 SEASTAR_TEST_CASE(local_append_fake_wal_stopped_while_holders_form) {
     co_await with_local_store([](auto&&... shared) {
         return contract::wal_stopped_while_holders_form<

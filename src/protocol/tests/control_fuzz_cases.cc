@@ -112,8 +112,8 @@ void verify_output(
     require(
       normalized && control_unknowns_empty(*normalized)
       && matches_control(*normalized, value.data()));
-    // The oracle compares semantics and optional presence; it never demands
-    // canonical bytes, received field order, or forwarding of unknowns.
+    // The oracle compares semantics and optional presence, never canonical
+    // bytes.
 }
 } // namespace
 

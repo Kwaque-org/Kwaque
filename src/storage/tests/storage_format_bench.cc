@@ -461,8 +461,7 @@ private:
             wire_ = co_await layout(source_->wire, work);
             block_ = co_await layout(source_->block, work);
         }
-        // Hash/history setup is outside every measurement. Exact wire owners
-        // are subsequently reused under the same explicit per-call scope.
+        // Hash/history setup is outside every measurement.
         auto input = block_.share();
         const auto cost = input.allocation_cost(capacity_bound).value();
         const auto memory
@@ -550,9 +549,8 @@ private:
         wire_digest_ = (co_await codec::xxh3_128_cooperatively(
                           wire_.share(), work))
                          .value();
-        // Drop temporary fixture strings; charge every cached buffer, vector
-        // and conservatively counted alias. One MiB remains excluded for
-        // native engines, inline owners and coroutine frames.
+        // One MiB remains excluded for native engines, inline owners and
+        // coroutine frames.
         std::string{}.swap(source_->child);
         std::string{}.swap(source_->block);
         std::string{}.swap(source_->page);

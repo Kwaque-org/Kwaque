@@ -60,10 +60,8 @@ namespace reader = reader_contract;
 namespace scan = scan_contract;
 using engines::shared_out;
 
-// The three devices the checked-in store image is of: one that holds the WAL
-// and the shard's control record, and two that hold a segment each, all of
-// one shard. A backend supplies each one's root and what its host says the
-// directory is.
+// The image's three devices: the WAL and control record's, and one for each
+// segment, all of one shard.
 inline std::array<local_device_spec, 3> devices(
   std::array<runtime::file_path, 3> roots,
   std::array<local_directory_identity, 3> directories) {
@@ -80,9 +78,8 @@ inline std::array<local_device_spec, 3> devices(
         std::move(roots[2]), directories[2], 0x55, local_device_role::data, 1)};
 }
 
-// Segment B's publication. The image holds none: this is segment A's, with
-// B's device and identity in their places and its checksums made again; and
-// with a boundary, B's footer in the place of A's.
+// Segment B's publication: segment A's, with B's device and identity in their
+// places and its checksums made again.
 inline std::string publication_b(bool boundary = true) {
     auto wire = local_fixture::read(
       boundary ? "publication_boundary" : "publication_empty");
@@ -103,10 +100,8 @@ inline std::string publication_b(bool boundary = true) {
     return wire;
 }
 
-// One file of the image with neither segment sealed: where it lies, on which
-// of the three devices, and what can stand in its place. `foreign` is the
-// same file of another object; `stale` is an earlier whole version of
-// itself. Either is empty where there is none.
+// One file of the image: `foreign` is the same file of another object; `stale`
+// is an earlier whole version of itself. Either is empty where there is none.
 struct image_file final {
     runtime::file_path path;
     std::size_t device;
@@ -169,10 +164,8 @@ image_files(std::span<const local_device_spec, 3> devices) {
     return files;
 }
 
-// The image, file by file, as bytes nothing of the engine wrote: every
-// record, the WAL with its three PREPAREs and both segments come from the
-// checked-in files. With `sealed`, segment A is the sealed one: its sealed
-// root, its three objects and the publication that names them.
+// The image as bytes nothing of the engine wrote. With `sealed`, segment A is
+// the sealed one.
 template<typename Backend, typename Driver>
 seastar::future<> lay_out(
   Backend& files,
@@ -259,9 +252,8 @@ seastar::future<> lay_out(
       publication_b());
 }
 
-// Segment A as a crash before its first sync leaves it, its blocks reported
-// by their WAL barrier alone: its data file back to its header and its
-// publication the one it was made with. The WAL keeps their PREPAREs.
+// Segment A as a crash before its first sync leaves it; the WAL keeps its
+// PREPAREs.
 template<typename Backend, typename Driver>
 seastar::future<> drop_blocks_a(
   Backend& files, std::span<const local_device_spec, 3> devices, Driver drive) {
@@ -280,11 +272,9 @@ seastar::future<> drop_blocks_a(
       drive);
 }
 
-// A record of a file, at `record` in it, made to say its body is `extra`
-// bytes longer than it is, with both checksums right for what it then says.
-// The body's length is the four bytes at twelve of the record; its checksum
-// the four at twenty-four, and the header's own the four after. The bytes as
-// they were when the file holds no such record or has no room for the body.
+// A record at `record` made to say its body is `extra` bytes longer, with both
+// checksums right: the body's length is the four bytes at twelve, its checksum
+// the four at twenty-four, and the header's own the four after.
 inline std::string
 overlong(std::string bytes, std::size_t record, std::size_t extra) {
     if (record + 32 > bytes.size()) return bytes;
@@ -321,8 +311,6 @@ inline bool sealed_at(std::string_view bytes, std::size_t record) {
            && kept == crc(head);
 }
 
-// What a start on the image answered, and how the table then holds its two
-// segments.
 struct image_start final {
     // The shard was left ready, and no failure was answered.
     bool ready{false};
@@ -337,10 +325,9 @@ struct image_start final {
     bool a_recovering{false}, b_recovering{false};
 };
 
-// Starts the shard on the image as it lies on its devices, with both
-// segments in its owner's catalog, and stops it. Nothing is required of
-// what the start answers: the image may have been damaged. `answered` is
-// called once the start has returned and before the stop begins.
+// Starts the shard on the image with both segments in its owner's catalog, and
+// stops it. `answered` is called once the start has returned and before the
+// stop begins.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -410,9 +397,8 @@ seastar::future<image_start> start_on_the_image(
     co_return seen;
 }
 
-// Whether a reader of the image's sealed segment A, which comes with what A
-// was sealed as, is given the two requests of A, each the checked-in child byte
-// for byte, and then the segment's end.
+// Whether a reader of sealed segment A is given its two requests byte for byte,
+// then the segment's end.
 template<typename Table, typename Driver>
 seastar::future<bool> read_sealed_a(
   Table& table,
@@ -454,14 +440,8 @@ seastar::future<bool> read_sealed_a(
       && read.stop == segment_read_stop::end_of_segment;
 }
 
-// The image with segment B's data device gone: its root is not where the
-// configuration says, as when it is not mounted. The start reads that
-// device as lost and sets it
-// aside, since the catalog names it as B's: the shard is ready, B is
-// reported unavailable by its row and held, every read and seal of it
-// stops unavailable, its PREPARE stays unresolved, and segment A on the
-// other device is taken in and seals at R. With the device back, the next
-// start takes B in as recovered.
+// With segment B's data device gone, the start sets it aside and serves A; with
+// the device back, the next start takes B in as recovered.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -521,8 +501,6 @@ seastar::future<> lost_device_set_aside(
         }
         failed.observe(co_await drive.lifecycle(engine->stop()));
         take(failed.outcome());
-        // The stopped engine holds nothing its start took, the table of
-        // what it set aside included.
         require(
           budget.snapshot().tasks == 0 && budget.snapshot().bytes == 0,
           "a stopped engine still held a charge its start took");
@@ -600,18 +578,9 @@ enum class failed_read : std::uint8_t {
     sealed_publication,
 };
 
-// The image with one read of a data device failing for its device
-// (device_io) at the start: the device is set aside as one the start could
-// not read is, since the catalog names it. The shard is ready, the segment
-// there is reported unavailable and held, the device table holds the device
-// failed for an I/O error, and the segment on the other device is served.
-// What is sealed on the set-aside device is read all the same, each read as
-// its reader's expectation verifies it, as a device that fails while the
-// shard runs keeps its sealed reads. With the read answering again, the
-// next start takes the segment in. `found(target, wal)` is told the file
-// whose read fails and the WAL whose records the start's merge scans, before
-// any start, and answers whether the fault is armed: a run it is not armed
-// in only starts and stops.
+// One read of a data device failing at the start sets the device aside: its
+// segment is held unavailable, the other is served, and its sealed reads still
+// verify. `found(target, wal)` answers whether the fault is armed.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -755,8 +724,7 @@ seastar::future<> read_failure_sets_device_aside(
       });
 }
 
-// The three devices of the image, made one store as a shard's are, with
-// nothing on them yet.
+// The image's three devices, made one empty store.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> made_one_store(
   Backend& files,
@@ -806,16 +774,7 @@ inline recovery_catalog_entry placed_on(
 }
 
 // A removal beside a lost device looks only at the devices the start could
-// read. A store on three devices, one for the WAL and two for data, takes a
-// segment on each data device, every group placed in its segment, so that
-// the WAL holds no PREPARE of either; the one on the second data device is
-// sealed, and the shard stops. Started with the first data device's root
-// gone, the shard is ready with the segment there unavailable. A segment
-// its owner lists as expiring that no device holds is removed by the start
-// and counted gone, not owed: its directory is not looked for on the device
-// set aside, nor is its removal placed there. The sealed segment, of which
-// the table holds no owner, is removed by the extent its seal answered, its
-// directory found on the device that holds it.
+// read: an expiring segment no device holds is counted gone, not owed.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -934,13 +893,8 @@ seastar::future<> removal_beside_lost_device(
     take(failed.outcome());
 }
 
-// The WAL held at its retained limit by a PREPARE of a segment on a lost
-// device names that device as the cause. On the image with segment B's
-// device gone, B's PREPARE stays unresolved and holds the WAL file it lies
-// in. A new segment on A's device is written in the WAL, in files of 24 KiB
-// under the smallest limit there is, two files, until a rotation is refused:
-// every refusal the shard tells names B as the segment whose PREPARE holds
-// the WAL, and B's device as the one it is on.
+// The WAL held at its retained limit by a PREPARE of a segment on a lost device
+// names that segment and its device as the cause.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1049,20 +1003,9 @@ seastar::future<> pressure_names_lost_device(
     take(failed.outcome());
 }
 
-// A data device lost with a seal decision of its segment that reads the
-// WAL. A store on three devices, one for the WAL and two for data, takes a
-// segment on each data device, both written in the WAL. The one on the
-// second fails for its device: its seal decision reads the WAL, so the
-// cutoff it was classified from is kept, and the device crashes. Started
-// with that device's root gone, the shard is ready and reports the segment
-// unavailable on its device; the decision is kept,
-// held by the log the start makes and counted among those it kept, and the
-// cutoff stays where the decision was classified through the start's own
-// checkpoint and each one forced after it, each of which publishes and is
-// told. After a second crash, with the root back, the start carries the
-// decision out before its merge, at the decided end, reports the segment
-// sealed and covered and found sealed, retires the decision and is ready;
-// the segment's batches read back.
+// A seal decision that reads the WAL, of a segment on a lost device, is kept
+// and holds the cutoff; with the device back, a start carries it out before its
+// merge and the batches read back.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1279,27 +1222,9 @@ seastar::future<> lost_device_keeps_decision(
     take(failed.outcome());
 }
 
-// A data device that fails what a start writes there itself is set aside,
-// as one the start could not read is, and the start goes on. A store on
-// three devices, one for the WAL and the control record and two for data,
-// takes a segment on each data device, both written in the WAL, and the
-// devices crash: `crash` crashes them and stops the shard as the crash
-// leaves it, writing nothing more. With `deciding`, the segment on the second
-// data device
-// fails for its device first: its seal decision is made, to be carried out
-// by the next start. That start then meets a flush of the segment's data
-// file failing for its device (`found` says whether the run sets it to
-// fail; the run that finds the file sets nothing): the flush of the seal it
-// carries out, or without a decision, the fresh flush before the segment's
-// recovering publication. The shard is ready all the same: the device is set
-// aside, the segment reported unavailable on it and held, its reads and
-// seals stopping unavailable, the segment on the other device taken in and
-// recovering. A kept decision is held by the log the start makes, and the
-// cutoff it was classified from stays; the PREPAREs of a segment whose
-// publication failed stay as unresolved claims, as a lost device's do. A
-// start after a second crash, with nothing failing, carries the decision out
-// at the decided end, or takes the segment in as recovered and seals it at
-// R; either way the segment's batches read back.
+// A data device that fails what a start writes there itself is set aside, as
+// one the start could not read is, and the start goes on; the next start
+// finishes the segment and its batches read back.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1356,8 +1281,6 @@ seastar::future<> data_device_failed_at_start(
             shared_out<Clock>(*engine);
             auto& table = *engine->table();
             auto& checkpoint = *engine->checkpoint();
-            // A first checkpoint, below every PREPARE either segment will
-            // have.
             checkpoint.release_marks();
             static_cast<void>(
               take(co_await drive.lifecycle(checkpoint.request())));
@@ -1540,16 +1463,8 @@ seastar::future<> data_device_failed_at_start(
     take(failed.outcome());
 }
 
-// The engine starts on a store it never wrote. The image is laid out from
-// the checked-in files alone, on its three devices, and the shard is started
-// with both segments in its owner's catalog. The start is a restart and
-// leaves the shard ready with nothing unexplained: each of the WAL's three
-// PREPAREs is covered by the footer its segment's publication pins. A
-// segment that was not sealed is taken in as recovered, and its blocks are
-// still where the image has them once the start has rewritten what it
-// rewrites. With `sealed`, segment A is the sealed one: the start does not
-// take it in, and a reader that comes with what it was sealed as is given
-// its two requests, each the checked-in child byte for byte.
+// The engine starts on a store it never wrote, laid out from the checked-in
+// files, and is ready with each PREPARE covered by its segment's pinned footer.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1643,15 +1558,9 @@ seastar::future<> started_on_the_image(
     take(failed.outcome());
 }
 
-// The image as a crash leaves it when segment A held its two requests
-// unwritten: its data file holds only its header and its publication no
-// boundary, while the WAL keeps both PREPAREs. The restart writes A1, A2
-// and the footer that closes them from those PREPAREs before it publishes A
-// as recovering, so its file is the image's byte for byte, and the
-// checkpoint the start takes passes the PREPAREs: nothing the WAL reported
-// is lost, and nothing pins the file they lie in. Neither start writes
-// anything again: every other PREPARE lies under a footer its segment pins.
-// The next start finds A published and writes nothing.
+// A crash left segment A's two requests unwritten: the restart writes them and
+// their footer from the WAL before publishing A as recovering, and the next
+// start writes nothing.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1728,15 +1637,9 @@ seastar::future<> materialized_on_the_image(
     }
 }
 
-// The same image after a crash lost the blocks of segment A, with each
-// segment's device named in the catalog, and one read of the WAL failing for
-// its device while the start writes the run of segment A back from it, in
-// the recovering publications' pass. The failure is the WAL's: the start
-// fails with it, as with any read of the WAL that fails at a start, and sets
-// no data device aside for it. With the read answering again, the next start
-// writes segment A back and is ready. `found(wal, data)` is told the WAL and
-// the data file of segment A before any start, and answers whether the fault
-// is armed: a run it is not armed in only starts and stops.
+// A read of the WAL failing while the start writes segment A back fails the
+// start and sets no data device aside. `found(wal, data)` answers whether the
+// fault is armed.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1799,7 +1702,6 @@ seastar::future<> wal_read_failure_fails_start(
         } catch (...) {
             failed.observe(std::current_exception());
         }
-        // What a stop answers after a start that failed is not the start's.
         static_cast<void>(co_await drive.lifecycle(engine->stop()));
         take(failed.outcome());
     };
@@ -1827,16 +1729,8 @@ seastar::future<> wal_read_failure_fails_start(
     });
 }
 
-// The same failure of a read of the WAL in a long tail,
-// which the start reads again from the WAL in one pass over its span: a
-// store on the image's three devices takes 128 WAL-placed batches in
-// segment A on the first data device, and a crash loses its runs
-// (engines::streamed_tail_store()). The failure is the WAL's: the start
-// fails with it and sets no data device aside. With the read answering
-// again, the next start writes segment A back and is ready. `crash` stops
-// the shard as the crash leaves it; `found(wal, data)` is told the WAL file
-// and the data file of segment A after the crash, and answers whether the
-// fault is armed: a run it is not armed in only starts and stops.
+// The same WAL read failure in a long tail read in one pass: the start fails
+// and sets no data device aside, and the next start writes segment A back.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1907,7 +1801,6 @@ seastar::future<> streamed_wal_read_failure_fails_start(
         } catch (...) {
             failed.observe(std::current_exception());
         }
-        // What a stop answers after a start that failed is not the start's.
         static_cast<void>(co_await drive.lifecycle(engine->stop()));
         take(failed.outcome());
     };
@@ -1935,15 +1828,9 @@ seastar::future<> streamed_wal_read_failure_fails_start(
     });
 }
 
-// A restart whose shard holds more prepared segments than the process that
-// wrote its owner's catalog (a larger appends budget does that), over a
-// catalog of sealed segments filling every place and row the shard has for
-// them and more. Here they are on the second data device, gone at the
-// start: no checkpoint of the process passes their marks, as with a WAL
-// held below the head. The catalog's rows are within one restart's bound,
-// and the shard keeps them so: it admits no prepared segment while those
-// rows hold the catalog's room, so that no later start is refused for a
-// catalog longer than it reads.
+// A catalog of sealed segments filling every row the shard has: no prepared
+// segment is admitted while they hold the catalog's room, so no later start is
+// refused for a catalog longer than it reads.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,

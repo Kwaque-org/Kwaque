@@ -87,7 +87,6 @@ std::uint64_t xxh3_64(const void* data, std::size_t size) noexcept {
 }
 
 xxh3_64_hasher::xxh3_64_hasher() noexcept {
-    // The default secret needs no XXH3_INITSTATE before this reset.
     XXH3_64bits_reset(create(storage_));
 }
 

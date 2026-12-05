@@ -45,7 +45,6 @@ local_device_spec spec(
       {1, storage_alignment::make(byte_count{4096}).value(), 2, role},
       {7, inode}};
 }
-// A control device and two data devices.
 std::vector<local_device_spec> three() {
     return {
       spec("/c", 9, local_device_role::wal_control, 90),
@@ -85,7 +84,6 @@ local_checkpoint_entry pin(std::uint8_t on) {
       codec::immutable_object_digest{bytes}};
 }
 
-// Only the store that was there is opened: every configured device ready.
 TEST(StoreAdmissionTest, AStoreWhoseEveryDeviceIsReadyIsAdmitted) {
     const auto devices = three();
     const auto admitted = admit_local_store(devices, ready(3), {});
@@ -93,8 +91,7 @@ TEST(StoreAdmissionTest, AStoreWhoseEveryDeviceIsReadyIsAdmitted) {
     EXPECT_FALSE(admitted.device.has_value());
 }
 
-// A device that is missing, emptied, swapped or of another store refuses
-// the start, and the refusal names it and says why.
+// Missing, emptied, swapped or foreign: refused, naming the device.
 TEST(StoreAdmissionTest, ADeviceThatIsNotTheStoresRefusesAndNamesItself) {
     const auto devices = three();
     struct expected final {
@@ -146,15 +143,12 @@ TEST(StoreAdmissionTest, ADeviceThatIsNotTheStoresRefusesAndNamesItself) {
     EXPECT_EQ(worst.error->code(), errc::wrong_context);
 }
 
-// Two configured devices that are one refuse before anything else is
-// looked at.
 TEST(StoreAdmissionTest, ADuplicatedDeviceRefuses) {
     auto devices = three();
     devices.push_back(spec("/d", 2, local_device_role::data, 30));
     auto refused = admit_local_store(devices, ready(4), {});
     EXPECT_EQ(refused.refusal, store_refusal::duplicated);
     EXPECT_EQ(*refused.device, device(2));
-    // One directory under two identities.
     devices.back() = spec("/d", 3, local_device_role::data, 10);
     refused = admit_local_store(devices, ready(4), {});
     EXPECT_EQ(refused.refusal, store_refusal::duplicated);
@@ -175,12 +169,10 @@ TEST(StoreAdmissionTest, EveryDeviceTheCheckpointNamesIsConfigured) {
     auto refused = admit_local_store(devices, ready(3), removed);
     EXPECT_EQ(refused.refusal, store_refusal::unconfigured);
     EXPECT_EQ(*refused.device, device(4));
-    // The control device holds no segment.
     const std::vector<local_checkpoint_entry> control{pin(9)};
     refused = admit_local_store(devices, ready(3), control);
     EXPECT_EQ(refused.refusal, store_refusal::unconfigured);
     EXPECT_EQ(*refused.device, device(9));
-    // A device that is not ready is named before the checkpoint is read.
     auto report = ready(3);
     find(report, 2, recovery_store_verdict::lost, errc::not_found);
     refused = admit_local_store(devices, report, removed);
@@ -188,7 +180,6 @@ TEST(StoreAdmissionTest, EveryDeviceTheCheckpointNamesIsConfigured) {
     EXPECT_EQ(*refused.device, device(2));
 }
 
-// A device the runtime has no queue for is reported and refuses nothing.
 TEST(StoreAdmissionTest, ADeviceWithNoQueueIsReported) {
     const auto devices = three();
     const std::array queued{true, false, true};
@@ -197,7 +188,6 @@ TEST(StoreAdmissionTest, ADeviceWithNoQueueIsReported) {
     EXPECT_FALSE(admitted.unqueued[0]);
     EXPECT_TRUE(admitted.unqueued[1]);
     EXPECT_FALSE(admitted.unqueued[2]);
-    // Not asked: nothing is reported.
     EXPECT_FALSE(admit_local_store(devices, ready(3), {}).unqueued[1]);
 }
 } // namespace

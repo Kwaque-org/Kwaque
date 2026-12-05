@@ -17,10 +17,9 @@ namespace kwaque::runtime {
 inline constexpr std::size_t maximum_buggify_sites{256};
 inline constexpr std::size_t maximum_buggify_site_name_bytes{48};
 
-// What a firing may change. A neutral site changes only timing, a size or a
-// choice every outcome tolerates, so a run's answers are the same whether it
-// fires or not. An outcome site injects a refusal its caller may retry, so
-// answers may differ; runs whose answers are compared turn those off.
+// A neutral site changes only timing, a size or a choice every outcome
+// tolerates. An outcome site injects a refusal its caller may retry, so
+// answers may differ.
 enum class buggify_class : std::uint8_t {
     neutral,
     outcome,
@@ -78,15 +77,13 @@ buggify_descriptor(buggify_site site) noexcept {
     return buggify_sites[static_cast<std::size_t>(site)];
 }
 
-// The caller's coordinates for one evaluation. A firing decision is a
-// function of the run's seed, the site and these, so it is the same in every
-// run that reaches them, whatever ran before.
+// A firing decision is a function of the run's seed, the site and these, so
+// it is the same in every run that reaches them.
 struct buggify_key final {
     // A stable fold of the object the site acts on, such as the low word of
     // its identity, or zero when the site acts on none.
     std::uint64_t object{0};
-    // A sequence the caller already keeps for that object, such as a
-    // generation or an ordinal within one.
+    // A sequence the caller already keeps for that object.
     std::uint64_t sequence{0};
 };
 

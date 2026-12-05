@@ -27,7 +27,6 @@ using google::protobuf::FieldDescriptor;
 using namespace std::literals;
 
 // These trusted literals pin schema bytes and generated presence semantics.
-// Generated parsing does not establish the control boundary's domain validity.
 constexpr auto topic_bytes = "abcdefghijklmnop"sv;
 constexpr auto range_bytes = "ABCDEFGHIJKLMNOP"sv;
 constexpr auto segment_bytes = "0123456789abcdef"sv;

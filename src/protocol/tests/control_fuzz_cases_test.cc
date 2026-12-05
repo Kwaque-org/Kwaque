@@ -222,8 +222,8 @@ TEST(ControlFuzzCasesTest, MaximumFramesAndSerializationAllowControlProgress) {
           std::string{name} + "_largest_gap_ns",
           std::to_string(
             std::chrono::duration_cast<std::chrono::nanoseconds>(gap).count()));
-        // Observer-inclusive counters are progress evidence, not benchmark or
-        // latency thresholds. Native perf cases measure without this observer.
+        // Observer-inclusive counters are progress evidence, not benchmark
+        // thresholds.
     }
 }
 } // namespace

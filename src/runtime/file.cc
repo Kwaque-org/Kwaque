@@ -615,8 +615,7 @@ private:
     seastar::future<result<void>> write_parallel(
       detail::fragmented_buffer_io_access::consumer& source,
       std::uint32_t count) {
-        // Fixed native futures bound both work and join state. No aggregation
-        // allocation is needed after a worker has started native I/O.
+        // Fixed native futures bound both work and join state.
         std::array<
           std::optional<seastar::future<>>,
           maximum_file_write_concurrency>
@@ -838,9 +837,8 @@ result<directory_listing> directory_listing::make(
         }
         name_bytes += size;
     }
-    // Repeated pops can retain native outer descriptor capacity even
-    // when capacity() is zero. Transfer values into fresh bounded storage so
-    // caller allocation history cannot escape inside this validated result.
+    // Repeated pops can retain native outer descriptor capacity even when
+    // capacity() is zero.
     seastar::chunked_vector<directory_entry> bounded;
     bounded.reserve(entries.size());
     for (auto& entry : entries)
@@ -1172,9 +1170,8 @@ operation_error file::remember_io_failure(
           prior_write_possible
           && file_detail(error)
                == file_failure_detail::admission_not_dispatched) {
-            // A native request's rejection cannot describe earlier requests
-            // in the same logical write as undispatched. Retain its code and
-            // other diagnostics without inventing a device failure cause.
+            // A native request's rejection cannot describe earlier requests in
+            // the same logical write as undispatched.
             operation_error aggregate{error.code(), error.operation()};
             for (std::size_t i = 0; i < error.context_size(); ++i) {
                 auto field = *error.context_at(i);
@@ -1622,7 +1619,6 @@ file::write_zeroes(file_position position, byte_count length) {
         if (auto rejected = mutation_rejection(true)) {
             co_return failure(std::move(*rejected));
         }
-        // Never let the zeroing primitive reach existing bytes.
         if (position.value() < co_await native_file_.size()) {
             co_return failure(file_error(errc::invalid_argument));
         }
@@ -1691,13 +1687,11 @@ seastar::future<result<void>> file::close() {
 }
 
 seastar::future<result<void>> file::close_once() {
-    // The coroutine frame is obtained before admission changes. No shared
-    // promise or unbounded close-waiter list is created during shutdown.
+    // The coroutine frame is obtained before admission changes.
     state_ = file_state::closing;
     [[maybe_unused]] auto metric = admit();
     co_await operations_.close();
-    // Direct writes retain the gate through short-write recovery too. Draining
-    // it leaves the serializer free without allocating a close waiter.
+    // Direct writes retain the gate through short-write recovery too.
     auto serialization = seastar::try_get_units(
       write_serialization_, write_slots_);
     KWAQUE_INVARIANT(
@@ -1795,9 +1789,7 @@ result<file_geometry> file::geometry() const noexcept {
     const auto memory = native_file_.memory_dma_alignment();
     const auto read_max = native_file_.disk_read_max_length();
     const auto write_max = native_file_.disk_write_max_length();
-    // Do not advertise a recommendation too small for even one aligned request,
-    // or the writer's fallback chunk as though it respected that
-    // recommendation.
+    // Do not advertise a recommendation too small for even one aligned request.
     if (
       read_max < disk_read_dma_alignment_
       || write_max

@@ -57,8 +57,6 @@ seastar::future<result<fragmented_buffer>> encode_owned(
     if (auto ready = work.poll(anchor); !ready) {
         co_return codec::failure(ready.error());
     }
-    // Preflight the existing writer profile and construct only private inline
-    // placeholders. Neither checksum slot is complete or published yet.
     auto prefix = encode_envelope_prefix(
       envelope_prefix_fields{family, body.size(), 0, 0},
       policy,
@@ -148,8 +146,7 @@ seastar::future<result<fragmented_buffer>> encode_owned(
     if (auto ready = work.poll(anchor); !ready) {
         co_return codec::failure(ready.error());
     }
-    // Retain native placeholder completion on PRIVATE inline bytes. The body
-    // CRC is part of the header checksum.
+    // The body CRC is part of the header checksum.
     seastar::write_le(prefix->data() + 24, *body_checksum);
     complete_envelope_header_crc(*prefix);
     if (
@@ -181,9 +178,8 @@ seastar::future<result<fragmented_buffer>> encode_owned(
             frozen_header.error(), context, context.origin));
     }
     header.emplace(std::move(*frozen_header));
-    // Assembly admits the actual header/body
-    // input owners and its pre-reserved output descriptors, using the ORIGINAL
-    // parent allowance, not a second debit of the stages already released.
+    // Assembly uses the ORIGINAL parent allowance, not a second debit of the
+    // stages already released.
     co_return co_await assemble_buffer_cooperatively(
       std::move(*header),
       std::move(body),
@@ -252,7 +248,6 @@ seastar::future<result<bytes::fragmented_buffer>> encode_envelope(
         produced.reset();
         co_return codec::failure(ready.error());
     }
-    // Completed output moves only after every temporary owner has been drained.
     // There is no suspension between the final abort observation and transfer.
     co_return std::move(**produced);
 }

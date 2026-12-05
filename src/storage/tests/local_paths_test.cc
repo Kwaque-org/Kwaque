@@ -50,8 +50,7 @@ TEST(LocalPathsTest, FixedNamesAndBothBucketRulesRoundTrip) {
       UINT64_MAX);
     EXPECT_EQ(parse_local_shard_name("fffffffe").value(), UINT32_MAX - 1);
 }
-// A segment's directory is renamed in place when its removal begins: the
-// same directory above, the same name with its separator changed. Neither
+// A segment's directory is renamed in place when its removal begins; neither
 // name reads as the other.
 TEST(LocalPathsTest, ADeletingNameIsTheSegmentsOwnWithOneCharacterChanged) {
     auto paths

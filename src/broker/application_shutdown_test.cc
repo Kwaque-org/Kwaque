@@ -134,8 +134,7 @@ SEASTAR_TEST_CASE(
     BOOST_CHECK_THROW(
       kwaque::broker::pid_file{root.get_path() / "kwaque.pid"},
       kwaque::broker::pid_file_locked);
-    // A draining broker is not ready but stays live, so that it is not
-    // restarted before the drain completes.
+    // A draining broker is not ready but stays live.
     const auto ready = co_await health_response(port, "/v1/health/ready");
     BOOST_CHECK(ready.starts_with("HTTP/1.1 503"));
     const auto live = co_await health_response(port, "/v1/health/live");

@@ -175,9 +175,8 @@ segment_scanner::make(
     output->end_ = end;
     auto size = co_await data.size();
     if (!size) co_return runtime::failure(size.error());
-    // A bounded walk sees the file as ending at its bound, and its verifier
-    // admits objects up to that bound even past the current file end: a
-    // recovered seal substitutes objects there.
+    // A bounded walk sees the file as ending at its bound: a recovered seal
+    // substitutes objects there.
     const auto bound = end ? std::min(*size, end->value()) : *size;
     output->bound_ = runtime::file_position{bound};
     auto expected = open_extent(history, end ? end->value() : *size);
@@ -262,8 +261,7 @@ segment_scanner::make(
     output->physical_ = at.verified.physical;
     output->stamp_ = at.stamp;
     output->verifier_.emplace(std::move(*verifier));
-    // Nothing of the file remains after it: the walk ends there, as it
-    // would have at its next object.
+    // Nothing of the file remains after it: the walk ends there.
     if (start >= at.bound) {
         output->stop(segment_scan_stop::end, std::nullopt);
         co_return std::move(output);
@@ -489,7 +487,6 @@ segment_scanner::take_block(scan_slot slot, codec::cooperative_work& work) {
             static_cast<std::uint16_t>(segment_field::certified_end),
             slot.position.value()},
           true);
-    // The verifier reuses the codec's validation and extends the prefix.
     auto added = co_await verifier_->add_block(
       decoded->value, batch, decoded->remaining, work, context);
     if (!added) co_return damage(added.error(), true);
@@ -627,7 +624,6 @@ segment_scanner::restart(runtime::file_position at) {
     report_.file_bytes = *size;
     const auto bound = end_ ? std::min(*size, end_->value()) : *size;
     bound_ = runtime::file_position{bound};
-    // Nothing of the file remains after the object.
     if (at.value() >= bound) {
         stop(segment_scan_stop::end, std::nullopt);
         co_return runtime::result<void>{};

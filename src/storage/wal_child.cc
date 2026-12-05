@@ -104,8 +104,8 @@ seastar::future<runtime::result<wal_prepared_children>> prepare_wal_children(
                 failed.observe(child_error(cost.error()));
                 break;
             }
-            // Reserve the alias independently before constructing it. The
-            // original common reservation continues covering backing/controls.
+            // The alias reserves on its own; the original keeps backing and
+            // controls.
             auto state = budget.allocation_charge(
               byte_count{sizeof(wal_prepared_children) + 64});
             if (!state) {

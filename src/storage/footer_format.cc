@@ -259,9 +259,7 @@ seastar::future<codec::result<encoded_durable_footer>> encode_durable_footer(
     if (expected.history != evidence.context())
         co_return codec::failure(at(errc::wrong_context, context));
     const auto boundary = evidence.boundary();
-    // Structural errors here describe invalid placement/representation supplied
-    // by the caller, not malformed wire input. Report the encoder's root
-    // anchor.
+    // Errors here describe caller-supplied placement, not malformed input.
     if (auto valid = detail::check_boundary(boundary, expected, {}); !valid)
         co_return codec::failure(at(errc::invalid_argument, context));
     const auto layout = aligned_envelope_layout::make(

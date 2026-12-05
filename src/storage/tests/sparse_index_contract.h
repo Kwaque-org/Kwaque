@@ -43,9 +43,9 @@ inline segment_scan_limits scan_limits() {
       byte_count{64_KiB}};
 }
 
-// An index made for a segment and fed by its writer: sized from the
-// segment's own limits before any append, empty until a barrier covers a
-// block, and afterwards holding anchors that name the blocks written there.
+// An index made for a segment and fed by its writer: empty until a barrier
+// covers a block, and afterwards holding anchors that name the blocks written
+// there.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -169,9 +169,7 @@ seastar::future<> active_feed(
 }
 
 // Opens the sealed generation a writer published and checks the index it
-// names against the index the writer fed: one root that opens without debt,
-// each page beginning where the root says, and page bytes equal to the
-// frozen pages encoded again.
+// names against the index the writer fed.
 template<typename Writer, typename Backend, typename Owner, typename Driver>
 seastar::future<> check_published_index(
   Writer& writer,
@@ -253,7 +251,6 @@ seastar::future<> check_published_index(
                 && again->bytes.content_equals(flat(page.bytes)),
               "a stored page is not the frozen page");
         }
-        // Lookups through the root answer as the index that was frozen does.
         const auto end = context.coverage().bytes().end();
         const auto base = index[0].logical_anchor().value();
         if (base != 0) {
@@ -265,7 +262,6 @@ seastar::future<> check_published_index(
             require(!before, "an offset before the first anchor has one");
         }
         for (std::uint32_t i = 0; i <= index.size(); ++i) {
-            // Each anchor's own base, and an offset past every block.
             const auto target = i < index.size()
                                   ? index[i].logical_anchor()
                                   : model::range_logical_offset::make(
@@ -283,7 +279,6 @@ seastar::future<> check_published_index(
                      == (anchor + 1 < index.size() ? index[anchor + 1].block_position() : end),
               "a lookup did not return the nearest anchor and its scan end");
         }
-        // Every anchor names a block of the extent the index is bound to.
         require(
           !take(
             co_await drive.lifecycle(scrub_published_index(
@@ -309,16 +304,9 @@ seastar::future<> check_published_index(
     take(failed.outcome());
 }
 
-// One byte of the index bundle is changed on the device, in three places:
-// in the first page's first entry, which the page's own checksum covers; in
-// the length the page's envelope begins with, which only the reference its
-// root pins it with covers; and in the same length of the root, which only
-// the publication's pin covers. The sealed generation opens each time and
-// its other root stays usable. A damaged page is not read by the open, and
-// the lookup that reads it fails with an error about the index alone. A
-// damaged root is owed. Bytes that are not the pinned ones are damage
-// whatever their decoder met first: a length no page can have is not a
-// refusal of the reader's limits.
+// One byte of the index bundle is changed on the device, in three places. A
+// damaged page is not read by the open, and the lookup that reads it fails
+// with an error about the index alone. A damaged root is owed.
 template<typename Writer, typename Backend, typename Owner, typename Driver>
 seastar::future<> damaged_page(
   Writer& writer,
@@ -415,10 +403,8 @@ seastar::future<> damaged_page(
     }
 }
 
-// A seal given the index its writer fed names it in its one sealed
-// publication. A seal whose index cannot be published seals all the same,
-// without one; the index is then named afterwards, and again when it is
-// replaced, while a reader keeps the handle it was using.
+// A seal whose index cannot be published seals all the same, without one;
+// the index is then named afterwards.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -486,7 +472,6 @@ seastar::future<> sealed_index(
         require(index.empty(), "a written block was an anchor before the seal");
         const auto before = writer->publication_generation()->value();
         std::uint32_t calls = 0;
-        // Nothing can publish under an object sequence that is not one.
         const auto sealed = co_await drive.lifecycle(writer->seal(
           segments::completed_source{{}, {}, &calls},
           0,
@@ -501,8 +486,6 @@ seastar::future<> sealed_index(
           "the seal did not finish, or left its index unfrozen");
         const auto data = sealed.extent->coverage.bytes().begin();
         const auto length = described.alignment.bytes();
-        // The check a reader makes on the block it reads where an anchor
-        // points, and the same check over every anchor and block.
         const auto context = take(
           sparse_index_context::make(
             described.segment,
@@ -532,7 +515,6 @@ seastar::future<> sealed_index(
             && !validate_sparse_index_anchor(context, index[1], blocks[0])
             && !validate_sparse_index_anchor(context, misplaced, blocks[1]),
           "a block read where an anchor points did not decide the anchor");
-        // An anchor where no block begins, after every block that does.
         const sparse_index_entry left{
           rebased.logical_anchor(), blocks[1].coverage().bytes().end()};
         require(
@@ -542,8 +524,6 @@ seastar::future<> sealed_index(
             && !merged(std::span{named}.first(1), 2) && !merged(named, 3)
             && !merged(std::array{index[0], index[1], left}, 2),
           "the merge passed an anchor without its block, or lost one");
-        // An index that leaves its first block out answers that nothing
-        // precedes that block's records.
         require(
           !merged(std::span{named}.subspan(1), 1),
           "the merge passed an index without its first block");
@@ -564,7 +544,6 @@ seastar::future<> sealed_index(
               resources,
               work,
               drive);
-            // A reader reopens under the publication that names the index.
             take(
               co_await drive.lifecycle(
                 writer->read_immutable(data, length, work)));
@@ -593,9 +572,8 @@ seastar::future<> sealed_index(
             require(
               writer->handle_state() == segment_handle_state::open,
               "a read did not open the sealed segment");
-            // Sealed without an index, the segment has it built again from
-            // its data: one walk that a second request joins, an index that
-            // answers from memory at once, and then its name in the pointer.
+            // Sealed without an index, the segment has it built again from its
+            // data.
             sparse_index_rebuild_limit shard;
             sparse_index_rebuilder rebuilder{shard};
             std::optional<active_sparse_index> rebuilt;
@@ -666,7 +644,6 @@ seastar::future<> sealed_index(
             take(
               co_await drive.lifecycle(
                 writer->read_immutable(data, length, work)));
-            // An index published again replaces the root the pointer names.
             const auto renamed = take(
               co_await drive.lifecycle(writer->publish_index(
                 sparse_index_seal{
@@ -781,8 +758,6 @@ seastar::future<> empty_extent(
         require(
           !rebuilt && rebuilt.error().code() == errc::invalid_argument,
           "an index was built for an extent without a record");
-        // Its owner owes nothing and finds nothing: there is no index to
-        // open, to build or to name.
         {
             sparse_index_residency residency;
             sparse_index_rebuild_limit rebuilds;
@@ -860,9 +835,8 @@ struct sealed_segment final {
     }
 };
 
-// Writes `blocks` blocks and seals them. With `object` the seal publishes the
-// index under it; without, it is asked to publish under a sequence that is
-// none, so the segment is sealed and its index is not named.
+// With `object` the seal publishes the index under it; without, the segment
+// is sealed and its index is not named.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1036,15 +1010,9 @@ seastar::future<> check_every_block(
     }
 }
 
-// An index whose bytes are exactly what was published, checksums and digests
-// included, and whose anchor names no block: it opens and answers, the block
-// read where it points refuses it, and so does a check of the whole index.
-// From then on it is owed to its one owner, which builds it again from the
-// data for everyone who asks, answers from memory, and names it in the
-// publication. A page that can no longer be read goes the same way. None of
-// it touches the data or the segment's owner, and no bundle that nothing
-// names is left behind. Data that is no longer what was sealed is never
-// given a new index.
+// An index whose anchor names no block is owed to its one owner, which
+// builds it again from the data. Data that is no longer what was sealed is
+// never given a new index.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1145,7 +1113,6 @@ seastar::future<> owed_index(
                 resources,
                 scan_limits(),
                 work));
-            // The walk ran to its end, and its verdict is about the index.
             const auto verdict = take(scrubbed);
             require(
               verdict && detail::rebuildable_local_index_error(verdict->code()),
@@ -1167,7 +1134,6 @@ seastar::future<> owed_index(
         require(
           !refused && refused.error() == *index->owed(),
           "an owed index answered a lookup");
-        // Two ask, one walk builds it, and it answers at once.
         seastar::abort_source asking;
         auto first_request = index->rebuild(asking);
         auto second_request = index->rebuild(asking);
@@ -1209,8 +1175,8 @@ seastar::future<> owed_index(
                   work))),
               "the index built again did not pass the check of all of it");
         }
-        // A page that cannot be read. Its root is closed first, so the open
-        // that follows is seen to read the root alone.
+        // Its root is closed first, so the open that follows is seen to read
+        // the root alone.
         while (co_await drive.lifecycle(residency.evict())) {
         }
         require(
@@ -1237,19 +1203,14 @@ seastar::future<> owed_index(
             && !co_await bundle_exists(files, spec, named, context, drive),
           "the damaged bundle was left once another was named");
         co_await check_every_block(*index, context, blocks, work, drive);
-        // What a restart finds when the named bundle is gone: its
-        // publication opens, and all it says of the index is why it did not.
-        // The owner is given that and nothing else.
+        // What a restart finds when the named bundle is gone: its publication
+        // opens, and all it says of the index is why it did not.
         take(co_await drive.lifecycle(index->close()));
         index.reset();
         take(
           co_await drive.lifecycle(files.remove_file(take(local_bundle_path(
             spec, 0, renamed, local_bundle_context{context})))));
         {
-            // An owner that was told nothing looks for the root its
-            // publication names. The open that does not find it gives its
-            // place back, the index is owed for that reason, and whoever
-            // arrived for the same open is told the same.
             auto unaware = owned_index(
               files,
               owner,
@@ -1364,10 +1325,7 @@ seastar::future<> owed_index(
               !unbound && unbound.error().code() == errc::corrupt_data,
               "an index was built for an extent its data does not hash to");
         }
-        // The data is not what was sealed: a byte of a block changed, then
-        // the file cut short of its second block. No index is built over
-        // other bytes. The rebuild fails the same way each time it is asked,
-        // and leaves the data, the pointer and the bundle as it found them.
+        // The data is not what was sealed. No index is built over other bytes.
         take(co_await drive.lifecycle(writer.evict_read_handle()));
         const auto pointer_path = take(
           take(local_paths::make(spec.root))
@@ -1429,15 +1387,8 @@ seastar::future<> owed_index(
       "a closed index left its root open");
 }
 
-// Many sealed indexes on one shard. Each is opened by its root alone when it
-// is first looked into; no more than the shard's bound are open at once, and
-// the one used longest ago that nothing reads through makes room for the
-// next. A root something reads through is never taken. Lookups that arrive
-// together for an index that is not open make one open. An index that is
-// owed gives up its own root and costs no other index anything.
-//
-// The fixture has one segment, so the indexes are bundles of the same extent
-// under different object sequences: what is bounded is open roots.
+// Many sealed indexes on one shard: no more than the shard's bound are open
+// at once, and a root something reads through is never taken.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1494,8 +1445,6 @@ seastar::future<> resident_roots(
         const auto look = [&](std::uint32_t at) {
             return drive.lifecycle(owners[at]->find(first, work));
         };
-        // Sealed without an index: owed from the start, for the reason the
-        // seal kept.
         const auto reason = writer.seal_progress().index.error();
         require(
           reason.has_value(), "the seal kept no reason for its missing index");
@@ -1506,9 +1455,6 @@ seastar::future<> resident_roots(
           sealed.source() == sparse_index_source::owed && !unanswered
             && unanswered.error() == *reason,
           "a segment sealed without an index does not owe one");
-        // The index its writer fed is whole: it answers without a walk of
-        // the data and is named without one, and its memory is then given
-        // back.
         const auto fed = resources.snapshot().bytes;
         take(sealed.adopt(std::move(*segment.index)));
         segment.index.reset();
@@ -1558,8 +1504,6 @@ seastar::future<> resident_roots(
             }
         }
         const auto idle = resources.snapshot();
-        // One open of its root each, and never more open than the bound:
-        // what the shard holds is that many handles, admissions and bytes.
         workload_budget_snapshot each;
         for (std::uint32_t i = 0; i < indexes; ++i) {
             co_await check_every_block(
@@ -1609,7 +1553,6 @@ seastar::future<> resident_roots(
               "a root that is read through was taken, or a full shard was "
               "taken for a missing index");
             take(co_await look(4));
-            // One reader lets go, and exactly its root makes room.
             zeroth.reset();
             take(co_await look(1));
             require(
@@ -1619,7 +1562,6 @@ seastar::future<> resident_roots(
                 && fourth.reference() == unnamed[3],
               "a root other than the one let go made room");
         }
-        // Every root given up, and the next lookup opens its own again.
         while (co_await drive.lifecycle(residency.evict())) {
         }
         const auto emptied = resources.snapshot();
@@ -1635,7 +1577,6 @@ seastar::future<> resident_roots(
             && residency.resident() == 1,
           "an index did not open its root again");
         {
-            // Three arrive for an index that is not open: one open.
             codec::cooperative_work other{codec::limits::defaults(), abort};
             const auto before = owners[3]->loads();
             auto one = owners[3]->pin(work);
@@ -1651,8 +1592,6 @@ seastar::future<> resident_roots(
                 && shared.reference() == unnamed[2],
               "lookups that arrived together opened one index twice");
         }
-        // One index is owed: its own root is given up, the others stay as
-        // they are, and it answers from memory once it is built again.
         const auto opened = owners[3]->loads();
         owners[3]->owe(detail::path_error(errc::malformed_data));
         require(
@@ -1712,13 +1651,8 @@ seastar::future<> resident_roots(
       "a closed index left its root open");
 }
 
-// Lookups checked against the data itself. The extent is walked from its
-// start and every block it holds is kept, in file order; nothing an index
-// says is used to decide what a lookup should answer. For each stride the
-// anchors are chosen again by the stride's own rule over the walked blocks,
-// and every offset of the extent, and those around it, must find the chosen
-// block at or before it, at a position where the walk found that block, with
-// the block that holds the offset before the scan's end.
+// Lookups checked against the data itself: nothing an index says is used to
+// decide what a lookup should answer.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1822,8 +1756,6 @@ seastar::future<> scanned_lookups(
         for (std::size_t variant = 0; variant < strides.size(); ++variant) {
             const auto stride = strides[variant];
             const auto chosen = choose(stride);
-            // The seal's own index for the first; for the others the index
-            // its data builds under that stride.
             auto root = *segment.sealed.index;
             if (variant != 0) {
                 const auto built = take(
@@ -1883,8 +1815,6 @@ seastar::future<> scanned_lookups(
                 }
                 const auto after = chosen.upper_bound(target);
                 const auto floor = std::prev(after);
-                // The block that holds the offset, and the block that lies
-                // where the lookup points, both from the walk.
                 const auto holds = std::prev(
                   std::ranges::upper_bound(scanned, target, {}, base));
                 const auto there = found ? std::ranges::find(
@@ -1933,11 +1863,7 @@ seastar::future<> scanned_lookups(
 }
 
 // Readers and a replacement at once. A reader keeps the index it began with
-// and reads it to its end while that index is found wrong, built again by a
-// rebuild that one of its callers walks away from, and replaced on the
-// device; a reader that comes later gets the new one beside it. With both
-// places read through a further reader waits for one to let go. The owner
-// alone ends a rebuild. The data is never touched.
+// and reads it to its end; a reader that comes later gets the new one.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2001,7 +1927,6 @@ seastar::future<> replaced_under_readers(
                  .has_value(),
           "a reader did not get the index the seal named");
         index->owe(wrong);
-        // Two ask for it; one walks away, and the rebuild goes on.
         seastar::abort_source leaving, staying;
         auto left = index->rebuild(leaving);
         auto stayed = index->rebuild(staying);
@@ -2011,8 +1936,6 @@ seastar::future<> replaced_under_readers(
           !gone && gone.error().code() == errc::aborted
             && rebuilds.running() == 1,
           "a caller that walked away took the rebuild with it");
-        // Until it is built, a lookup is told what is owed, and the reader
-        // that began earlier reads on.
         const auto meanwhile = co_await drive.lifecycle(
           index->find(second, work));
         require(
@@ -2028,8 +1951,6 @@ seastar::future<> replaced_under_readers(
           "the rebuild did not finish for the caller that stayed");
         const auto named = take(
           co_await drive.lifecycle(index->publish(writer, sequence(47), work)));
-        // The bundle it began with is unlinked now. The reader reads it to
-        // its end all the same, and a later reader gets the new one.
         std::optional<local_root_pin> later{
           take(co_await drive.lifecycle(index->pin(work)))};
         require(
@@ -2038,8 +1959,6 @@ seastar::future<> replaced_under_readers(
             && take(co_await read()) == answer && reader->reference() == began
             && later->reference() == named && residency.resident() == 2,
           "readers did not each keep the one index they began with");
-        // Wrong again, with both places read through: it is built and named
-        // a third time, and a further reader waits for a place.
         index->owe(wrong);
         take(co_await drive.lifecycle(index->rebuild(staying)));
         const auto third = take(
@@ -2071,8 +1990,7 @@ seastar::future<> replaced_under_readers(
           co_await drive.lifecycle(residency.evict())
             && residency.resident() == 0,
           "a root nothing reads through stayed open");
-        // Two roots given up, and only the newer still read through. The
-        // place of the older is free, so the next reader is not kept
+        // The place of the older is free, so the next reader is not kept
         // waiting for the reader of the newer.
         {
             std::optional<local_root_pin> older{
@@ -2110,11 +2028,8 @@ seastar::future<> replaced_under_readers(
               residency.resident() == 0,
               "a root nothing reads through stayed open");
         }
-        // Reported wrong while it is being named. It stops answering at
-        // once and is not built again under the publication that is
-        // encoding it; it is named all the same, and is still owed. A
-        // rebuild asked meanwhile waits for that publication to end, and
-        // then builds the index again.
+        // Reported wrong while it is being named. A rebuild asked meanwhile
+        // waits for that publication to end, and then builds the index again.
         {
             index->owe(wrong);
             take(co_await drive.lifecycle(index->rebuild(staying)));
@@ -2192,12 +2107,8 @@ seastar::future<> replaced_under_readers(
       "a closed index left its root open");
 }
 
-// An index of several pages, published and read back. Its anchors are chosen
-// at random, a few offsets and a few blocks apart, with bases on both sides
-// of 2^32. No data stands behind them: what is checked is the index's own
-// bytes and its routing. Every page read through the root holds exactly the
-// anchors that were frozen, and any offset finds what a sorted map of those
-// anchors finds, the largest at or below it, from the one page the root
+// An index of several pages, published and read back: any offset finds what
+// a sorted map of the frozen anchors finds, from the one page the root
 // routes to.
 template<
   runtime::monotonic_clock Clock,
@@ -2338,7 +2249,6 @@ seastar::future<> paged_lookups(
                   "a page read back is not the page that was frozen");
             }
         }
-        // Around every page's edge, around both ends, and anywhere else.
         std::vector<std::uint64_t> targets{
           first - 1, first, base - 1, base, base + 20};
         for (const std::uint32_t edge :
@@ -2398,17 +2308,9 @@ seastar::future<> paged_lookups(
     take(failed.outcome());
 }
 
-// A reader's lookups, through a cache. An index of several pages is published
-// as in paged_lookups, and its owner is given a cache. Every offset is
-// answered as the lookup read through the root answers it, with the root it
-// was read through. The routes are read once and each page once, however
-// many lookups there are, those that arrive together included. Once they are
-// kept a lookup opens no file and holds nothing: the root is given up, and
-// every offset is still answered with no handle, no admission and no read.
-// What is kept was verified when it was read and is not read again. A lookup
-// the cache has no room for reads through the root and keeps nothing. A page
-// that cannot be read makes the index owed. What the cache holds of an index
-// goes when its owner closes.
+// A reader's lookups, through a cache: the routes are read once and each page
+// once, however many lookups there are, and once kept a lookup opens no file
+// and holds nothing.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2433,7 +2335,6 @@ seastar::future<> cached_lookups(
     const auto offset = [](std::uint64_t value) {
         return model::range_logical_offset::make(value).value();
     };
-    // The segment only gives the bundle a place to be published in.
     auto segment = co_await seal_segment<Clock>(
       files, owner, spec, resources, work, drive, 2, stride, sequence(46));
     auto& writer = *segment.writer;
@@ -2488,7 +2389,6 @@ seastar::future<> cached_lookups(
             described.alignment));
         auto frozen = take(
           active_sparse_index::make(stride, anchors, resources));
-        // As a writer admits each group's blocks before they are offered.
         take(frozen.admit(static_cast<std::uint32_t>(anchors)));
         std::uint64_t ordinal = 0;
         for (auto entry = placed.begin(); entry != placed.end(); ++entry) {
@@ -2548,8 +2448,6 @@ seastar::future<> cached_lookups(
           "an index was read before anything looked into it");
         seastar::abort_source asking;
         {
-            // Three arrive together for the same page: the routes are read
-            // once and that page once, through one open of the root.
             auto one = index->locate(offset(first), asking);
             auto two = index->locate(offset(first + 1), asking);
             auto three = index->locate(offset(first), asking);
@@ -2563,7 +2461,6 @@ seastar::future<> cached_lookups(
                 && cache->snapshot().loads == 2 && index->loads() == 1,
               "lookups that arrived together read the index more than once");
         }
-        // Around every page's edge, around both ends, and anywhere else.
         std::vector<std::uint64_t> targets{
           first - 1, first, base - 1, base, base + 20};
         for (const std::uint32_t edge :
@@ -2583,15 +2480,9 @@ seastar::future<> cached_lookups(
               co_await drive.lifecycle(index->locate(offset(target), asking)));
             const auto found = take(
               co_await drive.lifecycle(index->find(offset(target), work)));
-            // The same anchor as the lookup read through the root. A
-            // reader is also told where its run ends: where the next
-            // anchor's block begins, also when that anchor opens the next
-            // page, as the index in memory tells it. The lookup read
-            // through the root sizes that one read by the extent's end.
+            // A reader is also told where its run ends: where the next anchor's
+            // block begins, also when that anchor opens the next page.
             const auto exact = frozen.find(offset(target), end);
-            // And where the run after its own begins: the anchor after the
-            // one found, as the index in memory says it, across a page's
-            // edge too.
             const auto following = frozen.after(offset(target));
             const auto next = exact && following
                                 ? std::optional{following->logical_anchor()}
@@ -2642,11 +2533,8 @@ seastar::future<> cached_lookups(
           "a lookup whose routes and page are kept opened a file, held "
           "something or read again");
         {
-            // No room for a page: the routes are kept, and the page is read
-            // all the same, under the budget of the index's readers, for as
-            // long as a reader stands in it. A lookup from where a reader
-            // stands reads nothing; one that stands nowhere reads the page
-            // again. Nothing of the page is the cache's.
+            // No room for a page: the routes are kept, and the page is read all
+            // the same, for as long as a reader stands in it.
             crowded = open_index(tight.get());
             const auto beyond
               = frozen[sparse_index_page_entries].logical_anchor().value();
@@ -2663,8 +2551,6 @@ seastar::future<> cached_lookups(
               co_await drive.lifecycle(
                 crowded->locate(offset(beyond), asking, &standing)));
             const auto stood = tight->snapshot();
-            // What a reader that looks ahead is told, from where it stands
-            // and from nowhere.
             const auto ahead = crowded->peek(offset(beyond), &standing);
             const auto blind = crowded->peek(offset(beyond));
             const auto apart = take(
@@ -2695,8 +2581,7 @@ seastar::future<> cached_lookups(
               tight->snapshot().bytes == 0,
               "a closed index left what the cache held of it");
         }
-        // The first page's first entry is changed on the device. What is
-        // kept was verified when it was read: it answers as before, and
+        // What is kept was verified when it was read: it answers as before, and
         // nothing is read.
         while (co_await drive.lifecycle(residency.evict())) {
         }
@@ -2716,10 +2601,8 @@ seastar::future<> cached_lookups(
               "a page that is kept was read again");
         }
         {
-            // An owner that keeps nothing of it yet reads the page, and
-            // finds it damaged: its index is owed at once, the lookup asks
-            // for the rebuild, and here no data stands behind the index for
-            // the rebuild to walk. Nothing damaged is kept.
+            // An owner that keeps nothing of it yet reads the page, and finds
+            // it damaged: its index is owed at once. Nothing damaged is kept.
             damaged = open_index(cache.get());
             const auto unread = co_await drive.lifecycle(
               damaged->locate(offset(first), asking));
@@ -2772,15 +2655,8 @@ seastar::future<> cached_lookups(
       "a closed index left its root open");
 }
 
-// What a reader's lookup does when its index cannot answer. A reader that
-// follows an anchor to a block that does not bear it out reports the answer
-// it was given, and the index it was read through is owed; a report about an
-// answer read through another root changes nothing. Readers of an owed index
-// wait, together, for its one rebuild and are answered from memory: none of
-// them walks the data. One that leaves meanwhile leaves alone. An index that
-// is named again answers through its new root, and what the cache held of
-// the old one is gone. A page that cannot be read is owed and built again
-// within the lookup that met it.
+// What a reader's lookup does when its index cannot answer: readers of an owed
+// index wait, together, for its one rebuild and are answered from memory.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2852,8 +2728,6 @@ seastar::future<> located_index(
           leads(answered) && answered.through == std::optional{sealed_root}
             && index->loads() == 1 && cache->snapshot().loads == 2,
           "a reader was not led to its block through the root that is named");
-        // A report about an answer that was read through another root is
-        // about an index that is gone.
         const auto other = take(
           local_root_reference::make(
             local_root_kind::index,
@@ -2867,8 +2741,6 @@ seastar::future<> located_index(
           index->source() == sparse_index_source::published
             && cache->snapshot().bytes != 0,
           "a report about another root changed the index that answers");
-        // The reader reports the answer it was given: that index is owed,
-        // and nothing of it is kept.
         index->report(answered, wrong);
         require(
           index->source() == sparse_index_source::owed && index->owed()
@@ -2876,9 +2748,6 @@ seastar::future<> located_index(
           "an answer its block did not bear out is not owed, or is still "
           "kept");
         {
-            // A hundred readers of the owed index: one rebuild, which each
-            // waits for in its own frame. One of them leaves, alone; the
-            // others are all answered from memory.
             constexpr std::size_t readers = 100;
             seastar::abort_source leaving;
             std::vector<seastar::future<runtime::result<sparse_index_answer>>>
@@ -2922,8 +2791,6 @@ seastar::future<> located_index(
           leads(rebuilt) && !rebuilt.through
             && index->source() == sparse_index_source::memory,
           "an index reported wrong was not built again for its reader");
-        // Named again: the next reader is answered through the new root,
-        // which is read once more and kept.
         const auto named = take(
           co_await drive.lifecycle(index->publish(writer, sequence(47), work)));
         const auto kept = cache->snapshot();
@@ -2934,9 +2801,8 @@ seastar::future<> located_index(
             && named != sealed_root && index->loads() == 2
             && cache->snapshot().loads == kept.loads + 2,
           "a reader was not answered through the root that was named again");
-        // Named once more, and its page is damaged before anything reads
-        // it. The reader that meets it is answered all the same: the index
-        // is owed and built again from the data within its one lookup.
+        // The reader that meets it is answered all the same: the index is owed
+        // and built again from the data within its one lookup.
         index->report(renamed, wrong);
         take(co_await drive.lifecycle(index->rebuild(asking)));
         const auto last = take(
@@ -2960,7 +2826,6 @@ seastar::future<> located_index(
             && cache->snapshot().loads == before.loads + 2,
           "a page that cannot be read was not owed and built again within "
           "the lookup that met it");
-        // Whatever happened to the index, the data is as it was sealed.
         require(
           co_await store_contract::read_all_bytes(files, data_path(spec), drive)
               == data
@@ -2998,14 +2863,8 @@ seastar::future<> located_index(
 }
 
 // A sealed generation's data, read through its pin and without its writer.
-// The generation was opened by its metadata: its descriptor, its publication
-// and the sealed root that publication pins. Its pin says where the sealed
-// extent ends, and reads any part of it below a bound the reader supplies:
-// the whole extent, each block where it lies. Nothing at or past the bound
-// is read, and no bound reaches past the sealed extent. A read that is
-// refused is that read's outcome: the next is served, nothing is taken from
-// the budget, and neither the generation nor the segment is failed. A read
-// keeps the generation open by itself.
+// Nothing at or past the reader's bound is read, and a read that is refused
+// is that read's outcome: the next is served.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3094,9 +2953,6 @@ seastar::future<> sealed_data(
               flat(read) == data.substr(span.begin().value(), length.value()),
               "a block read where it lies is not the block that was written");
         }
-        // The bound is the reader's own. A range that does not lie wholly
-        // below it is refused before any work, and so is a bound past the
-        // sealed extent, and a read of nothing.
         const auto first_end = blocks[0].coverage().bytes().end();
         const auto across = co_await drive.lifecycle(
           pin->read_data(begin, extent, first_end));
@@ -3114,7 +2970,6 @@ seastar::future<> sealed_data(
           "a read at or past its bound, or past the sealed extent, was "
           "served");
         {
-            // The refusals were those reads' outcomes and nobody else's.
             const byte_count length{first_end.value() - begin.value()};
             const auto served = take(
               co_await drive.lifecycle(
@@ -3161,11 +3016,7 @@ seastar::future<> sealed_data(
 
 #if !defined(SEASTAR_DEFAULT_ALLOCATOR)
 // Waiting for an index root's open allocates nothing: callers that arrive
-// while it is being opened wait for it in their own frames, allocating what
-// callers turned away at once allocate, and once it is open each takes its
-// pin as a caller that found it open does. Counted by Seastar's allocator,
-// each index opening its root once, after every path has run once; the
-// opens are counted at their fewest of several.
+// while it is being opened wait for it in their own frames.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3222,9 +3073,6 @@ seastar::future<> root_open_joined(
               work));
             return indexes.back().get();
         };
-        // One index opening its root, with `joining` callers arriving while
-        // it opens: what all of them allocate, and what the joiners
-        // allocated on arriving.
         struct counted final {
             std::uint64_t all, arriving;
         };
@@ -3245,7 +3093,6 @@ seastar::future<> root_open_joined(
             require(index->loads() == 1, "a root was opened more than once");
             co_return counted{all, arrived};
         };
-        // Callers turned away at once, and callers that find the root open.
         const auto at_once =
           [&](auto* index, bool open) -> seastar::future<std::uint64_t> {
             const auto before = mallocs();
@@ -3266,11 +3113,8 @@ seastar::future<> root_open_joined(
         auto* warm = indexes.back().get();
         static_cast<void>(co_await at_once(warm, true));
         static_cast<void>(co_await at_once(warm, false));
-        // An open yields to the reactor, and each admission or checkpoint
-        // of its cooperative work that finds the task quota spent makes a
-        // frame to yield in: other work only adds to an open's count, so
-        // the fewest of each kind is what an open and its joiners allocate.
-        // Arriving never yields, and is the same each time.
+        // Other work only adds to an open's count, so the fewest of each kind
+        // is what an open and its joiners allocate.
         constexpr std::size_t rounds = 8;
         std::uint64_t alone = std::numeric_limits<std::uint64_t>::max();
         std::uint64_t together = alone;

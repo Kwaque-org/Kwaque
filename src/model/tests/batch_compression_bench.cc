@@ -20,8 +20,7 @@ using bytes::fragmented_buffer;
 using codec::bench::payload_pattern;
 
 // The caller keeps its immutable batch alive and unmoved until this completes.
-// Verification borrows the bytes without promoting their ownership or copying
-// the record region.
+// Verification borrows the bytes without copying the record region.
 seastar::future<codec::content_digest>
 hash_records(const fragmented_buffer& records, codec::cooperative_work& work) {
     work.poll().value();

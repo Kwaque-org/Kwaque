@@ -10,8 +10,7 @@
 
 namespace kwaque::bytes {
 
-// Native ownership fixtures for lifecycle tests. This target is test-only;
-// production byte construction continues to copy or use its I/O boundary.
+// Native ownership fixtures for lifecycle tests.
 class fragmented_buffer_test_access final {
 public:
     static void set_last_usable_generation(fragmented_buffer& buffer) noexcept {

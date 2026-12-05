@@ -34,8 +34,6 @@ namespace {
 namespace common = kwaque::common::v1;
 namespace native = kwaque::control::v1;
 // Both conversion directions preserve these ordinals without a lookup table.
-// Keep generated declarations out of the owning model while checking the
-// correspondence at the native boundary.
 static_assert(static_cast<int>(peer_kind::broker) == native::PEER_KIND_BROKER);
 static_assert(static_cast<int>(peer_kind::client) == native::PEER_KIND_CLIENT);
 static_assert(

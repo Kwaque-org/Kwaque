@@ -123,10 +123,8 @@ inline segment_table_config configuration() {
     config.runs = segment_reader_contract::run_limits();
     config.metadata = store_contract::limits();
     config.scan = sparse_index_contract::scan_limits();
-    // The bounds these contracts were written for; the defaults are a
-    // shard's of 1,024 segments. Two seal slots, which the table reserves
-    // when it is made, leave the fixtures' budgets what their segments
-    // need.
+    // Two seal slots, which the table reserves when it is made, leave the
+    // fixtures' budgets what their segments need.
     config.maximum_writable = 64;
     config.maximum_prepared = 64;
     config.maximum_seals = 2;
@@ -147,9 +145,8 @@ creation(const local_device_spec& spec, std::uint64_t generation) {
     writer.admission.working_bytes = byte_count{1_MiB};
     return {described, segments::logical_origin(), spec.owner.device(), writer};
 }
-// What a start hands the table of a segment it found unsealed, for a
-// segment of `generation` on `spec` that nothing is read of: it is taken in
-// and removed, never sealed.
+// What a start hands the table of a segment it found unsealed: it is taken
+// in and removed, never sealed.
 inline segment_recovery
 recovered_segment(const local_device_spec& spec, std::uint64_t generation) {
     auto described = segments::descriptor();
@@ -220,8 +217,7 @@ read_all(segment_reader& session, std::uint64_t from, Driver drive) {
       drive);
 }
 // The times the sealed root carries that a generation opened against
-// `expected` pins, as a reader's open would find it; its open's failure
-// otherwise.
+// `expected` pins; its open's failure otherwise.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<runtime::result<boundary_times>> opened_times(
   Backend& files,
@@ -262,9 +258,8 @@ seastar::future<runtime::result<boundary_times>> opened_times(
     require(times.has_value(), "a sealed generation pins no sealed root");
     co_return *times;
 }
-// The content leaf of the blocks a walk of the extent below `end` verifies,
-// each folded as it is found: what the blocks on the device hold, from
-// nothing a seal reported.
+// The content leaf of the blocks a walk of the extent below `end` verifies:
+// what the blocks on the device hold, from nothing a seal reported.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<segment_content_leaf> walked_leaf(
   Backend& files,
@@ -340,8 +335,7 @@ recoded(const sealed_segment_expectation& expected) {
     return std::move(*decoded);
 }
 // What a table told of the expectations it replaced, in the order it told,
-// and whether any was told of an owner the table could have let go by then:
-// brought back from the row it replaced, that owner would open nothing.
+// and whether any was told of an owner the table could have let go by then.
 struct replaced_expectations final {
     replaced_expectations() { reports.reserve(8); }
     template<typename Table>
@@ -409,12 +403,10 @@ seastar::future<local_append_acceptance> refused_one(
     co_return decided;
 }
 
-// What a table told, in the order it told it.
 struct told final {
     told() { reports.reserve(16); }
     [[nodiscard]] segment_roll_sink sink() {
         return [this](const segment_roll_report& report) noexcept {
-            // Reserved, so that nothing here throws.
             if (reports.size() != reports.capacity()) reports.push_back(report);
         };
     }
@@ -452,9 +444,7 @@ seastar::future<> pass(Driver drive, Timer& timer, unsigned steps) {
 // Requests the append owner admits together under a placed table whose
 // admission is bounded.
 inline constexpr std::uint32_t placed_admitted_requests = 4;
-// What a placed table's shard is made with beside the table's limits.
 struct placed_table_options final {
-    // The shard's device table, when the case places by one.
     device_table* placement{nullptr};
     // The append owner's placement threshold, hold and admission bytes (none
     // unbounded, and then it admits 64 requests together).
@@ -507,8 +497,8 @@ seastar::future<> with_placed_table(
         auto& append, auto&, auto&, auto&, auto& work, auto& control, auto& ids)
         -> seastar::future<> {
           const std::array devices{spec};
-          // Two places for each open sealed segment's index, as a shard
-          // has them.
+          // Two places for each open sealed segment's index, as a shard has
+          // them.
           sparse_index_residency residency{
             2 * config.maximum_open_sealed, config.readers};
           sparse_index_rebuild_limit rebuilds;
@@ -517,8 +507,6 @@ seastar::future<> with_placed_table(
               budget,
               {.capacity = byte_count{2_MiB},
                .load_slots = options.load_slots}));
-          // The decisions a seal of a failed segment makes durable while
-          // the shard runs, as an engine's table has them.
           auto decisions = take(
             recovery_decision_log<Backend, Owner>::make(
               files,
@@ -598,16 +586,8 @@ seastar::future<> with_segment_table(
       files, owner, spec, budget, drive, timer, config, std::move(body));
 }
 
-// One segment's life under its owner. It is created and found by its
-// context alone, fed from its first group for the reader it was created
-// with; a second creation of it is refused. Its seal is one attempt: a
-// second request joins it and a later one is given its outcome. While it
-// seals its successor takes appends. The seal abandons nothing that was
-// accepted, moves the session that was open, which reads on to the
-// segment's sealed end, and leaves the segment sealed with no attachment:
-// its old target takes nothing, and a new session reads the sealed segment
-// to its end. Closing the owner ends its sessions and takes it out of the
-// table; what a session returned stays its holder's.
+// One segment's life under its owner. Its seal is one attempt: a second
+// request joins it and a later one is given its outcome.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -634,8 +614,6 @@ seastar::future<> sealed_under_readers(
           const auto b = appends::context(2);
           const auto first = segments::logical_origin().value();
           require(first == 100, "the fixture's segments do not begin at 100");
-          // Created with the reader its owner of segments counts on it: fed
-          // before its first group.
           auto counted = creation(spec, 1);
           counted.readers = 1;
           const auto target = take(
@@ -676,7 +654,6 @@ seastar::future<> sealed_under_readers(
                 begins(*early, {100}) && table.sessions(a) == 1,
                 "a writable segment's session was not given its first batch");
 
-              // Its successor exists and takes appends while it seals.
               const auto next = take(
                 co_await drive.lifecycle(
                   table.create(creation(spec, 2), work)));
@@ -704,7 +681,6 @@ seastar::future<> sealed_under_readers(
                 "a sealed segment kept its attachment, lost its session or "
                 "owes something");
               {
-                  // Its old place in the append owner names nothing.
                   auto stale = append.append(
                     target,
                     co_await appends::request(
@@ -754,14 +730,8 @@ seastar::future<> sealed_under_readers(
       });
 }
 
-// A sealed segment nothing reads has no owner, and one is made for a reader
-// from what the segment's owner of segments supplies, which is what the
-// seal left. Sealed owners are bounded: one more closes the one nobody is
-// in and none of whose sessions is in a read, ending its idle sessions, so
-// no client that stops reading holds a place; while every one of them is
-// in a read the open waits, and is granted once the read ends. Without
-// what its caller holds the segment to be it is not found, and with
-// something else it is refused and leaves no owner behind.
+// Sealed owners are bounded: one more closes the one nobody is in, ending its
+// idle sessions; while every one of them is in a read the open waits.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -816,7 +786,6 @@ seastar::future<> sealed_on_demand(
               const auto sealed = co_await drive.lifecycle(table.seal(b));
               take(sealed.failure.outcome());
               kept_b = table.expectation(b);
-              // The one nothing used made room for it.
               require(
                 kept_b && !table.life(a)
                   && table.life(b) == segment_life::sealed
@@ -850,8 +819,6 @@ seastar::future<> sealed_on_demand(
                   && table.sessions(a) == 1 && table.open_sealed() == 1,
                 "a sealed segment was not read through an owner made for "
                 "its reader");
-              // Its only session is idle: one more open takes its place at
-              // once, and the idle session's next read is closed.
               std::optional<segment_reader> on_b{take(
                 co_await drive.lifecycle(table.open_session(
                   b, sight(first + 64), budget, work, &*kept_b)))};
@@ -863,9 +830,6 @@ seastar::future<> sealed_on_demand(
                 "an owner whose sessions were idle was not let go for an "
                 "open, or its session read on");
               reader.reset();
-              // Its session is in a read: the next open waits, nothing is
-              // let go meanwhile, and the open is granted by letting it go
-              // once the read has ended.
               seastar::abort_source asking;
               auto pending = on_b->read(
                 {{model::range_logical_end{first}, std::nullopt},
@@ -914,12 +878,7 @@ seastar::future<> sealed_on_demand(
 }
 
 // The transitions of one segment run one at a time and each asks again when
-// its turn comes. A seal publishes the completed facts of the batches the
-// segment's appends published, which nobody supplied. A segment that is told
-// failed takes no seal and no new session, the session it had reads on, and
-// its owner closes while the append owner still runs. No more writable
-// segments are created than may be: one more waits, and is created once a
-// seal closes a writer. A table that closes refuses everything.
+// its turn comes.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -956,13 +915,10 @@ seastar::future<> one_transition_at_a_time(
           codec::cooperative_work apart{codec::limits::defaults(), never};
           auto third = table.create(creation(spec, 3), apart);
           using access = segment_table_test_access;
-          // Checked once the creation is done: it uses `apart` until then.
           const bool bounded_now = !third.available() && table.size() == 2
                                    && access::waiters(
                                         table, access::bound::writable)
                                         == 1;
-          // Two appends, then sealed: its summary has their facts, one page
-          // of them, with nothing supplied.
           static_cast<void>(appends::durable(
             co_await appends::settle(
               append.append(
@@ -977,7 +933,6 @@ seastar::future<> one_transition_at_a_time(
           const bool published = sealed.retry
                                  && sealed.retry->pages().value() == 1
                                  && table.life(a) == segment_life::sealed;
-          // The seal closed its writer: the creation that waited goes on.
           static_cast<void>(take(co_await drive.lifecycle(std::move(third))));
           take(sealed.failure.outcome());
           require(
@@ -990,7 +945,6 @@ seastar::future<> one_transition_at_a_time(
               && access::waiters(table, access::bound::writable) == 0,
             "a creation that waited was not made once a seal freed a place");
 
-          // The other segment is told failed.
           co_await append_one<Clock>(
             append, other, 100, 2, budget, work, drive, timer);
           std::optional<segment_reader> reader;
@@ -1019,8 +973,6 @@ seastar::future<> one_transition_at_a_time(
               require(
                 begins(read, {100}) && !reader->revoked(),
                 "the session of a segment that failed did not read on");
-              // Its owner closes while the append owner runs: the
-              // attachment drains and lets go.
               take(co_await drive.lifecycle(table.close_segment(b)));
               require(
                 !table.life(b) && reader->revoked() && table.size() == 2,
@@ -1031,7 +983,6 @@ seastar::future<> one_transition_at_a_time(
           reader.reset();
           take(failed.outcome());
 
-          // A closing table refuses everything.
           take(co_await drive.lifecycle(table.close()));
           const auto created = co_await drive.lifecycle(
             table.create(creation(spec, 3), work));
@@ -1044,14 +995,8 @@ seastar::future<> one_transition_at_a_time(
       });
 }
 
-// What is left of a segment is what its next request finds. A segment says
-// how many bytes of blocks it still takes after the footer that follows them
-// and the root its seal writes: a block of exactly that size is taken, and
-// with nothing left the next request is refused before any effect and stays
-// refused. Whoever owns the segments is told why once, however often the
-// refusal repeats, and once more for a device that is reported; a segment
-// that is sealed is told of no more. Nothing is rolled: the full segment
-// stays writable until it is sealed by request.
+// What is left of a segment is what its next request finds. Nothing is
+// rolled: the full segment stays writable until it is sealed by request.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1107,8 +1052,6 @@ seastar::future<> roll_reported(
             "what is left did not shrink by the group that was taken, or "
             "an appended segment has no age");
 
-          // The smallest segment: a block of exactly what is left of it is
-          // taken, and then nothing is.
           auto small = creation(spec, 2);
           small.descriptor.maximum_data_bytes = byte_count{
             4 * small.descriptor.alignment.bytes().value()};
@@ -1151,8 +1094,6 @@ seastar::future<> roll_reported(
             "a full segment was told of twice or for another reason, or "
             "was rolled");
 
-          // Its device is reported: each writable segment on it is told,
-          // once.
           table.tell_device(spec.owner.device());
           table.tell_device(spec.owner.device());
           require(
@@ -1168,8 +1109,6 @@ seastar::future<> roll_reported(
               && heard.count(b, segment_roll_reason::size) == 1,
             "a reported device was told of twice for a segment");
 
-          // Sealed by request: nothing more is told of it or said of its
-          // room.
           const auto sealed = co_await drive.lifecycle(table.seal(b));
           take(sealed.failure.outcome());
           table.tell_device(spec.owner.device());
@@ -1187,12 +1126,7 @@ seastar::future<> roll_reported(
 // What a table's segments left unsealed hold is counted from what their
 // writers write, and the largest of those that take appends is told
 // restart_bound once they pass the table's target, when it holds at least
-// the floor: a segment below the floor is never told, a told one is told
-// only once they have passed the target, is told once and counts as told,
-// and its bytes leave the count at its seal; a closed one's leave with it.
-// The floor is scaled down to 96 KiB through the test access and the target
-// set to 160 KiB, so that a tell at the floor alone would come with the
-// third 32 KiB block, about 30 KiB short of the target.
+// the floor.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1276,11 +1210,9 @@ seastar::future<> restart_bound_reported(
                    == small + at_tell,
             "the largest segment past the target was not told once, or the "
             "one below the floor was, or a told one counts as untold");
-          // What was untold when it was told: both segments' bytes.
           require(
             small + at_tell > target,
             "a segment was told before the untold bytes passed the target");
-          // Told once: what it takes later counts as told.
           co_await appended(to_a, next_a, 1);
           co_await appended(to_b, 101, 2);
           co_await pass<Clock>(drive, timer, 3);
@@ -1306,12 +1238,7 @@ seastar::future<> restart_bound_reported(
 }
 
 // An idle segment whose lifetime ends is told to whoever owns the segments,
-// once, and is not sealed. A lifetime runs from the segment's first accepted
-// group on the monotonic clock: an empty segment has none. The lifetimes are
-// waited for in the order they end, whatever order they began in, so a
-// segment with a short one is told while an older segment's long one still
-// runs. A request to a segment past its lifetime is refused and nothing is
-// told again; a segment sealed before its lifetime ends is never told.
+// once, and is not sealed.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1348,7 +1275,6 @@ seastar::future<> age_reported(
           const auto b = appends::context(2);
           const auto d = appends::context(3);
           const auto age = segment_roll_reason::age;
-          // The older segment's lifetime is long and begins first.
           const auto old = take(
             co_await drive.lifecycle(table.create(creation(spec, 1), work)));
           require(
@@ -1384,8 +1310,6 @@ seastar::future<> age_reported(
               && table.aging() == 1,
             "an idle segment past its lifetime was told of early, twice or "
             "with another, or was sealed");
-          // Told, not sealed: a request to it is refused for its age, and
-          // that is not told again.
           const auto expired = co_await refused_one(
             append, young, 101, 2, budget, work, drive);
           co_await pass<Clock>(drive, timer, 3);
@@ -1396,7 +1320,6 @@ seastar::future<> age_reported(
             "twice");
           take((co_await drive.lifecycle(table.seal(b))).failure.outcome());
 
-          // Sealed before its lifetime ends: never told.
           auto passing = creation(spec, 3);
           passing.descriptor.maximum_lifetime = runtime::monotonic_duration{
             200'000'000};
@@ -1429,8 +1352,7 @@ seastar::future<> age_reported(
 }
 
 // A timer that cannot sleep further than a WAL group waits: a sleep to a
-// deadline more than 2 ms away fails at once, as a timer that cannot sleep
-// that long fails. The shard's deadlines are its timer's.
+// deadline more than 2 ms away fails at once.
 template<runtime::monotonic_clock Clock, typename Timer>
 class short_sleeps final {
 public:
@@ -1460,8 +1382,7 @@ private:
 };
 
 // Lifetimes are told without a sleep: with a timer that cannot sleep to any
-// lifetime's end, an idle segment is still told at its deadline, once, and
-// one sealed first never is.
+// lifetime's end, an idle segment is still told at its deadline, once.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1477,7 +1398,6 @@ seastar::future<> lifetimes_told_without_sleeps(
   Timer& timer) {
     told heard;
     short_sleeps<Clock, Timer> failing{timer};
-    // When each segment's age was told, as the table told it.
     std::optional<runtime::monotonic_time> told_a, told_b;
     co_await with_segment_table<Clock>(
       files,
@@ -1549,9 +1469,7 @@ seastar::future<> lifetimes_told_without_sleeps(
 }
 
 // Lifetimes past the deadlines' top level, 300 s and an hour: each is told
-// once its deadline has passed and within a tick of it, never before, though
-// it was parked and placed again on the way. The clock is virtual: the
-// simulated environment runs each hour in its events.
+// once its deadline has passed and within a tick of it, never before.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1613,14 +1531,8 @@ seastar::future<> lifetimes_beyond_the_top_level(
       });
 }
 
-// Creating a segment and sealing one are apart. A successor is created while
-// its predecessor takes appends, and both then take them; a predecessor is
-// sealed by request while its successor takes appends, and the next segment
-// is created meanwhile. Creations in progress are bounded apart from the
-// writable segments and count among them: one more waits, in arrival order,
-// and is made once a place frees, leaving nothing while it waits. A segment
-// that was never used is sealed like any other, and its place among the
-// writable is free again.
+// Creating a segment and sealing one are apart. Creations in progress are
+// bounded apart from the writable segments and count among them.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1659,8 +1571,6 @@ seastar::future<> created_ahead(
           "the bound on creations is not checked, or a table's segments "
           "are not counted against their handle credits");
     }
-    // A creation that runs beside appends has its own work account, which
-    // is here until the table has closed.
     seastar::abort_source never;
     codec::cooperative_work apart{codec::limits::defaults(), never};
     co_await with_segment_table<Clock>(
@@ -1676,8 +1586,6 @@ seastar::future<> created_ahead(
           const auto b = appends::context(2);
           const auto c = appends::context(3);
           using access = segment_table_test_access;
-          // One creation at a time here: the second waits while the first
-          // runs, leaving nothing, and is made once the first is.
           auto first = table.create(creation(spec, 1), work);
           const auto begun = table.life(a);
           const bool attached = table.target(a).has_value();
@@ -1692,7 +1600,6 @@ seastar::future<> created_ahead(
             "bound was begun");
           const auto old = take(co_await drive.lifecycle(std::move(first)));
 
-          // The successor is made while its predecessor takes appends.
           co_await append_one<Clock>(
             append, old, 100, 1, budget, work, drive, timer);
           const auto next = take(co_await drive.lifecycle(std::move(crowded)));
@@ -1700,7 +1607,6 @@ seastar::future<> created_ahead(
             append, next, 100, 2, budget, work, drive, timer);
           co_await append_one<Clock>(
             append, old, 101, 1, budget, work, drive, timer);
-          // As many writable as may be: the next creation waits for a seal.
           auto following = table.create(creation(spec, 3), apart);
           require(
             table.target(a) == std::optional{old}
@@ -1710,8 +1616,6 @@ seastar::future<> created_ahead(
             "a segment and its successor do not both take appends, or "
             "more segments are writable than may be");
 
-          // The predecessor is sealed by request while its successor takes
-          // appends; then the next one is created while that one does.
           auto sealing = table.seal(a);
           co_await append_one<Clock>(
             append, next, 101, 2, budget, work, drive, timer);
@@ -1729,7 +1633,6 @@ seastar::future<> created_ahead(
             "a seal or a creation held the other, or an unused segment "
             "has an age");
 
-          // Never used, and sealed like any other.
           const auto sealed = co_await drive.lifecycle(table.seal(c));
           take(sealed.failure.outcome());
           const auto fourth = co_await drive.lifecycle(
@@ -1745,12 +1648,9 @@ seastar::future<> created_ahead(
 }
 
 // A prepared segment's activation meets the open of its data file refused
-// with `detail`, a failure of its device (the caller's environment refuses
-// it). The activation fails, and so does the segment: it is not prepared
-// again on a device that failed, and its failure is told once, as the
-// segment's on that device, so that whoever keeps the device table sets the
-// device aside. `found` is asked with the segment's data file before the
-// activation, and says whether the run sets its next open to fail.
+// with `detail`, a failure of its device. `found` is asked with the segment's
+// data file before the activation, and says whether the run sets its next
+// open to fail.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1781,7 +1681,6 @@ seastar::future<> activation_fails_device(
           const auto b = appends::context(2);
           table.report_failures(
             [&heard](const local_storage_failure& failure) noexcept {
-                // Reserved, so that nothing here throws.
                 if (heard.size() != heard.capacity()) heard.push_back(failure);
             });
           take(
@@ -1812,14 +1711,7 @@ seastar::future<> activation_fails_device(
 }
 
 // A segment is prepared ahead of the request that activates it: its files
-// are made and closed again, and it holds nothing of the budget, takes no
-// append and opens no session. Prepared segments are bounded apart from the
-// writable ones: one more waits, and is prepared once an activation frees a
-// place. Activation opens one at the origin its owner gives, writing and
-// syncing nothing, and appends flow at once; while as many are writable as
-// may be it waits and stays prepared until a seal closes a writer, and one
-// that is not prepared is not activated. Two prepared at once and activated
-// at different origins each begin at their own.
+// are made and closed again, and it holds nothing of the budget.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1886,29 +1778,21 @@ seastar::future<> prepared_ahead(
           const auto first = take(
             co_await drive.lifecycle(table.activate(
               b, {.logical_origin = model::range_logical_end{500}}, work)));
-          // Where the backend counts them: nothing written or synced
-          // anywhere, the files only opened.
           require(
             table.life(b) == segment_life::writable
               && table.target(b) == std::optional{first} && mutations() == quiet
               && (co_await store_contract::read_all_bytes(files, data, drive))
                    == made,
             "an activation wrote to or synced the store");
-          // Work of their own, beside appends.
           seastar::abort_source never;
           codec::cooperative_work apart{codec::limits::defaults(), never};
           codec::cooperative_work aside{codec::limits::defaults(), never};
           using access = segment_table_test_access;
-          // The activation freed its place among the prepared; one more
-          // than may be prepared then waits.
           take(
             co_await drive.lifecycle(table.prepare(creation(spec, 4), work)));
           auto over = table.prepare(creation(spec, 5), apart);
-          // As many writable as may be: the activation waits, prepared.
           auto waiting = table.activate(
             c, {.logical_origin = model::range_logical_end{900}}, aside);
-          // Checked once both are done: they use `apart` and `aside` until
-          // then.
           const bool bounded_now
             = !over.available() && !waiting.available()
               && access::waiters(table, access::bound::prepared) == 1
@@ -1917,8 +1801,6 @@ seastar::future<> prepared_ahead(
               && table.life(c) == segment_life::prepared;
           co_await append_one<Clock>(
             append, first, 500, 2, budget, work, drive, timer);
-          // A seal closes a writer: the activation goes on, and once it
-          // is done its place among the prepared lets the preparation on.
           const auto sealed = co_await drive.lifecycle(table.seal(a));
           auto activated = co_await drive.lifecycle(std::move(waiting));
           const auto prepared = co_await drive.lifecycle(std::move(over));
@@ -1948,8 +1830,7 @@ seastar::future<> prepared_ahead(
 }
 
 // Every seal runs in a seal slot whose grants the table reserved when it
-// was made: one more seal than there are slots waits for a slot and
-// completes, and none fails for want of the budget.
+// was made: none fails for want of the budget.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2002,18 +1883,9 @@ seastar::future<> sealed_in_slots(
       });
 }
 
-// An idle writable segment holds what every other does: its writer's
-// instance, path, queue chunks, handle credits, lifetime token and
-// completion reserve, its index's first chunk, its runs and its
-// attachment, and of the handle credits only its writer's. Nothing it holds
-// grows with the segments open beside it, and under the native allocator it
-// is at most 128 KiB, also for a segment of 1 GiB, whose index may hold the
-// most anchors: its first chunk is one page. One at the writer's defaults, with
-// a zero-written window it extends, holds the same memory and one more
-// credit, its synchronized handle's: the zero chunk and its staging are
-// taken by each extension and let go after it. A group of 1 MiB is charged
-// its staging and returns it: once it is durable the segment costs what it
-// did after its first, small group.
+// Nothing an idle writable segment holds grows with the segments open beside
+// it, and under the native allocator it is at most 128 KiB, also for a
+// segment of 1 GiB.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2027,7 +1899,6 @@ seastar::future<> idle_cost(
   workload_budget& budget,
   Driver drive,
   Timer& timer) {
-    // Every portion is placed in its segment, the 1 MiB group's too.
     co_await with_placed_table<Clock>(
       files,
       owner,
@@ -2081,7 +1952,6 @@ seastar::future<> idle_cost(
           const auto before = budget.snapshot();
           const auto target = take(
             co_await drive.lifecycle(table.create(defaults, work)));
-          // Its window's first extension has run, and let go of its zeros.
           co_await pass<Clock>(drive, timer, 10);
           const auto extended = budget.snapshot();
           require(
@@ -2090,14 +1960,9 @@ seastar::future<> idle_cost(
               && extended.handles == before.handles + each.handles + 1,
             "an idle segment at the writer's defaults held its window's zero "
             "chunk, or more than one segment more does");
-          // A segment that took a group holds more than an idle one: what
-          // its first group leaves is the measure of the next one.
           co_await append_one<Clock>(
             append, target, first, segments + 1, budget, work, drive, timer);
-          // What its first group's background work holds is let go: no
-          // window extension is in flight, and the budget is the same over
-          // five steps running. An extension holds its zero chunk steady
-          // until its write ends.
+          // An extension holds its zero chunk steady until its write ends.
           workload_budget_snapshot written = budget.snapshot();
           std::uint32_t steady = 0;
           require(
@@ -2128,8 +1993,6 @@ seastar::future<> idle_cost(
                 work),
               drive)));
           co_await appends::covered<Clock>(append, drive, timer);
-          // What the group's background work holds goes when it ends,
-          // the extension it may start included.
           const bool returned = co_await eventually<Clock>(drive, timer, [&] {
               const auto after = budget.snapshot();
               return after.bytes == written.bytes
@@ -2155,10 +2018,7 @@ seastar::future<> idle_cost(
 }
 
 // A watched device's operations in flight are kept in start order by the
-// file system that owns them. An operation is in flight from the call that
-// admits it until it ends: its start is a read meanwhile, and is what the
-// device's stamp holds for a thread that is no shard's. An idle device has
-// neither.
+// file system that owns them.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2173,8 +2033,7 @@ seastar::future<> device_watched(
   Driver drive,
   Timer&) {
     // The file system writes through the stamp until it is destroyed, which
-    // is after this case has returned: the stamp is the process's, as the
-    // stamps a broker watches with are.
+    // is after this case has returned.
     static std::atomic<std::uint64_t> stamp{0};
     const runtime::file_flight_watch watching{
       []() noexcept { return Clock::now(); }, &stamp};
@@ -2233,12 +2092,7 @@ seastar::future<> device_watched(
 
 // A new segment goes where the shard's device table places it, and only
 // while the shard's share of the filesystem covers the segment's whole
-// bound. With no sample no share is trusted; with too little the creation
-// is refused for space and leaves nothing. A placed segment's bound is
-// taken from the share at once, and what the shard still owes shrinks as a
-// segment is written and ends when it is sealed. A device that fails takes
-// its writable segments with it, their owner is told, they take no more
-// appends, and what is sealed there stays.
+// bound.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2298,7 +2152,6 @@ seastar::future<> placed_by_share(
             "a segment's bound does not hold its extent and its retry "
             "bundle");
           {
-              // No sample yet: no share is trusted.
               const auto early = co_await drive.lifecycle(
                 table.create(unnamed(1), work));
               hand(bound - 1);
@@ -2332,8 +2185,6 @@ seastar::future<> placed_by_share(
               && owed >= 2 * bound - 128_KiB,
             "the shard promised more than its share, or does not owe what "
             "its segments may still write");
-          // What is owed shrinks as a segment is written, and ends when it
-          // is sealed.
           co_await append_one<Clock>(
             append, first, 100, 1, budget, work, drive, timer);
           const auto less = table.owed()[0].value();
@@ -2360,8 +2211,6 @@ seastar::future<> placed_by_share(
                 "a zero-written window was not counted as already taken");
           }
 
-          // The device fails: its writable segment fails, and its owner
-          // is told why.
           placement->failed(
             device,
             runtime::make_file_error(
@@ -2387,8 +2236,6 @@ seastar::future<> placed_by_share(
               && heard.count(a, segment_roll_reason::device) == 0,
             "a failed device kept a writable segment or took a new one, or "
             "what is sealed on it was touched");
-          // The segment that failed with its device takes no more appends,
-          // though its own writer has not failed.
           static_cast<void>(
             co_await refused_one(append, second, 100, 2, budget, work, drive));
       },
@@ -2396,12 +2243,7 @@ seastar::future<> placed_by_share(
 }
 
 // What the shard knows of a segment for a retention walk, and whether an
-// authorization to remove it names what the shard holds. A sealed segment
-// nothing reads may go and says what it holds; one with a session, and one
-// that is still appended to, may not. An authorization is accepted only
-// for the extent a sealed segment was published as, and never while the
-// segment is attached. A sealed segment the table has let go is known by
-// what its caller holds it to be, as it is for a reader. Nothing is
+// authorization to remove it names what the shard holds. Nothing is
 // removed by any of it.
 template<
   runtime::monotonic_clock Clock,
@@ -2474,8 +2316,6 @@ seastar::future<> kept_until_authorized(
                        == authorization_verdict::unknown,
                 "an authorization was accepted for what the shard does "
                 "not hold, or for a segment that is still attached");
-              // The walk over both: the sealed one may go, and it stops
-              // at the one that is still appended to.
               const std::array supplied{
                 retention_segment{
                   a, model::range_logical_end{first + 2}, std::nullopt},
@@ -2517,7 +2357,6 @@ seastar::future<> kept_until_authorized(
           require(
             table.retained(a).need == retention_need::none,
             "a segment whose session ended is still needed");
-          // Let go by the table, it is known by what its caller holds.
           take(co_await drive.lifecycle(table.close_segment(a)));
           const auto cold = table.retained(a, &*kept);
           require(
@@ -2539,14 +2378,7 @@ seastar::future<> kept_until_authorized(
 }
 
 // A sealed segment is removed when its owner of segments authorizes exactly
-// what the shard holds, and for nothing else. From that request on it takes
-// no session, and the one it had is ended: its next read is refused, and
-// what it was given stays its holder's. The directory takes its deleting
-// name, its files go and then the directory, and the table lets its owner
-// go: nothing is left under either name. The same request made again, for a
-// segment the table has no owner for, finds it under neither name on any
-// device and says again that it is gone, with or without what its caller
-// holds it to be.
+// what the shard holds, and for nothing else.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2611,7 +2443,6 @@ seastar::future<> removed_when_authorized(
                 begins(*early, {100}) && table.sessions(a) == 1,
                 "a sealed segment's session was not given its first batch");
 
-              // Nothing but what the shard holds removes it.
               const auto wrong = co_await drive.lifecycle(
                 table.remove({a, altered}));
               const auto unsealed = co_await drive.lifecycle(
@@ -2637,7 +2468,6 @@ seastar::future<> removed_when_authorized(
               require(
                 !take(co_await there(live)) && !take(co_await there(marked)),
                 "a removed segment left a name behind");
-              // Its reader was ended, and keeps what it was given.
               const auto after = co_await read_all(*reader, first, drive);
               require(
                 reader->revoked() && ended(after) && begins(*early, {100})
@@ -2665,14 +2495,7 @@ seastar::future<> removed_when_authorized(
 }
 
 // A removed segment's data file is kept as a spare of its device while the
-// device is healthy and the spares, with it, stay within the shard's share:
-// it moves under the spare directory, its bytes unchanged. The next prepare
-// there makes its data file of the oldest spare: the device table takes
-// nothing for its files then, its activation places its bound less what
-// the spare held, and its appends overwrite what the spare holds without
-// growing the file. A device with no room left keeps no more spares than
-// creations at once take, the oldest going first, and a removal there
-// unlinks the file.
+// device is healthy and the spares, with it, stay within the shard's share.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2702,7 +2525,6 @@ seastar::future<> recycled_on_removal(
         shares[0] = {true, false, byte_count{share}};
         placement->sampled(shares, Clock::now());
     };
-    // A fresh sample of the share as it stands: the device stays healthy.
     const auto refresh = [&] { hand(placement->share(device).value()); };
     auto config = configuration();
     config.maximum_creations = 1;
@@ -2781,10 +2603,8 @@ seastar::future<> recycled_on_removal(
                 "not count its data file kept as a spare");
           };
 
-          // Every segment is made before any is removed: a creation takes
-          // a spare as a prepare does. Two removed while the device is
-          // healthy: each data file stays, as a spare. The first wrote three
-          // groups, so its later ones outlast what one group overwrites.
+          // The first wrote three groups, so its later ones outlast what one
+          // group overwrites.
           const auto first = co_await made_and_sealed(1, 3);
           const auto third = co_await made_and_sealed(3);
           const auto last = co_await made_and_sealed(4);
@@ -2803,7 +2623,6 @@ seastar::future<> recycled_on_removal(
             "a removed segment's data file was not kept as a spare, or "
             "changed");
 
-          // The next prepare takes the oldest, and takes no space for it.
           refresh();
           const auto before = placement->share(device);
           take(co_await drive.lifecycle(table.prepare(unnamed(2), work)));
@@ -2818,8 +2637,6 @@ seastar::future<> recycled_on_removal(
               && placement->share(device) == before,
             "a prepare did not make its data file of the oldest spare, or "
             "took space for it");
-          // Its activation places what the spare did not hold, and its
-          // append overwrites what the spare holds.
           refresh();
           const auto placed = placement->share(device).value();
           const auto held = kept.size() / 8192 * 8192;
@@ -2836,15 +2653,10 @@ seastar::future<> recycled_on_removal(
             append, target, 100, 2, budget, work, drive, timer);
           const auto appended = co_await store_contract::read_all_bytes(
             files, data(2), drive);
-          // Where the backend sees its writes: each lies within what the
-          // spare held, an overwrite of blocks written already.
           require(
             appended.size() == kept.size() && watch.beyond().value_or(0) == 0,
             "an append to a segment made of a spare grew its file");
           {
-              // Its file still holds the earlier segment's later groups past
-              // its own, and a session reads its one batch and nothing of
-              // them.
               auto session = take(
                 co_await drive.lifecycle(table.open_session(
                   appends::context(2),
@@ -2868,8 +2680,6 @@ seastar::future<> recycled_on_removal(
             table.spares(device) == 2 && take(co_await there(spare(2))),
             "a removal did not keep its data file as a spare");
 
-          // With no room left the oldest spares go, down to what creations
-          // at once take, and a removal keeps none.
           hand(0);
           require(
             co_await eventually<Clock>(
@@ -2892,11 +2702,8 @@ seastar::future<> recycled_on_removal(
 }
 
 // One data file made into a hundred segments in turn, each removed and
-// kept as a spare for the next, each writing a random number of requests
-// of random sizes over what the ones before it left. Each time restart's
-// walks find exactly its own blocks, its last footer the boundary and no
-// damage proven, and a session reads exactly its own batches: nothing an
-// earlier segment wrote is ever read as this one's.
+// kept as a spare for the next: nothing an earlier segment wrote is ever
+// read as this one's.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2940,8 +2747,6 @@ seastar::future<> recycled_hundred_times(
                                table_type::writer_type::disk_bound(
                                  unnamed(1).descriptor, unnamed(1).writer))
                                .value();
-          // Room for every segment and its spare, sampled afresh before
-          // each creation and removal: the device stays healthy.
           const auto refresh = [&] {
               std::array<device_pool_share, device_table::maximum_devices>
                 shares{};
@@ -3048,15 +2853,9 @@ seastar::future<> recycled_hundred_times(
       {.placement = placement.get()});
 }
 
-// A segment's failure is of the kind its cause makes it: its device's for
-// an I/O error, a file system turned read-only, a device gone, permission
-// refused or an I/O failure of no named cause; space for no space or no
-// quota; its own for descriptors exhausted, a refusal before dispatch or
-// memory refused; internal for anything no operation expects. Whatever the
-// kind, it leaves the append owner once what it accepted settled, with its
-// reported prefix, its newest durable footer and where the WAL then ended, and
-// its writer lets go of its handles: the budget holds the handle credits it
-// held before the segment was made.
+// A segment's failure is of the kind its cause makes it. Whatever the
+// kind, it leaves the append owner once what it accepted settled, and its
+// writer lets go of its handles.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3150,8 +2949,7 @@ seastar::future<> failure_kinds(
       });
 }
 
-// Waits until the failed segment `of` has left the append owner, or fails
-// the case.
+// Waits until the failed segment `of` has left the append owner.
 template<
   runtime::monotonic_clock Clock,
   typename Table,
@@ -3170,13 +2968,8 @@ seastar::future<> left_append_owner(
       "a failed segment did not leave the append owner");
 }
 // A segment that failed is sealed while the shard runs, at an end no higher
-// than its reported prefix, once it has left the append owner: its layout
-// below that end is proved against the WAL as a restart proves it, and the
-// decision to seal it there is made durable first. A failure of its own is
-// sealed at once, in a seal slot on handles of its own: the segment is
-// sealed and reads to its end. A failure of its device is only decided,
-// and the next start seals it. A segment that has not failed, and an end
-// above what it reported, are refused.
+// than its reported prefix, once it has left the append owner. A failure of
+// its device is only decided, and the next start seals it.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3250,8 +3043,6 @@ seastar::future<> running_seal(
               && sealed.sealed && sealed.expected
               && table.life(a) == segment_life::sealed,
             "a segment failed on its own was not sealed at its reported end");
-          // Its index is the walk's that verified the extent, named in the
-          // sealed publication: that walk was the only one.
           const auto& outcome = sealed.sealed->seal;
           require(
             outcome.index && outcome.times && outcome.leaf
@@ -3261,7 +3052,6 @@ seastar::future<> running_seal(
               && segment_table_test_access::index_publications(table) == 0,
             "a failure seal did not name the index its walk built, or "
             "walked more than once");
-          // Its times are its sealed root's, and its leaf the blocks'.
           require(
             take(
               co_await opened_times(
@@ -3278,8 +3068,6 @@ seastar::future<> running_seal(
                      end),
             "a failure seal's times or leaf are not its blocks'");
           const auto kept = recoded(*sealed.expected);
-          // Its restart mark: where the WAL ended when it left the append
-          // owner, and no cut, with no checkpoint here.
           require(
             sealed.sealed->mark && quiet && sealed.sealed->mark->cut() == 0
               && sealed.sealed->mark->quiet() == quiet
@@ -3296,8 +3084,6 @@ seastar::future<> running_seal(
                 "a segment sealed while the shard runs does not read to its "
                 "end");
           }
-          // Opened again from its encoded expectation, it reads through the
-          // index its seal named and walks nothing.
           take(co_await drive.lifecycle(table.close_segment(a)));
           {
               auto session = take(
@@ -3315,7 +3101,6 @@ seastar::future<> running_seal(
                 "a failure-sealed segment opened again walked its extent");
           }
 
-          // Its device failed: only the decision is made.
           const auto other = take(
             co_await drive.lifecycle(table.create(creation(spec, 2), work)));
           co_await append_one<Clock>(
@@ -3338,7 +3123,6 @@ seastar::future<> running_seal(
       });
 }
 
-// A step's own failure, named.
 inline void succeeded(const char* step, runtime::result<void> value) {
     if (!value)
         throw std::runtime_error(
@@ -3361,8 +3145,7 @@ released_end(Table& table, segment_context of, Driver drive, Timer& timer) {
     co_return left.reported->covered.bytes().end();
 }
 // The segment of `generation`, made, written once and failed with `why`,
-// then sealed while the shard runs at its reported prefix once it has left
-// the append owner.
+// then sealed while the shard runs at its reported prefix.
 template<
   runtime::monotonic_clock Clock,
   typename Table,
@@ -3455,13 +3238,8 @@ seastar::future<> device_decisions(
 }
 
 // A failed segment's seal retires its decision once its sealed publication
-// is durable. With room for two decisions, `seals` segments in turn are each
-// made, written, failed on their own and sealed while the shard runs: none
-// is refused for room, each decision's file is gone once its seal returns,
-// and a second seal of the sealed segment is refused by its state, though
-// the log answers nothing for it any more; each is then removed. A segment
-// whose device failed is only decided, and its decision stays: two of them
-// fill the room, and a third is refused for it.
+// is durable. A segment whose device failed is only decided, and its
+// decision stays.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3518,7 +3296,6 @@ seastar::future<> failure_seals_collected(
                   co_await drive.lifecycle(
                     files.exists(record_path(sealed.decided->record.pin)))),
                 "a carried-out decision's file was not retired");
-              // Its state refuses another seal, with no decision to ask.
               const auto end = sealed.decided->record.value.target_position;
               const auto again = co_await drive.lifecycle(
                 table.seal_failed(of, end, generation));
@@ -3531,18 +3308,14 @@ seastar::future<> failure_seals_collected(
               succeeded("a removal", gone.failure.outcome());
               require(gone.gone, "a failure-sealed segment was not removed");
           }
-          // A device set aside is only decided: its decisions stay, and
-          // fill the room.
           co_await device_decisions<Clock>(
             files, table, append, spec, budget, work, drive, timer, seals, 2);
       },
       {.decided = 2});
 }
 
-// As many failure seals as there are seal slots, asked at once: each takes
-// its slot and its owner's turn, waits for the decision log's one
-// operation in arrival order, and decides; none is refused for the log
-// being busy, and each seals its segment.
+// As many failure seals as there are seal slots, asked at once: none is
+// refused for the log being busy, and each seals its segment.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3611,14 +3384,9 @@ seastar::future<> concurrent_seals_decide(
       {.decided = 4});
 }
 
-// A failed seal's decision whose unlink fails. A first run, `fails` false,
-// only decides the seal of a segment whose device failed, and asks `find`
-// about its decision's file, which the next run makes as the same object;
-// that run fails the file's first unlink. There the segment fails on its
-// own and is sealed all the same; its decision's file stays, its record
-// still counts against the log's room of two, so one more decision fits
-// and the next is refused for room, and the segment's removal retires it.
-// find(path) is asked in the first run.
+// A failed seal's decision whose unlink fails: its decision's file stays, its
+// record still counts against the log's room of two, and the segment's
+// removal retires it. find(path) is asked in the first run.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3689,11 +3457,7 @@ seastar::future<> failure_seal_unlink_failed(
 }
 
 // What a live seal reports of what it sealed: the times its sealed root
-// carries and the content leaf of every batch its appends published, which
-// is the leaf of the blocks on its device; an unused segment's times are
-// zero and its leaf the start value. Its expectation, encoded and decoded,
-// opens the segment as the seal's own does, and an index the seal named is
-// never published again.
+// carries and the content leaf of every batch its appends published.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3772,7 +3536,6 @@ seastar::future<> seal_outcome_facts(
               && !access::publishing(table),
             "an index the seal named was built or published again");
 
-          // Never used: sealed with no time and no batch.
           static_cast<void>(take(
             co_await drive.lifecycle(table.create(creation(spec, 2), work))));
           const auto empty = co_await drive.lifecycle(table.seal(b));
@@ -3800,24 +3563,9 @@ seastar::future<> seal_outcome_facts(
 
 // A failure seal whose index cannot be named with it. `ready(objects)` is
 // asked before the seal with the segment's directory of bundles and says how
-// many index publications from then on were set to fail: none, and the
-// sealed publication names the walk's index; the seal's own, and the index
-// answers from memory until the table names it, walking nothing more; or
-// that one and the next as well, and once its owner is let go its index is
-// owed, built again by one walk when the segment is opened from the row its
-// owner kept, and named once. Each publication raises the generation and
-// adds the index root: the table holds the new expectation and tells it,
-// the expectation opens the new generation and walks nothing, and the
-// seal's own opens nothing any more. What the seal's index held is given
-// back with its owner: once the sealed owner is closed, before anything
-// reads the segment, `settled(held)` says whether the budget holds what it
-// holds then in a run with nothing failing. Each publication fails for want
-// of space on its device, and is told once, as the segment's failure on
-// that device, so that whoever keeps the device table holds the device full
-// as for a segment's own write; none is told when nothing fails. Space
-// that ran out fails nothing of the device: one that failed the device
-// would be kept in its latch, and the seal after it withheld (see
-// live_seal_index_told).
+// many index publications from then on were set to fail; `settled(held)`
+// says whether the budget holds what it holds then in a run with nothing
+// failing.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3839,7 +3587,6 @@ seastar::future<> failure_seal_index_published(
     replaced_expectations told;
     std::vector<local_storage_failure> heard;
     heard.reserve(8);
-    // How many failures were told of `a`'s device for want of its index.
     const auto index_failures = [&heard, &spec](const segment_context& a) {
         return static_cast<unsigned>(std::ranges::count_if(
           heard, [&](const local_storage_failure& failure) {
@@ -3865,7 +3612,6 @@ seastar::future<> failure_seal_index_published(
           table.report_expectations(told.sink(table));
           table.report_failures(
             [&heard](const local_storage_failure& failure) noexcept {
-                // Reserved, so that nothing here throws.
                 if (heard.size() != heard.capacity()) heard.push_back(failure);
             });
           const auto target = take(
@@ -3903,8 +3649,6 @@ seastar::future<> failure_seal_index_published(
                 segment_table_test_access::index_publications(table) == 0
                   && told.reports.empty() && !access::publishing(table),
                 "an index its seal named was published again");
-              // The seal let go of its index once it was named: closing
-              // the owner gives back nothing more.
               const auto held = budget.snapshot();
               take(co_await drive.lifecycle(table.close_segment(a)));
               const auto closed = budget.snapshot();
@@ -3912,7 +3656,6 @@ seastar::future<> failure_seal_index_published(
                 closed.tasks == held.tasks && closed.bytes == held.bytes
                   && closed.handles == held.handles && settled(closed),
                 "a failure seal whose index was named held on to it");
-              // Its decoded row removes it as the seal's own would.
               const auto kept = recoded(seal);
               const auto removed = co_await drive.lifecycle(
                 table.remove({a, kept.extent}, &kept));
@@ -3925,7 +3668,6 @@ seastar::future<> failure_seal_index_published(
           require(
             !sealed.sealed->seal.index && seal.publication.roots.size() == 1,
             "a failure seal named an index it could not publish");
-          // The table names it, from memory or built again, in its own task.
           require(
             co_await eventually<Clock>(
               drive, timer, [&] { return !access::publishing(table); }),
@@ -3943,9 +3685,6 @@ seastar::future<> failure_seal_index_published(
                   && segment_table_test_access::extent_walks(table) == 1,
                 "an index whose publication failed does not answer from "
                 "memory");
-              // Its owner goes, and the index with it: what its owner of
-              // segments kept from the seal opens it again, and its index
-              // is owed.
               take(co_await drive.lifecycle(table.close_segment(a)));
               require(
                 settled(budget.snapshot()),
@@ -3998,13 +3737,9 @@ seastar::future<> failure_seal_index_published(
               && now.extent == seal.extent,
             "the table does not hold the publication its index was named in");
           const auto kept = recoded(now);
-          // Opened again from the new row it walks nothing and reads through
-          // the index; the seal's own row opens nothing.
           const auto walks = segment_table_test_access::extent_walks(table);
           take(co_await drive.lifecycle(table.close_segment(a)));
           if (failing == 1) {
-              // Nothing read the segment: its owner gave back what it held,
-              // the index it kept and named among it.
               require(
                 settled(budget.snapshot()),
                 "the index a failure seal kept was not given back with its "
@@ -4034,7 +3769,6 @@ seastar::future<> failure_seal_index_published(
             segment_table_test_access::index_publications(table) == 1
               && told.reports.size() == 1,
             "a named index was published again");
-          // The new row removes it.
           const auto removed = co_await drive.lifecycle(
             table.remove({a, kept.extent}, &kept));
           require(
@@ -4044,26 +3778,14 @@ seastar::future<> failure_seal_index_published(
       });
 }
 
-// How a run sets a live seal's index publication to fail.
 enum class index_fault : std::uint8_t {
     none,
-    // For want of space on its device.
     space,
-    // For its device.
     device,
 };
 // A live seal whose index bundle fails for want of space on its device: the
-// segment is sealed all the same, with no index named, and the failure is
-// told once, as the segment's on that device, so that whoever keeps the
-// device table holds the device full as for a segment's own write. One that
-// fails for its device keeps that failure in the device's latch
-// (device_latch): the seal after it gives no sealed outcome, and fails with
-// that failure, told once as the segment's own on that device; the closes
-// after it, the WAL's on the same device among them, report it.
-// `ready(objects)` is asked before the seal with the segment's directory of
-// bundles, as in failure_seal_index_published, and says how the run set its
-// index publication to fail; a run that fails it for its device passes
-// `device_fails`, which tolerates those closes.
+// segment is sealed all the same, with no index named. One that fails for
+// its device keeps that failure in the device's latch (device_latch).
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4082,7 +3804,6 @@ seastar::future<> live_seal_index_told(
   bool device_fails = false) {
     std::vector<local_storage_failure> heard;
     heard.reserve(8);
-    // Told of `a` on its device, with `detail`.
     const auto of_device = [&spec](
                              const local_storage_failure& failure,
                              const segment_context& a,
@@ -4103,7 +3824,6 @@ seastar::future<> live_seal_index_told(
           const auto a = appends::context(1);
           table.report_failures(
             [&heard](const local_storage_failure& failure) noexcept {
-                // Reserved, so that nothing here throws.
                 if (heard.size() != heard.capacity()) heard.push_back(failure);
             });
           const auto target = take(
@@ -4153,13 +3873,8 @@ seastar::future<> live_seal_index_told(
                                       : appends::tolerated_close::none});
 }
 
-// The publication a failure seal leaves its index to, ended by a close: the
-// segment's own when `owner_closes`, else the table's, asked the moment the
-// seal returns, while the publication waits for the owner's turn or runs.
-// Each close returns; the publication either named the index first, and
-// told so, or left the segment as the seal did; and nothing of it outlives
-// the table's close. `ready(objects)` is asked as in
-// failure_seal_index_published.
+// The publication a failure seal leaves its index to, ended by a close:
+// nothing of it outlives the table's close.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4176,7 +3891,6 @@ seastar::future<> index_publication_closed(
   Timer& timer,
   bool owner_closes,
   Ready ready) {
-    // Told of until the table's close is joined, which it outlives.
     replaced_expectations told;
     co_await with_segment_table<Clock>(
       files,
@@ -4207,8 +3921,6 @@ seastar::future<> index_publication_closed(
           const unsigned failing = ready(objects);
           const auto sealed = co_await drive.lifecycle(
             table.seal_failed(a, end, 1));
-          // An index the seal could not name is published after it, in the
-          // table's own task, which has begun or waits to.
           const bool in_flight = failing == 0 || access::publishing(table);
           take(sealed.failure.outcome());
           require(
@@ -4221,8 +3933,6 @@ seastar::future<> index_publication_closed(
             "the seal returned");
           if (!owner_closes) co_return;
           take(co_await drive.lifecycle(table.close_segment(a)));
-          // Nothing of the publication runs once the close returned, and
-          // what it made was told while the owner was held, before then.
           const auto made = segment_table_test_access::index_publications(
             table);
           require(
@@ -4235,7 +3945,6 @@ seastar::future<> index_publication_closed(
               drive, timer, [&] { return !access::publishing(table); })
               && segment_table_test_access::index_publications(table) == made,
             "an index was named after its owner closed");
-          // Whichever row is the segment's now opens it.
           require(
             told.reports.size() <= 1
               && segment_table_test_access::index_publications(table)
@@ -4253,22 +3962,14 @@ seastar::future<> index_publication_closed(
               && read.stop == segment_read_stop::end_of_segment,
             "a segment whose publication a close ended did not read");
       });
-    // A publication the table's close let finish was told while its owner
-    // was held, and once.
     require(
       told.reports.size() <= 1 && !told.unheld,
       "a publication the table's close ended was told after its owner left");
 }
 
 // A segment fails on its own with groups whose WAL-placed portions it held
-// and never wrote: they are durable in the WAL alone, and its reported
-// prefix ends inside their run, which has no footer yet. A seal keeping all
-// of it ends where the footer closing the run would, and none above that is
-// taken. As the segment is let go its writer writes the run; where that
-// write fails, the seal while the shard runs writes each block from its
-// PREPARE and the footer after them. Either way the sealed segment reads
-// them to its end. `ready(data)` is asked before the run is written and
-// says whether its write was set to fail.
+// and never wrote: they are durable in the WAL alone. `ready(data)` is asked
+// before the run is written and says whether its write was set to fail.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4322,8 +4023,6 @@ seastar::future<> running_seal_of_held(
           memory.observe(std::make_exception_ptr(std::bad_alloc{}));
           static_cast<void>(table.fail(a, memory));
           co_await left_append_owner<Clock>(table, a, drive, timer);
-          // Its reported prefix ends inside the run: a seal keeping all of
-          // it ends where the footer closing the run would.
           const auto left = *table.failed_boundary(a);
           require(
             left.reported && left.sealable
@@ -4360,13 +4059,8 @@ seastar::future<> running_seal_of_held(
       {.hold = byte_count{64_KiB}});
 }
 
-// A segment fails for want of space on its device, and is sealed there
-// while the shard runs, at its reported prefix. A seal that meets no room is
-// answered so, with nothing sealed, and the same decision seals it when
-// asked again. `ready(data)` is asked before the segment's second group is
-// written and says whether that write, and the seal's first after it, were
-// set to fail for want of space; otherwise the second group is durable and
-// only the failure is told.
+// A segment fails for want of space on its device: a seal that meets no room
+// is answered so, and the same decision seals it when asked again.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4413,8 +4107,6 @@ seastar::future<> running_seal_without_room(
             armed != (second.status == local_append_status::durable),
             "a group whose write met no space was durable, or one with room "
             "was not");
-          // Its owner of segments fails it, as the append owner's failure
-          // sink reports the write that met no space.
           runtime::first_failure space;
           space.observe(
             runtime::make_file_error(
@@ -4429,8 +4121,6 @@ seastar::future<> running_seal_without_room(
           auto sealed = co_await drive.lifecycle(
             table.seal_failed(a, *left.sealable, 1));
           if (armed) {
-              // What the attempt held, its walk's index among it, is given
-              // back with its failure.
               const auto after = budget.snapshot();
               require(
                 sealed.room_wanted && sealed.failure.failed()
@@ -4461,10 +4151,8 @@ seastar::future<> running_seal_without_room(
       {.placed_below = byte_count{0}});
 }
 
-// Sixty-four writable segments, as many as the table takes. Each holds two
-// handle credits, its data file's and its completion's, and none of a
-// seal's grants: every seal slot's were taken when the table was made, and
-// a writable segment holds less memory than one slot's.
+// Sixty-four writable segments, as many as the table takes, each holding two
+// handle credits and none of a seal's grants.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4554,7 +4242,7 @@ file_failure_of(runtime::file_failure_detail detail) {
 }
 
 // A request offered to `to` with a work account of its own, kept until its
-// acceptance is ready, and what each of its stages answers.
+// acceptance is ready.
 struct offered final {
     seastar::future<local_append_acceptance> accepted;
     seastar::future<local_append_outcome> result;
@@ -4591,20 +4279,8 @@ inline bool within_prefix(
 }
 
 // A segment that failed is removed as what it is: not sealed, and to be
-// discarded. The removal lets go of its attachment to the append owner
-// itself, closes its writer and takes its files away; its old place in the
-// append owner then names nothing. While the removal has not been asked for
-// the segment is kept, failed.
-//
-// A successor that must not be used is discarded the same way, through
-// fail() and remove() and nothing else, with none, one or several requests
-// accepted: each settles durable within the prefix it reports, uncertain or
-// not written; requests holding units that wait for its order are refused
-// closed, with nothing assigned; and the discards give back their places, so
-// that the next successor is made and takes appends. Which offsets it takes
-// is the range engine's to assign. One still being created is discarded
-// once it settles, one only prepared is removed at once, and a sealed one is
-// no successor to discard.
+// discarded. A successor that must not be used is discarded the same way,
+// through fail() and remove() and nothing else.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4648,7 +4324,6 @@ seastar::future<> failed_segment_discarded(
               == authorization_verdict::attached,
             "a segment that is appended to may be removed");
 
-          // Requests still in flight when it fails.
           seastar::abort_source abort;
           const auto offer = [&](
                                local_append_target to,
@@ -4656,9 +4331,6 @@ seastar::future<> failed_segment_discarded(
                                std::uint64_t generation) {
               return offer_one(append, to, logical, generation, budget, abort);
           };
-          // What a failed segment's requests in flight came to: each one
-          // published lies within the prefix it reports, and one above it
-          // is uncertain or not written, never durable.
           const auto settled_within =
             [&](
               segment_context of,
@@ -4680,7 +4352,6 @@ seastar::future<> failed_segment_discarded(
                     "durable");
               }
           };
-          // Discarded with the table's own calls, and gone in this process.
           const auto discarded =
             [&](
               segment_context of,
@@ -4717,7 +4388,6 @@ seastar::future<> failed_segment_discarded(
           require(
             !take(co_await there(marked)), "a discarded segment left a name");
           {
-              // Its old place in the append owner names nothing.
               auto stale = append.append(
                 target,
                 co_await appends::request(
@@ -4733,9 +4403,6 @@ seastar::future<> failed_segment_discarded(
                 "a removed segment's old attachment took a request");
           }
 
-          // The next successor takes the same offsets, and is discarded in
-          // turn with none accepted and requests holding units waiting for
-          // its order, which are refused closed with nothing assigned.
           const auto b = appends::context(2);
           const auto next = take(
             co_await drive.lifecycle(table.create(creation(spec, 2), work)));
@@ -4784,7 +4451,6 @@ seastar::future<> failed_segment_discarded(
           co_await settled_within(b, {});
           co_await discarded(b, 1);
 
-          // Its offsets again: one accepted, then discarded.
           const auto c = appends::context(3);
           const auto third = take(
             co_await drive.lifecycle(table.create(creation(spec, 3), work)));
@@ -4798,8 +4464,6 @@ seastar::future<> failed_segment_discarded(
           }
           co_await discarded(c, 1);
 
-          // Still being created when its discard is asked for: it is
-          // neither failed nor removed until it settles, and then is.
           const auto d = appends::context(4);
           {
               seastar::abort_source never;
@@ -4821,7 +4485,6 @@ seastar::future<> failed_segment_discarded(
           }
           co_await discarded(d, 1);
 
-          // Only prepared: removed at once.
           const auto e = appends::context(5);
           take(
             co_await drive.lifecycle(table.prepare(creation(spec, 5), work)));
@@ -4832,7 +4495,6 @@ seastar::future<> failed_segment_discarded(
             "a prepared successor was failed, or may not be removed");
           co_await discarded(e, 1);
 
-          // Sealed: no successor to discard. Neither call takes it.
           const auto f = appends::context(6);
           static_cast<void>(co_await sealed_with_one<Clock>(
             table, append, spec, 6, budget, work, drive, timer));
@@ -4843,8 +4505,6 @@ seastar::future<> failed_segment_discarded(
               && table.life(f) == segment_life::sealed,
             "a sealed segment was taken as a successor to discard");
 
-          // The discards gave their places back: the next successor is made
-          // and takes appends.
           const auto reused = take(
             co_await drive.lifecycle(table.create(creation(spec, 7), work)));
           co_await append_one<Clock>(
@@ -4857,17 +4517,10 @@ seastar::future<> failed_segment_discarded(
       {.admission = family});
 }
 
-// Requests in flight in their segment when its write fails. Placed in the
-// segment alone, nothing else makes them durable, so once the failed
-// segment has left the append owner one it published lies within the
-// prefix it reports and the others are uncertain or not written, never
-// durable. `ready` is told the segment's data file just before the
-// requests are offered and answers whether its caller's environment fails
-// that file's next write; with no failure armed every request ends inside
-// the prefix. With `device_fails`, that write fails for the device, which
-// also holds the WAL: one failure domain, so the WAL's last barrier at its
-// close gives no receipt there either, and its close may report that
-// failure.
+// Requests in flight in their segment when its write fails: one it published
+// lies within the prefix it reports and the others are uncertain or not
+// written, never durable. With `device_fails` that write fails for the
+// device, which also holds the WAL.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4917,7 +4570,6 @@ seastar::future<> failed_write_above_prefix(
                 co_await drive.lifecycle(std::move(one.result)));
           }
 
-          // Its owner of segments fails it, unless it already has.
           if (table.life(a) == segment_life::writable) {
               runtime::first_failure why;
               why.observe(detail::path_error(errc::io_failure));
@@ -4947,12 +4599,7 @@ seastar::future<> failed_write_above_prefix(
                                       : appends::tolerated_close::none});
 }
 
-// A removal that a restart found goes on from wherever it stopped. A
-// directory already under its deleting name is removed though its owner of
-// segments still lists the segment as retained: the mark decides. One its
-// owner marks expiring, found whole under its own name, is marked and then
-// removed. An authorization for another segment, or a device the shard does
-// not store data on, starts nothing.
+// A removal that a restart found goes on from wherever it stopped.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4988,8 +4635,6 @@ seastar::future<> removal_resumed(
                 deleting ? paths.deleting(0, name) : paths.segment(0, name));
           };
 
-          // Sealed, let go by the table, and then as a crash after the
-          // mark left it.
           const auto first = take(
             co_await drive.lifecycle(table.create(creation(spec, 1), work)));
           for (const std::uint64_t logical : {100U, 101U})
@@ -5012,7 +4657,6 @@ seastar::future<> removal_resumed(
               && !take(co_await there(named(a, true))),
             "a removal found under its deleting name did not go on");
 
-          // Not sealed, closed, whole under its own name, and expiring.
           const auto second = take(
             co_await drive.lifecycle(table.create(creation(spec, 2), work)));
           co_await append_one<Clock>(
@@ -5043,11 +4687,6 @@ seastar::future<> removal_resumed(
               && !take(co_await there(named(b, true))),
             "an expiring segment found whole was not marked and removed");
 
-          // Asked of the table itself, for a segment it has no owner for:
-          // the name on the device decides, as it does at a restart. Whole
-          // under its own name and not sealed, the shard does not know it
-          // and nothing is done; under its deleting name its removal goes
-          // on, and leaves no owner behind.
           const auto third = take(
             co_await drive.lifecycle(table.create(creation(spec, 3), work)));
           co_await append_one<Clock>(
@@ -5079,13 +4718,7 @@ seastar::future<> removal_resumed(
 }
 
 // A removal against the transitions it may meet. While its segment seals it
-// is refused whatever the authorization says, and nothing is touched;
-// sealed, it is refused while the segment's close runs, and nothing is half
-// done; closed, the segment is removed by what its caller holds it to be. A
-// close asked for while a segment is being created takes effect once the
-// creation is done: the segment is out of the table, and its place in the
-// append owner takes nothing. One asked for while a creation runs that then
-// makes nothing ends too, and nothing is left of the segment.
+// is refused whatever the authorization says, and nothing is touched.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5123,7 +4756,6 @@ seastar::future<> removal_against_transitions(
               co_await append_one<Clock>(
                 append, target, logical, 1, budget, work, drive, timer);
 
-          // Against its seal.
           auto sealing = table.seal(a);
           const auto early = co_await drive.lifecycle(
             table.remove({a, std::nullopt}));
@@ -5140,7 +4772,6 @@ seastar::future<> removal_against_transitions(
             "not finish beside it");
           const deletion_authorization exact{a, *sealed.extent};
 
-          // Against its close.
           auto closing = table.close_segment(a);
           const auto during = co_await drive.lifecycle(table.remove(exact));
           take(co_await drive.lifecycle(std::move(closing)));
@@ -5160,7 +4791,6 @@ seastar::future<> removal_against_transitions(
               && !take(co_await there(live)) && !take(co_await there(marked)),
             "a closed segment was not removed by what its caller holds");
 
-          // A close that overtakes a creation.
           auto creating = table.create(creation(spec, 2), work);
           auto overtaking = table.close_segment(b);
           const auto made = co_await drive.lifecycle(std::move(creating));
@@ -5185,10 +4815,6 @@ seastar::future<> removal_against_transitions(
                 "a segment closed during its creation took a request");
           }
 
-          // A close that overtakes a creation that makes nothing. The
-          // creation is refused before its writer exists; whichever of the
-          // two ends first, nothing is left of the segment and the close
-          // ends, with the owner or with none to find.
           const auto c = appends::context(3);
           auto unmade = creation(spec, 3);
           unmade.descriptor.layout = local_layout_kind::rewrite;
@@ -5202,7 +4828,6 @@ seastar::future<> removal_against_transitions(
               && !table.life(c) && table.size() == 0,
             "a creation that made nothing left an owner, or took it from "
             "under the close that waited for it");
-          // The same request may be made again, and makes the segment.
           const auto remade = co_await drive.lifecycle(
             table.create(creation(spec, 3), work));
           require(
@@ -5212,15 +4837,7 @@ seastar::future<> removal_against_transitions(
 }
 
 // A removal asked as not sealed while its segment's failure seal runs is
-// refused as one asked while a live seal runs is: the segment is still
-// written here, and the seal, which holds its owner's turn from where it
-// finds the segment failed to its sealed publication, may make it sealed.
-// The seal ends with the segment sealed and readable, and only its extent
-// removes it. The removal is asked once the seal holds the turn and has
-// found the segment failed, and waits on its device, which the simulated
-// device keeps waiting until the case drives it: asked between the turn's
-// grant and that finding, the removal is authorized and the seal, finding
-// the segment deleting, stops.
+// refused as one asked while a live seal runs is.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5266,7 +4883,6 @@ seastar::future<> removal_against_failure_seal(
           const bool running = !sealing.available();
           auto during = table.remove({a, std::nullopt});
           const bool at_once = during.available();
-          // Checked once both are done: nothing is left in flight.
           const auto sealed = co_await drive.lifecycle(std::move(sealing));
           const auto removal = co_await drive.lifecycle(std::move(during));
           take(sealed.failure.outcome());
@@ -5302,12 +4918,7 @@ seastar::future<> removal_against_failure_seal(
 
 // A failure seal that fails once it has begun to publish its sealed
 // pointer leaves the segment failed and not known to be either sealed or
-// not on its device, as a live seal that fails there does: a removal as not
-// sealed is refused as unknown. The same seal asked again seals it. The
-// sealed publication's file is found by a first run in which nothing fails
-// (`find(path)` false, asked once the seal ended); the next run makes it as
-// the same object and fails its rename for want of space, after the
-// publication took the pointer for uncertain.
+// not on its device. The same seal asked again seals it.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5381,10 +4992,7 @@ seastar::future<> failure_seal_pointer_uncertain(
       });
 }
 
-// A reader does not hold a removal. A session whose read is in flight when
-// its segment's removal is accepted is ended: that read returns, with whole
-// batches or with none, the session's next read is refused, and the removal
-// finishes while the session still exists. The removal waits for that read
+// A reader does not hold a removal. The removal waits for a read in flight
 // and for nothing else of the reader.
 template<
   runtime::monotonic_clock Clock,
@@ -5491,20 +5099,8 @@ seastar::future<> revoked_in_flight(
 
 // A removal whose call fails keeps its cause and its place, and loses
 // nothing. With `faulted`, the unlink of the segment's data file fails
-// once: the request says why and what is owed, the segment stays under its
-// deleting name with that file still there, a new segment is created and
-// appended to beside it, and the same request then finishes the removal.
-// Without it the removal finishes at once.
-//
-// Where the place is kept depends on who had the segment. With `held` the
-// table has its owner open when the removal is asked for: the owner stays,
-// deleting, says what it owes, and answers the same authorization as
-// repeated and another as not what it holds. Without it the segment was let
-// go, and the removal's owner leaves with the attempt: the name on the
-// device is the place, the table knows nothing of the segment meanwhile,
-// and the same request finds it by that name. `found` is handed the data
-// file's path before the removal, for a backend that injects the failure by
-// the file.
+// once; with `held` the table has its owner open when the removal is asked
+// for. `found` is handed the data file's path before the removal.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5594,7 +5190,6 @@ seastar::future<> removal_retried(
                        == authorization_verdict::unknown,
                 "an owner made for a removal outlived its attempt");
 
-          // The shard goes on beside what it owes.
           const auto next = take(
             co_await drive.lifecycle(table.create(creation(spec, 2), work)));
           co_await append_one<Clock>(
@@ -5610,10 +5205,8 @@ seastar::future<> removal_retried(
       });
 }
 
-// Every range rolls at once at a full writable bound: each activation of a
-// successor waits, prepared, until a seal closes a writer, and every seal
-// and every activation completes, since no seal waits for an activation.
-// No activation is done before a seal is.
+// Every range rolls at once at a full writable bound: every seal and every
+// activation completes, since no seal waits for an activation.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5652,7 +5245,6 @@ seastar::future<> rolls_wait_for_seals(
                 co_await drive.lifecycle(
                   table.prepare(creation(spec, ranges + range), work)));
           }
-          // Each range's activation has its work account of its own.
           std::vector<std::unique_ptr<codec::cooperative_work>> own;
           std::vector<seastar::future<runtime::result<local_append_target>>>
             activations;
@@ -5670,7 +5262,6 @@ seastar::future<> rolls_wait_for_seals(
                 *own.back()));
               seals.push_back(table.seal(appends::context(range)));
           }
-          // Checked once every one is done: none is left in flight.
           const bool waited
             = access::waiters(table, access::bound::writable) == ranges
               && std::none_of(
@@ -5720,9 +5311,7 @@ seastar::future<> rolls_wait_for_seals(
 }
 
 // Creations beyond the bound on creations wait, leaving nothing, and are
-// granted in the order they were asked for: no creation has an owner while
-// one asked for before it still waits. Preparations count among the
-// creations, and hold no handle once made, so many are made here.
+// granted in the order they were asked for.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5766,15 +5355,12 @@ seastar::future<> creations_in_arrival_order(
           for (std::uint64_t generation = 3; generation <= count; ++generation)
               left_nothing = left_nothing
                              && !table.life(appends::context(generation));
-          // Checked once every one is done: none is left in flight.
           const bool waited = left_nothing
                               && access::waiters(
                                    table, access::bound::creations)
                                    == count - 2;
-          // Granted in the order asked for: no creation has an owner that
-          // was asked for after more than have been granted. Two granted
-          // together may take their owners in either order, as their
-          // tasks run, so the owners themselves need not be a prefix.
+          // Two granted together may take their owners in either order, as
+          // their tasks run, so the owners themselves need not be a prefix.
           const auto prefix = [&table] {
               std::uint64_t latest = 0;
               for (std::uint64_t generation = 1; generation <= count;
@@ -5806,10 +5392,6 @@ seastar::future<> creations_in_arrival_order(
 
 // The owners a restart would take in as recovering number at most twice
 // the writable bound, and a failed owner counts among them until it goes.
-// With that many, a creation waits though the writable bound has room; one
-// more adoption is kept, never refused, and takes the first place that
-// frees, before the creation that waited, which is made once a second one
-// goes.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5855,15 +5437,12 @@ seastar::future<> recovering_bound(
           seastar::abort_source never;
           codec::cooperative_work apart{codec::limits::defaults(), never};
           auto waiting = table.create(creation(spec, 3), apart);
-          // Checked once the creation is done: nothing is left in flight.
           const bool bounded_now
             = refused && !*refused
               && segment_table_test_access::adoptions(table) == 1
               && !table.life(kept) && !waiting.available()
               && access::waiters(table, access::bound::adoptable) == 1
               && access::available(table, access::bound::writable) == 1;
-          // The first place that frees is the kept segment's: the creation
-          // still waits.
           const auto gone = co_await drive.lifecycle(
             table.remove({first, std::nullopt}));
           take(gone.failure.outcome());
@@ -5902,12 +5481,7 @@ seastar::future<> recovering_bound(
 
 // A table closed while a creation waits for a place among what a restart
 // would take in returns, and the creation is refused closed. With `lent`
-// the places are a start's marks', lent as rows; otherwise segments a
-// restart found unsealed hold them, as many as may be taken in, and as many
-// again are kept for a place, which each owner the close lets go hands to
-// one of them. A close that waited for the creation forever is seen by its
-// not ending in a bounded while; the creation is then given up, so that the
-// case ends with its message.
+// the places are a start's marks', lent as rows.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5924,8 +5498,6 @@ seastar::future<> closed_while_adoptable_waits(
   bool lent) {
     auto bounded = configuration();
     bounded.maximum_writable = 2;
-    // One place among the sealed a restart names: the start's other
-    // marks take rows.
     if (lent)
         bounded.maximum_restart_catalog = static_cast<std::uint32_t>(
           bounded.listed_unsealed() + 1);
@@ -6003,10 +5575,7 @@ seastar::future<> closed_while_adoptable_waits(
 }
 
 // Removals beyond the bound on segments being removed wait, and go on in
-// the order they were asked for. Failed segments hold no place among them:
-// with as many failed, by a lost device and for want of space, as there are
-// places, removals of other segments still go on, and the failed seal of
-// the segment whose device had no room then runs.
+// the order they were asked for. Failed segments hold no place among them.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6061,8 +5630,6 @@ seastar::future<> removals_wait_for_places(
               removals.push_back(table.remove(given));
           const bool waited = access::waiters(table, access::bound::deleting)
                               == 2;
-          // A failed segment's removal keeps the place it held: it waits
-          // for no place among those being removed.
           auto discarding = table.remove({discarded, std::nullopt});
           const bool discard_placed = access::waiters(
                                         table, access::bound::deleting)
@@ -6108,14 +5675,7 @@ seastar::future<> removals_wait_for_places(
 }
 
 // The states a segment's owner holds for a while are waited out, and each
-// waiter finds the owner again by its context: a seal of a failed segment
-// asked at once after its failure waits for its release; sessions asked
-// together on a fresh segment join the one open of its writer's read
-// handle; a session asked while the segment seals is opened as it then is;
-// a removal of an owner made for a reader waits until the device bears the
-// reader's word out; a session asked while the segment is created waits
-// for it to settle, and is told when the owner closes. A release that
-// could not be started is answered at once with why.
+// waiter finds the owner again by its context.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6147,7 +5707,6 @@ seastar::future<> transient_states_waited(
                       const auto first = segments::logical_origin().value();
                       seastar::abort_source never;
                       {
-                          // Sealed at once after it failed.
                           const auto a = appends::context(1);
                           const auto target = take(
                             co_await drive.lifecycle(
@@ -6162,8 +5721,6 @@ seastar::future<> transient_states_waited(
                             table.fail(a, failure_of(errc::resource_exhausted))
                               == std::optional{segment_failure_kind::own},
                             "a segment's own failure was not its own");
-                          // Its release waits on its device: asked before it
-                          // ended.
                           const auto left = table.failed_boundary(a);
                           const bool releasing = left && !left->released;
                           const auto sealed = co_await drive.lifecycle(
@@ -6194,8 +5751,6 @@ seastar::future<> transient_states_waited(
                       sessions.reserve(80);
                       runtime::first_failure failed;
                       try {
-                          // Sixty-four together on a fresh segment: one opens
-                          // its writer's read handle, the rest join it.
                           constexpr std::size_t together = 64;
                           std::vector<std::unique_ptr<codec::cooperative_work>>
                             own;
@@ -6236,12 +5791,8 @@ seastar::future<> transient_states_waited(
                             opened_handles <= 1,
                             "sessions opened together on a fresh segment did "
                             "not join one open of its writer's read handle");
-                          // A seal moves as many as its generation lends pins
-                          // to.
                           sessions.clear();
 
-                          // Asked again and again while it seals: each is let
-                          // in, at whatever point of the seal it comes.
                           auto sealing = table.seal(b);
                           std::size_t during = 0;
                           runtime::first_failure turned_away;
@@ -6284,8 +5835,6 @@ seastar::future<> transient_states_waited(
                             "its sealed end");
                           sessions.clear();
 
-                          // Its owner made again for a reader: a removal waits
-                          // until the device bears the reader's word out.
                           const auto kept = *sealed.expected;
                           take(
                             co_await drive.lifecycle(table.close_segment(b)));
@@ -6302,10 +5851,9 @@ seastar::future<> transient_states_waited(
                             "owner nor ended");
                           const bool made = table.life(b).has_value();
                           // The simulated device keeps the generation's open
-                          // waiting until the case drives it, so its owner is
-                          // unproved here; a native device may have borne the
-                          // reader's word out already, and then nothing
-                          // waits.
+                          // waiting until the case drives it; a native device
+                          // may have borne the reader's word out already, and
+                          // then nothing waits.
                           const bool unproved = access::unproved(table, b);
                           auto removing = table.remove({b, *sealed.extent});
                           const bool held_back
@@ -6332,8 +5880,6 @@ seastar::future<> transient_states_waited(
                       sessions.clear();
                       take(failed.outcome());
                       {
-                          // A session asked while its segment is created waits;
-                          // the owner's close tells it.
                           const auto c = appends::context(3);
                           codec::cooperative_work apart{
                             codec::limits::defaults(), never};
@@ -6370,8 +5916,6 @@ seastar::future<> transient_states_waited(
                 "closed");
                       }
                       {
-                          // Its release could not be started: the seal is
-                          // answered at once with why.
                           const auto d = appends::context(4);
                           const auto target = take(
                             co_await drive.lifecycle(
@@ -6404,7 +5948,6 @@ seastar::future<> transient_states_waited(
                                 "was not "
                                 "answered with why");
                           } else {
-                              // Nothing could be failed here: the release ran.
                               static_cast<void>(
                                 co_await drive.lifecycle(std::move(asked)));
                           }
@@ -6416,9 +5959,7 @@ seastar::future<> transient_states_waited(
 
 // With one seal slot, a roll's seal of a segment queued for the slot while
 // the segment fails, and the failure seal asked for it after, both
-// complete: every seal takes its slot before its owner's turn, so the
-// failure seal never holds the turn the roll's seal waits for. `seed`
-// chooses the order and the steps between.
+// complete: every seal takes its slot before its owner's turn.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6445,7 +5986,6 @@ seastar::future<> seal_slot_before_turn(
       bounded,
       [&](auto& table, auto& append, auto& work) -> seastar::future<> {
           using access = segment_table_test_access;
-          // The case's own seeded stream: the same draws everywhere.
           std::uint64_t state = seed * 0x9e3779b97f4a7c15ULL + 1;
           const auto draw = [&state] {
               state ^= state << 13;
@@ -6475,11 +6015,9 @@ seastar::future<> seal_slot_before_turn(
           const auto end = co_await released_end<Clock>(table, a, drive, timer);
           auto sealing = table.seal_failed(a, end, seed);
           co_await pass<Clock>(drive, timer, draw() % 3);
-          // It takes its place among the sealed a restart names first, and
-          // may be resumed from there in a later task: it is waited for at
-          // the slot, not taken to be there. The seals waiting there then
-          // are the failure seal, the roll's when it was asked before the
-          // failure (one asked after is refused at once), and x's.
+          // It takes its place among the sealed a restart names first, and may
+          // be resumed from there in a later task: it is waited for at the
+          // slot, not taken to be there.
           const auto at_slot = std::size_t{1} + (queued_first ? 1U : 0U)
                                + (other_too ? 1U : 0U);
           const auto queued = [&] {
@@ -6510,13 +6048,8 @@ seastar::future<> seal_slot_before_turn(
       });
 }
 
-// A wait that is given up changes nothing: a creation waiting for a
-// writable place, a preparation waiting for a prepared one, an activation
-// waiting for a writable one, a removal waiting for a place among those
-// being removed and a session waiting for its segment's creation are each
-// refused with the abort, holding nothing and leaving nothing, and what
-// they waited for is as it was. No wait allocates: a call that waits
-// allocates what one refused at once does, and an abort that ends it
+// A wait that is given up changes nothing. No wait allocates: a call that
+// waits allocates what one refused at once does, and an abort that ends it
 // allocates nothing.
 template<
   runtime::monotonic_clock Clock,
@@ -6567,8 +6100,6 @@ seastar::future<> given_up_waits(
             co_await drive.lifecycle(table.prepare(creation(spec, 2), work)));
           seastar::abort_source never;
           {
-              // A creation and an activation wait for a writable place, a
-              // preparation for the prepared place.
               runtime::deadline_abort_source giving_up;
               codec::cooperative_work one{codec::limits::defaults(), never};
               codec::cooperative_work two{codec::limits::defaults(), never};
@@ -6629,7 +6160,6 @@ seastar::future<> given_up_waits(
                 "a wait allocated");
           }
           {
-              // A removal waits for the place a removal in flight holds.
               const auto sealed = co_await drive.lifecycle(table.seal(a));
               take(sealed.failure.outcome());
               const auto other = co_await sealed_with_one<Clock>(
@@ -6655,7 +6185,6 @@ seastar::future<> given_up_waits(
                 "a removal given up had an effect");
           }
           {
-              // A session waits for its segment's creation.
               const auto c = appends::context(6);
               runtime::deadline_abort_source giving_up;
               codec::cooperative_work apart{codec::limits::defaults(), never};
@@ -6680,10 +6209,7 @@ seastar::future<> given_up_waits(
 }
 
 // One reader's way through sealed segments the table may hold no owner
-// for: one session at a time, each let go before the next is opened. A
-// session the table let go while it was idle, and an open turned away by an
-// owner being let go, are opened again, as a reader reopens on closed. True
-// once every segment read to its end. Its caller drives the environment.
+// for. True once every segment read to its end.
 template<typename Table>
 seastar::future<bool> read_through(
   Table& table,
@@ -6735,10 +6261,9 @@ seastar::future<bool> read_through(
     co_return true;
 }
 
-// Readers through more sealed segments than the table keeps owners for,
-// each closing its session before it opens the next: every reader reads
-// every segment, whatever the table let go meanwhile, and the table never
-// holds more sealed owners than its bound, as each open finds it.
+// Readers through more sealed segments than the table keeps owners for:
+// every reader reads every segment, and the table never holds more sealed
+// owners than its bound.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6773,7 +6298,6 @@ seastar::future<> sealed_room_shared(
                 table, append, spec, generation, budget, work, drive, timer);
               kept.push_back(*sealed.expected);
           }
-          // Their owners let go: every reader opens them again.
           for (std::uint64_t generation = 1; generation <= segments_read;
                ++generation)
               if (table.life(appends::context(generation)))
@@ -6818,13 +6342,8 @@ seastar::future<> sealed_room_shared(
 
 // An open that lets an idle sealed owner go for its place, where that
 // owner's close cannot begin, is refused for want of the place and changes
-// nothing: the owner stays among the sealed and points at nothing of the
-// open, the place it was to free is given up, and the next open takes a
-// free place without letting any owner go. The close cannot begin because
-// the join it makes is an allocation, failed here by the allocator's
-// injector: the open first copies what its caller holds the segment to be,
-// whose allocations are counted on a copy of the same, and the next one is
-// the close's.
+// nothing. The close cannot begin because the join it makes is an
+// allocation, failed here by the allocator's injector.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6870,16 +6389,12 @@ seastar::future<> sealed_room_close_unbegun(
               && table.open_sealed() == 2 && access::arriving(table) == 0,
             "the table did not hold the two sealed owners its bound keeps");
           auto& injector = seastar::memory::local_failure_injector();
-          // What the open allocates before the close of the owner it lets
-          // go: its copy of `kept_a`.
           const auto counted = injector.alloc_count();
           {
               std::optional<sealed_segment_expectation> copy;
               copy.emplace(kept_a);
           }
           const auto copying = injector.alloc_count() - counted;
-          // Where the failure lands: inside the close of the owner chosen,
-          // once its eviction has taken the place.
           bool landed = false;
           std::optional<seastar::future<runtime::result<segment_reader>>>
             opening;
@@ -6902,8 +6417,6 @@ seastar::future<> sealed_room_close_unbegun(
           } catch (...) {
               thrown = true;
           }
-          // Checked once what follows has run: a place that stayed taken
-          // shows as an owner let go with a place free.
           const bool unpointed = !access::evicting(table, b);
           const bool given_up = access::arriving(table) == 0;
           const bool stayed = table.life(b) == segment_life::sealed
@@ -6913,7 +6426,6 @@ seastar::future<> sealed_room_close_unbegun(
                                && answered->error().code()
                                     == errc::resource_exhausted;
           answered.reset();
-          // One place free: the next open takes it and lets nobody go.
           take(co_await drive.lifecycle(table.close_segment(c)));
           {
               auto session = take(
@@ -6963,11 +6475,7 @@ seastar::future<> sealed_room_close_unbegun(
 
 // A seal that finds no place among the sealed leaves its owner sealed and
 // closing, and the owner keeps the place it held among what a restart would
-// take in until it goes: a creation waiting for one is not granted it while
-// the owner is still in the table, so the table never holds more owners
-// than its rows. Every place among the sealed is held by an owner with a
-// session opened and not yet read, and the case holds the sealed owner as
-// a caller inside it would, so that its close waits for the case.
+// take in until it goes.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -7004,7 +6512,6 @@ seastar::future<> sealed_surplus_keeps_its_place(
           const auto first = segments::logical_origin().value();
           static_cast<void>(co_await sealed_with_one<Clock>(
             table, append, spec, 1, budget, work, drive, timer));
-          // In use: opened, and not yet asked for a read.
           auto held = take(
             co_await drive.lifecycle(
               table.open_session(s, sight(first + 64), budget, work)));
@@ -7027,8 +6534,6 @@ seastar::future<> sealed_surplus_keeps_its_place(
           const bool waited = !waiting.available();
           auto inside = std::optional{access::hold_inside(table, a)};
           const auto sealed = co_await drive.lifecycle(table.seal(a));
-          // While the owner its seal could not place is in the table, the
-          // creation waits.
           const bool kept = table.life(a) == segment_life::sealed
                             && access::waiters(table, adoptable) == 1
                             && access::available(table, adoptable) == 0;
@@ -7109,8 +6614,7 @@ seastar::future<> sealed_room_evicts_longest_unused(
 
 // An open waiting for a place among the sealed that is given up holds
 // nothing and leaves nothing, and the open waiting behind it takes the
-// place that frees. Every place is held by an owner with a session opened
-// and not yet read until the case lets it go.
+// place that frees.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -7190,17 +6694,9 @@ seastar::future<> sealed_room_wait_given_up(
 }
 
 // Lookups of what a sealed segment's summary of completed results holds,
-// through the table's owner of the segment and the shard's page cache. A
-// segment not yet sealed answers from the builder its appends feed; once
-// sealed, every batch it kept is found as it was stored, from its summary,
-// and a batch or a stream it did not keep is told apart from no summary at
-// all. The first lookups after the table sealed it
-// read no directory, and one lookup reads at most one page; lookups asked
-// together read each page once. Brought cold from what its caller holds it
-// to be, the summary's first lookups read each page once, and a thousand of
-// them asked together hold no more pins of its root than the cache runs
-// loads. No lookup opens a generation of its own, and one whose caller
-// leaves leaves the read going for the others.
+// through the table's owner of the segment and the shard's page cache: one
+// lookup reads at most one page, and lookups asked together read each page
+// once.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -7237,8 +6733,6 @@ seastar::future<> sealed_retry_lookups(
                       made.writer.metadata.metadata_bytes = byte_count{8_KiB};
                       const auto target = take(
                         co_await drive.lifecycle(table.create(made, work)));
-                      // Every stream's last facts, as many as a segment keeps
-                      // of one.
                       constexpr std::uint64_t streams = 16;
                       std::vector<completed_retry> facts;
                       facts.reserve(streams * default_retry_depth);
@@ -7276,7 +6770,6 @@ seastar::future<> sealed_retry_lookups(
                       const auto stream_of = [&](std::uint64_t stream) {
                           return retry_prefix::of(facts[stream - 1].id());
                       };
-                      // The newest fact of each stream is of the last round.
                       const auto newest = [&](std::uint64_t stream) {
                           return &facts
                             [(default_retry_depth - 1) * streams + stream - 1];
@@ -7315,8 +6808,6 @@ seastar::future<> sealed_retry_lookups(
                       const auto pages = sealed.retry->pages().value();
                       require(
                         pages >= 3, "the summary does not span several pages");
-                      // Its seal left the directory: the first lookup reads one
-                      // page.
                       require(
                         access::retry_pages_read(table, a) == 0,
                         "the seal's directory was read from the device");
@@ -7348,7 +6839,6 @@ seastar::future<> sealed_retry_lookups(
                             newest(streams)),
                         "a summary answered wrong");
                       {
-                          // A stream the segment never took.
                           auto other = stream_of(1);
                           other.stream
                             = model::producer_stream_id::make(999).value();
@@ -7360,11 +6850,6 @@ seastar::future<> sealed_retry_lookups(
                             "a stream with no fact answered one");
                       }
                       {
-                          // Lookups asked together of one page read it at most
-                          // once for all of them, and every lookup asked
-                          // together of it once it is read reads nothing: a
-                          // lookup that did not join the read in flight
-                          // reads the page again.
                           const auto* middle = newest(streams / 2);
                           bool every = true;
                           std::uint64_t first_reads = 0, again = 0;
@@ -7405,7 +6890,6 @@ seastar::future<> sealed_retry_lookups(
                         budget.snapshot().handles == handles
                           && access::generation_pins(table, a) != 0,
                         "a lookup opened a generation of its own");
-                      // Brought cold, from what its caller holds it to be.
                       const auto kept = table.expectation(a);
                       require(
                         kept.has_value(),
@@ -7433,9 +6917,8 @@ seastar::future<> sealed_retry_lookups(
                           sample();
                       }
                       leaving.request_abort();
-                      // The environment runs in small steps, and the pins are
-                      // looked at between them, while the reads are in flight.
-                      // Few enough steps for a simulated timer's trace.
+                      // The pins are looked at between the environment's steps,
+                      // few enough for a simulated timer's trace.
                       constexpr runtime::monotonic_duration step{1'000'000};
                       for (unsigned steps = 0; steps != 1'000; ++steps) {
                           if (std::ranges::all_of(asked, [](const auto& one) {
@@ -7483,10 +6966,7 @@ seastar::future<> sealed_retry_lookups(
 }
 
 // Every batch read carries the broker time its block was stamped with when
-// it was appended, and the records it holds among the segment's: read from
-// the segment while it is appended to, from what its writer fed and from the
-// device, and from its sealed extent once it is sealed. Along the segment's
-// reads the times never decrease.
+// it was appended; along the segment's reads the times never decrease.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -7511,7 +6991,6 @@ seastar::future<> reads_carry_append_times(
       [&](auto& table, auto& append, auto& work) -> seastar::future<> {
           const auto a = appends::context(1);
           const auto first = segments::logical_origin().value();
-          // Fed from its first group.
           auto counted = creation(spec, 1);
           counted.readers = 1;
           const auto target = take(
@@ -7531,8 +7010,6 @@ seastar::future<> reads_carry_append_times(
                     append.append(target, std::move(request), work), drive)));
           }
           co_await appends::covered<Clock>(append, drive, timer);
-          // Whether `read` holds every request in order, each with its
-          // stamp and its records, its times never decreasing.
           const auto carries = [&](const segment_read& read) {
               if (read.batches.size() != receipts.size()) return false;
               runtime::wall_time newest{};
@@ -7594,14 +7071,8 @@ struct reactor_step final {
 };
 
 // Lookups of a segment's completed results from before its seal's detach to
-// after its sealed publication. Looked at between the environment's steps
-// while it seals, and asked of the table at each look, every answer is the
-// fact, from the builder its appends feed, from the source its seal reads or
-// from its sealed summary, never from nothing, and the same fact from each:
-// what is in memory answers with no wait for the publication. A failed
-// segment's facts answer from the builder it kept once it was let go. What
-// is kept in memory is read with nothing allocated, the allocator's
-// injector armed to fail the first allocation.
+// after its sealed publication: every answer is the fact, never nothing, and
+// what is kept in memory is read with nothing allocated.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -7628,8 +7099,6 @@ seastar::future<> retry_lookups_through_seal(
       [&](auto& table, auto& append, auto& work) -> seastar::future<> {
           const auto a = appends::context(1);
           const auto b = appends::context(2);
-          // Four streams' facts in each segment, as many as a segment
-          // keeps of one.
           constexpr std::uint64_t streams = 4;
           const auto fill =
             [&](
@@ -7661,7 +7130,6 @@ seastar::future<> retry_lookups_through_seal(
           const auto target = take(
             co_await drive.lifecycle(table.create(creation(spec, 1), work)));
           co_await fill(target, 1, facts);
-          // What is kept in memory, read with the injector armed.
           {
               auto& injector = seastar::memory::local_failure_injector();
               const auto before = seastar::memory::stats().mallocs();
@@ -7699,7 +7167,6 @@ seastar::future<> retry_lookups_through_seal(
                 "what an attached segment keeps of its facts was not read "
                 "as its appends made them, or allocated");
           }
-          // Its seal, looked at between the environment's steps.
           std::array<std::uint32_t, 5> seen{};
           std::size_t looks = 0, wrong = 0;
           std::vector<seastar::future<runtime::result<retry_answer>>> asked;
@@ -7766,7 +7233,6 @@ seastar::future<> retry_lookups_through_seal(
               && !table.retained_retries(a).facts,
             "a lookup during a seal answered other than the fact, or from "
             "nothing, or a holder never answered");
-          // A segment that failed, once it was let go: its kept builder.
           const auto failing = take(
             co_await drive.lifecycle(table.create(creation(spec, 2), work)));
           co_await fill(failing, 2, failed_facts);
@@ -7798,10 +7264,8 @@ seastar::future<> retry_lookups_through_seal(
 }
 
 // A seal that fails after its detach, at the flush that makes what it wrote
-// durable: the segment is failed, nothing marks it, and its facts answer
-// from the source the seal took, as a failed generation's, with no wait.
-// `done(data)` is asked once the seal returned and says whether that flush
-// was set to fail; otherwise the segment is sealed.
+// durable: the segment is failed and its facts answer from the source the
+// seal took. `done(data)` says whether that flush was set to fail.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -7884,17 +7348,9 @@ seastar::future<> seal_failed_after_detach(
 }
 
 // Places among the sealed segments a restart names, as many as the restart
-// catalog has room for beside what it lists unsealed. Each seal takes one
-// before its slot and keeps it as its mark once sealed: a mark of no
-// checkpoint here, which the first checkpoint whose cutoff passes the WAL
-// position above the segment's last PREPARE passes. Once they are all
+// catalog has room for beside what it lists unsealed. Once they are all
 // taken, the next seal waits, unsealed, until a told checkpoint passes a
-// mark, and seals that wait are granted in arrival order. A tell that passes
-// no mark lets none in. A seal whose segment closes while it waits stops
-// waiting. A failure seal of a segment listed among what a restart takes in
-// waits for no place: it is sealed in that row beside a roll's seal of the
-// same segment that waits, which the segment's close ends. The table's close
-// refuses the rest.
+// mark.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -7967,7 +7423,6 @@ seastar::future<> named_places_wait(
               && access::available(table, named) == 0,
             "a seal's restart mark is not where the WAL ended when it left "
             "the append owner, or its place was not kept for it");
-          // Full: the next seals wait, unsealed, in arrival order.
           auto third = table.seal(context(3));
           auto fourth = table.seal(context(4));
           co_await pass<Clock>(drive, timer, 3);
@@ -7978,9 +7433,6 @@ seastar::future<> named_places_wait(
               && table.life(context(4)) == segment_life::writable,
             "a seal did not wait for a place among the sealed a restart "
             "names, or began before it had one");
-          // A checkpoint whose cutoff is where the WAL ended for the first:
-          // its mark is passed and the second's is not, so the first seal
-          // that waits is let in, and only it.
           table.checkpointed(checkpoint_mark{7, *first.mark->quiet()});
           take((co_await drive.lifecycle(std::move(third))).failure.outcome());
           require(
@@ -7989,25 +7441,18 @@ seastar::future<> named_places_wait(
               && table.life(context(3)) == segment_life::sealed,
             "a told checkpoint that passed one mark did not let the first "
             "waiting seal in, and only it");
-          // The same checkpoint again passes nothing more.
           table.checkpointed(checkpoint_mark{7, *first.mark->quiet()});
           co_await pass<Clock>(drive, timer, 2);
           require(
             segment_table_test_access::unpassed_marks(table) == 2
               && !fourth.available() && access::waiters(table, named) == 1,
             "a tell that passed no mark let a seal in");
-          // The fourth's segment closes while its seal waits.
           take(co_await drive.lifecycle(table.close_segment(context(4))));
           const auto left = co_await drive.lifecycle(std::move(fourth));
           require(
             left.failure.failed() && !left.mark
               && access::waiters(table, named) == 0,
             "a seal whose segment closed went on waiting for a place");
-          // A roll's seal of the sixth waits for a place; the segment fails
-          // meanwhile, and the failure seal asked for it takes none: listed
-          // among what a restart takes in, it is sealed in that row, its
-          // mark kept there, while the roll's seal still waits. The
-          // segment's close ends that wait.
           const auto sixth = context(6);
           auto rolled = table.seal(sixth);
           co_await appends::yield_until(
@@ -8036,7 +7481,6 @@ seastar::future<> named_places_wait(
               && access::waiters(table, named) == 0
               && segment_table_test_access::unpassed_marks(table) == 3,
             "a segment's close left a seal of it waiting for a place");
-          // The table's close refuses a seal that waits.
           auto fifth = table.seal(context(5));
           co_await pass<Clock>(drive, timer, 1);
           require(
@@ -8051,13 +7495,8 @@ seastar::future<> named_places_wait(
 }
 
 // A start whose catalog lists more sealed segments than the table has places
-// among them, as a crash leaves after seals that listed their segments
-// sealed in the rows those were listed unsealed in, marks every one: those
-// beyond the places in rows among what a restart would take in, as many as
-// are free. A checkpoint that passes them gives the rows back first, and
-// then the places. Neither allocates, nor does asking the append owner
-// whether PREPAREs are pinned, the allocator's injector armed to fail the
-// first allocation.
+// among them marks every one; a checkpoint that passes them gives the rows
+// back first, and then the places. Neither allocates.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -8097,13 +7536,11 @@ seastar::future<> restart_rows_marked(
           const auto places_left = access::available(table, named);
           const auto rows_left = access::available(table, adoptable);
           table.checkpointed(checkpoint_mark{1, quiet});
-          // What the places sink is told from: whether PREPAREs are pinned.
           const bool pinned = append.holds_pinned();
           const bool failed = injector.failed();
           injector.cancel();
           const auto allocated = seastar::memory::stats().mallocs() - before;
 #if defined(SEASTAR_DEFAULT_ALLOCATOR)
-          // The system allocator keeps no count.
           const bool counted = false;
 #else
           const bool counted = true;
@@ -8129,13 +7566,8 @@ seastar::future<> restart_rows_marked(
 }
 
 // A start whose catalog lists more sealed segments than the places among
-// them and the rows among what a restart would take in, as a process that
-// kept fewer prepared segments leaves, owes the rest places among the
-// prepared and then among those being removed, beside the unsealed, prepared
-// and removed segments it takes in after; those beyond even these hold
-// nothing and are counted. Nothing the table admits beside them takes a
-// place they hold; a checkpoint that passes their mark gives the owed places
-// back.
+// them and the rows among what a restart would take in owes the rest places
+// among the prepared and then among those being removed.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -8173,11 +7605,9 @@ seastar::future<> restart_rows_owed(
           const auto rows = access::available(table, adoptable);
           const auto quiet = take(append.wal_end());
           const restart_mark mark{1, quiet};
-          // One unsealed, one prepared and one removed segment taken in
-          // after: one row, one prepared place and one removal's place are
-          // left for them. The place among the sealed, the other rows, the
-          // other prepared place and the other removal's place take as
-          // many sealed segments, and two more hold nothing.
+          // One unsealed, one prepared and one removed segment taken in after:
+          // one row, one prepared place and one removal's place are left for
+          // them.
           const auto listed = static_cast<std::uint32_t>(rows + 4);
           const auto unheld = table.seed_restart_marks(
             listed, mark, {.unsealed = 1, .prepared = 1, .removing = 1});
@@ -8191,8 +7621,6 @@ seastar::future<> restart_rows_owed(
             "a start did not owe the sealed segments beyond its places and "
             "rows places among the prepared and those being removed, beside "
             "what it takes in");
-          // The prepared place left is the one the start's prepared segment
-          // takes; a prepare beyond it waits.
           take(
             co_await drive.lifecycle(table.prepare(creation(spec, 1), apart)));
           seastar::abort_source given_up;
@@ -8229,14 +7657,9 @@ seastar::future<> restart_rows_owed(
       });
 }
 
-// Many streams read one sealed segment at once, each from another run, while
-// every one of the cache's load slots is busy: each read waits for a slot
-// holding its session's pin of the generation and its fetch's share. Every
-// stream reads to the segment's end, none is refused, and the generation's
-// pins stay within the bound a shard derives for that many streams: twice
-// the streams and the load slots, and eight more. The peaks are printed
-// against it, and against the bound of the streams and load slots and eight
-// more, which this load passes.
+// Many streams read one sealed segment at once while every one of the
+// cache's load slots is busy: the generation's pins stay within twice the
+// streams and the load slots, and eight more.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -8277,16 +7700,12 @@ seastar::future<> read_fan_out(
               co_await append_one<Clock>(
                 append, target, logical, 1, budget, work, drive, timer);
           take((co_await drive.lifecycle(table.seal(a))).failure.outcome());
-          // Nothing of it kept: its owner goes, and the streams bring it
-          // back cold, with its runs unread.
           const auto kept = table.expectation(a);
           require(kept.has_value(), "a sealed segment has no expectation");
           const auto expected = *kept;
           take(co_await drive.lifecycle(table.close_segment(a)));
           std::vector<segment_reader> sessions;
           sessions.reserve(streams);
-          // Loads the case holds in flight, one in each of the cache's
-          // slots, until it lets them end.
           std::array<cache_slot<std::uint64_t>, slots> busy;
           seastar::promise<> release;
           bool let_go = false;
@@ -8301,7 +7720,6 @@ seastar::future<> read_fan_out(
                   sessions.push_back(take(
                     co_await drive.lifecycle(table.open_session(
                       a, sight(first + batches), budget, work, &expected))));
-              // The index's pages are read once, and the last run with them.
               {
                   seastar::abort_source asking;
                   const auto last = co_await drive.lifecycle(

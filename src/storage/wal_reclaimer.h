@@ -19,7 +19,6 @@
 
 namespace kwaque::storage {
 
-// What removing the WAL's prefix did.
 struct wal_reclaim_outcome final {
     // Files removed by this call, and of them those kept as spares.
     std::uint32_t removed{0}, recycled{0};
@@ -31,23 +30,11 @@ struct wal_reclaim_outcome final {
 };
 
 // Removes the WAL files `holder` names below the file `cutoff` lies in,
-// oldest first, and stops at the first that cannot be removed: the chain
-// above the cutoff needs every file, and below it a hole would only hide
-// debt. The names are the WAL writer's own, kept as each file became the
-// head; `holder` gives them as retained_wal() and is told of each removal
-// through wal_released(). While the WAL's spares, which `holder` gives as
-// wal_spares(), have room, a whole file is moved in among them instead,
-// under one turn of theirs for the call, and the spare directory is synced
-// once after the moves; one unlinked awaits no directory sync. The spares
-// keep every file the WAL keeps but its head, so a whole file always has
-// room. The durable
-// cutoff is the authority: a name that comes back after a crash is below it
-// and is taken again at the next open, and incarnations are never used
-// twice. A file already gone counts as removed. Nothing here reports space
-// as durably released.
-// An unlink keeps its failure in `latch`, the latch of the WAL's device
-// (latched()), none for an owner that holds no latch; the spares keep their
-// own.
+// oldest first, and stops at the first that cannot be removed: below the
+// cutoff a hole would only hide debt. While the WAL's spares have room, a
+// whole file is moved in among them instead. The durable cutoff is the
+// authority: a name that comes back after a crash is below it and is taken
+// again at the next open. Nothing here reports space as durably released.
 template<runtime::file_system_backend Backend, typename Holder>
 seastar::future<wal_reclaim_outcome> reclaim_wal_prefix(
   Backend& files,
@@ -109,7 +96,6 @@ seastar::future<wal_reclaim_outcome> reclaim_wal_prefix(
     co_return output;
 }
 
-// What a reopen removed below the durable cutoff.
 struct wal_reopen_outcome final {
     // Names below the cutoff's file, removed unread, and of them those kept
     // as spares.
@@ -117,13 +103,10 @@ struct wal_reopen_outcome final {
     // Names at or above it, left for the chain walk.
     std::uint32_t kept{0};
     // Temporaries of WAL files: bodies made ahead that no rotation took, and
-    // what interrupted publications left. With the WAL's spares each is
-    // kept as one or removed; without, each counts among the other names.
+    // what interrupted publications left.
     std::uint32_t temporaries{0};
-    // Names that are not WAL files and anything unknown. They are left for
-    // their own owner.
+    // Names that are not WAL files and anything unknown.
     std::uint32_t other{0};
-    // What the spare directory held.
     local_spares_found spares{};
 };
 
@@ -149,28 +132,13 @@ seastar::future<runtime::result<bool>> retire_wal_file(
 } // namespace detail
 
 // At reopen: every WAL name of the shard below the file the durable cutoff
-// lies in is removed without being opened, whatever it holds. Such a name is
-// a file a checkpoint reclaimed whose removal a crash undid, or failed;
-// nothing reads below the cutoff, so its content proves nothing. The cutoff
-// is read from the open control owner, which confirmed its record durable:
-// a cutoff copied from anywhere else could name files an older head still
-// needs. A name at or above the cutoff is left for the chain walk, which
-// fails when one of them is missing. Names are compared as incarnations,
-// never guessed from a neighbour. The first removal that fails is returned.
-// With no checkpoint there is no cutoff and nothing below it is removed.
-//
-// Given the WAL's spares, under one turn of theirs: the spares their
-// directory holds are taken in first, those of exactly `capacity` bytes,
-// whole files, up to their bound, and the rest removed unread; then a name
-// below the cutoff, and a temporary of a WAL file at any place, which
-// nothing names and no rotation took, is moved in among them while there is
-// room and it is whole, and removed otherwise. None is ever read or
-// promoted by its name.
-//
-// A restart calls this only once its plan is ready, and before it closes
-// the recovered head with a successor, which is made of a spare. A plan
-// that stops permits no mutation, and a name that came back below the
-// cutoff is then left as the crash left it.
+// lies in is removed without being opened: nothing reads below the cutoff.
+// The cutoff is read from the open control owner, which confirmed its record
+// durable: a cutoff copied from anywhere else could name files an older head
+// still needs. With the WAL's spares, such a name, and a temporary of a WAL
+// file that no rotation took, is moved in among them while there is room and
+// it is whole. A restart calls this only once its plan is ready, and before
+// it closes the recovered head with a successor, which is made of a spare.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<wal_reopen_outcome>> remove_wal_below(
   Backend& files,
@@ -355,9 +323,7 @@ seastar::future<runtime::result<wal_reopen_outcome>> remove_wal_below(
 // Whether the shard holds a WAL file its control record never handed out:
 // one whose incarnation is above `high`. The record makes an incarnation
 // durable before a file of it is made, so a first start cut short leaves
-// files at or below it, and one above it is of a WAL the record is older
-// than. Names that are no WAL file, such as an unfinished publication's
-// temporary, are passed over. A shard with no WAL directory holds none.
+// files at or below it.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<bool>> holds_unallocated_wal(
   Backend& files,

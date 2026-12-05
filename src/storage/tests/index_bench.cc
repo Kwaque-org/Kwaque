@@ -89,21 +89,16 @@ constexpr std::array<std::uint64_t, 9> swept_strides{
 
 struct settings final {
     // Blocks of the measured segment, 4 KiB each, and of the extent with
-    // holes. A segment holds at most 65,536; the count written is reported
-    // with every row. The default keeps a run of every case short and still
-    // fills more than one page.
+    // holes. A segment holds at most 65,536.
     std::uint32_t blocks{2048};
-    // Sealed segments of the many-segment cases, and the blocks of each. An
-    // index of 64 anchors and its root are one device block each; the cost
-    // of loading every index whole shows with more.
+    // Sealed segments of the many-segment cases, and the blocks of each.
     std::uint32_t segments{32};
     std::uint32_t segment_blocks{64};
     // Observes the allocations of an open root and of a lookup.
     bool memory{false};
     // Runs a fiber beside a rebuild that counts its own turns.
     bool foreground{false};
-    // Where the anchors and lookups of a case are written, for a comparison
-    // made outside this binary.
+    // Where the anchors and lookups of a case are written.
     const char* export_directory{nullptr};
 };
 // A count from the environment: a whole number within its bound, written
@@ -152,7 +147,6 @@ byte_count admissible_window() {
         window -= 4_KiB;
     return byte_count{window};
 }
-// A walk of a segment's data under the defaults a shard walks with.
 segment_scan_limits scan_limits() {
     segment_scan_limits limits;
     limits.metadata = store_contract::limits();
@@ -174,9 +168,8 @@ register_io_class(seastar::scheduling_group group, std::string path) {
     });
 }
 
-// One store directory and what funds its owners. Segments are written as
-// produce-path work. Index roots, lookups and rebuilds draw on a budget of
-// their own, so that what an index holds is read off that budget alone.
+// Index roots, lookups and rebuilds draw on a budget of their own, so that
+// what an index holds is read off that budget alone.
 struct environment final {
     file_system& files;
     owner_type& owner;
@@ -244,9 +237,7 @@ private:
           root, {status.device_id, status.inode_number}, 68);
         const std::array specs{spec};
         owner_type owner{specs};
-        // One segment is written at a time. Its retry table and its index
-        // are admitted in full before its first block, and every batch of a
-        // group in flight holds an admission of its own.
+        // One segment is written at a time.
         auto producing = manager.acquire_workload(
           resource::workload_class::foreground_protocol);
         const auto share = std::min<std::uint64_t>(
@@ -259,9 +250,7 @@ private:
              32 + segment_creation_handles
              + segment_writer_handles(segments::configuration()))},
           charge};
-        // Every open root, every page while it is searched, every index
-        // held in memory and one walk of a segment's data. Each index held
-        // in memory takes one admission.
+        // Each index held in memory takes one admission.
         auto deriving = manager.acquire_workload(
           resource::workload_class::metadata);
         const auto held = std::min<std::uint64_t>(
@@ -305,7 +294,6 @@ Id numbered(std::uint8_t fill, std::uint32_t ordinal) {
 // Where every segment of the store starts: just below 2^32, so that a
 // segment of a few thousand records has offsets on both sides of it.
 constexpr model::range_logical_end segment_origin{(1ULL << 32U) - 1024};
-// Segment `ordinal` of the store, which starts at segment_origin.
 local_segment_descriptor
 describe(std::uint32_t ordinal, byte_count maximum_data_bytes) {
     auto value = installation::descriptor();
@@ -320,7 +308,6 @@ describe(std::uint32_t ordinal, byte_count maximum_data_bytes) {
     return value;
 }
 
-// What a segment is asked to be.
 struct segment_plan final {
     std::uint32_t ordinal{0};
     std::uint32_t blocks{0};
@@ -334,15 +321,13 @@ struct segment_plan final {
     // Keeps the segment's owner open, for a later publication.
     bool keep_writer{false};
 };
-// A sealed segment written by its owner, and what its publication sealed.
 struct sealed final {
     local_segment_descriptor descriptor;
     sparse_index_stride stride{};
     std::optional<segment_history_context> history;
     std::optional<sparse_index_context> context;
     std::optional<local_root_reference> index;
-    // What its publication names beside the index, for whoever opens its
-    // generation to read it.
+    // What its publication names beside the index.
     std::optional<local_publication_generation> generation;
     std::optional<local_footer_reference> boundary;
     std::optional<local_root_reference> retry;
@@ -367,8 +352,7 @@ struct sealed final {
 };
 
 // Writes a segment of 4-KiB blocks, 64 to a group and eight groups to a
-// barrier, feeds an index from its owner and seals it. Every block is a
-// batch of its own producer sequence, and nothing is copied between them.
+// barrier, feeds an index from its owner and seals it.
 seastar::future<sealed> write_segment(
   const environment& env, segment_plan plan, codec::cooperative_work& work) {
     sealed out{
@@ -544,8 +528,7 @@ seastar::future<> close_writer(sealed& segment) {
     take(closed);
 }
 
-// One block of a segment as a walk of its data found it: the offsets it
-// holds and where it lies. Nothing here comes from an index.
+// One block of a segment as a walk of its data found it.
 struct block_span final {
     std::uint64_t base, next, begin, end;
 };
@@ -586,9 +569,6 @@ seastar::future<block_list> scan_blocks(
     co_return out;
 }
 
-// Offsets to look up: below the first block, a block's first and last
-// offset, anywhere inside the segment, past its end and at the far end of
-// the offset space.
 std::vector<model::range_logical_offset>
 make_targets(const block_list& blocks, std::uint64_t seed) {
     seeded_stream drawn{seed};
@@ -642,7 +622,6 @@ std::uint64_t dataset_digest(const block_list& blocks) noexcept {
     return digest;
 }
 
-// What a unit's lookups came to, checked against the walk.
 struct lookup_summary final {
     // Over every offset, whether an anchor was found and which. Equal on
     // every side that looked the same offsets up in the same data.
@@ -660,9 +639,7 @@ struct lookup_summary final {
     std::uint64_t scan_bytes{0}, longest_scan{0};
     std::uint64_t bound_bytes{0}, longest_bound{0};
 };
-// Checks one answer against the blocks the walk found. An anchor must name a
-// block that the walk found where it points, at or before the block that
-// holds the offset, and the scan's end must not fall short of that block.
+// Checks one answer against the blocks the walk found.
 void check_lookup(
   const block_list& blocks,
   std::uint64_t extent_end,
@@ -844,8 +821,7 @@ private:
     seastar::thread_cputime_clock::time_point cpu_;
 };
 
-// One printed row. Every row carries its case, its side and the data it was
-// measured over, so that no number is read against another dataset.
+// Every row carries its case, its side and the data it was measured over.
 class row final {
 public:
     // `family` names what reads the row: the index's report by default.
@@ -977,8 +953,7 @@ std::unique_ptr<index_type> own_index(
         cache));
 }
 // What the cache of a sealed segment's index or runs may hold: ten of the
-// widest runs of the read sweep, with room to spare, or half of what funds
-// it. Every page of the largest index a segment has fits many times over.
+// widest runs of the read sweep, with room to spare, or half of what funds it.
 byte_count sealed_cache(const environment& env) {
     return byte_count{
       std::min<std::uint64_t>(16_MiB, env.indexing.limits().bytes.value() / 2)};
@@ -1013,7 +988,6 @@ seastar::future<std::unique_ptr<local_root_owner>> open_root(
         work));
 }
 
-// Lookups through the owner of the segment's index.
 seastar::future<> owned_lookups(
   index_type& index,
   std::span<const model::range_logical_offset> targets,
@@ -1022,8 +996,7 @@ seastar::future<> owned_lookups(
     for (const auto target : targets)
         out.push_back(take(co_await index.find(target, work)));
 }
-// The same lookups with no owner between the caller and the root: a pin for
-// each, the page the root routes to, read and verified, and its search.
+// The same lookups with no owner between the caller and the root.
 seastar::future<> composed_lookups(
   local_root_owner& root,
   std::span<const model::range_logical_offset> targets,
@@ -1088,8 +1061,7 @@ seastar::future<> write_resident(
       co_await env.files.sync_directory(
         take(runtime::file_path::make(env.scratch.string()))));
 }
-// Opens a resident index: its whole file and no more, in the largest reads
-// the profile admits, checked and held in memory from then on.
+// Opens a resident index: its whole file and no more.
 seastar::future<resident_index>
 open_resident(const environment& env, const runtime::file_path& path) {
     auto file = take(co_await env.files.open(path, {}));
@@ -1189,7 +1161,6 @@ private:
     std::ofstream out_;
 };
 
-// Which side of a comparison a case measures.
 enum class side : std::uint8_t {
     // The owner of a sealed segment's index.
     candidate,
@@ -1210,7 +1181,6 @@ const char* side_name(side value) noexcept {
     std::abort();
 }
 
-// What one side's lookups of a unit came to, checked against the blocks.
 struct looked_up final {
     measurement timed;
     workload_budget_snapshot held;
@@ -1222,10 +1192,7 @@ struct looked_up final {
 };
 // `targets` looked up in the index of `segment` by one side. Cold, nothing
 // of the index is open when the interval starts: it holds the opening and
-// every lookup. Warm, the root is open before it starts, or the resident
-// index is loaded, and it holds the lookups alone. A lookup in a published
-// index reads the one page its root routes to and verifies it, every time:
-// nothing here keeps a page.
+// every lookup. Warm, it holds the lookups alone. Nothing here keeps a page.
 seastar::future<looked_up> look_up(
   environment env,
   const sealed& segment,
@@ -1353,14 +1320,8 @@ lookup_case(environment env, side measured, bool cold) {
 }
 
 // An extent whose original slots have holes, as a rewrite of a segment
-// leaves them: slots removed between batches, and batches that kept fewer
-// records than their original span. File positions and record ordinals stay
-// dense. No writer makes one, since an appended segment has no hole, so its
-// index is fed from a list made here. An index bundle lives in the directory
-// of the segment it indexes, so this one is published in the directory of a
-// segment written for it, under a context of its own: the list's coverage,
-// bound to a digest of the list. Its lookups read the index's pages alone and
-// never the data, which nothing here writes.
+// leaves them. No writer makes one, so its index is fed from a list made
+// here. Its lookups read the index's pages alone and never the data.
 struct hole_extent final {
     sealed extent;
     // The list's blocks: what every answer is checked against.
@@ -1374,10 +1335,7 @@ struct hole_extent final {
 };
 constexpr std::uint64_t hole_block_bytes = 4_KiB;
 // `count` blocks of one to fifteen original slots each, after the segment's
-// first offset, each fed to the index as it is made. Every odd block keeps
-// fewer records than its span when it spans more than one, and two blocks in
-// every four are followed by one to fifteen removed slots, the last block
-// excepted: every pairing of the two.
+// first offset, each fed to the index as it is made.
 seastar::future<hole_extent> make_holes(
   const environment& env,
   const sealed& carrier,
@@ -1480,11 +1438,6 @@ seastar::future<hole_extent> make_holes(
         {}));
     co_return out;
 }
-// Offsets to look up in an extent with holes: below its first batch, at a
-// batch's base, inside a sparse batch's span past its base, inside slots
-// removed after a batch, at the first base after them, past the end, at the
-// far end of the offset space, and anywhere across the extent, holes and
-// batches alike.
 std::vector<model::range_logical_offset>
 make_hole_targets(const hole_extent& holes, std::uint64_t seed) {
     seeded_stream drawn{seed};
@@ -1560,9 +1513,7 @@ hole_hits classify(
     return out;
 }
 
-// The warm lookups of an extent with holes, by each side, each answer
-// checked against the list: the anchor at or before the offset by original
-// base, as for any other extent.
+// The warm lookups of an extent with holes, by each side.
 seastar::future<std::size_t> hole_case(environment env, side measured) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -1598,10 +1549,7 @@ seastar::future<std::size_t> hole_case(environment env, side measured) {
 }
 
 // The same lookups as a reader makes them: through locate(), with a cache
-// that keeps what they read of the index's root and pages. Each lookup is a
-// reader's first and stands in no page. Every one has been made once before
-// the interval starts, so each is answered from what the cache holds, and
-// reads nothing and waits for nothing.
+// that keeps what they read of the index's root and pages.
 seastar::future<std::size_t> cached_case(environment env) {
     seastar::abort_source abort, asking;
     codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -1671,10 +1619,7 @@ seastar::future<std::size_t> cached_case(environment env) {
     co_return lookups;
 }
 
-// Many sealed segments, each with a small index, found again at once: every
-// index is asked for in turn. The owner opens one root for each and keeps no
-// more of them open than the shard's bound. The resident index reads every
-// index whole and keeps them all.
+// Many sealed segments, each with a small index, found again at once.
 seastar::future<std::size_t>
 many_segments_case(environment env, side measured) {
     const auto small_blocks = env.chosen.segment_blocks;
@@ -1816,9 +1761,7 @@ seastar::future<> foreground_loop(foreground& probe) {
 
 // An index a reader reported is built again by its owner from the
 // segment's data, and named in the publication. The interval the case
-// reports is the walk. Making the result durable is observed beside it:
-// for the owner, the bundle and the publication that names it; for the
-// resident index, built from the same walk, its one file written whole.
+// reports is the walk.
 seastar::future<std::size_t> rebuild_case(environment env, side measured) {
     seastar::abort_source abort, caller;
     codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -1946,10 +1889,8 @@ seastar::future<std::size_t> rebuild_case(environment env, side measured) {
     co_return 1;
 }
 
-// One segment's data indexed again at each stride of the sweep: what the
-// index then holds in memory and on the device, what opening it and one
-// cold lookup read, and how far a reader scans from the anchor it is given.
-// Each stride is one walk of the data, which is what the case reports.
+// One segment's data indexed again at each stride of the sweep. Each stride
+// is one walk of the data, which is what the case reports.
 seastar::future<std::size_t> stride_case(environment env) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -1987,7 +1928,6 @@ seastar::future<std::size_t> stride_case(environment env) {
           stride, byte_count{1_GiB}, maximum_object_entries);
         const auto admitted = take(
           active_sparse_index::admission(capacity, env.indexing));
-        // Every lookup from memory, checked against the walk.
         answers found;
         found.reserve(targets.size());
         for (const auto target : targets)
@@ -2040,8 +1980,7 @@ seastar::future<std::size_t> stride_case(environment env) {
                     bundle_bytes += page.encoded_bytes().value();
             }
             // One lookup with nothing but the root in memory: the first of
-            // the offsets that is a block's own. Then a share of them all,
-            // each a page read.
+            // the offsets that is a block's own.
             answers first, published;
             {
 #if !defined(KWAQUE_INDEX_BENCH_TIMING_ONLY)
@@ -2214,9 +2153,7 @@ PERF_TEST_F(candidate_index, cached_lookup) {
     return run_store([](environment env) { return cached_case(env); });
 }
 
-// The lookup over one page's anchors with no branch on a comparison: each
-// step keeps the half that can hold the answer by a conditional move, and
-// may ask for the two places the next step can read.
+// The lookup over one page's anchors with no branch on a comparison.
 template<bool Prefetch, typename Value, typename Key>
 [[nodiscard]] std::size_t last_at_or_below(
   std::span<const Value> values,
@@ -2266,12 +2203,9 @@ template<bool Prefetch>
     return static_cast<std::uint32_t>(at);
 }
 
-// One full page of anchors, the first anchors of a full root's pages, and
-// offsets to look up among them in no order. No device is involved. The
-// offsets are drawn again before every measured pass, from one seeded stream
-// that every side replays alike: a list searched over and over is one a
-// branch predictor learns, which would hide what a search without branches
-// saves.
+// Its offsets are drawn again before every measured pass, from one seeded
+// stream that every side replays alike: a list searched over and over is one
+// a branch predictor learns.
 struct search_bench {
     search_bench() {
         // Bases a few records apart that pass 2^32, blocks 4 KiB apart.
@@ -2376,8 +2310,7 @@ PERF_TEST_F(branch_free_prefetch_search, root) {
 }
 } // namespace
 
-// The whole index of a segment kept in memory, measured beside the paged
-// one: its cases carry the same names in a group of their own.
+// The whole index of a segment kept in memory, measured beside the paged one.
 namespace resident_cases {
 struct resident_index : index_bench {};
 PERF_TEST_F(resident_index, warm_lookup) {
@@ -2403,19 +2336,15 @@ PERF_TEST_F(resident_index, hole_lookup) {
 } // namespace resident_cases
 
 // The read path over what the cases above write: a cache, a segment's runs
-// and a reader's sessions. Its rows are a family of their own, with a report
-// of their own.
+// and a reader's sessions.
 namespace read_cases {
 constexpr const char* family = "read_bench_v1";
 
 struct read_settings final {
-    // Blocks of a sealed segment that is read, 4 KiB each. The default
-    // keeps a run of every case short and still holds a few runs at the
-    // widest stride.
+    // Blocks of a sealed segment that is read, 4 KiB each.
     std::uint32_t blocks{512};
     // Groups appended to the segment whose tail is read, eight blocks each.
     std::uint32_t groups{48};
-    // What the cache of the tail cases may hold.
     std::uint64_t tail_cache_bytes{1_MiB};
 };
 read_settings chosen_reads() {
@@ -2590,7 +2519,6 @@ segment_reader session(
         config));
 }
 
-// What some reads came to.
 struct reads_done final {
     std::uint64_t reads{0}, batches{0}, bytes{0};
 };
@@ -2630,9 +2558,7 @@ void cache_fields(
 }
 
 // Seeks to offsets blocks begin with, each answered with the one batch that
-// holds it. Cold, nothing of the segment is in memory when the interval
-// starts: it holds the index's root and page, and each run once. Warm, the
-// same seeks were made before it starts: it reads no file.
+// holds it.
 seastar::future<std::size_t> seek_case(environment env, bool cold) {
     const auto chosen = chosen_reads();
     seastar::abort_source abort;
@@ -2706,9 +2632,7 @@ seastar::future<std::size_t> seek_case(environment env, bool cold) {
 
 // One segment at each stride of the sweep, read from its first offset to
 // its end by one session that reads ahead, and then sought into with
-// nothing in memory. The stride is the read unit: what a seek reads to
-// return one batch, and how many reads a scan makes. Each row says how far
-// its session looked ahead, whether that grew, and what it asked for.
+// nothing in memory.
 seastar::future<std::size_t> read_stride_case(environment env) {
     const auto chosen = chosen_reads();
     seastar::abort_source abort;
@@ -2739,10 +2663,7 @@ seastar::future<std::size_t> read_stride_case(environment env) {
             reads_done done;
             page_cache_snapshot before, after;
             std::uint64_t asked = 0;
-            // A scan reads ahead as a session does when nothing is said:
-            // the bytes it asks for ahead are its window's, at every
-            // stride, past the first run. Seeks go anywhere and ask for
-            // nothing. The row says which.
+            // A scan reads ahead as a session does when nothing is said.
             const auto config = scanned
                                   ? segment_reader_config{}
                                   : segment_reader_config{.read_ahead = 0};
@@ -2808,9 +2729,7 @@ seastar::future<std::size_t> read_stride_case(environment env) {
 }
 
 // One segment read from its first offset to its end, with nothing of it in
-// memory, by a session that looks from none to four runs ahead of itself,
-// and by one that begins with one run and looks further each time it had to
-// wait.
+// memory, by a session that looks from none to four runs ahead of itself.
 seastar::future<std::size_t> ahead_case(environment env) {
     const auto chosen = chosen_reads();
     seastar::abort_source abort;
@@ -2875,10 +2794,7 @@ seastar::future<std::size_t> ahead_case(environment env) {
 
 // One segment read from its first offset to its end through a cache every
 // byte of which is taken and held: each run is refused and read for its
-// reader alone, under its reader's budget, and each lookup reads its index
-// page through the root. Beside it, the same read through a cache that has
-// room: the batches a read returns keep their runs, so room is room for
-// every run of one read's batches at once.
+// reader alone. Beside it, the same read through a cache that has room.
 seastar::future<std::size_t> held_case(environment env, bool held) {
     const auto chosen = chosen_reads();
     seastar::abort_source abort;
@@ -2962,18 +2878,14 @@ const char* feeding_name(feeding how) noexcept {
 constexpr std::uint32_t group_blocks = 8;
 constexpr std::array<std::uint32_t, 3> lags{0, 2, 8};
 
-// What the scan beside a tail is owed and has done: the bytes of batches
-// appended since it last read, whether the appends are over, and the time
-// its reads took and the batches they returned.
+// What the scan beside a tail is owed and has done.
 struct scan_pace final {
     std::uint64_t owed{0};
     bool done{false};
     seastar::condition_variable more;
     std::uint64_t ns{0}, batches{0};
 };
-// A scan of a sealed segment, as far as the appends beside it have gone: as
-// many bytes of batches as they appended, until they are over and nothing
-// is owed, or the segment ends.
+// A scan of a sealed segment, as far as the appends beside it have gone.
 seastar::future<> scan_beside(
   segment_reader& reader,
   segment_read_position at,
@@ -3001,13 +2913,8 @@ seastar::future<> scan_beside(
 // A segment that is appended to, a group and a barrier at a time, with a
 // reader at each of three distances behind its tail that reads each group
 // once it is that far behind. With `scanned`, a session that does not fill
-// the cache reads a sealed segment nothing has in memory through the same
-// cache, as a scan does, in a fiber of its own beside the appends and the
-// readers: as many bytes of batches as were appended. It reads through a
-// file system of its own, so that a reader's device reads are its own, and
-// the shard's counts hold both. A read that no file was read for is a hit.
-// The append's own time is reported apart from the reads'. With `copied`
-// the feed copies what it takes rather than sharing what it can.
+// the cache reads a sealed segment through the same cache, as a scan does.
+// With `copied` the feed copies what it takes rather than sharing what it can.
 seastar::future<std::size_t>
 tail_case(environment env, feeding how, bool scanned, bool copied = false) {
     const auto chosen = chosen_reads();
@@ -3021,7 +2928,6 @@ tail_case(environment env, feeding how, bool scanned, bool copied = false) {
     auto cache = take(
       page_cache::make(
         env.indexing, {.capacity = byte_count{chosen.tail_cache_bytes}}));
-    // The scan's own files, abort source and work account.
     file_system scan_files{!timing_only, 0};
     const environment scanner{
       scan_files,
@@ -3109,7 +3015,6 @@ tail_case(environment env, feeding how, bool scanned, bool copied = false) {
         {
             measure_scope scope{env.files, timed};
             for (std::uint32_t g = 0; g < chosen.groups; ++g) {
-                // The append: one group, and its barrier.
                 std::vector<encoded_assigned_batch> batches;
                 batches.reserve(group_blocks);
                 auto next = logical;
@@ -3164,15 +3069,12 @@ tail_case(environment env, feeding how, bool scanned, bool copied = false) {
                 ends.push_back(next.value());
                 logical = next;
                 if (scanned) {
-                    // The scan beside may read as many bytes of batches as
-                    // were just appended.
                     pace.owed += appended_bytes;
                     pace.more.signal();
                 }
                 // What the writer handed over is copied off its path: the
                 // readers come once that is done.
                 co_await runs->settled();
-                // Each reader reads the group it is now behind by its lag.
                 const auto reading = measurement_time();
                 for (std::size_t r = 0; r < lags.size(); ++r) {
                     if (g < lags[r]) continue;

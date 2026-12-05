@@ -38,80 +38,55 @@ enum class wal_start_intent : std::uint8_t {
 // A zero-written range that reaches as far as a file does.
 inline constexpr byte_count wal_whole_file{
   std::numeric_limits<std::uint64_t>::max()};
-// The size of a WAL file unless configured otherwise.
 inline constexpr byte_count default_wal_file_bytes{128_MiB};
 struct wal_writer_config final {
     storage_alignment alignment;
     // Logical bound of every file, and the size of every file that is
-    // zero-written whole. A file the checkpoint reclaims is kept as a spare,
-    // and a later file is made of it.
+    // zero-written whole.
     byte_count capacity_bytes{default_wal_file_bytes};
     // Making a file writes zeros this far past its header, capped by the
-    // capacity, and makes them durable once: by default to its end, so that
-    // it can be written with O_DSYNC from the start. Writes inside the
-    // zero-written range overwrite allocated blocks inside the file size, so
-    // their durability needs no allocation metadata. The file then ends in
-    // zeros past its last frame, which never decode as a frame.
-    // Zero disables it.
+    // capacity, and makes them durable once: writes inside the zero-written
+    // range then need no allocation metadata for their durability. Zero
+    // disables it.
     byte_count preallocation_bytes{wal_whole_file};
     // Keeps the zero-written range ahead of the reservations: whenever less
     // than this remains past the reserved end, zero-write this much more in
-    // the background. Writes past its start wait for it. Nonzero requires
-    // preallocation. Zero by default: the whole file is written already.
+    // the background. Nonzero requires preallocation.
     byte_count preallocation_extension_bytes{};
     // A gathered write no larger than this, wholly inside the zero-written
-    // range, uses a second handle opened for synchronized writes: its
-    // completion is durable, so a barrier covering only such writes needs no
-    // flush. Larger writes use the ordinary handle and the barrier's flush.
+    // range, uses the synchronized-write handle: its completion is durable, so
+    // a barrier covering only such writes needs no flush.
     byte_count synchronous_write_bytes{byte_count{1_MiB}};
     replay_profile profile{replay_profile::v1};
     std::uint32_t maximum_descriptors{64};
     byte_count maximum_pending_bytes{runtime::maximum_file_io_bytes};
     completion_resource_limits completion{};
     wal_child_limits children{};
-    // The WAL files the shard keeps, from 2 to the most a shard can hold:
-    // its chain from the oldest file not yet removed to the head is never
-    // more, and a rotation that would add one past it is refused before
-    // anything is allocated, until whoever reclaims the WAL has removed a
-    // file. Reclaimed files are kept as spares, all but the head at most,
-    // to make later ones of: a file made of a spare needs no zeros written,
-    // its blocks being written already. A writer that zero-writes every
-    // file whole holds this many on its device from its first start (see
-    // hold_files()), so that no rotation allocates.
+    // The WAL files the shard keeps, from 2 to the most a shard can hold: a
+    // rotation that would add one past it is refused before anything is
+    // allocated, until whoever reclaims the WAL has removed a file.
     std::uint32_t retained_files{default_retained_wal_files};
-    // While a file is the head, its successor is made ready: a spare taken,
-    // or a fresh file zero-written, its incarnation allocated and its
-    // handles open. A rotation then only writes the successor's header,
-    // names it and syncs its directory. Without one ready, a rotation makes
-    // its successor itself.
+    // While a file is the head, its successor is made ready, so a rotation
+    // only writes the successor's header, names it and syncs its directory.
     bool prepare_ahead{true};
     // The bytes of the shard's reserve on the device that holds its control
-    // record, kept beside its files by a writer that holds them (see
-    // hold_files()): one file of this size, zero-written whole and flushed,
-    // that whatever publishes there gives up when the device has no room
-    // left (see local_control_owner::release_reserve()). Zero keeps none.
-    // A multiple of the alignment.
+    // record: one file, zero-written whole and flushed, that whatever
+    // publishes there gives up when the device has no room left (see
+    // local_control_owner::release_reserve()). Zero keeps none. A multiple
+    // of the alignment.
     byte_count control_reserve_bytes{};
 };
 struct wal_writer_statistics final {
     std::uint64_t accepted_groups{0}, encoded_groups{0}, write_calls{0},
       gathered_groups{0}, flush_calls{0}, rotations{0};
-    // Writes durable at completion, and background zero-written extensions.
     std::uint64_t synchronized_writes{0}, extensions{0};
-    // Rotations that took a successor made ahead, files made of a spare,
-    // and spares made whole to hold the WAL's files.
     std::uint64_t ahead_rotations{0}, spares_taken{0}, spares_made{0};
     // Spares that holding the WAL's files could not make, for want of
-    // space, quota or admission: the count stays short of retained_files
-    // until a rotation that finds no spare makes a fresh file, or the next
-    // start makes them. Of the spares whose making failed, those whose
-    // unlink failed as well: each stays in the spares' directory, holding
-    // what its making took of the device outside the WAL's count, until the
-    // next start takes it in or removes it.
+    // space, quota or admission; of them, those whose unlink failed as well,
+    // left in the spares' directory until the next start.
     std::uint64_t spares_unmade{0}, spares_left{0};
     // Starts at which holding the WAL's files could not make the control
-    // reserve, for want of space, quota or admission: none is held until
-    // the next start makes it.
+    // reserve, for want of space, quota or admission.
     std::uint64_t reserve_unmade{0};
 };
 
@@ -149,11 +124,8 @@ class wal_writer final : public runtime::shard_affine {
         std::optional<runtime::file> sync;
         std::uint64_t zero_begin{0}, zeroed_end{0}, issued_end{0};
         std::uint64_t plain_writes{0}, flushed_plain_writes{0};
-        // A file made ahead of its header: its incarnation, where its data
-        // will start, and the temporary name its body has beside its own
-        // until name_body() writes the header and names it. `body`: it is
-        // made, with both handles open; `ahead`: by the task that makes it
-        // before its rotation.
+        // A file made ahead of its header, under a temporary name beside its
+        // own until name_body() writes the header and names it.
         std::optional<model::wal_incarnation_id> incarnation;
         runtime::file_position data_start{};
         std::optional<runtime::file_path> temporary;
@@ -234,8 +206,6 @@ public:
             return runtime::failure(detail::path_error(errc::invalid_argument));
         if (auto valid = config.completion.validate(); !valid)
             return runtime::failure(valid.error());
-        // Object/path storage and retained lifecycle frames. Per-operation
-        // codec, publication, alias and native completion costs are separate.
         auto instance = budget.allocation_charge(
           byte_count{sizeof(wal_writer)});
         auto path = budget.allocation_charge(
@@ -245,9 +215,8 @@ public:
         // The write queue's one emptied chunk kept for reuse.
         auto chunk = budget.allocation_charge(
           byte_count{16 * sizeof(detail::wal_write_descriptor::pointer) + 64});
-        // The largest chargeable chunk. Install this bound on each file
-        // before activation; reserving a smaller amount alone would not bound
-        // native staging.
+        // Install this bound on each file before activation; reserving a
+        // smaller amount alone would not bound native staging.
         const auto chargeable = largest_chargeable(
           budget, config.alignment.bytes());
         const auto write_allocation = chargeable.value_or(
@@ -266,8 +235,7 @@ public:
         if (!staging) return runtime::failure(staging.error());
         if (!gather) return runtime::failure(gather.error());
         // A zero-written file also owns a synchronized-write handle with its
-        // own staging window, and the retained zero chunk and its lists. The
-        // chunk uses the same qualified size as staging; writes repeat it.
+        // own staging window, and the retained zero chunk and its lists.
         const std::uint64_t handles = config.preallocation_bytes.value() != 0
                                         ? 2
                                         : 1;
@@ -329,20 +297,11 @@ public:
         return bootstrap_owned(admission.policy(), operations_.hold());
     }
     // Activates a successor of the recovered head the control pins, never
-    // resuming the head. The head is opened read-only and flushed once while
-    // the successor, naming `content_end`, the head's classified content end,
-    // as its predecessor cursor, is prepared; the control pins the successor
-    // as the head only after both, so the head's surviving bytes seed it only
-    // after that fresh barrier. Bytes after the content end stay in the old
-    // file as slack, never written or truncated. One attempt, as for
-    // bootstrap(): a failure is latched and never retried here.
-    // `chain` names the files of the chain the restart found still there,
-    // oldest first and the recovered head last: what the shard holds besides
-    // the successor. The successor is activated whatever the configured
-    // limit, which then holds the next rotation; but a chain that leaves no
-    // room for one more file among the most a shard can hold is refused, so
-    // repeated restarts under something that pins the WAL cannot add files
-    // without bound.
+    // resuming the head: the control pins the successor as the head only
+    // after the head's fresh flush, and bytes after `content_end` stay in the
+    // old file as slack. One attempt: a failure is latched and never retried.
+    // A `chain` that leaves no room for one more file among the most a shard
+    // can hold is refused.
     [[nodiscard]] seastar::future<runtime::result<void>> activate_recovered(
       local_wal_cursor content_end,
       const retained_wal& chain,
@@ -362,8 +321,7 @@ public:
           content_end, admission.policy(), operations_.hold());
     }
     // Bind before admission starts. Early environment stop only closes input
-    // and wakes the existing dispatcher; accepted work owns independent abort
-    // state and the file's checked completion path.
+    // and wakes the existing dispatcher.
     [[nodiscard]] runtime::result<void>
     bind_shutdown(seastar::abort_source& source) {
         assert_current();
@@ -433,8 +391,6 @@ public:
         assert_current();
         return statistics_;
     }
-    // The limits children are prepared under, and the replay profile their
-    // expectations must name, for callers that prepare before submission.
     [[nodiscard]] const wal_child_limits& child_limits() const& noexcept {
         assert_current();
         return config_.children;
@@ -458,15 +414,12 @@ public:
         assert_current();
         return current_file().head;
     }
-    // The budget that funds this owner.
     [[nodiscard]] const workload_budget& budget() const noexcept {
         assert_current();
         return budget_;
     }
     // Whether what `other` admits can keep this owner from admitting what it
-    // needs: its own budget's admissions, and its control's, against which
-    // each control update it makes is admitted (a successor named as the
-    // head, a block of WAL ids).
+    // needs: its own budget's admissions, and its control's.
     [[nodiscard]] bool
     shares_admission_with(const workload_budget& other) const noexcept {
         assert_current();
@@ -474,11 +427,7 @@ public:
                || control_.budget().shares_admission_with(other);
     }
     // What one member adds to the group admissions that hold `child`,
-    // bounded over any group: its PREPARE's staging with the most padding
-    // that may end it, its entry in the group and its descriptors, and the
-    // write staging of its PREPARE, each counted twice, since a list of n
-    // entries is charged at most twice their sum; and the decode allowance
-    // when it decodes under `policy`.
+    // bounded over any group.
     [[nodiscard]] runtime::result<byte_count> member_charge(
       const encoded_assigned_batch& child, const codec::limits& policy) const {
         assert_current();
@@ -506,9 +455,7 @@ public:
                ? config_.children.working_bytes.value()
                : 0)};
     }
-    // What a group admission reserves whatever it holds: its execution
-    // allowance, its assembly's and its node's reservations, and the
-    // group of its offer, in four reservations.
+    // What a group admission reserves whatever it holds, in four reservations.
     [[nodiscard]] runtime::result<byte_count> group_charge() const {
         assert_current();
         const auto execution = budget_.reservation_charge(
@@ -536,9 +483,7 @@ public:
           execution->value() + assembly->value() + descriptor->value()
           + group->value()};
     }
-    // The reservations group_charge() counts.
     static constexpr std::uint32_t group_reservations = 4;
-    // Whether this owner continues a recovered head: the shard restarted.
     [[nodiscard]] bool recovered() const noexcept {
         assert_current();
         return intent_ == wal_start_intent::recovered_head;
@@ -547,9 +492,8 @@ public:
         assert_current();
         return first_;
     }
-    // Joined close must precede handing the namespace to recovery. This is
-    // only a selected control snapshot; file EOF/known write facts cannot grant
-    // resumed append permission. A fenced control needs independent reload.
+    // Joined close must precede handing the namespace to recovery. A fenced
+    // control needs independent reload.
     [[nodiscard]] runtime::result<wal_inventory_snapshot>
     inventory_snapshot() const {
         assert_current();
@@ -561,7 +505,6 @@ public:
           control_.spec_.shard_owner(control_.shard_).value(), *control};
     }
 
-    // Inspect visible extent independently of the complete write/durable ends.
     // A concurrent native write may change size; this observation grants no
     // append, recovery or truncation authority.
     [[nodiscard]] seastar::future<runtime::result<wal_file_extent>>
@@ -589,8 +532,7 @@ public:
         return rotation_.has_value();
     }
     // The WAL files the shard holds, the head included, and the most it may.
-    // A successor prepared for a rotation still pending is not one of them
-    // until it is the head.
+    // A successor prepared for a rotation still pending is not one of them.
     [[nodiscard]] wal_retention retention() const noexcept {
         assert_current();
         return {retained_.files(), config_.retained_files};
@@ -607,33 +549,25 @@ public:
         assert_current();
         retained_.drop_oldest();
     }
-    // The files kept to be made into later ones: whoever reclaims the WAL
-    // moves a file in through them (reclaim_wal_prefix), and a restart
-    // takes in what their directory holds (remove_wal_below).
     [[nodiscard]] local_spares<Backend, model::wal_incarnation_id>&
     spares() noexcept {
         assert_current();
         return spares_;
     }
-    // The device its files are on, which holds the control record.
     [[nodiscard]] device_store_id device() const noexcept {
         assert_current();
         return control_.spec_.owner.device();
     }
     // The latch of device() it shares with every owner there (device_latch):
-    // from here every write-side step on its files, spares and directories
-    // that fails the device is kept there in the step that met it
-    // (latched()), and a receipt or a publication that would come after any
-    // owner kept one fails this writer with it instead. Without one it keeps
-    // its failures to itself.
+    // a receipt or a publication that would come after any owner kept a
+    // failure there fails this writer with it instead.
     void share_device_latch(device_latch_ptr latch) noexcept {
         assert_current();
         spares_.share_device_latch(latch);
         latch_ = std::move(latch);
     }
-    // Whether every file is zero-written to its capacity when it is made:
-    // the WAL then holds its files' space on its device, retained_files of
-    // them from its first start (see hold_files()).
+    // Whether every file is zero-written to its capacity when it is made: the
+    // WAL then holds its files' space on its device.
     [[nodiscard]] bool holds_files() const noexcept {
         assert_current();
         return config_.preallocation_bytes >= config_.capacity_bytes
@@ -641,23 +575,9 @@ public:
     }
     // Makes or removes spares so that the WAL's files on its device, its
     // chain, a successor made ahead and its spares, number retained_files,
-    // when the writer holds its files: its bootstrap calls this once the
-    // control record pins the first head, and a restart once its WAL has
-    // taken in what its directories hold and its successor is made. A spare
-    // is made in place as a fresh file of the capacity, zero-written and
-    // flushed, under the name of an incarnation allocated for it that no
-    // WAL file takes, and the spare directory is synced once after them.
-    // Spares beyond the count are removed, oldest first, with no directory
-    // sync. A spare whose making fails is unlinked. One refused in a way
-    // that comes back by itself (unmade(): space or quota that ran out, or
-    // admission) is counted (statistics().spares_unmade; one whose unlink
-    // failed too, spares_left), and none more is made: the count stays
-    // short until a rotation that finds no spare makes a fresh file, or the
-    // next start makes it. Any other failure fails this, as a failed
-    // removal or directory sync does: its device's (fails_device()), and
-    // the device cannot make the file the WAL will need next; or one no
-    // wait returns, descriptors exhausted among them, which is no shortfall
-    // of space and is answered as itself.
+    // when the writer holds its files. A spare refused in a way that comes
+    // back by itself (unmade()) is counted, and none more is made; any other
+    // failure fails this.
     [[nodiscard]] seastar::future<runtime::result<void>>
     hold_files(codec::cooperative_work& work) {
         assert_current();
@@ -672,10 +592,8 @@ public:
         co_return successor_file().body;
     }
     // Starts making the head's successor ahead, when the configuration asks
-    // for it and none is made or being made. A bootstrap starts it itself.
-    // After a restart it is started once the restart has taken in what the
-    // WAL's directories hold, so that nothing the restart moves or removes
-    // is a file being made here.
+    // for it and none is made or being made. After a restart it is started
+    // only once the restart has taken in what the WAL's directories hold.
     void prepare_successor() noexcept {
         assert_current();
         if (
@@ -776,8 +694,7 @@ private:
           !end || *end > config_.capacity_bytes
           || required_bytes > config_.maximum_pending_bytes)
             return reject(errc::resource_exhausted);
-        // A new file at the retained limit. A rotation already pending owns
-        // its successor and finishes.
+        // A rotation already pending owns its successor and finishes.
         if (!rotation_ && retention().full())
             return reject(errc::resource_exhausted);
         return rotate_owned(
@@ -846,10 +763,9 @@ public:
 
     // Consume before the first await, including entered rejection. A returned
     // error means no WAL coordinates were accepted. A returned ticket always
-    // denotes accepted coordinates, even if encoding/I/O already failed; its
-    // independent observer carries that failure. Dropping it cannot cancel I/O.
-    // Direct submission consumes and rejects with queue_full while a
-    // group-commit coordinator is registered.
+    // denotes accepted coordinates, even if encoding/I/O already failed;
+    // dropping it cannot cancel I/O.
+    // Rejects with queue_full while a group-commit coordinator is registered.
     [[nodiscard]] seastar::future<runtime::result<wal_submission>> submit(
       wal_group&& offered,
       codec::cooperative_work& admission,
@@ -865,8 +781,7 @@ public:
     }
 
     // Measures a later submission of exactly these members from the current
-    // reserved end, with the same checks the submission applies before its
-    // awaited validation. Nothing is reserved or accepted.
+    // reserved end. Nothing is reserved or accepted.
     [[nodiscard]] runtime::result<wal_admission_measure> measure_submission(
       std::span<const wal_admission_member> members,
       const codec::limits& policy,
@@ -877,7 +792,6 @@ public:
     }
 
 private:
-    // The bounds a submitted group accumulates member by member.
     struct group_bounds final {
         byte_count input, additional, retained;
         std::size_t fragments{0};
@@ -902,9 +816,6 @@ private:
             return {};
         }
     };
-    // A group's members folded from its start: their bounds, the costliest
-    // padding any of them would add as the one that ends the group's write,
-    // where the last ends, and whether a member already made it too large.
     struct group_fold final {
         group_fold() noexcept = default;
         explicit group_fold(runtime::file_position at) noexcept
@@ -917,8 +828,7 @@ private:
 
 public:
     // What measure_submission() of a set's members has folded so far: kept
-    // by the caller beside the set, so that a set that grows one member at
-    // a time is measured one member at a time (measure_joined()).
+    // by the caller beside the set (measure_joined()).
     class set_measure final {
         friend class wal_writer;
         std::optional<local_wal_cursor> start;
@@ -928,9 +838,7 @@ public:
     };
     // measure_submission() of `members`, the set `kept` was folded for and
     // one member more, measuring only that member when `kept` holds the
-    // others from the current reserved end, and all of them otherwise; and
-    // the fold of all of them, which the caller keeps as the set's when the
-    // member joins it. The answer is measure_submission()'s.
+    // others from the current reserved end.
     [[nodiscard]] runtime::result<std::pair<wal_admission_measure, set_measure>>
     measure_joined(
       const set_measure& kept,
@@ -963,10 +871,8 @@ private:
         aligned_envelope_layout layout;
         detail::wal_member_memory memory;
     };
-    // One member at end: complete layout, owner context and live memory. The
-    // submission repeats this with final targets before accepting. Members
-    // lie back to back from the group's aligned start, and only the last,
-    // which ends the group's write, pads to the next boundary.
+    // One member at end: complete layout, owner context and live memory. Only
+    // the last member, which ends the group's write, pads to the next boundary.
     [[nodiscard]] runtime::result<member_cost> measure_member(
       const encoded_assigned_batch& child,
       const wal_prepare_expectation& reserved,
@@ -1021,8 +927,7 @@ private:
         return measure_group(members, policy, limits, fold, members.size());
     }
     // Folds `members` into `fold`, which holds the group's members before
-    // them, and measures the group of `count` members it then holds: one
-    // pass over the members it is handed, whatever the group held before.
+    // them: one pass over the members it is handed.
     runtime::result<group_measure> measure_group(
       std::span<const wal_admission_member> members,
       const codec::limits& policy,
@@ -1039,11 +944,8 @@ private:
             return runtime::failure(detail::path_error(errc::invalid_argument));
         group_measure output;
         if (count > limits.members) return output;
-        // A submission may hold fewer of these members, when some of their
-        // segments do not freeze, and then another member ends its write.
-        // So each is checked as one that may end it, and the bounds keep
-        // room for the costliest padding any of them would add there. The
-        // extent of fewer members is never longer.
+        // A submission may hold fewer of these members, and then another
+        // member ends its write: so each is checked as one that may end it.
         const auto ending = max_child_bytes(
           byte_count{codec::envelope_prefix_bytes},
           wal_prepare_fixed_bytes,
@@ -1102,7 +1004,6 @@ private:
         }
         if (fold.too_large) return output;
         output.bounds = fold.bounds;
-        // The last member pads the write to the next boundary.
         auto end = fold.end;
         const auto pad = end_padding(end, byte_count{}, config_.alignment);
         if (!pad)
@@ -1138,9 +1039,8 @@ private:
         return output;
     }
 
-    // Reserves what the submission of a measured group would reserve after
-    // its awaits, in one synchronous step. Only ordinary pressure (queue_full)
-    // or a changed owner can reject it; neither leaves any effect.
+    // Reserves what the submission of a measured group would reserve after its
+    // awaits. Only queue_full or a changed owner rejects it, with no effect.
     runtime::result<wal_admission_outcome> admit_entered(
       std::span<const wal_admission_member> members,
       const codec::limits& policy,
@@ -1275,9 +1175,8 @@ private:
         closing_ = true;
         active_ = false;
         request_stop();
-        // A successor being made ahead stops where it stands: what it made
-        // is closed below with the other slot, and a start takes in what it
-        // left on the device.
+        // A successor being made ahead stops where it stands; a start takes
+        // in what it left on the device.
         ahead_abort_.request_abort();
         co_await join_ahead();
         if (!operations_closed_) {
@@ -1364,9 +1263,6 @@ private:
         preflight_busy_ = true;
         auto idle = seastar::defer(
           [this] noexcept { preflight_busy_ = false; });
-        // A decode allowance only when a member decodes under this policy,
-        // as admit_entered() reserves it; an admission made under a policy
-        // that needed none takes one now.
         const bool decodes = std::ranges::any_of(
           group.members_, [&admission](const auto& member) {
               return member.input.batch.needs_decode(admission.policy());
@@ -1456,9 +1352,8 @@ private:
             co_return runtime::failure(detail::path_error(errc::out_of_range));
         std::optional<detail::wal_write_descriptor::pointer> descriptor;
         if (admitted) {
-            // The final targets change no geometry or cost, and the admission
-            // kept room for whichever member ends the write, so its
-            // allowances cover the (possibly smaller) submitted group.
+            // The admission kept room for whichever member ends the write, so
+            // its allowances cover the (possibly smaller) submitted group.
             if (
               extent.size() > admitted->extent_
               || group.retained_bound_ > admitted->retained_
@@ -1525,8 +1420,7 @@ private:
         if (failure.error()) first_.observe(*failure.error());
     }
     // What an owner on the device kept there fails this writer as its own,
-    // before any step that would make something durable or give a receipt:
-    // a flush there since proves nothing of what the failure may have lost.
+    // before any step that would make something durable or give a receipt.
     void take_device_failure() noexcept {
         if (first_.failed() || !latch_) return;
         if (const auto& met = latch_->failure()) first_.observe(*met);
@@ -1572,9 +1466,7 @@ private:
                     }
                 }
                 // What the last completed barrier of this file covered when
-                // the group's encoding began, or its data start before one
-                // has: never past the group, which is unwritten. Each member
-                // states it.
+                // the group's encoding began, or its data start before one has.
                 const auto& start = *group.members_.front().reserved;
                 const auto durable = positions_->durable;
                 const auto certified = durable.incarnation()
@@ -1641,7 +1533,6 @@ private:
                     encoded = std::move(*result);
                 } else {
                     // A singleton already owns its complete encoded envelope.
-                    // Transfer that owner without rebuilding its descriptors.
                     encoded = std::move(**record);
                 }
                 auto queued = node->encoded_group(
@@ -1718,10 +1609,8 @@ private:
             const auto count = prefix.groups, fragments = prefix.fragments;
             const auto logical = prefix.logical, retained = prefix.retained;
             const auto position = inflight_.front()->extent().begin();
-            // Small writes inside the zero-written range are pure overwrites:
-            // synchronized completion makes them durable without a flush.
-            // Anything else needs the barrier's, and waits for an extension
-            // that may be zero-writing its range.
+            // Small writes inside the zero-written range are pure overwrites.
+            // Anything else waits for an extension zero-writing its range.
             auto& slot = current_file();
             const auto end = position.value() + logical.value();
             const bool synchronous = slot.sync
@@ -1783,7 +1672,6 @@ private:
                             failed.observe(
                               detail::path_error(errc::resource_exhausted));
                     } else {
-                        // One group already owns the complete write buffer.
                         data = std::move(node.payload_);
                     }
                 }
@@ -1848,9 +1736,6 @@ private:
               !first_.failed()
               && positions_->durable.position() < cut.cursor_.position()) {
                 auto& slot = current_file();
-                // Synchronized writes were durable when they completed. A
-                // flush covers every ordinary write completed before it began,
-                // so a zero-written file flushes only if one completed since.
                 const auto covered = slot.plain_writes;
                 if (!slot.sync || covered != slot.flushed_plain_writes) {
                     ++statistics_.flush_calls;
@@ -1916,11 +1801,8 @@ private:
         return seastar::make_ready_future<runtime::result<void>>(
           runtime::failure(detail::path_error(code)));
     }
-    // What the runtime may stage to write `bytes` of groups to the head,
-    // through either of its handles, which share one geometry: the staging
-    // of a write of twice as many bytes, at a boundary or not, whichever
-    // stages more. A gathered write stages no more than its groups'
-    // charges together. `slot` is the file written, the head by default.
+    // What the runtime may stage to write `bytes` of groups to the head.
+    // `slot` is the file written, the head by default.
     runtime::result<byte_count>
     write_staging(std::uint64_t bytes, const file_slot* slot = nullptr) const {
         const auto& file = slot ? *slot : current_file();
@@ -1941,7 +1823,6 @@ private:
         }
         return byte_count{most};
     }
-    // What a zero write of `slot` may stage: see detail::zero_fill.
     runtime::result<workload_reservation>
     reserve_zero_staging(const file_slot& slot) {
         auto staging = write_staging(
@@ -1974,9 +1855,7 @@ private:
     }
     seastar::future<> close_file() { return close_slot(current_file()); }
     // What a slot's closes answer is the WAL's failure, unless the slot is
-    // `let_go`: a body no rotation will take is no file of the WAL's, and a
-    // close answers the first failed write of its making as well as its own.
-    // An unrecognized exception is the WAL's either way.
+    // `let_go`: a body no rotation will take is no file of the WAL's.
     seastar::future<> close_slot(file_slot& slot, bool let_go = false) {
         if (slot.publisher) {
             try {
@@ -2024,8 +1903,6 @@ private:
                && result.failure.error()
                && admission_pressure(*result.failure.error());
     }
-    // A publication refused for want of space that changed nothing: see
-    // local_publication_outcome::space_refused.
     static bool
     space_refused(const local_publication_outcome& result) noexcept {
         return result.space_refused
@@ -2041,10 +1918,8 @@ private:
               detail::path_error(errc::invariant_violation));
         return {};
     }
-    // Reused by initial creation and the single frozen successor. Each retry
-    // resumes at a proved completed step; immutable bytes and served IDs are
-    // never rewritten/reissued. Publication admission remains independently
-    // fallible, even while the predecessor holds its completion reserve.
+    // Each retry resumes at a proved completed step; immutable bytes and
+    // served IDs are never rewritten/reissued.
     bool stop_preparation(file_slot& slot) noexcept {
         if (!admission_stopped_) return false;
         slot.abandoned = true;
@@ -2147,8 +2022,7 @@ private:
         if (
           slot.header_publication.disposition
           != local_publication_disposition::durable) {
-            // A prior safe rejection has no namespace debt. Release its
-            // diagnostic reservation before attempting nested admission again.
+            // A prior safe rejection has no namespace debt.
             slot.header_publication = local_publication_outcome{};
             const local_metadata_payload payload{*slot.descriptor};
             auto encoded = co_await encode_local_metadata(
@@ -2298,14 +2172,8 @@ private:
     }
     // Beside the spares: the control reserve (see
     // wal_writer_config::control_reserve_bytes), taken in when a start
-    // finds it whole, and made otherwise as a spare is: a fresh file of its
-    // bytes, its whole range allocated, then zero-written and flushed, so
-    // that its blocks are written extents inside its size, then its
-    // directory synced. One of another size, as a crash during its making
-    // leaves, is unlinked and made again. A refusal that comes back by
-    // itself (unmade()) is counted (statistics().reserve_unmade), what its
-    // making took unlinked, and none is held until the next start makes it;
-    // any other failure fails this, as a spare's does.
+    // finds it whole, and made otherwise as a spare is. A refusal that comes
+    // back by itself (unmade()) is counted; any other failure fails this.
     seastar::future<runtime::result<void>>
     hold_reserve(codec::cooperative_work& work) {
         const auto bytes = config_.control_reserve_bytes;
@@ -2376,19 +2244,13 @@ private:
     // Whether `why`, from making one of the WAL's spares or its control
     // reserve, is a refusal that comes back by itself: space or quota that
     // ran out on its device (refuses_space()), or admission refused before
-    // anything reached it. Such a file is counted unmade, and the start goes
-    // on without it. Anything else is no shortfall the next attempt can
-    // outwait: a failure of its device (fails_device()), descriptors
-    // exhausted, or a code no step of the making expects.
+    // anything reached it.
     static bool unmade(const runtime::operation_error& why) noexcept {
         return refuses_space(why) || admission_pressure(why);
     }
-    // Inside the spares' turn: one spare made in place, a fresh file of the
-    // capacity made under a new incarnation's name (make_zeroed()). One
-    // whose making failed is unlinked, with no directory sync, so that what
-    // it took of the device is given back, and counted when its unlink fails
-    // (spares_left); one a crash or a failed unlink leaves is taken in by a
-    // start when it is whole, and removed otherwise.
+    // Inside the spares' turn: one spare made in place (make_zeroed()). One
+    // a crash or a failed unlink leaves is taken in by a start when it is
+    // whole, and removed otherwise.
     seastar::future<runtime::result<void>>
     make_spare(codec::cooperative_work& work) {
         const auto io = control_.limits_;
@@ -2419,14 +2281,10 @@ private:
           "a spare made inside the spares' turn found them full");
         co_return runtime::result<void>{};
     }
-    // A fresh file at `path` of `bytes`, made as the WAL makes every file it
-    // keeps whole ahead of its use: created exclusively, its whole range
-    // allocated, then zero-written and flushed (detail::zero_range()), so
-    // that its blocks are written extents inside its size, and closed on
-    // every path. One whose making failed once it was created is unlinked
-    // (unmake()), with no directory sync, so that what it took of the device
-    // is given back; `left` is set when that unlink failed too. What a step
-    // meets that fails the device is kept in the latch (latched()).
+    // A fresh file at `path` of `bytes`: created exclusively, its whole range
+    // allocated, then zero-written and flushed (detail::zero_range()), and
+    // closed on every path. One whose making failed once it was created is
+    // unlinked (unmake()); `left` is set when that unlink failed too.
     seastar::future<runtime::result<void>> make_zeroed(
       const runtime::file_path& path,
       byte_count bytes,
@@ -2482,22 +2340,15 @@ private:
         left = !co_await unmake(path);
         co_return detail::settled(failed);
     }
-    // Unlinks a file the WAL made and let go, with no directory sync
-    // (detail::unlink_file()), its failure kept in the latch: whether it is
-    // gone.
+    // Unlinks a file the WAL made and let go, with no directory sync: whether
+    // it is gone.
     seastar::future<bool> unmake(const runtime::file_path& path) {
         co_return bool(
           latched(latch_, co_await detail::unlink_file(control_.files_, path)));
     }
     // Makes `slot` the successor of `predecessor`, unless one is made
-    // already: of a spare while one is kept, moved out of the spares and its
-    // header written, and otherwise a fresh file. What fails of a spare is
-    // let go (abandon_body()), unless its device failed (fails_device()):
-    // that is the WAL's failure, as a fresh file's would be. A WAL that holds
-    // its files has a spare for every rotation its limit allows, so it makes a
-    // fresh file only for one a failure lost, which restores their number. A
-    // spare that failed and went back among the spares whole is not lost: a
-    // fresh file then would hold one file more than the limit allows, so the
+    // already: of a spare while one is kept, and otherwise a fresh file. A
+    // spare that failed and went back among the spares whole is not lost: the
     // refusal stands, and is retried as pressure, which takes a spare again.
     seastar::future<runtime::result<void>> make_successor(
       file_slot& slot,
@@ -2620,11 +2471,9 @@ private:
                   },
                   work);
                 // Refused for want of space before anything of it was
-                // visible, with the reserve given up for it already (see
-                // local_control_owner::release_reserve()): no WAL position
-                // moved and the control record is as it was, so the rotation
-                // stays pending and its caller asks again once there may be
-                // room, as for pressure. Nothing fails.
+                // visible: no WAL position moved, so the rotation stays
+                // pending and its caller asks again, as for pressure. Nothing
+                // fails.
                 if (
                   (untouched_pressure(next.head_publication)
                    || space_refused(next.head_publication))
@@ -2639,8 +2488,6 @@ private:
                 if (admission_stopped_)
                     co_return runtime::failure(
                       detail::path_error(errc::closed));
-                // All publication and close effects succeeded. Install the
-                // empty successor facts and switch only the stable slot index.
                 const auto cursor = local_wal_cursor::make(
                                       next.descriptor->incarnation,
                                       next.descriptor->data_start)
@@ -2706,8 +2553,7 @@ private:
                     break;
                 }
                 // The dependency validator owns this gate-protected readiness
-                // capture through publication. Only this completed sequence can
-                // reach it; a read of an existing header cannot create it.
+                // capture; a read of an existing header cannot create it.
                 current_file().head_publication = co_await control_.update(
                   [head = *current_file().head](
                     local_shard_control& fields) -> runtime::result<void> {
@@ -2777,7 +2623,6 @@ private:
                               current_file().descriptor->incarnation,
                               current_file().descriptor->data_start)
                               .value();
-        // The file that is now the head joins the files the shard holds.
         if (auto named = retained_.extend(cursor.incarnation()); !named) {
             first_.observe(named.error());
             co_return false;
@@ -2838,7 +2683,6 @@ private:
                     failed.observe(size);
                     break;
                 }
-                // The classified content must still be there.
                 if (*size < content_end.value()) {
                     failed.observe(detail::path_error(errc::truncated_data));
                     break;
@@ -2911,8 +2755,7 @@ private:
                 }
                 // The successor is prepared while the head's fresh barrier
                 // runs: nothing names it until the control update below,
-                // after both succeeded. A failed barrier leaves a prepared
-                // successor unnamed, as a failed rotation does.
+                // after both succeeded.
                 codec::cooperative_work barrier_work{policy, execution_abort};
                 auto [fresh, successor] = co_await seastar::when_all(
                   flush_recovered(old.incarnation, at, barrier_work),
@@ -2936,8 +2779,7 @@ private:
                 }
                 recovered_flushed_ = true;
                 // A preparation refused admission while the barrier held its
-                // share changed nothing; it runs once more, alone, as an
-                // untouched rotation preparation may.
+                // share changed nothing; it runs once more, alone.
                 if (
                   !prepared && current_file().retryable
                   && !current_file().abandoned && !admission_stopped_)
@@ -3050,9 +2892,8 @@ private:
         co_return runtime::result<void>{};
     }
 
-    // Zero-writes [data start, window end) of a prepared file through its
-    // ordinary handle and makes it durable once, then opens its
-    // synchronized-write handle. A retry resumes after completed zeroing.
+    // Zero-writes [data start, window end) of a prepared file and makes it
+    // durable once. A retry resumes after completed zeroing.
     seastar::future<runtime::result<void>>
     preallocate(file_slot& slot, codec::cooperative_work& work) {
         const auto alignment = config_.alignment.bytes().value();
@@ -3093,9 +2934,8 @@ private:
         co_return runtime::result<void>{};
     }
 
-    // Joins the successor being made ahead, if one is. One caller joins
-    // it, a rotation's or close's; one that comes meanwhile waits for that
-    // one to have joined it.
+    // Joins the successor being made ahead, if one is. One caller joins it;
+    // one that comes meanwhile waits for that one to have joined it.
     seastar::future<> join_ahead() {
         while (joining_ahead_)
             co_await changed_.when();
@@ -3111,11 +2951,8 @@ private:
         changed_.broadcast();
     }
     // The task that makes the successor ahead. What it fails with for want
-    // of space, quota or admission is no failure of the WAL: what it made is
-    // let go, and the rotation that comes makes its successor itself, where
-    // the same cause, if it stays, is the WAL's. Its device's failure
-    // (fails_device()) is the WAL's at once, as a fresh successor's is, and
-    // so is an exception of no family an operation expects, kept as itself.
+    // of space, quota or admission is no failure of the WAL: the rotation that
+    // comes makes its successor itself. Its device's failure is the WAL's.
     seastar::future<> make_ahead() {
         codec::cooperative_work work{codec::limits::defaults(), ahead_abort_};
         auto& next = successor_file();
@@ -3137,14 +2974,10 @@ private:
         co_await work.drain_inline(work.byte_quantum(), work.item_quantum());
         changed_.broadcast();
     }
-    // Makes a file's body ahead of its header: its incarnation, and a spare
-    // or a fresh file zero-written to its window, under a temporary name
-    // beside the name it will take, with both its handles. Nothing names it
-    // and no scan reads it until name_body() writes its header at the
-    // rotation that takes it. A fresh file is written zeros from its start,
-    // so that its header too is written over allocated blocks; a spare keeps
-    // what it holds, of its old life, and is zero-written only where it is
-    // shorter than the window. Allocated incarnations are burned if unused.
+    // Makes a file's body ahead of its header, under a temporary name beside
+    // the name it will take, with both its handles. Nothing names it and no
+    // scan reads it until name_body() writes its header. Allocated
+    // incarnations are burned if unused.
     seastar::future<runtime::result<void>>
     prepare_body(file_slot& slot, codec::cooperative_work& work) {
         const auto& spec = control_.spec_;
@@ -3299,12 +3132,9 @@ private:
         slot.body = true;
         co_return runtime::result<void>{};
     }
-    // What a successor made ahead left once its making failed or stopped:
-    // its handles close and its body goes back among the spares when it is
-    // whole and they have room, and is unlinked otherwise, with no
-    // directory sync; neither is the WAL's failure, which is its caller's
-    // to keep (fails_device()). A body that comes back after a crash
-    // is a temporary a start takes in as a spare or removes.
+    // What a successor made ahead left once its making failed or stopped: its
+    // body goes back among the spares when it is whole and they have room, and
+    // is unlinked otherwise; neither is the WAL's failure.
     seastar::future<> abandon_body(file_slot& slot) {
         co_await close_slot(slot, true);
         if (slot.file || slot.sync) co_return;
@@ -3332,14 +3162,10 @@ private:
         }
         clear_slot(slot);
     }
-    // At the rotation that takes a body made ahead: its descriptor, naming
-    // `predecessor`, is encoded and written as its header at its start
+    // At the rotation that takes a body made ahead: its header is written
     // through the synchronized handle, so that the write is durable when it
     // completes; then the body takes its own name and its directory is
-    // synced. Only then may the control record pin it. A failed step leaves
-    // it unnamed, or named and unpinned, as an inline preparation's failure
-    // does; nothing is retried here but a refusal for admission, which
-    // changed nothing.
+    // synced. Only then may the control record pin it.
     seastar::future<runtime::result<void>> name_body(
       file_slot& slot,
       local_wal_cursor predecessor,
@@ -3439,10 +3265,8 @@ private:
         co_return runtime::result<void>{};
     }
 
-    // Starts zero-writing the next extension of the current file when its
-    // zero-written range no longer reaches far enough past the reservations.
-    // It begins after every write already issued, so it never overwrites
-    // frames; ordinary writes wait for it.
+    // Starts zero-writing the next extension of the current file. It begins
+    // after every write already issued, so it never overwrites frames.
     void maybe_extend() noexcept {
         const auto step = config_.preallocation_extension_bytes.value();
         if (
@@ -3479,8 +3303,6 @@ private:
         seastar::abort_source abort;
         codec::cooperative_work work{codec::limits::defaults(), abort};
         runtime::first_failure failed;
-        // Only speed depends on an extension: one the budget cannot stage
-        // now is tried again later.
         auto staged = reserve_zero_staging(slot);
         if (!staged) {
             extending_ = false;
@@ -3491,10 +3313,10 @@ private:
             failed.observe(latched(
               latch_,
               co_await detail::zero_fill(*slot.file, zero_, begin, end, work)));
-            // Each handle sizes the file once, when opened, and resizes it
-            // to the end of any write it believes extends the file. Set the
-            // synchronized handle's size to the new end first, while no
-            // write is past it, so it never cuts what this handle wrote.
+            // Each handle resizes the file to the end of any write it believes
+            // extends it: set the synchronized handle's size to the new end
+            // first, while no write is past it, so it never cuts what this
+            // handle wrote.
             if (!failed.failed())
                 failed.observe(
                   latched(latch_, co_await slot.sync->truncate(end)));
@@ -3533,7 +3355,6 @@ private:
     std::optional<rotation_state> rotation_;
     std::optional<wal_writer_positions> positions_;
     runtime::first_failure first_;
-    // See share_device_latch().
     device_latch_ptr latch_;
     wal_writer_statistics statistics_;
     std::uint64_t reserved_members_{0};
@@ -3563,9 +3384,7 @@ private:
     bool dispatcher_stopping_{false}, barrier_busy_{false},
       prefix_failed_{false};
     wal_start_intent intent_{wal_start_intent::known_unactivated};
-    // Chain files the shard holds; see retention().
     retained_wal retained_;
-    // The recovered head's fresh barrier completed.
     bool recovered_flushed_{false};
 };
 } // namespace kwaque::storage

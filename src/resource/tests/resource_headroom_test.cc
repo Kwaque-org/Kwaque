@@ -39,8 +39,7 @@ using queue = bounded_work_queue<payload>;
 constexpr std::uint64_t payload_chunk_bytes = 64_KiB;
 constexpr std::size_t parked_tasks = 256;
 
-// All retained payload is physically allocated and touched. Semaphore units
-// alone cannot measure native allocator metadata, coroutine frames or queues.
+// All retained payload is physically allocated and touched.
 class saturation_fixture final {
 public:
     explicit saturation_fixture(resource_manager& manager)

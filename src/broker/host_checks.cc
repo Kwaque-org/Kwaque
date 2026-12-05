@@ -143,8 +143,7 @@ seastar::future<std::optional<std::string>> read_kernel_value(
   const std::filesystem::path& root,
   const std::filesystem::path& path,
   const seastar::abort_source& abort) {
-    // These are bounded kernel pseudo-files, not persistent data. Yield between
-    // reads; native DMA file streams cannot read procfs/sysfs in strict mode.
+    // Bounded kernel pseudo-files: DMA streams cannot read procfs or sysfs.
     co_await seastar::coroutine::maybe_yield();
     abort.check();
     auto result = detail::read_host_file(root, path.native());
@@ -172,9 +171,9 @@ seastar::future<std::optional<std::uint64_t>> cgroup_limit(
               || (property != "memory.max" && property != "cpu.max")) {
                 co_return std::nullopt;
             }
-            // The actual v2 hierarchy root may omit these limit files. Only
-            // genuine absence is implicit unlimited; existing unreadable or
-            // oversized root files leave the effective limit unknown.
+            // The v2 root may omit limit files: only genuine absence is
+            // unlimited, and an unreadable or oversized file leaves the limit
+            // unknown.
             const auto path = root / (current / property).relative_path();
             try {
                 const bool exists = co_await seastar::file_exists(

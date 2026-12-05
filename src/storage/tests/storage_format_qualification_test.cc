@@ -40,7 +40,6 @@ TEST(
         EXPECT_EQ(misplaced.error->code(), errc::wrong_context);
         EXPECT_EQ(misplaced.consumed, byte_count{});
         auto padding = fixture.wire;
-        // A block never pads, so its padding count is what breaks.
         if (fixture.kind == storage_case::block)
             put(padding, 32 + 140, 1, 4);
         else
@@ -204,10 +203,8 @@ TEST(
   StorageQualificationTest, MaximumAssignedRegionSurvivesBothPhysicalWrappers) {
     using codec::bench::capacity_bound;
     codec::bench::qualify_allocator();
-    // The original child, its conservatively charged wrapper alias and the
-    // expanded records overlap during LZ4 decode. Reserve one MiB for native
-    // engines/frames and use the remaining operation allowance for these
-    // owners.
+    // The child, its wrapper alias and the expanded records overlap during LZ4
+    // decode.
     constexpr byte_count operation_budget{codec::testing::residual};
     for (const bool compressed : {false, true}) {
         SCOPED_TRACE(compressed ? "lz4" : "none");

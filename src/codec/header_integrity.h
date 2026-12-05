@@ -19,10 +19,8 @@ struct header_crc_layout final {
     std::uint16_t checksum_field;
 };
 
-// Borrow an exact header alias already admitted by its owner. Validate bounds
-// and coordinates, then hash every byte with the checksum slot replaced by
-// zeros. No share, parser mark or semantic validation is performed here.
-// Header/work/abort stay alive, unmoved and exclusive through completion.
+// Hash every byte with the checksum slot replaced by zeros. Header/work/abort
+// stay alive, unmoved and exclusive through completion.
 [[nodiscard]] seastar::future<result<void>> verify_header_crc(
   const bytes::fragmented_buffer& header,
   cooperative_work& work,

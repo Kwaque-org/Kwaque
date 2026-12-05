@@ -96,8 +96,8 @@ byte_count allocation_charge(byte_count requested) noexcept {
 }
 
 codec::decode_budget memory_budget() noexcept {
-    // Residuals leave ample separate reservations for the bounded harness,
-    // callback/frame storage and any borrowed input owners.
+    // Residuals leave separate reservations for the harness, frames and
+    // borrowed inputs.
     return {byte_count{8_MiB}, byte_count{128_KiB}, allocation_charge};
 }
 
@@ -942,8 +942,8 @@ LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
     }
     kwaque::runtime::testing::run_fuzz_input([owned = std::move(owned)] {
         exercise(owned);
-        // Existing modulo selectors still execute unchanged. This marker adds
-        // an envelope case without reinterpreting any existing corpus entry.
+        // This marker adds an envelope case without reinterpreting any existing
+        // corpus entry.
         if (!owned.empty() && owned.front() == 0xe0U) {
             codec::testing::exercise_envelope_case(
               std::span<const std::uint8_t>{owned}.subspan(1));

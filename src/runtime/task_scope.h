@@ -33,8 +33,7 @@ struct task_scope_statistics final {
 enum class task_lifetime {
     finite,
     // Returning successfully requires a prior request on this scope's abort
-    // source. Only native abort_requested_exception after that request is an
-    // expected terminal exception; other failures still reach the owner.
+    // source.
     until_abort,
 };
 
@@ -46,10 +45,8 @@ public:
       = seastar::noncopyable_function<void(std::exception_ptr)>;
 
     task_scope() = default;
-    // The notifier is retained until scope destruction and runs on the owner
-    // shard at the first escaping failure, before close(). It must not throw.
-    // Essential owners supply a terminal action; finite owners may report the
-    // failure and retain close() as their completion boundary.
+    // The notifier runs on the owner shard at the first escaping failure,
+    // before close(). It must not throw.
     explicit task_scope(failure_notifier notifier);
     // Parent and scope may be destroyed in either order. Destroying the parent
     // first removes propagation without requesting abort on this scope.
@@ -90,16 +87,14 @@ public:
         return {};
     }
 
-    // Close admission synchronously before notifying cancellation subscribers.
     // Existing work remains owned until close() completes.
     void close_admission() noexcept;
     void request_abort();
     [[nodiscard]] seastar::future<> close();
 
     [[nodiscard]] bool abort_requested() const;
-    // True once new task admission has closed. Existing accepted tasks may
-    // still be draining; the future returned by close() is the completion
-    // signal.
+    // True once new task admission has closed; the future returned by close()
+    // is the completion signal.
     [[nodiscard]] bool admission_closed() const;
     [[nodiscard]] std::size_t task_count() const;
     [[nodiscard]] task_scope_statistics statistics() const;

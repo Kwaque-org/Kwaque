@@ -278,7 +278,6 @@ private:
         seastar::abort_source abort;
         codec::cooperative_work work{codec::limits::defaults(), abort};
         if constexpr (supplied) {
-            // A sealed extent: the block and the footer that ends its write.
             const auto data = testing::data_block();
             const auto block_end = 512U + data.size();
             const auto block_scope = testing::scope(
@@ -389,8 +388,7 @@ private:
             root_.emplace(std::move(decoded.value));
         }
         // Cached buffers, entry/ref vectors, native engines and frames remain
-        // reserved across every sample. Current input shares are additionally
-        // admitted conservatively, as in the other storage benchmark cases.
+        // reserved across every sample.
         byte_count retained, metadata;
         const auto account = [&](const fragmented_buffer& bytes) {
             const auto cost = bytes.allocation_cost(capacity_bound).value();
@@ -418,7 +416,6 @@ private:
               .value();
         retained = retained.checked_add(arrays).value();
         metadata = metadata.checked_add(arrays).value();
-        // Reserve cached metadata against both ceilings before any sample.
         memory_ = codec::detail::consume_decode_budget(
                     work.policy(),
                     memory_,

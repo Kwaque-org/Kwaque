@@ -63,8 +63,7 @@ using item_count = detail::strong_count<detail::item_count_tag>;
 namespace detail {
 
 // Deliberately not constexpr: an overflowing size literal calls it during
-// constant evaluation, so the literal does not compile and the diagnostic
-// names this function.
+// constant evaluation, so the literal does not compile.
 inline void size_literal_overflows_64_bits() noexcept {}
 
 consteval std::uint64_t
@@ -77,12 +76,10 @@ scaled_size(unsigned long long value, unsigned shift) noexcept {
 
 } // namespace detail
 
-// Binary size literals in 64-bit arithmetic. An out-of-range literal does not
+// Binary size literals in 64-bit arithmetic: an out-of-range literal does not
 // compile, so a size constant can never wrap. The literals are noexcept, so a
 // default member initializer that uses one keeps its class nothrow
-// constructible. The namespace is inline, as std::literals is: code in kwaque
-// uses the literals directly, and other code imports them with
-// `using kwaque::literals::operator""_KiB` and its siblings.
+// constructible.
 inline namespace literals {
 
 consteval std::uint64_t operator""_KiB(unsigned long long value) noexcept {

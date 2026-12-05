@@ -9,8 +9,7 @@
 
 namespace kwaque::model {
 
-// Positive topic bounds. The storage owner separately accounts for complete
-// appends and their framing when enforcing segment rolling and admission.
+// Positive topic bounds.
 class topic_policy final {
 public:
     [[nodiscard]] static constexpr topic_policy defaults() noexcept {
@@ -50,8 +49,7 @@ public:
         return segment_lifetime_;
     }
 
-    // The caller supplies the active codec's cap. This intersection does not
-    // size a record or admit a complete storage append.
+    // The caller supplies the active codec's cap.
     [[nodiscard]] result<byte_count>
     effective_record_limit(byte_count codec_limit) const noexcept {
         if (codec_limit.value() == 0) {

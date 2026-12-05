@@ -33,10 +33,8 @@ make_error(config_errc code, std::string field, std::string message) {
       .code = code, .field = std::move(field), .message = std::move(message)};
 }
 
-// YAML 1.2 streams are Unicode text. Accept only well-formed UTF-8 whose code
-// points are YAML printable characters, which excludes C0 controls other than
-// tab, line feed and carriage return, DEL, C1 controls other than NEL, and
-// surrogates. This also rejects other encodings the parser would transcode.
+// Accept only well-formed UTF-8 whose code points are YAML printable
+// characters. This also rejects other encodings the parser would transcode.
 bool is_printable_utf8(std::string_view text) noexcept {
     std::size_t index = 0;
     while (index < text.size()) {
@@ -94,9 +92,8 @@ struct nesting_exceeded final {
     std::size_t line;
 };
 
-// Counts collection nesting from parser events. The parser announces each
-// collection before recursing into it, so throwing here bounds its recursion
-// at the configured depth instead of the parser's much deeper guard.
+// The parser announces each collection before recursing into it, so throwing
+// here bounds its recursion at the configured depth.
 class structure_limit final : public YAML::EventHandler {
 public:
     void OnDocumentStart(const YAML::Mark&) override {}
@@ -199,7 +196,6 @@ validation_result validate_keys(
     return {};
 }
 
-// The YAML 1.2 core schema resolves these plain scalars to non-string types.
 // A string setting must be quoted when its text has one of these forms.
 bool resolves_to_non_string(const std::string& text) {
     // Anchored so ECMAScript backtracking tries every alternative.
@@ -252,9 +248,8 @@ std::expected<std::string, config_error> required_string(
     return value->Scalar();
 }
 
-// Integers are untagged plain scalars in canonical decimal: no plus sign, no
-// leading zeros, no octal or hexadecimal prefixes. YAML 1.1 and 1.2 disagree
-// about those forms, so accepting them would make values ambiguous.
+// Integers are untagged plain scalars in canonical decimal. YAML 1.1 and 1.2
+// disagree about other forms, so accepting them would make values ambiguous.
 std::expected<std::int64_t, config_error> required_integer(
   const YAML::Node& mapping, std::string_view key, const std::string& field) {
     auto value = required_value(mapping, key, field);
@@ -380,7 +375,7 @@ std::string describe_bounds(const integer_bounds& bounds) {
 }
 
 // An absent key keeps its default; a null is refused unless the key allows
-// it, which the caller checks first. The refusal names the key and its bounds.
+// it.
 std::expected<std::optional<std::uint64_t>, config_error> bounded_integer(
   const YAML::Node& mapping,
   std::string_view key,
@@ -394,8 +389,6 @@ std::expected<std::optional<std::uint64_t>, config_error> bounded_integer(
     if (!value) {
         return std::unexpected(value.error());
     }
-    // The refusal names the value too, so a value that is close to a bound
-    // is told from one that is far.
     const auto refused = describe_bounds(bounds) + ", not "
                          + std::to_string(*value);
     if (
@@ -414,8 +407,7 @@ std::expected<std::optional<std::uint64_t>, config_error> bounded_integer(
     return unsigned_value;
 }
 
-// Reads `key` into `target` when present; with no key, `target` keeps its
-// default, which for an optional target is the derived value's absence.
+// With no key, `target` keeps its default.
 template<typename Target>
 validation_result read_integer_key(
   const YAML::Node& mapping,
@@ -679,9 +671,6 @@ decode_topic_defaults(const YAML::Node& settings) {
         return std::unexpected(group.error());
     }
     const std::string field = "kwaque.topic_defaults";
-    // The record, batch, segment and retention byte bounds belong to the
-    // topic policy table, which is not checked yet; here only a positive
-    // count.
     const integer_bounds positive{.minimum = 1, .maximum = unbounded};
     const std::array keys{
       std::tuple{
@@ -1010,8 +999,7 @@ bootstrap_config_result decode_bootstrap_config(const YAML::Node& root) {
     }
 
     // A service manager usually starts the broker from "/", where a relative
-    // path would silently name a different directory. Configuration values
-    // are not shell words, so a leading "~" is never a home directory.
+    // path would silently name a different directory.
     const std::string& path = configuration.data_directory.native();
     if (path.starts_with('~')) {
         return std::unexpected(make_error(
@@ -1152,8 +1140,7 @@ std::string render_config(const bootstrap_config& configuration) {
       = configuration.diagnostic_memory_per_shard_bytes
           ? std::to_string(*configuration.diagnostic_memory_per_shard_bytes)
           : "unspecified";
-    // Names and values of the groups, owned here; the rendered pairs borrow
-    // them.
+    // Owned here; the rendered pairs borrow them.
     std::vector<std::pair<std::string, std::string>> owned;
     const auto add = [&owned](std::string name, std::string value) {
         owned.emplace_back(std::move(name), std::move(value));

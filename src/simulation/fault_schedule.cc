@@ -290,9 +290,8 @@ runtime::result<fault_schedule::rule_index> fault_schedule::index_rules(
             const auto last = rules.begin()
                               + static_cast<std::ptrdiff_t>(wildcard.end);
             for (auto index = exact.begin; index < exact.end; ++index) {
-                // Disjoint wildcard intervals have increasing last endpoints.
-                // Skip the irrelevant prefix instead of rescanning it per
-                // object.
+                // Disjoint wildcard intervals have increasing last endpoints,
+                // so skip the irrelevant prefix.
                 const auto candidate = std::lower_bound(
                   first,
                   last,

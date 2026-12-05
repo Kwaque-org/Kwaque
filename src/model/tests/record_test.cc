@@ -272,8 +272,7 @@ TEST(RecordTest, ExplicitExtractionTransfersOwnersWithoutCopying) {
     const auto* value_address = value.value()->fragment_at(0)->data();
     const auto* header_address = value.headers().data();
     const auto before = seastar::memory::stats().mallocs();
-    // Each extraction clears only its named component; the record remains
-    // available for the other extractions and the cleared-state assertions.
+    // Each extraction clears only its named component.
     // NOLINTBEGIN(bugprone-use-after-move)
     auto key = std::move(value).release_key();
     auto data = std::move(value).release_value();

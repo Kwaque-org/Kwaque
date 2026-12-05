@@ -122,9 +122,8 @@ class scheduler final : public runtime::reactor_affine {
 public:
     using callback = seastar::noncopyable_function<void() noexcept>;
 
-    // Reserves future monotonic-ID headroom only. It deliberately does not
-    // consume pending-event capacity because a replacement may reuse the slot
-    // released by canceling its currently queued event.
+    // Reserves future monotonic-ID headroom only, not pending-event capacity: a
+    // replacement may reuse the slot its cancel releases.
     class event_id_reservation final {
     public:
         event_id_reservation() noexcept = default;
@@ -212,17 +211,15 @@ public:
     [[nodiscard]] runtime::result<bool> cancel(event_id id) noexcept;
 
     [[nodiscard]] runtime::result<bool> step();
-    // Executes at most `maximum_events` ready events and returns normally when
-    // the batch is exhausted. Callers that need reactor fairness can yield
-    // explicitly between batches without changing simulation event order.
+    // Executes at most `maximum_events` ready events and returns when the batch
+    // is exhausted.
     [[nodiscard]] runtime::result<std::uint64_t>
     run_ready_batch(std::uint64_t maximum_events);
     [[nodiscard]] runtime::result<std::uint64_t> run_ready();
     [[nodiscard]] runtime::result<std::optional<runtime::monotonic_time>>
     advance_to_next();
-    // Advances and executes through `target` in caller-sized batches. If the
-    // batch fills first, time remains at the last executed deadline; callers
-    // may yield and invoke it again.
+    // Advances and executes through `target` in caller-sized batches; if a
+    // batch fills first, time stays at the last executed deadline.
     [[nodiscard]] runtime::result<std::uint64_t> run_until_batch(
       runtime::monotonic_time target, std::uint64_t maximum_events);
     [[nodiscard]] runtime::result<std::uint64_t>
@@ -242,9 +239,8 @@ public:
     // teardown callback. Such a callback must release ownership and must not
     // apply the event's normal simulated effect.
     [[nodiscard]] bool discarding_failed_event() const;
-    // The virtual shard the last batch of run_ready_batch ran as. Such a
-    // batch never mixes shards, so the reactor tasks it woke all belong to
-    // this one; the other runners do not stop at a shard change.
+    // The virtual shard the last batch of run_ready_batch ran as; such a batch
+    // never mixes shards.
     [[nodiscard]] std::uint16_t last_batch_shard() const;
     // Schedules as virtual shard `shard`; schedule() uses the current one.
     [[nodiscard]] runtime::result<event_id> schedule_on(

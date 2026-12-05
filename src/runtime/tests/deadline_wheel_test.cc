@@ -54,7 +54,6 @@ struct probe final : wheel_entry {
     void (*then)(probe&) noexcept {nullptr};
 };
 
-// Drives a wheel as its alarm would: to each next expiry in turn.
 std::size_t run_until(deadline_wheel& wheel, monotonic_time until) {
     std::size_t touched = 0;
     for (;;) {
@@ -85,7 +84,6 @@ TEST(DeadlineWheelTest, AddsFutureDeadlinesAndRefusesPastOnes) {
       insertion::due);
     EXPECT_FALSE(past.linked());
 
-    // Within the clock's current tick: already due.
     probe same_tick;
     EXPECT_EQ(
       wheel.insert(
@@ -157,8 +155,7 @@ TEST(DeadlineWheelTest, AMaximumWaitEndsAtItsBucketUpToAnEighthEarly) {
     EXPECT_LE(*read.ended_at, deadline);
 }
 
-// A wait shorter than the finest level's span rounds up like an exact one:
-// only a coarser level's bucket may end it early.
+// A wait shorter than the finest level's span rounds up like an exact one.
 TEST(DeadlineWheelTest, AShortMaximumWaitEndsNoMoreThanAnEighthEarly) {
     for (const std::uint64_t wait_us : {1'600U, 2'500U, 7'900U, 40'000U}) {
         current = monotonic_time{10'000 * millisecond + 900'000};
@@ -178,8 +175,6 @@ TEST(DeadlineWheelTest, AShortMaximumWaitEndsNoMoreThanAnEighthEarly) {
     }
 }
 
-// A driver that has fallen behind leaves the wheel's clock short of the
-// time: a deadline already passed is still due, not linked.
 TEST(DeadlineWheelTest, ADeadlinePassedWhileTheDriverLagsIsDue) {
     current = at_ms(1000);
     deadline_wheel wheel{current};
@@ -220,7 +215,6 @@ TEST(DeadlineWheelTest, ParksBeyondTheHorizonAndStillEndsExactly) {
     ASSERT_EQ(
       wheel.insert(far, deadline, precision::exact, current),
       insertion::linked);
-    // Its first bucket is the top level's farthest, within the horizon.
     const auto first = wheel.next_expiry(current);
     ASSERT_TRUE(first);
     EXPECT_LE(first->nanoseconds(), 263 * second);
@@ -240,7 +234,6 @@ TEST(DeadlineWheelTest, AParkedDeadlineCollectedLateEndsAtOnce) {
       wheel.insert(
         far, monotonic_time{300 * second}, precision::exact, current),
       insertion::linked);
-    // The alarm rang long after the parked bucket and the deadline.
     current = monotonic_time{400 * second};
     EXPECT_EQ(wheel.expire(current, SIZE_MAX), 1U);
     ASSERT_TRUE(far.ended_at);
@@ -248,8 +241,6 @@ TEST(DeadlineWheelTest, AParkedDeadlineCollectedLateEndsAtOnce) {
     EXPECT_TRUE(wheel.empty());
 }
 
-// Tasks of many delays, some due together: each runs exactly once, at or
-// after its delay.
 TEST(DeadlineWheelTest, EveryTaskEndsOnceAtOrAfterItsDelay) {
     current = at_ms(0);
     deadline_wheel wheel{current};
@@ -284,8 +275,6 @@ TEST(DeadlineWheelTest, EveryTaskEndsOnceAtOrAfterItsDelay) {
     EXPECT_TRUE(wheel.empty());
 }
 
-// What an expiry that arms another deadline arms it on, and the deadlines it
-// arms.
 struct follow_up_state final {
     deadline_wheel* wheel{nullptr};
     std::deque<probe> entries;
@@ -308,8 +297,7 @@ void arm_follow_up(probe&) noexcept {
 }
 
 // An expiry that arms another deadline never lands it in a bucket still
-// being emptied (the wheel asserts that in debug builds), and a long seeded
-// history of inserts, cancels and expiries keeps every ending exact.
+// being emptied (the wheel asserts that in debug builds).
 TEST(DeadlineWheelTest, SeededHistoriesKeepEveryEndingExact) {
     std::uint64_t state = 0x6b77617175650005ULL;
     auto next = [&state](std::uint64_t bound) {
@@ -436,7 +424,6 @@ TEST(DeadlineWheelTest, WorkStaysProportionalToTheEntriesThatEnd) {
         static_cast<void>(wheel.cancel(entry));
     EXPECT_EQ(ended, reads);
     EXPECT_LE(most_in_one_call, budget);
-    // Each idle wait is touched once, when it ends; no cancelled append is.
     EXPECT_LE(static_cast<double>(touched), 1.01 * static_cast<double>(ended));
 }
 
@@ -471,9 +458,7 @@ TEST(DeadlineWheelTest, InsertsCancelsAndExpiriesAllocateNothing) {
 }
 
 // Segment lifetimes beyond the top level, from just past it to a year: each
-// is parked and placed again on the way, and each ends within a tick after
-// its deadline, having been touched once per level and once per horizon it
-// was parked for.
+// is parked and placed again on the way.
 TEST(DeadlineWheelTest, ManyLifetimesBeyondTheTopLevelEndWithinOneTick) {
     current = monotonic_time{987'654'321};
     deadline_wheel wheel{current};
@@ -485,8 +470,6 @@ TEST(DeadlineWheelTest, ManyLifetimesBeyondTheTopLevelEndWithinOneTick) {
     deadlines.reserve(count);
     std::size_t allowed = 0;
     for (std::size_t index = 0; index != count; ++index) {
-        // Spread evenly between the shortest and the longest, plus an odd
-        // nanosecond count so no two share a tick boundary.
         const auto delay = shortest + (longest - shortest) / (count - 1) * index
                            + index * 7;
         deadlines.push_back(monotonic_time{current.nanoseconds() + delay});
@@ -511,7 +494,6 @@ TEST(DeadlineWheelTest, ManyLifetimesBeyondTheTopLevelEndWithinOneTick) {
     EXPECT_LE(touched, allowed);
 }
 
-// The driver over a manual alarm and clock.
 struct manual_clock final {
     [[nodiscard]] static monotonic_time now() noexcept { return current; }
 };
@@ -548,7 +530,6 @@ TEST(DeadlinesTest, ARingTouchesAtMostItsBudgetAndArmsForNowWhenWorkRemains) {
     current = at_ms(5);
     std::vector<std::size_t> ended_per_ring;
     while (deadlines.alarm().armed()) {
-        // Work left over is resumed at once: the alarm is armed for now.
         EXPECT_EQ(deadlines.alarm().armed(), current);
         const auto before = deadlines.size();
         deadlines.alarm().ring();
@@ -559,8 +540,6 @@ TEST(DeadlinesTest, ARingTouchesAtMostItsBudgetAndArmsForNowWhenWorkRemains) {
     EXPECT_FALSE(deadlines.armed());
 }
 
-// What an owner keeps of its shard's deadlines arms entries on them and reads
-// their clock, and arming and cancelling through it allocate nothing.
 TEST(DeadlinesTest, AHandleArmsOnItsDeadlinesAndAllocatesNothing) {
     current = at_ms(10);
     test_deadlines deadlines{256};

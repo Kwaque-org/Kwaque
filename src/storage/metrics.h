@@ -27,11 +27,9 @@ using placement_reader
 using tail_reads_reader
   = seastar::noncopyable_function<std::uint64_t() noexcept>;
 
-// One registration per shard, aggregated over a bounded startup-bound set,
-// and the shard's placement and its reads into a tail when a reader of each
-// is given. No path, object identity or unbounded device labels. Sources
-// outlive this object; its destructor unregisters all callbacks before
-// destroying captures.
+// One registration per shard: no path, object identity or unbounded device
+// labels. Sources outlive this object; its destructor unregisters all callbacks
+// before destroying captures.
 class storage_metrics final : public runtime::shard_affine {
 public:
     explicit storage_metrics(

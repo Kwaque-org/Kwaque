@@ -65,45 +65,24 @@ inline constexpr std::size_t history_cut_lives = 3;
 // Segments one history creates; a creation past them does nothing.
 inline constexpr std::size_t maximum_history_segments = 8;
 
-// Where a run is cut: in each life, the device crashes once it has taken
-// this many operations that may have changed it, with whatever the life was
-// doing left as it stood. Between two such operations a crash leaves the
-// same device, so a sweep that takes every count takes every crash there is.
-// They are counted from where what is under test begins: in a life that
-// follows another, its start; in the first, the history's operation at
-// `from`, so that a store's first start and what a history only sets up are
-// not cut.
+// Where a run is cut: in each life, the device crashes once it has taken this
+// many operations that may have changed it, counted from where what is under
+// test begins. Between two such operations a crash leaves the same device, so a
+// sweep that takes every count takes every crash there is.
 struct history_cuts final {
     std::size_t from{0};
     std::array<std::optional<std::uint64_t>, history_cut_lives> at{};
 };
-// What a test looks at or does to the device around a crash, each called
-// with the number of the life: as the life's crash is about to be taken,
-// once it has returned, and before the start of a life that follows
-// another. `changes` is the device's count of operations it has applied that
-// may have changed it; a run that is cut needs it. A crash leaves the device
-// down: the owners it leaves running are still stopped, and change nothing
-// the next start reads; once they have stopped, the run brings the device
-// back for the next start.
-//
-// `told` is given every line the run's ledger writes, as it is told. And
-// `acknowledged` is called each time the run has been told that something is
-// durable: a creation, a request, a seal, a removal, a stop. Nothing new is
-// asked of the shard until it returns, so whatever it marks lies after
-// everything the lines before it report and before anything asked later.
-//
-// `asking` is called before the run asks the shard for a start, a stop or
-// one of the history's operations, and `ended` once what was asked has
-// ended, with whether it threw. A step that throws is the run's failure,
-// unless `ended` answers that it ends the life as a cut does: the device
-// crashes where it stands, and the lives after it start, read back and stop.
+// What a test looks at or does around each crash and step, called with the
+// life's number. A crash leaves the device down until the owners it left
+// running have stopped. `acknowledged` is called each time the run is told that
+// something is durable, and nothing new is asked until it returns. A step that
+// throws fails the run unless `ended` answers that it ends the life as a cut
+// does.
 using history_hook
   = seastar::noncopyable_function<seastar::future<>(std::uint32_t)>;
-// One thing a run asks of the shard: in which life, and for an operation
-// its place in the history; for a start or a stop, the place of the
-// operation that follows. After a start that follows a crash, the seals of
-// the segments the crash left recovering are asked for as one thing, with
-// the place of the operation that follows.
+// One thing a run asks of the shard: its life, and its operation's place in the
+// history.
 struct history_step final {
     enum class kind : std::uint8_t { start, operation, stop, seal };
     kind what{kind::operation};
@@ -121,30 +100,24 @@ struct history_hooks final {
     std::function<void(const history_step&)> asking;
     std::function<bool(const history_step&, bool)> ended;
 };
-// The engine's limits for a history: a small request's portion is placed
-// in the WAL and held in its segment's run, which a run of 16 KiB fills,
-// and a large one's is placed in its segment alone. So a history's requests
-// take both places, and its runs close every way a run can.
+// A small request is placed in the WAL and held in a run of 16 KiB, a large one
+// in its segment alone, so a history's runs close every way a run can.
 inline local_engine_config history_configuration() {
     auto config = engines::configuration();
     config.append.segment_placement_bytes = appends::middle_placement;
     config.append.held_run_bytes = byte_count{16_KiB};
     return config;
 }
-// What a caller changes of a run: the engine's limits, and how many
-// segments its history may create in all.
 struct history_settings final {
     local_engine_config engine{history_configuration()};
     std::size_t segments{maximum_history_segments};
-    // The sampler's part before each operation as well as at each start: the
-    // device stays healthy for as long as a run takes, as a sampler on its
-    // interval keeps it, and a removal keeps its data file as a spare.
+    // The sampler's part before each operation too: the device stays healthy
+    // for as long as a run takes.
     bool sampled_each_operation{false};
 };
 struct history_report final {
     engine_ledger::verdict verdict{engine_ledger::verdict::holds};
     std::string about;
-    // The shard's lives: each began with a start.
     std::uint32_t lives{0};
     // The most segments that took appends at one time.
     std::uint32_t writable{0};
@@ -161,20 +134,10 @@ struct history_report final {
 };
 
 // One run of a history over one shard's storage, with a ledger of what its
-// caller did and was told. The history's operations are run in order, each
-// waited for one scheduler event at a time; a cut, the crash operation and
-// the restart operation end a life, and the next begins with a start that is
-// given the catalog the ledger's own knowledge makes. After every start
-// that follows a life, each segment is looked for under its two names and
-// read back: through a session when the table lets one in, and always as the
-// device holds its data file. After a start that follows a crash, each
-// segment the crash left unsealed is then sealed at its recovered boundary,
-// as its owner of segments seals it, and read back again through what the
-// seal answered it is opened against.
-//
-// A cut ends the history's operations: the lives after it only start, read
-// back and stop. step(pending) advances one scheduler event and says whether
-// it did; a cut is looked for between two of them.
+// caller did and was told. A cut, the crash operation or the restart operation
+// ends a life. Each start after a life is given the catalog the ledger's
+// knowledge makes; every segment is read back, and each one a crash left
+// unsealed is sealed at its recovered boundary and read back again.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -229,12 +192,8 @@ public:
         co_return report;
     }
 
-    // A start on the store another run of this driver left, wherever that
-    // run ended, and everything read back. `told` is what that run's ledger
-    // was told, a line a call; the lines from `answered` on are heard
-    // without their answers, as their caller stood who had asked and not yet
-    // heard. Whatever had no result by then has none: the start is given the
-    // catalog that knowledge makes, as after a crash.
+    // A start on the store another run left, and everything read back. The
+    // lines of `told` from `answered` on are heard without their answers.
     seastar::future<history_report>
     check(std::span<const std::string> told, std::size_t answered) {
         history_report report;
@@ -409,13 +368,11 @@ private:
     [[nodiscard]] std::uint64_t changed() {
         return hooks_.changes ? hooks_.changes() : 0;
     }
-    // Counts the device's changes from here on, unless they are counted.
     void count() {
         if (counting_) return;
         counting_ = true;
         base_ = changed();
     }
-    // Whether the device has taken as many changes as this life's cut says.
     [[nodiscard]] bool cut_reached() {
         return cut_ && counting_ && changed() - base_ >= *cut_;
     }
@@ -462,8 +419,7 @@ private:
         co_return false;
     }
 
-    // A start with the catalog the ledger's knowledge makes. False when the
-    // cut came first.
+    // A start with the catalog the ledger's knowledge makes.
     seastar::future<bool> begin() {
         if (life_ != 0) ledger_.restart();
         catalog_.clear();
@@ -495,11 +451,9 @@ private:
              reserve_,
              budget_},
             settings_.engine));
-        // As a broker's start: the store step first, then the engine. As
-        // the owner of segments: what a segment is opened against from a
-        // publication the shard changed after its seal.
-        // Its closure is the coroutine's own copy: nothing reads the
-        // temporary after the first suspension.
+        // As a broker's start: the store step first, then the engine. Its
+        // closure is the coroutine's own copy: nothing reads the temporary
+        // after the first suspension.
         auto starting = [this](this auto) -> seastar::future<engine_start> {
             co_await store_step();
             co_return co_await engine_->start(
@@ -530,9 +484,7 @@ private:
         co_return true;
     }
     // The store's inspection over its devices, as a broker's start runs it
-    // before the engine's: it removes what interrupted publications left,
-    // and an inspection after it finds no temporary but a WAL file's, which
-    // the WAL takes in.
+    // before the engine's.
     seastar::future<> store_step() {
         seastar::abort_source abort;
         codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -578,7 +530,7 @@ private:
         engine_->placement()->sampled(pools, Clock::now());
     }
 
-    // A stop with nothing left unanswered. False when the cut came first.
+    // A stop with nothing left unanswered.
     seastar::future<bool> stop() {
         auto stopping = engine_->stop();
         if (!co_await reach(stopping)) {
@@ -667,9 +619,7 @@ private:
         if (auto* segment = find(request.generation)) segment->writable = false;
         return false;
     }
-    // The sealed extent a removal was asked with, as a line among the
-    // ledger's: a start that lists the segment as expiring lists it with
-    // the same.
+    // The sealed extent a removal was asked with, as a line among the ledger's.
     void note_authorized(
       std::uint64_t generation, const segment_immutable_expectation& sealed) {
         std::string text = "removal " + std::to_string(generation);
@@ -729,7 +679,6 @@ private:
         return nullptr;
     }
 
-    // One operation. False when the cut came first.
     seastar::future<bool> apply(history_operation operation) {
         auto* table = engine_->table();
         if (settings_.sampled_each_operation) sample();
@@ -772,11 +721,10 @@ private:
                    std::move(wire),
                    std::move(accepted),
                    std::move(stages.result)});
-                // Its acceptance, and the group formation that starts, run
-                // to where they wait on the device before anything else is
-                // asked, as the driver lets every operation do. Otherwise a
-                // timed preemption decides whether the next request joins
-                // its group, and the same history writes other bytes.
+                // Acceptance and group formation run to where they wait on the
+                // device before anything else is asked; otherwise a timed
+                // preemption decides grouping, and the same history writes
+                // other bytes.
                 co_await drive_.lifecycle(seastar::make_ready_future<>());
             }
             co_return true;
@@ -931,12 +879,8 @@ private:
         co_return true;
     }
 
-    // Every segment the shard holds as recovering, sealed at its recovered
-    // boundary R under a decision of the run's own, the expectation its seal
-    // answered kept as what it is opened against, and read back. A segment
-    // the start kept for a place is taken in once a seal frees one, so the
-    // segments are gone through again until a pass seals none. False when
-    // the cut came first.
+    // Seals every recovering segment at its recovered boundary and reads it
+    // back, until a pass seals none.
     seastar::future<bool> seal_recovered() {
         for (bool sealed_any = true; sealed_any;) {
             sealed_any = false;
@@ -968,8 +912,6 @@ private:
         co_return true;
     }
 
-    // Every segment the ledger knows: where its directory is, and what is
-    // read of it.
     seastar::future<> read_back_all() {
         for (auto& segment : segments_) {
             const auto own = take(
@@ -991,11 +933,9 @@ private:
             }
         }
     }
-    // What a session is given of a segment, and every request reported
-    // durable where its receipt said in the data file as the device holds
-    // it, where that holds them all: after a start, which wrote what only
-    // the WAL held, and once the segment is sealed or recovered. Before
-    // that a run its segment holds may keep reported requests unwritten.
+    // Reported requests are checked in the device's data file only after a
+    // start or once the segment is sealed or recovered: before that a run may
+    // keep them unwritten.
     seastar::future<> read_back(held& segment, bool started) {
         // Everything a reader may be shown.
         constexpr std::uint64_t everything = 1U << 20U;
@@ -1089,7 +1029,6 @@ private:
     std::uint32_t temporaries_{0};
 };
 
-// One run of `history` over a store that was never used.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,

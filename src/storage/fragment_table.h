@@ -17,12 +17,9 @@
 
 namespace kwaque::storage {
 
-// A table of at most `capacity` elements, made once, in fragments that each
-// stay one allocation in every charge profile and are each reserved at their
-// final size when it is made, so that nothing a push or a drop does
-// allocates or frees. One pass drops the elements a predicate names and
-// keeps the rest in the order they were added. Elements are copied in place,
-// where nothing may throw. A table moved from is empty, with no capacity.
+// At most `capacity` elements, in fragments each reserved at its final size
+// when made, so no push or drop allocates or frees. Elements are copied in
+// place, where nothing may throw.
 template<typename T>
 class fragment_table final {
     static_assert(
@@ -97,7 +94,6 @@ public:
     [[nodiscard]] const T& operator[](std::uint32_t at) const noexcept {
         return fragments_[at / per_][at % per_];
     }
-    // An element kept, to change in place.
     [[nodiscard]] T& operator[](std::uint32_t at) noexcept { return slot(at); }
     // Requires room. The fragment it lands in was reserved whole.
     void push(const T& value) noexcept {
@@ -108,7 +104,6 @@ public:
         fragments_[size_ / per_].push_back(value);
         ++size_;
     }
-    // Drops every element `dropped` names, in one pass, and says how many.
     template<typename Dropped>
     std::uint32_t drop(Dropped dropped) noexcept {
         std::uint32_t kept = 0;

@@ -19,12 +19,9 @@ inline constexpr std::size_t segment_leaf_step_bytes{
 //
 // over 48 bytes: the leaf in its canonical form, the logical span's begin
 // and end as little-endian u64, and the batch's semantic digest in its
-// canonical form. A batch folds where its completed fact is derived: as its
-// branch is published durable while the segment is written, and from the
-// block a seal's walk verifies, so a live seal and a seal of the same blocks
-// recovered from the file give the same leaf. A batch that is lost,
-// duplicated or out of order changes every later value. An empty segment's
-// leaf is the start value. Nothing here allocates or suspends.
+// canonical form. A live seal and a seal of the same blocks recovered from the
+// file give the same leaf; a batch that is lost, duplicated or out of order
+// changes every later value. Nothing here allocates or suspends.
 class segment_content_leaf final {
 public:
     constexpr segment_content_leaf() noexcept = default;

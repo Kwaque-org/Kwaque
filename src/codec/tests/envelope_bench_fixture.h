@@ -42,9 +42,8 @@ struct envelope_body_reader final {
 };
 
 // Both sides cross this translation-unit boundary. The checked baseline keeps
-// the same ownership, validation, work, admission and cleanup responsibilities,
-// using native scalar loads/stores and the configured comparison CRC engine.
-// It is an alternative checked mechanism, not a whole-system performance floor.
+// the same ownership, validation, work and cleanup, with native scalar
+// loads/stores and the comparison CRC engine.
 [[nodiscard]] result<unverified_envelope_prefix> checked_prefix_read(
   const bytes::fragmented_buffer_parser&,
   const limits&,

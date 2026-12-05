@@ -57,9 +57,8 @@ Id id(char value) {
     return Id::make(bytes).value();
 }
 
-// Put scalar presence before allocations, grow repeated children beyond their
-// inline slot, and exercise both native tag-dispatch paths. A non-minimal tag
-// retains the same field number and is permitted by the wire profile.
+// Scalar presence before allocations, repeated children beyond their inline
+// slot, and both native tag-dispatch paths.
 std::string allocation_request(bool nonminimal, bool packed) {
     const auto tag = [nonminimal](std::uint32_t field, unsigned type) {
         auto wire = fixture::varint((std::uint64_t{field} << 3U) | type);
@@ -441,8 +440,8 @@ TEST(ControlCodecTest, MaximumPayloadAndOwningCapacitiesFitTheCombinedProof) {
       decoded->value.data());
     EXPECT_EQ(value.build.version.size(), 4093U);
     EXPECT_EQ(value.capabilities.formats.size(), 32U);
-    // This fixture forces a heap string; the array pointers are also actual
-    // allocation bases. No SSO or subview pointer is passed to the allocator.
+    // This fixture forces a heap string: no SSO or subview pointer is passed to
+    // the allocator.
     const auto served = ::malloc_usable_size(
                           const_cast<char*>(value.build.version.data()))
                         + ::malloc_usable_size(

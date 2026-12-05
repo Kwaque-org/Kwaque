@@ -23,12 +23,8 @@
 
 namespace kwaque::codec {
 
-// A caller-owned allowance, passed by value. The charge function must be a
-// nonallocating, nondecreasing served-capacity bound verified for its
-// allocator. There is no default profile and no automatic reservation or
-// refund. Other producer-owned resources, including resources hidden behind
-// native deleters, are already excluded from these remainders; costs are not
-// allocator introspection.
+// A caller-owned allowance, passed by value. There is no default profile and
+// no automatic reservation or refund.
 struct decode_budget final {
     byte_count operation_remaining;
     byte_count metadata_remaining;
@@ -74,8 +70,7 @@ concept synchronous_decode_callback
     && owning_decode_result<std::invoke_result_t<Callback&, Args...>>::value;
 
 // Constructed only after the helper has acquired one mark. Callback code must
-// preserve that mark and balance its own nested marks; depth is not an identity
-// token that can detect replacing a mark at the same depth.
+// preserve that mark and balance its own nested marks.
 class parser_transaction_guard final {
 public:
     parser_transaction_guard(
@@ -194,13 +189,8 @@ private:
 
 } // namespace detail
 
-// Callbacks are synchronous and return reviewed owning values. The checks
-// reject known direct borrows/native futures; they do not inspect arbitrary
-// aggregates. Every returned member must own its lifetime, and no asynchronous
-// work or externally published mutation may escape the callback. The parser
-// stays alive, unmoved and exclusively accessed; nested transactions balance
-// their own marks. The callback owner bounds its synchronous work and any
-// further allocations.
+// Callbacks are synchronous and return reviewed owning values; no asynchronous
+// work or externally published mutation may escape the callback.
 template<typename Callback>
 requires detail::
   synchronous_decode_callback<Callback, bytes::fragmented_buffer_parser&>
@@ -228,10 +218,8 @@ requires detail::
     return decoded;
 }
 
-// Admit this parser's whole backing as one input owner before structural
-// shares. Retain the backing, descriptor and possible share-control
-// reservations for the parent's lifetime, including after failed children:
-// first sharing can promote its native ownership permanently. Do not call this
+// Retain the backing, descriptor and possible share-control reservations for
+// the parent's lifetime, including after failed children. Do not call this
 // again for an aliased child.
 [[nodiscard]] inline result<decode_budget> reserve_decode_input(
   const bytes::fragmented_buffer_parser& input,
@@ -262,14 +250,8 @@ requires detail::
       bounds, budget, cost->backing, *metadata, context, *start);
 }
 
-// budget has already reserved the parent's backing/descriptors/potential share
-// controls. This helper charges only additional child descriptors, and passes
-// the reduced allowance by value. The caller accounts further callback
-// allocations and keeps reservations for returned owners; no implicit refunds
-// are performed. Callback errors use the supplied absolute child context, never
-// relative offsets. Neither parent nor child may be moved/replaced by the
-// callback, and the parent cannot be accessed through another alias while the
-// child is decoded.
+// This helper charges only additional child descriptors. The parent cannot be
+// accessed through another alias while the child is decoded.
 template<typename Callback>
 requires detail::synchronous_decode_callback<
   Callback,

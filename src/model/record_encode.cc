@@ -47,8 +47,7 @@ struct copy_shape final {
 };
 
 // Uniform bounded tails make the exact worst-case allocation count independent
-// of how fields are split. A fresh descriptor reservation avoids growth during
-// emission; publication transfers that same storage without an allocation.
+// of how fields are split.
 seastar::future<codec::result<copy_shape>> choose_shape(
   byte_count total,
   codec::cooperative_work& work,

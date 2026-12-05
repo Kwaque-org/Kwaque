@@ -27,8 +27,7 @@
 namespace kwaque::storage {
 
 // The most spares a shard keeps of WAL files: every WAL file it keeps but
-// its head (see wal_writer_config::retained_files). And of segments' data
-// files on one data device, and how many unless configured.
+// its head. And of segments' data files on one data device.
 inline constexpr std::uint32_t maximum_wal_spares = maximum_retained_wal_files
                                                     - 1;
 inline constexpr std::uint32_t maximum_segment_spares = 64;
@@ -37,7 +36,6 @@ static_assert(maximum_wal_spares <= maximum_segment_spares);
 
 // What a start found in a spare directory.
 struct local_spares_found final {
-    // Kept to be made into later files.
     std::uint32_t adopted{0};
     // Spares that could not be kept, beyond the bound or of no size a new
     // file can be made from: removed unread.
@@ -49,22 +47,12 @@ struct local_spares_found final {
 // The spares one shard keeps of one kind on one device: files a removal
 // gave back instead of unlinking them, each kept to be made into a later
 // file, so that the later file's writes overwrite blocks that are already
-// written and its syncs need no allocation metadata. A spare is never
-// read: a file made of one is written from its start, and what it holds of
-// its old life carries another identity, at which every scan stops.
+// written and its syncs need no allocation metadata. A spare is never read.
 //
-// This is the one owner of its directory. A move in renames the file,
-// syncs the directory the name left and, once for the moves of one turn,
-// the spare directory; a move out renames the spare and syncs the spare
-// directory, and the caller syncs its destination after that. Moves and
-// syncs run inside one turn at a time, so nothing makes a name in one of
-// two directories durable before the other directory has let go of it. A
-// crash leaves the file under one of its names, or, where each directory is
-// made durable apart, under none: a spare lost, never one file under two
-// names, which a later file made of the spare would overwrite.
-//
-// `Identity` names a spare by the identity its file had last, which is
-// never used again: a WAL incarnation or a segment's directory name.
+// Moves and syncs run inside one turn at a time, so nothing makes a name in
+// one of two directories durable before the other directory has let go of
+// it. A crash leaves the file under one of its names, or under none: never
+// one file under two names.
 template<runtime::file_system_backend Backend, typename Identity>
 class local_spares final : public runtime::shard_affine {
     static_assert(
@@ -78,8 +66,7 @@ public:
           : local_spare_kind::segment;
 
     // `spec` outlives this owner. A bound of zero keeps no spare. Given
-    // `whole`, a spare is a file of exactly that many bytes: no file of
-    // another size is moved in.
+    // `whole`, a spare is a file of exactly that many bytes.
     local_spares(
       Backend& files,
       const local_device_spec& spec,
@@ -97,8 +84,7 @@ public:
     // The latch of spec's device that the owner of these spares shares with
     // every owner there (device_latch): from here a rename, unlink,
     // directory making or directory sync of the spares that fails the
-    // device is kept there in the step that met it. Its stats, listings and
-    // inspections are reads.
+    // device is kept there.
     void share_device_latch(device_latch_ptr latch) noexcept {
         assert_current();
         latch_ = std::move(latch);
@@ -131,12 +117,9 @@ public:
     }
 
     // Inside a turn: moves the regular file at `from` in under `name`, and
-    // syncs the directory `from` lies in. False, with nothing kept, when the
-    // spares are full, when nothing is at `from`, when it is not a whole
-    // file, when a spare holds the name already, or when the spares would
-    // hold more than `within` bytes with it: the caller then removes the
-    // file itself. settle() makes the moves of the turn durable in the
-    // spare directory.
+    // syncs the directory `from` lies in. False, with nothing kept, when it
+    // cannot be kept: the caller then removes the file itself. settle()
+    // makes the moves of the turn durable in the spare directory.
     [[nodiscard]] seastar::future<runtime::result<bool>> move_in(
       const runtime::file_path& from,
       Identity name,
@@ -179,10 +162,8 @@ public:
         unsettled_ = true;
         co_return true;
     }
-    // Inside a turn: where a spare made in place is made under `name`, its
-    // directory made first. Once the caller has made, written and flushed
-    // it there, kept() takes it in, and settle() makes its name durable with
-    // the turn's others.
+    // Inside a turn: where a spare made in place is made under `name`. Once
+    // the caller has made, written and flushed it there, kept() takes it in.
     [[nodiscard]] seastar::future<runtime::result<runtime::file_path>>
     place(const Identity& name, codec::cooperative_work& work) {
         assert_current();
@@ -191,7 +172,6 @@ public:
         co_return path(name);
     }
     // Inside a turn: takes in the spare of `bytes` made at place(name).
-    // False, with nothing kept, when the spares are full.
     bool kept(const Identity& name, byte_count bytes) noexcept {
         assert_current();
         if (size_ >= bound_) return false;
@@ -212,9 +192,7 @@ public:
     }
     // Inside a turn: moves the oldest spare to `to`, a name in a directory
     // its caller syncs only after this returns, and syncs the spare
-    // directory. Its bytes, or none when there is no spare. A spare that is
-    // gone is passed over; one whose move failed is dropped, and stays for
-    // the next start to find.
+    // directory. Its bytes, or none when there is no spare.
     [[nodiscard]] seastar::future<runtime::result<std::optional<byte_count>>>
     take(const runtime::file_path& to, codec::cooperative_work& work) {
         assert_current();
@@ -241,8 +219,7 @@ public:
         co_return output{std::optional<byte_count>{}};
     }
     // Inside a turn: removes the oldest spares until `keep` are left, with
-    // no directory sync: what space they hold goes back to the device. A
-    // spare already gone counts as removed.
+    // no directory sync.
     [[nodiscard]] seastar::future<runtime::result<void>>
     trim(std::uint32_t keep, codec::cooperative_work& work) {
         assert_current();
@@ -259,8 +236,7 @@ public:
     }
     // Inside a turn, at a start: keeps the spares the directory holds whose
     // size `fits` accepts, up to the bound, and removes the other spares
-    // unread. A name that is no spare's is left and counted, as is anything
-    // that is no regular file. A shard with no spare directory has none.
+    // unread.
     template<std::predicate<byte_count> Fits>
     [[nodiscard]] seastar::future<runtime::result<local_spares_found>>
     adopt(Fits fits, codec::cooperative_work& work) {
@@ -343,7 +319,6 @@ public:
         }
         if (const auto done = detail::settled(failed); !done)
             co_return output{runtime::failure(done.error())};
-        // The directory was there: nothing need make it again.
         ready_ = true;
         co_return found;
     }
@@ -372,7 +347,6 @@ private:
         else
             return parse_local_segment_spare(name);
     }
-    // The spare directory, made once in this process.
     seastar::future<runtime::result<void>>
     prepare(codec::cooperative_work& work) {
         if (ready_) co_return runtime::result<void>{};

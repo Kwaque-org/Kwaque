@@ -28,25 +28,21 @@ namespace kwaque::bytes {
 class fragmented_buffer_parser;
 
 // Structural ceilings for a published buffer. They bound the work any single
-// buffer can impose on iteration, export, and parsing regardless of how it was
-// built, and are internal defaults rather than configuration.
+// buffer can impose on iteration, export, and parsing.
 inline constexpr std::size_t max_buffer_fragments = 1024;
 inline constexpr byte_count max_buffer_bytes{
   max_buffer_fragments * maximum_contiguous_allocation_bytes};
-// Matches the supported Linux vectored-I/O limit. Export also applies the
-// caller's independent vector and byte limits.
+// Matches the supported Linux vectored-I/O limit.
 inline constexpr std::size_t max_scatter_vectors = 1024;
 
 // A stable, nonallocating, nondecreasing upper-bound function verified for the
-// caller's allocator profile. It charges served capacity for a requested
-// allocation, not shard RSS.
+// caller's allocator profile.
 using allocation_charge_fn = byte_count (*)(byte_count) noexcept;
 
 struct buffer_allocation_cost final {
     byte_count backing;
     byte_count descriptors;
     byte_count share_controls;
-    // Largest individual charge among the reported components.
     byte_count largest_allocation;
     item_count fragments;
 
@@ -54,8 +50,8 @@ struct buffer_allocation_cost final {
 };
 
 // Cost queries cover recorded backing, descriptor capacity and possible raw
-// deleter promotion. Any other resources retained by an opaque native deleter
-// remain the producer's accounting responsibility; they cannot be introspected.
+// deleter promotion; what an opaque native deleter retains is the producer's to
+// account.
 
 // A borrowed read-only window onto one fragment's bytes. Valid only while the
 // buffer that produced it is alive and untrimmed.
@@ -80,11 +76,9 @@ private:
     std::size_t size_{0};
 };
 
-// Where a bounded scatter export stopped so the next batch resumes exactly
-// where the previous one ended. The first successful export binds the cursor
-// to that buffer and its presentation generation. Moving from, replacing, or
-// trimming the originating buffer invalidates the cursor. A cursor is usable
-// only during the lifetime of its originating buffer object.
+// Where a bounded scatter export stopped, so the next batch resumes exactly
+// there. Moving from, replacing, or trimming the originating buffer invalidates
+// the cursor.
 class fragmented_buffer;
 
 class scatter_cursor final {
@@ -177,14 +171,9 @@ private:
 };
 
 // A move-only sequence of owning fragments whose bytes are immutable once
-// published. Every fragment owns its backing storage, so a share or slice stays
-// valid after the buffer it came from is destroyed. Construction and mutation
-// of content belong to fragmented_buffer_builder; the operations here either
-// observe bytes or adjust which of the owned bytes this buffer presents.
-//
-// One owner at a time: the type is move-only and is never moved to another
-// shard; an explicit deep copy carries its bytes there. Its const view may be
-// lent for one awaited call on another shard, which reads it in place.
+// published; a share or slice stays valid after the buffer it came from is
+// destroyed. Never moved to another shard: an explicit deep copy carries its
+// bytes there.
 class fragmented_buffer final {
 private:
     struct owned_fragment final {
@@ -239,19 +228,16 @@ public:
     };
 
     fragmented_buffer() noexcept = default;
-    // Moves reset the source rather than leaving its size behind. A memberwise
-    // move would move the fragments but copy the total, so the source would
-    // claim bytes it no longer holds and every size-driven operation on it
-    // would read past what exists.
+    // Moves reset the source: a memberwise move would copy the total, so the
+    // source would claim bytes it no longer holds.
     fragmented_buffer(fragmented_buffer&& other) noexcept;
     fragmented_buffer& operator=(fragmented_buffer&& other) noexcept;
     fragmented_buffer(const fragmented_buffer&) = delete;
     fragmented_buffer& operator=(const fragmented_buffer&) = delete;
     ~fragmented_buffer() = default;
 
-    // External temporary buffers may have writable aliases. Copy them into
-    // frozen backing so publication is actually immutable through every owner.
-    // Empty fragments are dropped from the resulting presentation.
+    // External temporary buffers may have writable aliases, so they are copied
+    // into frozen backing.
     [[nodiscard]] static result<fragmented_buffer>
     copy_from_fragment(const fragment_type& fragment);
     [[nodiscard]] static result<fragmented_buffer>
@@ -277,27 +263,19 @@ public:
     }
 
     // Conservative charges under a nonnull verified profile function, without
-    // allocating, sharing or changing the buffer. Includes descriptor capacity
-    // retained by earlier trims and one potential share control per fragment;
-    // aliases are not deduplicated. This is not allocator introspection or an
-    // admission decision. The function must never charge less than requested.
+    // allocating, sharing or changing the buffer. Aliases are not deduplicated.
     [[nodiscard]] result<buffer_allocation_cost>
     allocation_cost(allocation_charge_fn charge) const noexcept;
 
-    // Bounded accounting for cooperative owners. The range beginning at zero
-    // includes the physical descriptor allocation (even for an empty buffer);
-    // other ranges include only their backing and possible share controls.
-    // Sum disjoint consecutive ranges to obtain the whole-buffer charge.
+    // The range beginning at zero includes the descriptor allocation; sum
+    // disjoint consecutive ranges to obtain the whole-buffer charge.
     [[nodiscard]] result<buffer_allocation_cost> allocation_cost(
       std::size_t first,
       std::size_t count,
       allocation_charge_fn charge) const noexcept;
 
-    // Charges touched backing and potential share controls. A whole-buffer
-    // share reserves one descriptor block; partial slices cover old and new
-    // descriptor blocks during bounded growth.
-    // It excludes the parent's descriptors. A zero-length slice has zero cost
-    // and makes no charge-function calls, even if the parent retains capacity.
+    // Charges touched backing and potential share controls, excluding the
+    // parent's descriptors. A zero-length slice has zero cost.
     [[nodiscard]] result<buffer_allocation_cost> slice_allocation_cost(
       byte_count offset,
       byte_count length,
@@ -315,9 +293,8 @@ public:
         return const_iterator{fragments_.cend()};
     }
 
-    // Zero-copy: the result references the same bytes through independent
-    // ownership. Not const because taking a share converts fragment ownership
-    // to a counted form, which the source records.
+    // Zero-copy. Not const: taking a share converts fragment ownership to a
+    // counted form.
     [[nodiscard]] fragmented_buffer share() {
         fragmented_buffer shared;
         shared.fragments_.reserve_back(fragments_.size());
@@ -332,26 +309,19 @@ public:
     [[nodiscard]] result<fragmented_buffer>
     share(byte_count offset, byte_count length);
 
-    // Deep copy of the presented bytes into fresh allocator-sized chunks.
-    // Existing fragmentation is deliberately coalesced so a hostile or
-    // accidental tiny-fragment layout does not multiply payload allocations.
+    // Deep copy of the presented bytes, coalesced into fresh allocator-sized
+    // chunks.
     [[nodiscard]] fragmented_buffer copy() const;
 
-    // Adjust which owned bytes this buffer presents. Fragments emptied by the
-    // adjustment are dropped, and an exhausted buffer becomes the canonical
-    // empty representation.
+    // Fragments emptied by the adjustment are dropped.
     [[nodiscard]] result<void> trim_front(byte_count bytes);
     [[nodiscard]] result<void> trim_back(byte_count bytes);
 
-    // Returns at most max_vectors entries, never more than max_scatter_vectors,
-    // and never more than max_bytes bytes, resuming from and advancing
-    // `cursor`. A fragment larger than the remaining byte budget is emitted
-    // partially and the cursor stops inside it. No bytes are copied and no
-    // linearization happens. The batch owns shared claims on every exported
-    // span, so it remains valid if this buffer is trimmed, moved, or destroyed.
-    // Conversion to mutable native iovec belongs inside the I/O adapter.
-    // Rejection leaves the cursor unchanged. Exhausting the presentation
-    // generation space rejects further exports with resource_exhausted.
+    // At most max_vectors entries, never more than max_scatter_vectors, and
+    // never more than max_bytes bytes, resuming from and advancing `cursor`.
+    // The batch owns shared claims on every exported span, so it outlives
+    // trims, moves and destruction of this buffer. Rejection leaves the cursor
+    // unchanged.
     [[nodiscard]] result<scatter_batch> export_scatter(
       std::size_t max_vectors, byte_count max_bytes, scatter_cursor& cursor);
 
@@ -360,9 +330,8 @@ public:
     [[nodiscard]] result<fragment_type> linearize(byte_count max_bytes) const;
     [[nodiscard]] result<byte_count> copy_to(std::span<char> destination) const;
 
-    // Produces an independent native packet after coalescing tiny source
-    // fragments into bounded deep-copy chunks. Packet exposes mutable storage,
-    // so the source and all published shares remain immutable.
+    // Produces an independent native packet; the source and all published
+    // shares remain immutable.
     [[nodiscard]] result<seastar::net::packet> copy_to_packet() const;
 
     [[nodiscard]] bool content_equals(std::string_view bytes) const noexcept;

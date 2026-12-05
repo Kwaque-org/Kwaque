@@ -451,10 +451,8 @@ SEASTAR_TEST_CASE(storage_metrics_register_bounded_families_and_rollback_oom) {
     });
 }
 
-// With a reader of the shard's placement, every placement family registers
-// beside the sources' and reads the append owner's statistics at each
-// scrape: what only grows as a counter, what stands now as a gauge. With a
-// reader of the table's reads into a tail, that counter registers too.
+// Every placement family registers beside the sources' and reads the append
+// owner's statistics at each scrape.
 SEASTAR_TEST_CASE(storage_metrics_read_the_placement_at_each_scrape) {
     co_await with_budget(
       [](
@@ -468,8 +466,6 @@ SEASTAR_TEST_CASE(storage_metrics_read_the_placement_at_each_scrape) {
                          storage_statistics statistics;
                          const std::array sources{
                            metric_source{&statistics, &budget}};
-                         // Each field its own value, in the order of the
-                         // families' ids.
                          local_append_statistics placed;
                          placed.portions = {1, 2};
                          placed.portion_bytes = {3, 4};
@@ -484,8 +480,6 @@ SEASTAR_TEST_CASE(storage_metrics_read_the_placement_at_each_scrape) {
                          placed.held_runs = 17;
                          placed.unsynced_bytes = 18;
                          placed.unsynced_files = 19;
-                         // What the shard's table counted of reads
-                         // into a tail.
                          std::uint64_t tail_reads = 20;
                          storage_metrics metrics{
                            sources,
@@ -558,7 +552,6 @@ SEASTAR_TEST_CASE(storage_metrics_read_the_placement_at_each_scrape) {
                          BOOST_CHECK_EQUAL(
                            value(metric_id::storage_tail_device_reads_total),
                            20U);
-                         // A later scrape reads what stands then.
                          placed.held_bytes = 4096;
                          tail_reads = 21;
                          BOOST_CHECK_EQUAL(

@@ -24,9 +24,8 @@ using namespace kwaque::storage;
 using namespace kwaque::storage::testing::store_contract;
 using namespace kwaque::simulation::testing::local_store_fixture;
 
-// What the fake has applied that may change the device: every object's
-// writes, flushes, truncations, renames, removals and directory
-// operations, and the objects it holds and has made.
+// What the fake has applied that may change the device, and the objects it
+// holds and has made.
 struct counted_mutations final {
     fake_file_system* files;
     std::optional<std::uint64_t> operator()() const {
@@ -77,17 +76,13 @@ private:
     std::shared_ptr<std::uint64_t> beyond_;
 };
 
-// The file a contract asks about before the write it sets to fail, and the
-// writes the fake had been asked for to it then, found by a run with nothing
-// set to fail. Creation order is deterministic, so a later environment makes
-// the file the same object, and its next write is the one to fail. With
-// `point` another operation is counted, flushes or others.
+// Found by a run with nothing set to fail: creation order is deterministic, so
+// a later environment makes the file the same object. With `point` another
+// operation is counted.
 struct write_target final {
     std::uint64_t object{0}, writes{0};
     runtime::builtin_fault_point point{
       runtime::builtin_fault_point::file_write};
-    // The contract's question for the run that finds the file: nothing is
-    // set to fail.
     auto finder(fake_file_system& files) {
         return [this, &files](const runtime::file_path& path) {
             const auto found = take(
@@ -168,9 +163,8 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_created_ahead) {
     });
 }
 
-// A prepared segment's activation has the open of its data file refused
-// for want of permission: a run with nothing failing finds the file and its
-// opens first.
+// A prepared segment's activation has the open of its data file refused for
+// want of permission.
 SEASTAR_TEST_CASE(segment_lifecycle_fake_activation_fails_device) {
     const auto detail = runtime::file_failure_detail::permission;
     write_target found{.point = runtime::builtin_fault_point::file_open};
@@ -240,9 +234,8 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_sealed_in_slots) {
       {.handles = 48});
 }
 
-// The run's write as its segment is let go fails for want of space, and
-// the seal writes it from the WAL. A run with nothing failing finds that
-// write's file and count first.
+// The run's write as its segment is let go fails for want of space, and the
+// seal writes it from the WAL.
 SEASTAR_TEST_CASE(segment_lifecycle_fake_running_seal_of_held) {
     write_target found;
     co_await with_local_store([&found](auto& files, auto&&... shared) {
@@ -272,9 +265,8 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_running_seal_of_held) {
                runtime::file_failure_detail::no_space))))}});
 }
 
-// The segment's second group's write meets no space, and so does the
-// seal's first write after it. A run with nothing failing finds that
-// write's file and count first.
+// The segment's second group's write meets no space, and so does the seal's
+// first write after it.
 SEASTAR_TEST_CASE(segment_lifecycle_fake_running_seal_without_room) {
     write_target found;
     co_await with_local_store([&found](auto& files, auto&&... shared) {
@@ -303,7 +295,6 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_running_seal_without_room) {
                runtime::file_failure_detail::no_space))))}});
 }
 
-// A run of many seals: room in the trace for every event.
 SEASTAR_TEST_CASE(segment_lifecycle_fake_failure_seals_collected) {
     co_await with_local_store(
       [](auto&&... shared) {
@@ -320,9 +311,7 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_concurrent_seals_decide) {
     });
 }
 
-// The decision file of the first failure seal, found by a run that only
-// decides it; the next run makes the same file as the same object and fails
-// its first unlink.
+// The first failure seal's decision file fails its first unlink.
 SEASTAR_TEST_CASE(segment_lifecycle_fake_failure_seal_unlink_failed) {
     write_target found{.point = runtime::builtin_fault_point::file_remove};
     co_await with_local_store([&found](auto& files, auto&&... shared) {
@@ -530,7 +519,6 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_retry_lookups_through_seal) {
 }
 
 // The seal's last flush of the segment's data file fails, after its detach.
-// A run with nothing failing finds the file and that flush first.
 SEASTAR_TEST_CASE(segment_lifecycle_fake_seal_failed_after_detach) {
     write_target found{.point = runtime::builtin_fault_point::file_flush};
     co_await with_local_store([&found](auto& files, auto&&... shared) {
@@ -568,10 +556,8 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_seal_outcome_facts) {
     });
 }
 
-// A failure seal's index bundle, and the one after it, fail for want of
-// space at the sync of the segment's directory of bundles: the first run,
-// with nothing failing, finds that directory and its syncs before the seal;
-// the seal's retry bundle syncs it once, and its index bundle next.
+// A failure seal's index bundle, and the one after it, fail for want of space
+// at the sync of the bundles' directory.
 SEASTAR_TEST_CASE(segment_lifecycle_fake_failure_seal_index_published) {
     write_target found{.point = runtime::builtin_fault_point::directory_sync};
     // What the budget holds once the sealed owner is closed, in the run
@@ -626,11 +612,8 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_failure_seal_index_published) {
     }
 }
 
-// A live seal's index bundle fails at the sync of the segment's directory
-// of bundles, as a failure seal's does above, once for want of space and
-// once for its device: the first run, with nothing failing, finds that
-// directory and its syncs before the seal; the seal's retry bundle syncs it
-// once, and its index bundle next.
+// A live seal's index bundle fails at the sync of the bundles' directory, once
+// for want of space and once for its device.
 SEASTAR_TEST_CASE(segment_lifecycle_fake_live_seal_index_told) {
     using storage::testing::segment_lifecycle_contract::index_fault;
     write_target found{.point = runtime::builtin_fault_point::directory_sync};
@@ -754,10 +737,8 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_seal_slot_before_turn) {
         });
 }
 
-// The segment's next write after its first request fails for the device:
-// the requests in flight behind it end above the prefix the failed segment
-// reports. A run with nothing failing finds that write's file and count
-// first.
+// The requests in flight behind a failed write end above the prefix the failed
+// segment reports.
 SEASTAR_TEST_CASE(segment_lifecycle_fake_failed_write_above_prefix) {
     write_target found;
     co_await with_local_store([&found](auto& files, auto&&... shared) {
@@ -801,9 +782,7 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_removal_against_transitions) {
     });
 }
 
-// The failure seal's sealed publication, found by a run with nothing
-// failing: the next run makes it as the same object and fails its rename
-// for want of space.
+// The failure seal's sealed publication fails its rename for want of space.
 SEASTAR_TEST_CASE(segment_lifecycle_fake_failure_seal_pointer_uncertain) {
     write_target found{.point = runtime::builtin_fault_point::file_rename};
     co_await with_local_store([&found](auto& files, auto&&... shared) {
@@ -850,10 +829,8 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_revoked_in_flight) {
     });
 }
 
-// The unlink of the segment's data file fails once. A first environment
-// finds the file: creation order is deterministic, so the later ones make
-// it the same object. Once for a segment the table had let go, whose
-// removal is found again by its name, and once for one it still held.
+// The unlink of the segment's data file fails once, for a segment the table had
+// let go and for one it still held.
 SEASTAR_TEST_CASE(segment_lifecycle_fake_removal_retried) {
     std::uint64_t object = 0;
     co_await with_local_store(
@@ -907,10 +884,8 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_removal_retried) {
     }
 }
 
-// A data device's segment alignment is what its files need, at least 4 KiB: a
-// device that reports 512 B takes 4 KiB, and 32 KiB is the largest at which
-// every footer fits. A device whose files need 64 KiB is refused, with the
-// limit and what it needs, before any segment is made on it.
+// A device's segment alignment is what its files need, from 4 KiB to 32 KiB;
+// one that needs 64 KiB is refused before any segment is made on it.
 SEASTAR_TEST_CASE(local_segment_lifecycle_fake_device_alignment) {
     for (const std::uint32_t reported : {512U, 4096U, 32'768U, 65'536U}) {
         auto values = config_values({}, store_profile);

@@ -16,10 +16,8 @@ namespace kwaque::runtime {
 inline constexpr std::size_t inline_subscription_bytes = 32;
 
 // Whether `source` keeps a subscription of `Callback` inside the
-// subscription, with no allocation: the callback takes the abort's reason,
-// so it is stored as it is, and it fits the subscription's own buffer. A
-// callback that takes nothing is wrapped in another, larger function, which
-// is always allocated.
+// subscription, with no allocation. A callback that takes nothing is always
+// allocated.
 template<typename Callback>
 inline constexpr bool inline_abort_callback
   = std::is_invocable_v<Callback&, std::exception_ptr>
@@ -31,9 +29,8 @@ inline constexpr bool inline_abort_callback
     && alignof(Callback) <= alignof(void*)
     && std::is_nothrow_move_constructible_v<Callback>;
 
-// Subscribes `callback` to `source`'s abort, which calls it at most once with
-// the abort's reason: nothing for a plain abort. Every subscription is made
-// here, so that none allocates.
+// Subscribes `callback` to `source`'s abort. Every subscription is made here,
+// so that none allocates.
 template<typename Callback>
 [[nodiscard]] seastar::optimized_optional<seastar::abort_source::subscription>
 subscribe(seastar::abort_source& source, Callback&& callback) {

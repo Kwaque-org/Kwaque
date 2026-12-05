@@ -480,7 +480,6 @@ SEASTAR_TEST_CASE(segment_reader_fake_crowded_reads) {
           const auto spec = specification(root, {1, 1}, 68);
           const std::array specs{spec};
           ownership_input owner{specs};
-          // The reads the fake device has had of the segment's data.
           const auto reads = [&files, &spec] {
               const auto path
                 = storage::testing::sparse_index_contract::data_path(spec);
@@ -502,8 +501,7 @@ SEASTAR_TEST_CASE(segment_reader_fake_crowded_reads) {
 }
 
 namespace {
-// What the fake device says of one file: the object it is, and the reads it
-// has had.
+// What the fake device says of one file: its object and the reads it has had.
 storage::testing::segment_reader_contract::device_probe
 probe_file(fake_file_system& files, const runtime::file_path& path) {
     const auto found = take(
@@ -515,8 +513,8 @@ probe_file(fake_file_system& files, const runtime::file_path& path) {
         fake_file_test_access::occurrences(
           files, found, runtime::builtin_fault_point::file_read))};
 }
-// One store on the fake device for the two cases below, each of which runs
-// once to learn what to fail and once more with that failing.
+// Each case below runs once to learn what to fail and once more with that
+// failing.
 template<typename Case>
 seastar::future<>
 with_reader_store(environment_config configuration, Case run) {

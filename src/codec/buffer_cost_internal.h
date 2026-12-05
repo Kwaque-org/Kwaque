@@ -16,9 +16,7 @@
 
 namespace kwaque::codec::detail {
 
-// Borrow the owner's immutable buffer for this joined scan. Divide native
-// descriptor queries before their synchronous loops; charge descriptor history
-// once, including an empty buffer that retains descriptor storage. Keeping the
+// Borrow the owner's immutable buffer for this joined scan. Keeping the
 // coroutine body visible lets each owning caller retain allocation elision.
 [[nodiscard]] inline seastar::future<result<bytes::buffer_allocation_cost>>
 buffer_input_cost(

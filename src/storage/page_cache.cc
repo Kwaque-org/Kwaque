@@ -31,10 +31,8 @@ void cache_account::make_room(std::uint64_t need) noexcept {
     while (need > capacity - used) {
         const auto before = used;
         const bool evicted = queues.evict(spent);
-        // An eviction frees a value's bytes, and of a value that holds none
-        // it frees nothing. Then, and when nothing could be evicted, what
-        // is only remembered gives way: the oldest first, a bounded number
-        // a request.
+        // Of a value that holds no bytes an eviction frees nothing. Then, and
+        // when nothing could be evicted, what is only remembered gives way.
         if ((!evicted || used == before) && !queues.forget_oldest(spent))
             return;
     }

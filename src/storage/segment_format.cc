@@ -26,8 +26,7 @@ codec::error at(
 }
 constexpr codec::envelope_extent_limits header_limits{
   byte_count{64_KiB}, byte_count{64_KiB}};
-// A segment header's layout: its fixed body padded to the alignment, where
-// the segment's data starts.
+// The fixed body padded to the alignment, where the data starts.
 result<aligned_envelope_layout> header_layout(
   storage_alignment alignment, const codec::limits& policy) noexcept {
     return aligned_envelope_layout::make(
@@ -293,7 +292,6 @@ public:
 } // namespace detail
 
 result<fragmented_buffer> segment_block::child() const {
-    // Copies `output.size()` bytes at `offset` out of the validated envelope.
     const auto read = [this](std::size_t offset, std::span<char> output) {
         std::size_t at = 0, copied = 0;
         for (auto fragment : bytes_) {
@@ -699,9 +697,8 @@ struct block_reader final {
     }
 };
 
-// Everything block_reader checks of the block itself, and of its child only
-// what the child's fixed header says against the block. The envelope's body
-// checksum, verified before this runs, covers the child's exact bytes.
+// Checks the block and its child's fixed header against it; the verified body
+// checksum covers the child's exact bytes.
 struct block_checker final {
     segment_block_expectation expected;
     std::uint64_t start;
@@ -773,9 +770,8 @@ struct block_checker final {
           72);
         if (!extent) co_return codec::failure(extent.error());
 
-        // The child, where the block says it lies: its prefix names an
-        // assigned batch of exactly the stated length, and its fixed header
-        // is the first thing in its body.
+        // The child's prefix names an assigned batch of exactly the stated
+        // length.
         auto child_context = context;
         child_context.origin = context.origin
                                + segment_block_fixed_bytes.value();
@@ -875,9 +871,7 @@ struct block_checker final {
     }
 };
 
-// What peek_segment_block_stamps() reads of a body whose checksums held: the
-// segment and the position it claims, then its stamps. The rest of the body
-// is passed over undecoded.
+// Reads the segment, its claimed position and stamps; the rest is undecoded.
 struct stamp_reader final {
     segment_context segment;
     storage_alignment alignment;
@@ -1118,9 +1112,7 @@ seastar::future<codec::result<decoded_segment_block>> decode_segment_block(
     std::optional<codec::result<complete_block_descriptor>> descriptor;
     byte_count length;
     {
-        // Validate once, then restore the cursor so the exact verified outer
-        // envelope can be retained. The envelope decoder joins all inner
-        // owners before returning.
+        // Validate once, then rewind to retain the exact verified envelope.
         codec::detail::parser_transaction_guard rewind{input, depth};
         const auto initial = input.bytes_consumed();
         descriptor.emplace(

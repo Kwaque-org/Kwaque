@@ -275,9 +275,7 @@ deadline_wheel::expire(monotonic_time now, std::size_t budget) noexcept {
         const bool parked = (entry->flags_ & parked_flag) != 0;
         const bool early = (entry->flags_ & may_end_early_flag) != 0;
         entry->flags_ &= static_cast<std::uint8_t>(~parked_flag);
-        // Still ahead: an exact deadline, or any parked one, is placed again.
-        // A parked deadline already passed (its bucket was collected late)
-        // ends now rather than parking again.
+        // A parked deadline already passed ends now rather than parking again.
         if (entry->tick_ > clock_ && (parked || !early)) {
             place(*entry);
             continue;

@@ -19,9 +19,7 @@ namespace kwaque::runtime::detail {
 inline constexpr invariant_id fragmented_buffer_adoption_invariant{
   "KQ-FRAGMENTED-BUFFER-ADOPTION"};
 
-// Runtime-I/O-only destructive ownership transfer. It deliberately has no
-// public forwarding API: concrete native adapters consume and adopt fragments
-// without exposing writable storage to callers.
+// Runtime-I/O-only destructive ownership transfer.
 class fragmented_buffer_io_access final {
 public:
     class consumer final {
@@ -102,8 +100,7 @@ public:
     }
 
     // Appends newly returned native storage without copying its payload or
-    // allocating replacement backing. This remains an internal I/O boundary:
-    // callers can observe only immutable bytes after the buffer is published.
+    // allocating replacement backing.
     [[nodiscard]] static kwaque::result<void> append_adopted(
       bytes::fragmented_buffer& buffer,
       seastar::temporary_buffer<char> fragment,

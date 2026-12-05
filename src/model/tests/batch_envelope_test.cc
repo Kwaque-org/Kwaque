@@ -111,8 +111,7 @@ model::producer_stream_binding binding(
       .value();
 }
 
-// `count` dense records, each with a null key and a value of `payload` bytes
-// (null when zero), their times one apart from the base.
+// `count` dense records, each with a null key and a value of `payload` bytes.
 std::string records(std::size_t count, std::size_t payload) {
     std::string all;
     for (std::uint64_t delta = 0; delta < count; ++delta) {
@@ -235,9 +234,6 @@ fragmented_buffer decode_then_assign(
       .value();
 }
 
-// The derived body CRC equals a full CRC over the assigned body at every
-// record region length the derivation was frozen for, and at every length
-// bit up to 8 MiB.
 TEST(BatchEnvelopeTest, DerivedBodyCrcEqualsAFullCrcAtEveryLengthBit) {
     std::vector<std::size_t> lengths{
       7, 15, 16, 17, 4095, 4096, 65535, 65536, 1_MiB, 8_MiB};
@@ -270,8 +266,6 @@ TEST(BatchEnvelopeTest, DerivedBodyCrcEqualsAFullCrcAtEveryLengthBit) {
     }
 }
 
-// The assigned envelope is decode-then-assign's: byte for byte under codec
-// none; under LZ4 the same batch, with the client's record bytes kept.
 TEST(BatchEnvelopeTest, AssignedInPlaceAsDecodeThenAssignWouldBe) {
     for (const bool compressed : {false, true}) {
         for (const std::size_t width : {1UL, 67UL, 64_KiB}) {
@@ -314,8 +308,6 @@ TEST(BatchEnvelopeTest, AssignedInPlaceAsDecodeThenAssignWouldBe) {
     }
 }
 
-// The record region moves without a copy: after one 216-byte fragment, the
-// assignment presents the very bytes the verified envelope held.
 TEST(BatchEnvelopeTest, RecordRegionIsSharedNeverCopied) {
     for (const std::size_t width : {3UL, 67UL, 200UL, 201UL, 64_KiB}) {
         SCOPED_TRACE(width);
@@ -345,9 +337,6 @@ TEST(BatchEnvelopeTest, RecordRegionIsSharedNeverCopied) {
     }
 }
 
-// A binding other than the expected one and a span past the largest end are
-// refused before anything is written, leaving the envelope as it was; a
-// consumed envelope is refused too.
 TEST(BatchEnvelopeTest, RefusalsLeaveTheEnvelopeAsItWas) {
     const auto wire = submitted(4, 10, false);
     auto envelope = verified(wire);
@@ -377,8 +366,6 @@ TEST(BatchEnvelopeTest, RefusalsLeaveTheEnvelopeAsItWas) {
     EXPECT_EQ(consumed.error(), errc::invalid_argument);
 }
 
-// An optional header extension is not carried: the assigned header is a
-// fresh 32 bytes, and the assignment equals the one without the extension.
 TEST(BatchEnvelopeTest, AssignedHeaderCarriesNoExtension) {
     const model::range_logical_end base{55};
     auto plain_envelope = verified(submitted(2, 20, false));
@@ -391,8 +378,6 @@ TEST(BatchEnvelopeTest, AssignedHeaderCarriesNoExtension) {
     EXPECT_EQ(output, flat(plain.bytes()));
 }
 
-// The verification refuses a submission whose assigned body, 16 bytes
-// longer, would exceed the body cap, which a decode alone accepts.
 TEST(BatchEnvelopeTest, VerificationRefusesAnAssignedBodyOverItsCap) {
     const auto wire = submitted(1, 820, false);
     const auto body = wire.size() - 32U;
@@ -428,9 +413,7 @@ TEST(BatchEnvelopeTest, VerificationRefusesAnAssignedBodyOverItsCap) {
     }
 }
 
-// Whether `value` passes the codec's own check of a buffer under `policy`:
-// its backing, its fragments and its largest allocation, as every later step
-// that takes the assigned bytes checks them.
+// Whether `value` passes the codec's own check of a buffer under `policy`.
 bool passes_buffer_check(
   const fragmented_buffer& value, const codec::limits& policy) {
     const auto cost = value.allocation_cost(charge).value();
@@ -447,12 +430,6 @@ bool passes_buffer_check(
            && policy.validate_allocation(cost.largest_allocation).has_value();
 }
 
-// The retained cap is checked on the assigned form's backing, as the codec
-// measures it: the submission is one exact fragment, which the assignment
-// keeps whole after a fragment of its own. One byte short of that backing,
-// the verification refuses the submission at its record region; at it, the
-// submission verifies, and its assigned form passes the codec's check under
-// the same cap.
 TEST(BatchEnvelopeTest, VerificationRefusesAnAssignedFormOverTheRetainedCap) {
     const auto wire = submitted(1, 820, false);
     auto loose = verified(wire, wire.size());
@@ -484,10 +461,6 @@ TEST(BatchEnvelopeTest, VerificationRefusesAnAssignedFormOverTheRetainedCap) {
     }
 }
 
-// A record region of exactly the fragment cap, its first fragment shared
-// with the header and fixed body, is refused at the region: its assigned
-// form, one fragment more, would pass the cap. One fragment fewer verifies
-// and assigns to exactly the cap, which the codec's check takes.
 TEST(BatchEnvelopeTest, VerificationRefusesAnAssignedFormOverTheFragmentCap) {
     constexpr std::size_t width = 256;
     const auto policy = codec::limits::defaults();
@@ -521,7 +494,6 @@ TEST(BatchEnvelopeTest, VerificationRefusesAnAssignedFormOverTheFragmentCap) {
     }
 }
 
-// Verification refuses what decoding refuses, with the same error.
 TEST(BatchEnvelopeTest, VerificationRefusesWhatDecodingRefuses) {
     const auto good = submitted(3, 30, false);
     std::vector<std::string> damaged;
@@ -559,11 +531,6 @@ TEST(BatchEnvelopeTest, VerificationRefusesWhatDecodingRefuses) {
     }
 }
 
-// The assigned bytes are an ordinary assigned envelope under any policy:
-// one narrower than the verification's that the batch satisfies decodes
-// them, and one it does not satisfy refuses them as it refuses the bytes
-// decode-then-assign writes, with the same error. The verification's own
-// limits travel with them.
 TEST(BatchEnvelopeTest, AssignedBytesDecodeUnderANarrowerPolicy) {
     for (const bool compressed : {false, true}) {
         SCOPED_TRACE(compressed);
@@ -590,9 +557,6 @@ TEST(BatchEnvelopeTest, AssignedBytesDecodeUnderANarrowerPolicy) {
     }
 }
 
-// A bit flipped in the record region after the verification is not blessed:
-// the derived CRC follows the verified bytes, so the stored envelope fails
-// its next full decode, while an unflipped one decodes.
 TEST(BatchEnvelopeTest, AFlipAfterVerificationFailsTheNextDecode) {
     for (const bool compressed : {false, true}) {
         for (const bool flip : {false, true}) {
@@ -626,8 +590,6 @@ TEST(BatchEnvelopeTest, AFlipAfterVerificationFailsTheNextDecode) {
     }
 }
 
-// An allocation failure in the assignment throws and leaves the envelope as
-// it was; the next attempt assigns it.
 TEST(BatchEnvelopeTest, AllocationFailureLeavesTheEnvelopeAsItWas) {
 #if !defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
     GTEST_SKIP() << "ordinary allocation injection is disabled";
@@ -716,8 +678,6 @@ build(const history& made, codec::cooperative_work& work) {
     return builder.finalize(work, memory().operation_remaining).get().value();
 }
 
-// The incremental digest equals the one-shot digest on every history and
-// window size, and so does a verified envelope's under either codec.
 TEST(BatchEnvelopeTest, IncrementalDigestEqualsTheOneShotDigest) {
     seeded_stream draws{1101};
     const std::array windows{

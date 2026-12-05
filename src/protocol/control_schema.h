@@ -44,11 +44,8 @@ inline constexpr item_count control_compression_codecs{16};
 inline constexpr std::size_t control_scope_fields = 8;
 
 // Immutable schema policy, independent of generated message objects. Byte and
-// element ceilings intersect the caller's limits; they grant no new allowance.
-// Advertised numeric limits describe the peer and retain their absolute field
-// domains rather than being rewritten to the receiver's smaller limits.
-// Conditional broker/observed context, nonnil IDs, host rules, ordered
-// sets and independent expectations still require semantic validation.
+// element ceilings intersect the caller's limits. Advertised numeric limits
+// keep their absolute field domains.
 struct control_field final {
     std::uint32_t number;
     control_field_kind kind;

@@ -182,8 +182,7 @@ TEST(FrameCorruptionTest, ARejectedFrameNeverResynchronizesIntoFollowingMagic) {
             ASSERT_TRUE(input.peek_to(tail).has_value());
             EXPECT_EQ(tail, bad + last);
         }
-        // A fresh byte owner is the in-memory analogue of a new stream. The
-        // codec itself neither skips the bad bytes nor reconnects anything.
+        // A fresh byte owner is the in-memory analogue of a new stream.
         fragmented_buffer_parser fresh{fixture::fragmented(last, width)};
         const auto result = decode(fresh, work);
         ASSERT_TRUE(result.has_value());

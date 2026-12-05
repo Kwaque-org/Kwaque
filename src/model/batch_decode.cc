@@ -322,8 +322,7 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
     if (auto ready = work.poll(anchor); !ready)
         co_return codec::failure(ready.error());
     std::array<char, fixed_bytes.value()> fixed{};
-    // The inline fixed body can itself cross many fragments. Read small groups
-    // before performing its bounded scalar/factory checks without allocation.
+    // The inline fixed body can itself cross many fragments.
     for (std::size_t offset = 0; offset < fixed.size();) {
         const auto size = std::min<std::size_t>(32, fixed.size() - offset);
         if (
@@ -431,8 +430,7 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
           expanded->retained.share_controls);
         records = std::move(expanded->value);
         // The consumed encoded alias is gone, but its parent backing is still
-        // reserved. Reconcile that temporary alias, then reserve the raw owner
-        // and its separate validation parser before creating the share.
+        // reserved.
         remaining = codec::detail::consume_decode_budget(
           work.policy(),
           memory,
@@ -628,8 +626,7 @@ public:
             co_return codec::failure(outcome->error());
         }
         // This residual is prospective until the enclosing envelope destroys
-        // its temporary body alias and commits. Nothing escapes this callback
-        // early; the returned record region is the only new persistent owner.
+        // its temporary body alias and commits.
         const auto remaining = codec::detail::consume_decode_budget(
           work.policy(), original, backing, metadata, context, context.origin);
         KWAQUE_INVARIANT(

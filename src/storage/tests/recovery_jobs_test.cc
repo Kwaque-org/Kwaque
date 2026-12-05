@@ -33,9 +33,6 @@
 #include <vector>
 
 // The restart's job pool (storage::detail::run_recovery_jobs) on a real budget.
-// Each attempt reserves a set size of it at once and, when admitted, holds that
-// until a controller lets it go, as a restart job holds its reservations
-// while it reads and writes.
 namespace {
 using namespace kwaque;
 using namespace kwaque::storage;
@@ -176,7 +173,6 @@ struct pool final {
             if (!one.ended && !one.fails_at_once && one.slots <= full) ++count;
         return count;
     }
-    // Lets the oldest holder go.
     void release() {
         auto* next = holding.front();
         holding.pop_front();
@@ -184,14 +180,9 @@ struct pool final {
         next->released.set_value();
     }
     // Lets holders go one at a time once `full` slots are held, or after
-    // `patience` yields without that, until `finished`. A holder is let go
-    // only once the worker of the one let go before it has made its next
-    // attempt, or after `patience` yields without one, when it has no job
-    // left: so two jobs never end together and two workers never take fresh
-    // jobs together, in whatever order the reactor runs what a release
-    // wakes. A release with fewer than `full` slots held while two or more
-    // jobs that fit remain is lonely: the pool ran fewer jobs than its
-    // budget admits.
+    // `patience` yields without that, until `finished`, so two jobs never end
+    // together. A release with fewer than `full` slots held while two or more
+    // jobs that fit remain is lonely.
     seastar::future<> control(std::uint32_t full) {
         std::size_t waited = 0;
         while (!finished) {
@@ -224,7 +215,6 @@ struct pool final {
     std::function<void(std::size_t)> on_failure;
 };
 
-// Runs the pool's call beside its controller and answers the call.
 seastar::future<runtime::result<storage::detail::recovery_jobs_run>>
 run_with_control(
   pool& jobs,
@@ -243,10 +233,8 @@ run_with_control(
 }
 } // namespace
 
-// Sixteen jobs on eight workers under a budget that admits two. A job
-// refused beside another waits for a job to end and is tried again, so two
-// run at once until fewer than two remain; a pool that tried every refused
-// job again only once all workers ended would run them one at a time.
+// Sixteen jobs on eight workers under a budget that admits two: a refused job
+// waits for a job to end, so two run at once until fewer than two remain.
 SEASTAR_TEST_CASE(recovery_jobs_refused_job_waits_for_a_job) {
     co_await with_budget(2, [](workload_budget& budget) -> seastar::future<> {
         pool jobs{budget, 16};
@@ -258,7 +246,6 @@ SEASTAR_TEST_CASE(recovery_jobs_refused_job_waits_for_a_job) {
             BOOST_CHECK_EQUAL(one.admitted, 1U);
         }
         BOOST_CHECK_EQUAL(jobs.ended, 16U);
-        // Two held at every release until fewer than two jobs remained.
         BOOST_CHECK_EQUAL(jobs.lonely, 0U);
         BOOST_CHECK_LE(jobs.attempts, 3U * 16U);
         BOOST_CHECK_EQUAL(ran->attempts, jobs.attempts);
@@ -266,11 +253,8 @@ SEASTAR_TEST_CASE(recovery_jobs_refused_job_waits_for_a_job) {
     });
 }
 
-// Twelve jobs on eight workers; a holder outside the call keeps one of the
-// budget's three slots, so the call's jobs run two at once, and job 5 needs
-// all three. It ends refused, tried last alone, and every other job is done.
-// Before the first job ends, each worker tries at most its first job: one
-// refused beside another waits rather than moving to the next job.
+// A holder outside the call keeps one of three slots and job 5 needs all three:
+// it ends refused, and every other job is done.
 SEASTAR_TEST_CASE(recovery_jobs_job_too_large_alone_ends_refused) {
     co_await with_budget(3, [](workload_budget& budget) -> seastar::future<> {
         auto outside = budget.try_reserve(byte_count{slot_bytes});
@@ -297,9 +281,8 @@ SEASTAR_TEST_CASE(recovery_jobs_job_too_large_alone_ends_refused) {
     });
 }
 
-// Sixteen jobs on eight workers under a budget that admits two; while two
-// hold and the others wait, the caller aborts. No attempt starts after it,
-// and the call fails with the abort once the holders end.
+// While two hold and the others wait, the caller aborts: no attempt starts
+// after it.
 SEASTAR_TEST_CASE(recovery_jobs_abort_while_jobs_wait) {
     co_await with_budget(2, [](workload_budget& budget) -> seastar::future<> {
         pool jobs{budget, 16};
@@ -311,9 +294,6 @@ SEASTAR_TEST_CASE(recovery_jobs_abort_while_jobs_wait) {
           work,
           storage::detail::recovery_jobs_order::every_job,
           jobs.attempts_of());
-        // Until two hold and every worker has tried, then a while longer:
-        // a worker refused beside the holders waits, so no more attempts
-        // come while nothing ends.
         std::size_t yields = 0;
         while ((jobs.slots_used < 2 || jobs.attempts < 8) && yields < 10000) {
             co_await seastar::yield();
@@ -336,13 +316,8 @@ SEASTAR_TEST_CASE(recovery_jobs_abort_while_jobs_wait) {
     });
 }
 
-// Sixteen jobs on eight workers, taken in job order, under a budget that
-// admits two: jobs 0 and 1 hold, and jobs 2 to 7 are refused beside them
-// and wait. Job 0 throws once it is let go. The call answers that
-// exception, and only once every worker is joined: not while job 1 still
-// holds. Once job 1 is let go, failing for good, no job is tried again or
-// started: the throw stops them, and so does the first failure in job order,
-// whichever the pool takes in first.
+// Job 0 throws once let go: the call answers that exception only once every
+// worker is joined, and no job is tried again or started.
 SEASTAR_TEST_CASE(recovery_jobs_exception_answers_once_every_worker_joined) {
     co_await with_budget(2, [](workload_budget& budget) -> seastar::future<> {
         pool jobs{budget, 16};
@@ -356,7 +331,6 @@ SEASTAR_TEST_CASE(recovery_jobs_exception_answers_once_every_worker_joined) {
           work,
           storage::detail::recovery_jobs_order::first_failure,
           jobs.attempts_of());
-        // Every worker tried its first job: two hold, six were refused.
         for (std::size_t i = 0; jobs.attempts < 8 && i < patience; ++i)
             co_await seastar::yield();
         BOOST_REQUIRE_EQUAL(jobs.attempts, 8U);
@@ -395,13 +369,9 @@ SEASTAR_TEST_CASE(recovery_jobs_exception_answers_once_every_worker_joined) {
 }
 
 namespace {
-// The inventory's first failure in catalog order: twelve jobs on four
-// workers under a budget that admits two, job 6 failing for good when it is
-// tried. When it fails a job before it is waiting, refused beside others.
-// With `later`, that waiting job then fails for good too, after job 6 in
-// time but before it in order. The answer, read in job order as the
-// inventory reads it, is the first failure in that order; jobs before it
-// are done, and no job after job 6 starts once it failed.
+// The inventory's first failure in catalog order: with `later`, a waiting job
+// fails after job 6 in time but before it in order, and the answer is the first
+// in order.
 seastar::future<> first_failure_with_a_wait(bool later) {
     co_await with_budget(
       2, [later](workload_budget& budget) -> seastar::future<> {
@@ -459,11 +429,9 @@ seastar::future<> first_failure_with_a_wait(bool later) {
                  == (later ? errc::not_found : errc::corrupt_data));
           for (std::size_t i = 0; i < expected; ++i)
               BOOST_CHECK(jobs.jobs[i].ended && !jobs.jobs[i].outcome);
-          // The waiting job was tried again after job 6 failed.
           BOOST_CHECK_EQUAL(jobs.jobs[*waiting].admitted, 1U);
           BOOST_CHECK(jobs.jobs[*waiting].ended);
-          // No job after job 6 starts once it failed: those taken before
-          // it, at most one a worker, are all that ran.
+          // No job after job 6 starts once it failed.
           for (std::size_t i = 7; i < jobs.jobs.size(); ++i)
               BOOST_CHECK_EQUAL(jobs.jobs[i].attempts, 0U);
           BOOST_CHECK_GT(attempts_at_failure, 0U);
@@ -479,11 +447,8 @@ SEASTAR_TEST_CASE(recovery_jobs_first_failure_in_job_order_with_a_wait) {
     co_await first_failure_with_a_wait(true);
 }
 
-// Two jobs on two workers under a budget of three slots, each reserving one
-// slot and then two more. Each first attempt asks for the two while the
-// other holds its one, so both are refused beside the other and wait, and
-// then nothing runs: the first waiting job is woken and tried alone, and
-// its end wakes the other.
+// Both jobs are refused beside the other and wait; then the first waiting job
+// is tried alone, and its end wakes the other.
 SEASTAR_TEST_CASE(recovery_jobs_refused_together_tried_when_nothing_runs) {
     co_await with_budget(3, [](workload_budget& budget) -> seastar::future<> {
         std::array<std::size_t, 2> attempts{}, done{};
@@ -528,9 +493,8 @@ SEASTAR_TEST_CASE(recovery_jobs_refused_together_tried_when_nothing_runs) {
     });
 }
 
-// What the pool waits for: the budget's refusal, a file's own admission,
-// descriptors and a limit met for room. A file system out of space or quota
-// is not admission: a job that met it fails for good.
+// A file system out of space or quota is not admission: a job that met it fails
+// for good.
 SEASTAR_TEST_CASE(recovery_jobs_space_is_not_admission) {
     using runtime::file_failure_detail;
     const auto file = [](errc code, file_failure_detail detail) {

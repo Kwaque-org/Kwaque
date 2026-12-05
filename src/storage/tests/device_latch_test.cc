@@ -28,9 +28,8 @@ runtime::operation_error failed_with(file_failure_detail detail) {
     return runtime::make_file_error(runtime::file_failure_code(detail), detail);
 }
 
-// Each device has one latch, made the first time it is asked for and the
-// same one after; a store's devices fill the registry, and one more is
-// refused.
+// Each device has one latch; a store's devices fill the registry, and one more
+// is refused.
 TEST(DeviceLatchTest, OneLatchForEachDevice) {
     device_latches latches;
     const auto first = latches.of(device(1)).value();
@@ -48,10 +47,8 @@ TEST(DeviceLatchTest, OneLatchForEachDevice) {
     EXPECT_EQ(latches.of(device(1)).value().get(), first.get());
 }
 
-// Only a failure that fails the device (fails_device()) is kept, and only
-// the first: space, quota, descriptors, a refusal before dispatch and a
-// named answer that is no I/O failure leave it clear; permission refused,
-// an I/O failure of no named cause and the device's own are kept.
+// Only a failure that fails the device (fails_device()) is kept, and only the
+// first.
 TEST(DeviceLatchTest, KeepsTheFirstFailureOfTheDevice) {
     for (const auto kept :
          {file_failure_detail::read_only,
@@ -79,8 +76,7 @@ TEST(DeviceLatchTest, KeepsTheFirstFailureOfTheDevice) {
     }
 }
 
-// latched(): a step's outcome passes through unchanged, and its failure is
-// kept when it fails the device; with no latch nothing is kept.
+// With no latch nothing is kept.
 TEST(DeviceLatchTest, LatchedKeepsWhatFailsTheDevice) {
     const auto latch = seastar::make_lw_shared<device_latch>();
     const runtime::result<int> passed = latched(latch, runtime::result<int>{7});
@@ -107,9 +103,7 @@ TEST(DeviceLatchTest, LatchedKeepsWhatFailsTheDevice) {
       == file_failure_detail::permission);
 }
 
-// What a receipt checks, what a failed write or flush keeps and what an
-// owner that is handed a latch made already finds allocate nothing: the
-// allocator's injector is armed to fail the first allocation throughout.
+// The allocator's injector is armed to fail the first allocation throughout.
 TEST(DeviceLatchTest, CheckAndKeepAllocateNothing) {
     device_latches latches;
     const auto made = latches.of(device(1)).value();
@@ -136,14 +130,8 @@ TEST(DeviceLatchTest, CheckAndKeepAllocateNothing) {
 #endif
 }
 
-// The check every proof given from a device takes, latch_proof(): the
-// checkpoint's exposure, the control record's update, a decision's record
-// and a removal's answer. It reads the latch, clear or holding a failure,
-// and on a failure answers with a copy of it; an owner with no latch
-// passes. An owner that shares the latch copies its pointer, and a step's
-// failure, an unlink's among them, is kept through latched(). None of it
-// allocates: the allocator's injector is armed to fail the first allocation
-// throughout.
+// The check every proof given from a device takes, latch_proof(): a held
+// failure answers with a copy of it; an owner with no latch passes.
 TEST(DeviceLatchTest, ProofChecksAllocateNothing) {
     device_latches latches;
     const auto clear = latches.of(device(1)).value();
@@ -172,7 +160,6 @@ TEST(DeviceLatchTest, ProofChecksAllocateNothing) {
     EXPECT_TRUE(clear->failure().has_value());
     EXPECT_FALSE(injected);
 #if !defined(SEASTAR_DEFAULT_ALLOCATOR)
-    // The system allocator keeps no count.
     EXPECT_EQ(allocated, 0U);
 #else
     static_cast<void>(allocated);

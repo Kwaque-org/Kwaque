@@ -13,8 +13,7 @@
 namespace kwaque::codec {
 
 // Read-only joined borrow. The caller keeps input alive and unmoved until the
-// returned future completes, then owns its cleanup and final abort check.
-// No alias, payload copy or owner release occurs in this helper.
+// returned future completes.
 [[nodiscard]] inline seastar::future<result<crc32c::value_type>>
 crc32c_borrowed(
   const bytes::fragmented_buffer& input,
@@ -83,12 +82,7 @@ seastar::future<result<crc32c::value_type>> crc32c_borrowed(
   bytes::fragmented_buffer&&, cooperative_work&, crc32c::value_type, error)
   = delete;
 
-// The caller has admitted input backing/descriptors and the verified native
-// initialization peak against its remaining memory allowance. The checks here
-// use recorded buffer bounds, not allocator introspection or new admission.
-// Input transfers to the coroutine even on failure. work and its abort source
-// stay alive and exclusively used until completion; opaque input cleanup is
-// separately bounded by its owner. No input share or payload copy is created.
+// Input transfers to the coroutine even on failure.
 [[nodiscard]] seastar::future<result<crc32c::value_type>> crc32c_cooperatively(
   bytes::fragmented_buffer input,
   cooperative_work& work,

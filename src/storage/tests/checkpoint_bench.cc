@@ -68,12 +68,9 @@ struct native_driver final {
 model::range_routing_epoch routing() {
     return model::range_routing_epoch::make(1).value();
 }
-// The broker time every request is assigned at, as the segment fixture
-// stamps its blocks.
 constexpr runtime::wall_time request_time{1};
 
-// Handle credits of the append budget for everything but open segments: the
-// WAL writer and its rotation.
+// Handle credits of the append budget for everything but open segments.
 constexpr std::uint32_t other_handles = 32;
 
 // A store of interleaved segments: request i targets segment i % segments,
@@ -85,17 +82,14 @@ struct store_shape final {
     // WAL file capacity in aligned units of the WAL's 8 KiB, its header
     // included; zero is one file that holds every request.
     std::uint32_t file_units{0};
-    // The most WAL files the shard may hold: by default the most a shard
-    // can hold.
     std::uint32_t retained_files{maximum_retained_wal_files};
     [[nodiscard]] std::uint32_t requests() const noexcept {
         return segments * rounds;
     }
 };
 
-// The durable local path and the owner of its checkpoints. The control
-// owner, its allocator and the checkpoint owner are funded apart from the
-// appends, as a shard that bounds its WAL must fund them.
+// The control owner, its allocator and the checkpoint owner are funded apart
+// from the appends, as a shard that bounds its WAL must fund them.
 struct stack final {
     std::unique_ptr<control_type> control;
     std::unique_ptr<allocator_type> ids;
@@ -108,8 +102,6 @@ struct stack final {
     // Rotations the retained limit refused.
     std::vector<local_retention_pressure> refused;
 };
-// What the append path left for a restart, and what an owner supplies to
-// recovery independently of it: the segment catalog.
 struct written final {
     std::vector<fixture::extent_input> inputs;
     std::vector<local_segment_descriptor> descriptors;
@@ -187,8 +179,6 @@ seastar::future<> open_stack(
     cohort.maximum_wait = runtime::monotonic_duration{0};
     s.commit = take(wal_group_commit::make(*s.writer, writing, cohort));
     take(s.commit->template start<clock>(timer));
-    // As a shard does before it starts: the append budget must be able to
-    // hold every segment open at once, beside what the WAL needs.
     take(validate_segment_handles(
       writing,
       segment_writer_contract::configuration(),
@@ -197,8 +187,7 @@ seastar::future<> open_stack(
     placed.maximum_segments = selected.segments;
     placed.maximum_requests = 128;
     placed.policy = work.policy();
-    // Every group in the WAL, whose checkpoints this measures, and written
-    // at once: the store's layout is the one its runs measure.
+    // Every group in the WAL, whose checkpoints this measures.
     placed.segment_placement_bytes = byte_count{
       std::numeric_limits<std::uint64_t>::max()};
     placed.held_run_bytes = byte_count{};
@@ -221,8 +210,6 @@ seastar::future<> open_stack(
         config.retry_object = local_object_sequence::make(45 + f).value();
         config.policy = work.policy();
         config.admission.working_bytes = byte_count{1_MiB};
-        // Made with its device's latch from the append owner it is attached
-        // to.
         config.device_latch = take(
           s.append->device_latch_of(spec.owner.device()));
         s.segments.push_back(take(
@@ -293,8 +280,7 @@ seastar::future<> close_stack(stack& s) {
     take(failed.outcome());
 }
 
-// Request i, from acceptance to local durability. Its child's backing is
-// held only while it is appended, as a serial producer's would be.
+// Request i, from acceptance to local durability.
 seastar::future<> append_request(
   stack& s,
   written& store,
@@ -398,15 +384,12 @@ void print_io(const io_delta& io) {
       io.write_bytes);
 }
 
-// The p-th percentile of sorted samples, by the nearest rank.
 std::uint64_t percentile(const std::vector<std::uint64_t>& sorted, unsigned p) {
     if (sorted.empty()) return 0;
     const auto rank = (sorted.size() * p + 99) / 100;
     return sorted[std::max<std::size_t>(rank, 1) - 1];
 }
 
-// The largest aligned read window this allocator profile serves within one
-// contiguous allocation.
 byte_count admissible_window() {
     auto window = maximum_contiguous_allocation_bytes;
     while (charge(byte_count{window}).value()
@@ -442,7 +425,6 @@ register_io_class(seastar::scheduling_group group, std::string path) {
     });
 }
 
-// What one restart read to become ready.
 struct restart_sample final {
     io_delta io;
     std::uint64_t wal_scan_files{0}, prepares{0}, removed{0}, raised{0};
@@ -480,9 +462,8 @@ struct plan_view final {
     }
 };
 
-// The restart of a stopped store up to ready. The durable checkpoint, when
-// the store has one, is where the WAL scan starts and what each segment
-// resumes from; every WAL name below its file goes unread.
+// The durable checkpoint, when the store has one, is where the WAL scan
+// starts and what each segment resumes from.
 seastar::future<> run_restart(
   file_system& files,
   owner_type& owner,
@@ -613,13 +594,11 @@ seastar::future<> run_restart(
     require(
       published.complete,
       "a recovered segment was not flushed and published as recovering");
-    // The successor joins the files the scan found.
     require(
       owners.writer->retention().files == merged.wal.chain_files + 1,
       "the restarted writer does not count the chain it was handed");
 }
 
-// One store directory, its two budgets and their owners, for one body.
 struct environment final {
     file_system& files;
     owner_type& owner;
@@ -676,7 +655,6 @@ struct checkpoint_bench {
     }
 
 private:
-    // Each store of a body is a fresh directory under the case's own.
     template<typename Body>
     static seastar::future<> run_in(
       std::uint32_t segments,
@@ -684,9 +662,6 @@ private:
       runtime::production::timer& timer,
       const std::filesystem::path& directory,
       Body& body) {
-        // Appends are produce-path work, admitted as the local append
-        // benchmark admits them, within what their class has at this
-        // reactor's memory.
         const std::uint64_t owners = segments;
         auto producing = manager.acquire_workload(
           resource::workload_class::foreground_protocol);
@@ -703,16 +678,10 @@ private:
                  * segment_writer_handles(
                    segment_writer_contract::configuration()))},
           charge};
-        // Checkpoints, the control they replace and its allocator are
-        // metadata work, funded apart from the appends and bounded here far
-        // below them: every run of every case fits these tasks, bytes and
-        // handle credits, whatever the number of segments.
         workload_budget reserve{
           manager.acquire_workload(resource::workload_class::metadata),
           {.tasks = 64, .bytes = byte_count{8_MiB}, .handles = 16},
           charge};
-        // A restart: up to two segment walks and the WAL scan, each with its
-        // decode workspace, then the publications beside the successor.
         workload_budget restarting{
           manager.acquire_workload(resource::workload_class::metadata),
           {.tasks = 256, .bytes = byte_count{64_MiB}, .handles = 64},
@@ -834,11 +803,8 @@ checkpoint_cost(const environment& env, std::uint32_t segments) {
 
 // Whether a checkpoint is asked for around each measured request.
 enum class overlap : std::uint8_t {
-    // No checkpoint runs.
     quiet,
-    // A run is asked for just before each request and joined after it, so
-    // every request shares the device, and here the scheduling group too,
-    // with a publishing checkpoint.
+    // A run is asked for just before each request and joined after it.
     every_request,
     // Nobody asks: the checkpoint owner reclaims on its own as the WAL
     // rotates under a retained limit.
@@ -906,8 +872,6 @@ append_latency(const environment& env, std::uint32_t segments, overlap mode) {
         perf_tests::stop_measuring_time();
         out.io = since(env.files, before);
         env.files.sample.measuring = false;
-        // A last run once every segment synced, also for the one a
-        // rotation may have left in flight.
         co_await sync_all(s);
         static_cast<void>(take(co_await s.checkpoint->request()));
         out.rotations = s.writer->statistics().rotations;
@@ -969,8 +933,6 @@ seastar::future<restart_sample> restart_after(
             store.wal_files = s.writer->statistics().rotations + 1;
             require(store.wal_files > 1, "the store's WAL stayed in one file");
             if (stop_checkpoint) {
-                // After the appends drained and synced: an ordinary
-                // checkpoint that ends at the WAL-durable end.
                 co_await sync_all(s);
                 const auto last = take(co_await s.checkpoint->request());
                 require(
@@ -1037,9 +999,7 @@ seastar::future<restart_sample> restart_after(
 struct qualification : checkpoint_bench {};
 
 // A checkpoint flushes nothing of the WAL or of any segment, and its
-// durable operations do not grow with the segments it pins: one bundle and
-// one control replacement. It reads one footer per segment that advanced
-// and, of the WAL, no more than the headers of the files new to it.
+// durable operations do not grow with the segments it pins.
 PERF_TEST_F(qualification, checkpoint_cost_by_segments) {
     constexpr std::array<std::uint32_t, 3> counts{
       1, 8, fixture::maximum_extent_segments};
@@ -1112,10 +1072,7 @@ void print_latency(
     print_io(sample.io);
     std::puts("}");
 }
-// Append latency over eight interleaved segments: with no checkpoint, with
-// one publishing beside every request, and with the shard bound to a
-// retained limit so that it reclaims on its own. No append scans a
-// directory in any of them.
+// No append scans a directory in any of them.
 PERF_TEST_F(qualification, append_latency_by_checkpoint_overlap) {
     constexpr std::uint32_t segments = 8;
     return run_stores(segments, [](auto& with_store) -> seastar::future<> {

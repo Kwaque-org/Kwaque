@@ -64,8 +64,7 @@ seastar::future<result<fragmented_buffer>> encode_owned(
     if (auto ready = work.poll(anchor); !ready) {
         co_return codec::failure(ready.error());
     }
-    // Preflight the existing writer profile and construct only private inline
-    // placeholders. Neither checksum slot is complete or published yet.
+    // Neither checksum slot is complete or published yet.
     auto prefix = encode_frame_prefix(
       frame_prefix_fields{metadata, body.size(), 0, 0},
       policy,
@@ -192,9 +191,8 @@ seastar::future<result<fragmented_buffer>> encode_owned(
             frozen_header.error(), context, context.origin));
     }
     header.emplace(std::move(*frozen_header));
-    // Assembly admits the actual header/body
-    // input owners and its pre-reserved output descriptors, using the ORIGINAL
-    // parent allowance, not a second debit of the stages already released.
+    // Assembly uses the ORIGINAL parent allowance, not a second debit of the
+    // stages already released.
     co_return co_await assemble_buffer_cooperatively(
       std::move(*header),
       std::move(body),

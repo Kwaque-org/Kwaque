@@ -252,10 +252,9 @@ seastar::future<> pressure(
           for (auto& slot : held)
               slot.reset();
 
-          // Hold an unrelated current-state edit across successor preparation,
-          // and two more waiting behind it, so every turn of the control is
-          // taken. They must not block accepted-work completion or be
-          // overwritten later.
+          // Hold an unrelated control edit and two more behind it across
+          // successor preparation; they must not block completion or be
+          // overwritten.
           std::
             array<std::optional<seastar::future<local_publication_outcome>>, 2>
               queued;
@@ -377,12 +376,8 @@ seastar::future<> pressure(
       });
 }
 
-// The retained-file limit. A rotation that would add a file past it is
-// refused before anything is allocated or published, as often as it is
-// asked; the written group stays written; a removal reported to the writer
-// lets the same rotation through. The head is never counted as removed, and
-// a limit that could never rotate, or lies above the ceiling, is refused at
-// construction.
+// A rotation past the retained-file limit is refused before anything is
+// allocated or published; a removal reported to the writer lets it through.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> retention(
   Backend& files,
@@ -482,13 +477,9 @@ seastar::future<> retention(
       });
 }
 
-// At the defaults a head's successor is made while it is the head: a fresh
-// file zero-written whole under a temporary name, its incarnation allocated
-// and its handles open. The rotation that takes it writes its header
-// through the synchronized handle, names it and syncs its directory; with
-// every group a synchronized write the rotation flushes nothing, and the
-// successor holds its exact header and zeros to its capacity. Each
-// rotation takes the one made ahead, and the next is made at once.
+// At the defaults a head's successor is made while it is the head; the rotation
+// that takes it writes its header, names it and syncs its directory, and
+// flushes nothing.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> ready_successor(
   Backend& files,
@@ -544,11 +535,8 @@ seastar::future<> ready_successor(
       });
 }
 
-// A successor whose making ahead fails for a cause that is not its
-// device's, such as space, is let go, and the rotation makes its successor
-// itself, as with none made ahead: a file holding its exact header and
-// zeros, which the next group is written to. `ready(spec)` is asked once
-// the making ahead is over, and says whether it was set to fail.
+// A successor whose making ahead fails for a cause that is not its device's is
+// let go, and the rotation makes its own.
 template<typename Backend, typename Owner, typename Driver, typename Ready>
 seastar::future<> failed_body_falls_back(
   Backend& files,
@@ -557,9 +545,8 @@ seastar::future<> failed_body_falls_back(
   workload_budget& budget,
   Driver drive,
   Ready ready) {
-    // Every file zero-written whole past its header, but not held: with no
-    // spare, the successor made ahead is a fresh file, whose first write is
-    // what this case fails.
+    // No spare, so the successor made ahead is a fresh file, whose first write
+    // this case fails.
     auto config = wal_writer_contract::with_defaults();
     config.preallocation_bytes = byte_count{
       config.capacity_bytes.value() - config.alignment.bytes().value()};
@@ -620,23 +607,11 @@ struct unfilled final {
     }
 };
 
-// A WAL that zero-writes its files whole holds retained_files of them on its
-// device from its first start: the head and spares made whole, each its
-// capacity. Each rotation, with none made ahead, makes its successor of a
-// spare, and a file the checkpoint reclaims is kept as a spare: with the
-// chain at its head alone and none made ahead, the spares hold every file
-// but the head, so a bound one lower would unlink one. The spare is the
-// reclaimed file under a new name, its bytes unchanged, and the file made
-// of it is that file again: its header written over the old one and
-// everything after it the old file's, never read, with its groups
-// synchronized writes over blocks written already. The files and their
-// bytes stay the same across every rotation. Beside them the writer keeps
-// the control reserve, zero-written whole. On a device `fill` leaves with no
-// free byte, a rotation still makes its successor: the one write of it that
-// is no WAL file's, the control record's publication (a new record beside
-// the old until its rename), is refused for want of space with nothing of it
-// visible, the reserve is given up for it, and it publishes; what is left
-// free is the reserve's bytes, and nothing else was taken.
+// A WAL that zero-writes its files whole holds retained_files of them from its
+// first start, and keeps each reclaimed file as a spare under a new name, its
+// bytes unchanged: the files and their bytes stay the same across every
+// rotation. On a full device a rotation still makes its successor, publishing
+// the control record in the reserve's bytes.
 template<
   typename Backend,
   typename Owner,
@@ -749,9 +724,8 @@ seastar::future<> recycled_files(
                    == old_bytes,
             "a reclaimed file was not kept as a spare with none made ahead");
           co_await held("after a reclaim");
-          // The device full, not a byte free: the next rotation takes the
-          // spare the first start made, writes past nothing it holds, and
-          // publishes the control record in what the reserve held.
+          // The device full: the next rotation takes the spare and publishes
+          // the control record in what the reserve held.
           const auto left = co_await fill(
             files, drive, std::optional<std::uint64_t>{0});
           {

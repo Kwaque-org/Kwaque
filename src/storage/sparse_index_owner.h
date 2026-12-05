@@ -47,14 +47,11 @@ namespace kwaque::storage {
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 class sealed_sparse_index;
 
-// What a lookup routes by: the part of an index root a lookup reads, copied
-// out of the root when it is first read through. Kept by a cache, it lets a
-// later lookup route without an open root.
+// What a lookup routes by. Kept by a cache, it lets a later lookup route
+// without an open root.
 struct sparse_index_routes final {
-    // The root these were read through.
     local_root_reference reference;
-    // Where the extent it indexes ends: the scan's end after the last anchor
-    // of a page.
+    // Where the extent it indexes ends.
     runtime::file_position end;
     // The anchor each page begins with, and how many anchors each holds.
     std::vector<model::range_logical_offset> first_anchors;
@@ -70,14 +67,8 @@ struct sparse_index_anchors final {
 
 // What a reader is told: the nearest anchor at or before its offset, or none
 // when the offset lies before the first, and the root that was read through
-// to find it. No root for an answer from an index held in memory. A reader
-// that follows the anchor to a block with another base or position reports
-// the answer it was given, so that its report is about the index it read and
-// not about one that replaced it meanwhile.
-//
-// `next` is the offset the anchor after that one begins with, when there is
-// one: where the run after the reader's begins, for a reader that reads
-// ahead. Nothing without a position.
+// to find it. `next` is the offset the anchor after that one begins with,
+// when there is one.
 struct sparse_index_answer final {
     std::optional<sparse_index_position> position;
     std::optional<local_root_reference> through;
@@ -86,46 +77,29 @@ struct sparse_index_answer final {
 };
 
 // Where a reader stands in a sealed segment's index: the page of anchors its
-// last answer came from, held. A lookup that falls in the same page is
-// answered from it with no read and no wait, whatever the cache keeps by
-// then; one that falls in another page takes that page and lets this one go.
-// A page the cache has no room for lives for as long as a reader stands in
-// it, under the budget of the index's readers. Empty before the first
-// answer, and for an index that answers from memory.
+// last answer came from, held.
 struct sparse_index_place final {
     cache_ref<sparse_index_anchors> page;
     std::uint32_t ordinal{0};
 };
 
 namespace detail {
-// One open index root in its shard's list.
 struct resident_index_root final {
     boost::intrusive::list_member_hook<> link;
     std::unique_ptr<local_root_owner> root;
-    // Given up by its index: nothing new reads through it, and it is closed
-    // once nothing does.
+    // Given up by its index: closed once nothing reads through it.
     bool retired{false};
 };
 } // namespace detail
 
 // The index roots one shard holds open at once, at most
-// maximum_resident_index_roots whatever is asked. A sealed segment's index is
-// opened by its root alone, the first time something looks into it, and the
-// root then stays open for the next lookup. An open root holds its file's
-// handle and what its root and its bundle were admitted for, two admissions
-// of the budget, for as long as it is open. Every sealed segment's index on
-// the shard shares one of these, which outlives them. When another root
-// needs a place, a root its index gave up goes first, and then the open root
-// pinned longest ago, of those nothing reads through. A root something reads
-// through is never taken, so with every place read through a request is
-// refused. A shard that holds an index for each of its open sealed segments
-// has twice as many places as those: each index reads through its open root
-// and at most one it gave up, so no request of its is refused for a place.
-//
-// A root that gives its place up is closed by whoever needed the place: the
-// request of another index, or a caller of evict(). The files and the budget
-// outlive every such call, and its failure is kept here. Every root opened
-// here takes at most `readers` pins.
+// maximum_resident_index_roots whatever is asked. When another root needs a
+// place, a root its index gave up goes first, and then the open root pinned
+// longest ago, of those nothing reads through. A root something reads
+// through is never taken. A shard that holds an index for each of its open
+// sealed segments has twice as many places as those, so no request of its is
+// refused for a place. A root that gives its place up is closed by whoever
+// needed the place; the files and the budget outlive every such call.
 inline constexpr std::uint32_t default_resident_index_roots = 128;
 inline constexpr std::uint32_t maximum_resident_index_roots = 512;
 class sparse_index_residency final {
@@ -152,7 +126,6 @@ public:
     const runtime::first_failure& failure() const&& = delete;
 
     // Closes the open root used longest ago that nothing reads through.
-    // False when there is none.
     [[nodiscard]] seastar::future<bool> evict();
 
 private:
@@ -167,21 +140,18 @@ private:
     // Takes a place for a root about to be opened, making one when every
     // place is taken. False when none can be made.
     seastar::future<bool> admit();
-    // Gives back the place of a root that did not open.
     void abandon() noexcept { --resident_; }
     // A root that just opened, or was just read through: the last to go.
     void install(root& held) noexcept { open_.push_back(held); }
     void touch(root& held) noexcept {
         open_.splice(open_.end(), open_, open_.iterator_to(held));
     }
-    // A root its index gave up: the first to go once nothing reads through
-    // it.
+    // A root its index gave up: the first to go.
     void demote(root& held) noexcept {
         open_.splice(open_.begin(), open_, open_.iterator_to(held));
     }
-    // Closes an open root once nothing reads through it and frees its place.
-    // Nothing of `held` is used after the first suspension: its index may be
-    // gone before its root is closed.
+    // Closes an open root once nothing reads through it. Nothing of `held` is
+    // used after the first suspension: its index may be gone by then.
     seastar::future<runtime::first_failure> release(root& held);
 
     list open_;
@@ -193,8 +163,7 @@ private:
 
 // What a sealed segment's lookups are answered from.
 enum class sparse_index_source : std::uint8_t {
-    // The index root its segment's publication names; for a segment sealed
-    // without a record, which has no index, nothing.
+    // The index root its segment's publication names.
     published,
     // An index held in memory that no publication names yet.
     memory,
@@ -203,31 +172,14 @@ enum class sparse_index_source : std::uint8_t {
 };
 
 // The index of one sealed segment, and the one place that knows what is owed
-// for it.
-//
-// A segment's publication names an index root, or does not. A root that is
-// named is opened alone, when something first looks into the index, and
-// shared by everyone who does: lookups that arrive together make one open.
-// An index whose root is missing or cannot be read, or that gave an anchor
-// its block did not bear out, is owed: the reason is kept here, lookups fail
-// with it so that their reader walks the data instead, and rebuild() builds
-// the index again from the segment's data, once, for everyone who asks. The
-// index built answers from memory at once, and publish() then names it in
-// the segment's publication, after which the memory is given back.
+// for it. An index whose root is missing or cannot be read, or that gave an
+// anchor its block did not bear out, is owed: lookups fail with it so that
+// their reader walks the data instead, and rebuild() builds the index again
+// from the segment's data, once, for everyone who asks.
 //
 // Nothing here changes the segment's data or fails its owner. A root being
 // replaced stays open for those reading through it, and they read the index
-// they began with to its end: an index has two places, the open root and one
-// given up, so the next root opens beside a root still read through. With a
-// root read through in both, the next reader is refused until one lets go.
-//
-// A reader asks locate(). Given a cache, the owner keeps there what a lookup
-// reads of a root, and each page of anchors a lookup reads, verified once
-// when it is read: a lookup that finds both opens no file, holds no handle
-// and waits for nothing, so open roots bound the indexes being read and not
-// the indexes in use. What the cache holds is of the root named now, and
-// goes when that root is replaced or its index is owed. find() is one lookup
-// read through the root, with nothing kept.
+// they began with to its end.
 //
 // The files, the directory owner, both budgets, both shard limits and the
 // cache outlive joined close(). Whoever holds a pin or a page from here
@@ -236,18 +188,12 @@ template<runtime::file_system_backend Backend, local_directory_owner Owner>
 class sealed_sparse_index final : public runtime::shard_affine {
 public:
     // `history` and `context` are what the segment's publication sealed: the
-    // extent an index of it is bound to, from the sealed root and never from
-    // an index. `named` is the index root the publication names, if any, and
-    // `owed` why that root did not open when the segment was found again. A
-    // segment sealed without an index root owes one from the start, unless
-    // it holds no record: such a segment has no index, and none is owed.
-    //
-    // `budget` funds what readers use: open roots, pins and pages.
-    // `rebuilding` funds a rebuild's walk and the index it builds, and the
-    // rebuild runs in its scheduling group. Limits that cannot decode a page
-    // or name an index of this extent are refused here, so that no lookup
-    // meets them later. `cache`, when there is one, keeps what locate()
-    // reads; without one every lookup reads through the root.
+    // extent an index of it is bound to. `named` is the index root the
+    // publication names, if any, and `owed` why that root did not open. A
+    // segment sealed without an index root owes one, unless it holds no
+    // record. `budget` funds what readers use; `rebuilding` funds a rebuild's
+    // walk and the index it builds. Limits that cannot decode a page or name
+    // an index of this extent are refused here.
     [[nodiscard]] static runtime::result<std::unique_ptr<sealed_sparse_index>>
     make(
       Backend& files,
@@ -335,7 +281,6 @@ public:
         assert_current();
         return named_;
     }
-    // Whether its root is open now.
     [[nodiscard]] bool resident() const noexcept {
         assert_current();
         return roots_[live_].root != nullptr && !roots_[live_].retired;
@@ -355,11 +300,9 @@ public:
     }
 
     // The frozen index its segment's writer fed, for a segment whose seal
-    // could not publish it: it answers from memory until publish() names it,
-    // and no walk of the data is needed. Taken only while an index is owed,
-    // and only one that can be of this extent: its anchors lie inside the
-    // sealed coverage and are no more than its records. That it is this
-    // segment's own is its caller's to know.
+    // could not publish it: it answers from memory until publish() names it.
+    // Taken only while an index is owed; that it is this segment's own is its
+    // caller's to know.
     [[nodiscard]] runtime::result<void> adopt(active_sparse_index index) {
         assert_current();
         if (closing_) return runtime::failure(detail::path_error(errc::closed));
@@ -376,12 +319,9 @@ public:
     }
 
     // A pin of the root the publication names, opened first if it is not
-    // open. Whoever arrives while it is being opened waits for that open, in
-    // its own frame, and shares its outcome. Everything read through one pin
-    // is of one root, whatever is published meanwhile. Refused with what is
-    // owed while the root cannot answer, and with queue_full when no place
-    // can be made for it, which a shard whose residency holds two places for
-    // each of its open sealed segments never meets.
+    // open. Everything read through one pin is of one root, whatever is
+    // published meanwhile. Refused with what is owed while the root cannot
+    // answer, and with queue_full when no place can be made for it.
     [[nodiscard]] seastar::future<runtime::result<local_root_pin>>
     pin(codec::cooperative_work& work) {
         using output = runtime::result<local_root_pin>;
@@ -410,8 +350,7 @@ public:
                 if (!opened) co_return output{runtime::failure(opened.error())};
                 continue;
             }
-            // Both places can hold a root given up before. The next root
-            // takes the place nothing reads through.
+            // The next root takes the place nothing reads through.
             if (held.root && held.root->pins() != 0) {
                 const auto& other = roots_[live_ ^ 1U];
                 if (!other.root || other.root->pins() == 0) {
@@ -432,10 +371,7 @@ public:
                 const auto code = detail::recognized(thrown);
                 if (!code) {
                     // An exception of no expected family is no fault of the
-                    // root: everyone waiting for this open is given it as
-                    // it is, and nothing is counted against the root.
-                    // Each waiter rethrows the exception before it reads
-                    // the outcome.
+                    // root: everyone waiting for this open is given it.
                     opened_by(
                       runtime::failure(error(errc::invariant_violation)),
                       thrown);
@@ -459,19 +395,15 @@ public:
                 // Counted here, once, however many wait for this open.
                 fault(reference, opened.error());
             }
-            // Otherwise the root that did not open was replaced meanwhile,
-            // which says nothing of the one named now: everyone looks again.
+            // Otherwise the root that did not open was replaced meanwhile.
             opened_by(outcome);
             if (!outcome) co_return output{runtime::failure(outcome.error())};
         }
     }
 
     // The nearest anchor at or before an offset and how far its scan reads at
-    // most: from the index in memory when there is one, and otherwise from
-    // one page read through the root. An error of the index alone, a page
-    // that cannot be read or is not the page its root names, makes the index
-    // owed and is returned; the reader then walks the data. With its root
-    // open a lookup waits for its page alone, in this one frame.
+    // most. An error of the index alone makes the index owed and is returned;
+    // the reader then walks the data.
     [[nodiscard]] seastar::future<
       runtime::result<std::optional<sparse_index_position>>>
     find(model::range_logical_offset target, codec::cooperative_work& work) {
@@ -481,7 +413,6 @@ public:
         if (answering())
             co_return output{
               memory_->find(target, context_.coverage().bytes().end())};
-        // An extent without a record has no index and nothing to find.
         if (!named_ && !owed_)
             co_return output{std::optional<sparse_index_position>{}};
         const auto holder = operations_.hold();
@@ -503,23 +434,12 @@ public:
     }
 
     // The nearest anchor at or before an offset, for a reader. With a cache
-    // it is answered from the page the reader stands in, when the offset
-    // falls there, and otherwise from what the cache holds of the root named
-    // now; what is missing is read once, as the cache's own work, for
-    // everyone who asks meanwhile. What the cache has no room for is read
-    // all the same, under the budget of the index's readers, for those who
-    // stand in it: `at`, when given, is where this reader stands, and is
-    // moved to the page that answered. Only when that cannot be funded
-    // either does a lookup read through the root and keep nothing. While the
-    // index is owed the caller waits, with everyone else who asks, for the
-    // one rebuild, and is then answered from memory: no reader walks the
-    // data for itself. `caller` releases this caller alone, with `aborted`.
-    //
-    // A read that fails is that lookup's outcome. Damage makes the index
-    // owed at once, and so does an index object that could not be read
-    // sparse_index_read_failures times running. An owed index whose data
-    // could not be walked fails every lookup with what the walk found, and
-    // is not walked again.
+    // it is answered from the page the reader stands in, or from what the
+    // cache holds of the root named now; what is missing is read once for
+    // everyone who asks meanwhile. `at`, when given, is where this reader
+    // stands, and is moved to the page that answered. While the index is owed
+    // the caller waits for the one rebuild, and is then answered from memory.
+    // `caller` releases this caller alone, with `aborted`.
     [[nodiscard]] seastar::future<runtime::result<sparse_index_answer>> locate(
       model::range_logical_offset target,
       seastar::abort_source& caller,
@@ -541,11 +461,9 @@ public:
                     co_return output{runtime::failure(rebuilt.error())};
                 continue;
             }
-            // An extent without a record has no index and nothing to find.
             if (!named_) co_return output{sparse_index_answer{}};
             const auto reference = *named_;
-            // A root without a page has nothing a cache could be charged
-            // for.
+            // A root without a page has nothing a cache could be charged for.
             if (cache_ == nullptr || reference.pages().value() == 0) {
                 auto read = co_await read_through(target, caller);
                 if (moved_on(reference)) continue;
@@ -619,15 +537,8 @@ public:
 
     // What locate() would answer for `target`, when that takes no wait and
     // no read: from the index in memory, or from the routes and the pages
-    // the cache holds of the root named now. Nothing when the index is
-    // owed or closing, or when any of it would have to be read. For a
-    // reader that asks about a run it does not read yet: what is not here
-    // is not waited for, and whether a lookup would have answered at once
-    // is not a thing its future says, since a wait for the shard looks the
-    // same as a wait for the device.
-    //
-    // `at`, when given, is where the reader that asks stands: what it holds
-    // answers as what the cache holds does.
+    // the cache holds of the root named now. Nothing when any of it would
+    // have to be read. `at`, when given, is where the reader that asks stands.
     [[nodiscard]] std::optional<sparse_index_answer> peek(
       model::range_logical_offset target,
       const sparse_index_place* at = nullptr) noexcept {
@@ -649,8 +560,6 @@ public:
                                     : cache_ref<sparse_index_anchors>{};
         if (!anchors) return std::nullopt;
         auto found = find_in(*routes, anchors->page.entries(), *page, target);
-        // As in locate(): the run of a page's last anchor ends where the
-        // next page's first anchor's block begins, which that page says.
         if (found.edge) {
             const auto following = kept ? cached_->pages[*page + 1].get()
                                         : cache_ref<sparse_index_anchors>{};
@@ -662,13 +571,9 @@ public:
     }
 
     // What a reader reports of an answer its data did not bear out: the
-    // block where the anchor points has another base or position. The index
-    // that gave the answer is owed from then on; see owe().
-    //
-    // A report is a reader's word that a block which is whole is not the one
-    // its anchor names. While the segment's data cannot be walked nothing
-    // better than the root named now can be had, so a report changes
-    // nothing then, and the read that made it is that reader's own failure.
+    // block where the anchor points has another base or position. While the
+    // segment's data cannot be walked a report changes nothing; otherwise the
+    // index that gave the answer is owed from then on.
     void report(
       const sparse_index_answer& given, runtime::operation_error why) noexcept {
         if (!given.through) {
@@ -682,12 +587,8 @@ public:
     }
 
     // The root `seen` gave an answer its data did not bear out, or could not
-    // be read: a reader that followed an anchor read through it to a block
-    // with another base or position reports it here, as does whoever checked
-    // it against its extent. Its index is owed from then on. A report about
-    // a root that is no longer the one named is about an index that is gone,
-    // and one about a root already owed says nothing new: neither changes
-    // what answers now.
+    // be read: its index is owed from then on. A report about a root that is
+    // no longer the one named, or one already owed, changes nothing.
     void owe(
       const local_root_reference& seen, runtime::operation_error why) noexcept {
         assert_current();
@@ -698,9 +599,7 @@ public:
         forget();
     }
     // The same for an answer find() gave to a caller that holds no root: the
-    // index that answers now is owed, whatever it answers from. A caller
-    // that read through a pin reports the root it read instead, so that a
-    // report arriving late is not taken for the index that replaced it.
+    // index that answers now is owed, whatever it answers from.
     void owe(runtime::operation_error why) noexcept {
         assert_current();
         if (closing_) return;
@@ -717,14 +616,9 @@ public:
     }
 
     // Builds the owed index again from the segment's data: one bounded walk
-    // that everyone who asks meanwhile waits for, each in its own frame, and
-    // that waits its turn among the shard's rebuilds, in the scheduling
-    // group of the budget that funds it. `caller` releases this caller
-    // alone. Returns at once when nothing is owed or an index already
-    // answers from memory. A walk that finds other data than the publication
-    // sealed fails and builds nothing. While an index reported wrong is still
-    // being published the request waits for that publication to end, when
-    // that index goes, and then asks again.
+    // that everyone who asks meanwhile waits for. `caller` releases this
+    // caller alone. A walk that finds other data than the publication sealed
+    // fails and builds nothing.
     [[nodiscard]] seastar::future<runtime::result<void>>
     rebuild(seastar::abort_source& caller) {
         assert_current();
@@ -755,13 +649,9 @@ public:
           caller);
     }
 
-    // Names the index held in memory in the segment's publication, under an
-    // object sequence nothing else was given, and gives the memory back. The
-    // root it replaces stays open for those reading through it. A refusal
-    // changes nothing: the index goes on answering from memory. `segment` is
-    // the owner of this index's segment, which is its caller's to know; the
-    // sequence of the root being replaced is refused, because the bundle it
-    // names is removed once the new one is named.
+    // Names the index held in memory in the segment's publication and gives
+    // the memory back. A refusal changes nothing: the index goes on answering
+    // from memory.
     template<typename Segment>
     [[nodiscard]] seastar::future<runtime::result<local_root_reference>>
     publish(
@@ -780,7 +670,6 @@ public:
         const auto idle = seastar::defer([this] noexcept {
             publishing_ = false;
             if (std::exchange(distrusted_, false)) memory_.reset();
-            // Whoever waited for it to end asks again.
             while (!published_.empty())
                 static_cast<void>(published_.front().tell({}));
         });
@@ -819,8 +708,7 @@ public:
     }
 
 private:
-    // A caller that waits for the open in flight: told its outcome, and
-    // handed an exception of no expected family beside it.
+    // A caller that waits for the open in flight: told its outcome.
     struct joining final : runtime::waiter<void> {
         std::exception_ptr thrown;
     };
@@ -828,8 +716,7 @@ private:
       list<joining, boost::intrusive::constant_time_size<false>>;
     using waiter_list = boost::intrusive::
       list<runtime::waiter<void>, boost::intrusive::constant_time_size<false>>;
-    // The open in flight ended: everyone who waited for it is told, and
-    // resumes later on its own task.
+    // The open in flight ended: everyone who waited for it is told.
     void opened_by(
       const runtime::result<void>& outcome,
       const std::exception_ptr& thrown = {}) noexcept {
@@ -843,16 +730,14 @@ private:
 
     // What the cache holds of one index root: its routes, and a place for
     // each of its pages. Lookups in flight share it, so it stays where it is
-    // until the last of them has returned, whatever becomes of its index
-    // meanwhile.
+    // until the last of them has returned.
     struct cached_root final {
         explicit cached_root(local_root_reference root)
           : reference(root)
           , pages(
               std::make_unique<cache_slot<sparse_index_anchors>[]>(
                 root.pages().value())) {}
-        // Lets every value go. One that is held lives on with whoever holds
-        // it.
+        // Lets every value go. One that is held lives on with whoever holds it.
         void drop() noexcept {
             for (std::uint32_t page = 0; page < reference.pages().value();
                  ++page)
@@ -935,7 +820,6 @@ private:
         return closing_ || owed_ || named_ != std::optional{began};
     }
     // What the cache holds of the root named now, made when first asked for.
-    // Nothing when it cannot be made.
     [[nodiscard]] seastar::lw_shared_ptr<cached_root> cached() {
         if (!cached_ || cached_->reference != *named_) {
             forget();
@@ -954,7 +838,6 @@ private:
         cached_->drop();
         cached_ = nullptr;
     }
-    // What the cache is charged for the routes of a root of `pages` pages.
     [[nodiscard]] runtime::result<byte_count>
     routes_charge(std::uint32_t pages) const noexcept {
         const auto anchors = cache_->allocation_charge(
@@ -969,10 +852,9 @@ private:
         return *both;
     }
 
-    // The anchors of one page of the root `routes` were read through, held:
-    // what the cache keeps of it, or read once as the cache's own work for
-    // everyone who asks meanwhile. `held` is shared with this frame, which
-    // stands on one of its slots while it waits.
+    // The anchors of one page of the root `routes` were read through, held.
+    // `held` is shared with this frame, which stands on one of its slots while
+    // it waits.
     seastar::future<runtime::result<cache_ref<sparse_index_anchors>>>
     anchors_of(
       seastar::lw_shared_ptr<cached_root> held,
@@ -989,7 +871,6 @@ private:
         co_return co_await held->pages[page].fetch_or_lend(
           *cache_, *charge, anchors_loader(routes, page), caller, budget_);
     }
-    // The routes of the root `reference`, held, in the same way.
     seastar::future<runtime::result<cache_ref<sparse_index_routes>>> routes_of(
       seastar::lw_shared_ptr<cached_root> held,
       local_root_reference reference,
@@ -1001,11 +882,8 @@ private:
           *cache_, *charge, routes_loader(reference), caller, budget_);
     }
 
-    // What a lookup finds in one page of anchors: the anchor at or before
-    // the offset, the offset the anchor after it begins with (in the page,
-    // or the next page's first, which the routes hold), and whether it is
-    // the page's last anchor with another page after it, whose run ends
-    // where that page's first block begins.
+    // What a lookup finds in one page of anchors, and whether it is the page's
+    // last anchor with another page after it.
     struct found_anchor final {
         std::optional<sparse_index_position> position;
         std::optional<model::range_logical_offset> next;
@@ -1027,7 +905,6 @@ private:
         return found;
     }
 
-    // The answer of the index held in memory.
     [[nodiscard]] sparse_index_answer
     remembered(model::range_logical_offset target) const noexcept {
         const auto found = memory_->find(
@@ -1077,8 +954,6 @@ private:
             fault(reference, found.error());
             co_return output{runtime::failure(found.error())};
         }
-        // As in locate(): the run of a page's last anchor ends where the
-        // next page's first anchor's block begins.
         const auto* root = std::get_if<sparse_index_root>(&pinned->metadata());
         const auto following = (*routed)->value() + 1U;
         std::optional<model::range_logical_offset> after;
@@ -1181,9 +1056,7 @@ private:
           sparse_index_anchors{std::move(routes), std::move(page->value)}};
     }
 
-    // Stops reading through the open root. Those reading through it go on;
-    // the next root is opened beside it, in whichever place nothing reads
-    // through when it is opened.
+    // Stops reading through the open root. Those reading through it go on.
     void give_up() noexcept {
         auto& held = roots_[live_];
         if (!held.root || held.retired) return;
@@ -1193,7 +1066,6 @@ private:
         if (!roots_[live_ ^ 1U].root) live_ ^= 1U;
     }
 
-    // Opens the root `reference` names into `held`'s place.
     seastar::future<runtime::result<std::unique_ptr<local_root_owner>>>
     open(detail::resident_index_root& held, local_root_reference reference) {
         using output = runtime::result<std::unique_ptr<local_root_owner>>;
@@ -1204,11 +1076,8 @@ private:
             observe(co_await residency_.release(held));
         }
         for (;;) {
-            // Every place read through: never met where the residency holds
-            // two places for each open sealed segment's index.
             if (!co_await residency_.admit())
                 co_return output{runtime::failure(error(errc::queue_full))};
-            // Replaced by the open below.
             output opened = runtime::failure(error(errc::invariant_violation));
             {
                 // The place is given back unless a root takes it, however
@@ -1256,9 +1125,8 @@ private:
           walking);
         if (!built) {
             // What the walk found in the data it will find again. An index
-            // owed on a reader's word goes back to the root that is named,
-            // which answers everything the data does not contradict; any
-            // other stays owed, and is not walked for again.
+            // owed on a reader's word goes back to the root that is named; any
+            // other stays owed.
             if (detail::rebuildable_local_index_error(built.error().code())) {
                 unwalkable_ = built.error();
                 if (std::exchange(reported_, false)) owed_.reset();
@@ -1277,7 +1145,6 @@ private:
     segment_history_context history_;
     sparse_index_context context_;
     sparse_index_stride stride_;
-    // The index root the segment's publication names now.
     std::optional<local_root_reference> named_;
     std::optional<runtime::operation_error> owed_;
     // An index that answers without a root: fed by the writer or built again.
@@ -1287,8 +1154,7 @@ private:
     std::array<detail::resident_index_root, 2> roots_;
     std::uint32_t live_{0};
     std::uint64_t loads_{0};
-    // An open is in flight; those who arrived during it wait for it here,
-    // each in its own frame.
+    // An open is in flight; those who arrived during it wait for it here.
     bool opening_{false};
     joining_list opened_;
     // Rebuilds asked while an index reported wrong was being published,
@@ -1300,11 +1166,9 @@ private:
     local_store_io_limits limits_;
     segment_scan_limits scan_;
     page_cache* cache_;
-    // What the cache holds of the root named now.
     seastar::lw_shared_ptr<cached_root> cached_;
     sparse_index_read_faults faults_;
-    // Why the segment's data could not be walked for an index, once a walk
-    // found that out.
+    // Why the segment's data could not be walked for an index.
     std::optional<runtime::operation_error> unwalkable_;
     // The index is owed on a reader's word alone: its root still reads.
     bool reported_{false};

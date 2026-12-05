@@ -57,7 +57,6 @@ private:
 
 // A nonempty, aligned half-open interval in the hashed u64 keyspace. Its high
 // prefix bits are significant; the unused suffix bits must all be zero.
-// Geometry carries neither range identity nor topology-change authority.
 class keyspace_interval final {
 public:
     [[nodiscard]] static result<keyspace_interval>
@@ -183,8 +182,7 @@ private:
 inline constexpr std::size_t max_unordered_keyspace_intervals{64};
 
 // Synchronous, non-mutating convenience check. Only bounded pointers into the
-// input are sorted; none escape this call. Larger owners feed the ordered scan
-// under their own work budgets instead of expanding this leaf's input limit.
+// input are sorted; none escape this call.
 [[nodiscard]] result<void> validate_keyspace_coverage(
   std::span<const keyspace_interval> intervals,
   keyspace_interval target) noexcept;

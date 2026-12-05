@@ -76,8 +76,7 @@ segment_block_expectation placement(
       history.profile};
 }
 // Every block is appended at one broker time, so a segment's append times
-// never decrease. It carries where the segment's durable bytes ended when its
-// group froze.
+// never decrease.
 segment_block_stamps stamps(runtime::file_position certified) {
     return {runtime::wall_time{1}, certified};
 }
@@ -100,9 +99,7 @@ byte_count footer_bytes(
       .encoded_bytes();
 }
 
-// The value of the one record whose encoding is exactly `bytes` long: its
-// attributes, time and offset deltas, null key and empty header count take a
-// byte each, and its value's length and its own length a varint each.
+// The value of the one record whose encoding is exactly `bytes` long.
 std::size_t exact_value(std::size_t bytes) {
     const auto varint = [](std::uint64_t number) {
         std::size_t length = 1;
@@ -242,8 +239,6 @@ seastar::future<extent_input> make_extent(
         && (!selected.exact || selected.payload_bytes <= 1_MiB),
       "segment benchmark shape exceeds its bound");
     auto descriptor = installation_contract::descriptor();
-    // An identity of the extent's own: one byte through the first extents,
-    // after them the byte with the extent's number in the last two.
     const auto own = [index]<typename Id>(std::uint8_t byte) {
         if (index < maximum_extent_segments)
             return id<Id>(static_cast<std::uint8_t>(byte + index));
@@ -262,8 +257,6 @@ seastar::future<extent_input> make_extent(
                            own.template operator()<model::segment_id>(0x30U),
                            descriptor.segment.generation())
                            .value();
-    // The installation fixture's origin; a replacing extent starts after the
-    // ones before it.
     model::range_logical_end origin{100};
     if (selected.replace)
         origin = model::range_logical_end{
@@ -386,7 +379,6 @@ seastar::future<extent_input> make_extent(
         (co_await verifier.add_footer(footer, memory(), work, checkpoint))
           .value();
         auto footer_wire = std::move(footer).release_bytes();
-        // One group is one gathered payload; its fragments share one bound.
         auto joined = footer_wire.fragment_count();
         for (const auto& wire : block_wires)
             joined += wire.fragment_count();
@@ -572,7 +564,6 @@ seastar::future<verified_extent> encode_cut_extent(
           "group cut exceeds the supplied children");
         std::vector<segment_block> blocks;
         blocks.reserve(size);
-        // Blocks are contiguous inside a group; its one footer follows them.
         for (std::uint32_t i = 0; i < size; ++i, ++next) {
             auto block = (co_await encode_segment_block(
                             std::move(children[next]),
@@ -650,8 +641,6 @@ seastar::future<> export_records(
     std::ofstream values{std::string{path} + ".values", std::ios::binary};
     std::ofstream layout{std::string{path} + ".records"};
     require(bool(values) && bool(layout), "cannot create record fixture");
-    // Native batches keep the same order and per-barrier membership: each
-    // Kwaque group contributes its batches to one covering barrier window.
     layout << "segment-records-v1 " << selected.batches() << ' '
            << selected.blocks * selected.window << ' '
            << (selected.encoding == compression::codec_id::lz4 ? "lz4" : "none")

@@ -35,8 +35,8 @@ TEST(LocalMetadataFixtureTest, IndependentFieldsPinsAndMalformedVerdicts) {
                                 {},
                                 codec::input_boundary::complete)
                                 .get();
-                // A device claim can be structurally valid without matching
-                // the independently configured owner used by contextual decode.
+                // A structurally valid device claim need not match the
+                // configured owner.
                 const auto expected_probe = test.name == "foreign_device"
                                               ? errc::success
                                               : test.expected;
@@ -117,8 +117,6 @@ TEST(
             EXPECT_NE(proof.footer.family(), get(footer, 4, 2));
             EXPECT_EQ(proof.footer.digest().bytes(), exact_digest(footer));
         } else {
-            // A root that pinned another digest for its page: the page's
-            // own bytes refuse it.
             const auto& root = std::get<local_checkpoint_root>(
               decoded->value.payload());
             ASSERT_EQ(root.pages.size(), 1U);

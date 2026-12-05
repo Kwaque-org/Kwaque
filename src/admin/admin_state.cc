@@ -126,8 +126,6 @@ void admin_state::register_metrics() {
           seastar::sstring{metric(metric_id::broker_process_readiness).group},
           definitions);
 
-        // The conventional information metric: one series whose labels name
-        // the running build and whose value is always 1.
         const metrics::label version{"version"};
         const metrics::label revision{"revision"};
         const metrics::label build_mode{"build_mode"};

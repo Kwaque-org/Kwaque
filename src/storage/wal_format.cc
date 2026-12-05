@@ -97,7 +97,6 @@ bool certified_in_domain(
   storage_alignment alignment) noexcept {
     return data_start <= value && value <= position && alignment.aligned(value);
 }
-// The stamps against the expectation's positions and data starts.
 codec::result<wal_prepare_stamps> read_stamps(
   const prepare_fixed& fixed,
   const wal_prepare_expectation& expected,
@@ -607,10 +606,8 @@ struct wal_reader final {
     wal_prepare_resolver* resolve{nullptr};
 
     // The declared child size and padding against the envelope, and the file
-    // extent the PREPARE occupies at `wal_position`: nothing here depends on
-    // the segment it names.
-    // The flag decides the padding: the end of a write pads to the next
-    // boundary, any other PREPARE not at all, so one value is accepted.
+    // extent the PREPARE occupies at `wal_position`. The end of a write pads to
+    // the next boundary, any other PREPARE not at all.
     codec::result<model::file_byte_span> occupied(
       const prepare_fixed& fixed,
       const fragmented_buffer_parser& input,

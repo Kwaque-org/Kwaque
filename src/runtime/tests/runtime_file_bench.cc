@@ -178,8 +178,7 @@ seastar::temporary_buffer<char> make_source(std::size_t size) {
     auto source = seastar::temporary_buffer<char>::aligned(dma_alignment, size);
     std::memset(source.get_write(), 'w', source.size());
     // The first share promotes the raw free-deleter to a reference-counted
-    // control block. Drop the transient clone so measured shares avoid setup
-    // allocation while the fixture remains the sole current owner.
+    // control block.
     static_cast<void>(source.share());
     return source;
 }

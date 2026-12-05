@@ -7,24 +7,19 @@
 
 namespace kwaque::storage::testing {
 
-// One history of a shard's storage, as bytes: what a test writes by hand,
-// what a corpus keeps and what a fuzzer finds are the same thing. Eight
-// bytes of header say what the store is and how a crash treats what was not
-// synced; every four bytes after them are one operation. Nothing says how
-// many operations follow, so taking bytes away takes operations away and
-// leaves the meaning of the rest as it was. Every byte string is a history:
-// bytes that are missing are zero, an operation's code is taken modulo the
-// number of codes, and what is past the cap or short of a whole operation
-// is not read.
+// One history of a shard's storage, as bytes: eight bytes of header, then
+// every four bytes one operation. Nothing says how many operations follow,
+// so taking bytes away takes operations away and leaves the rest as it was.
+// Every byte string is a history: bytes that are missing are zero, an
+// operation's code is taken modulo the number of codes, and what is past the
+// cap or short of a whole operation is not read.
 inline constexpr std::size_t history_header_bytes = 8;
 inline constexpr std::size_t history_operation_bytes = 4;
 inline constexpr std::size_t maximum_history_operations = 256;
 
 // What a crash keeps of what was not synced.
 enum class history_survival : std::uint8_t {
-    // Nothing.
     none,
-    // Everything.
     all,
     // About half of the data, a granule at a time, the size apart from the
     // content; no name.
@@ -45,10 +40,9 @@ struct history_header final {
     bool operator==(const history_header&) const = default;
 };
 
-// The simplest operation has the lowest code. An operation names a segment
-// by its place among those it applies to, counted in the order they were
-// created, so that taking an operation away does not rename the segments of
-// those after it.
+// An operation names a segment by its place among those it applies to,
+// counted in the order they were created, so that taking an operation away
+// does not rename the segments of those after it.
 enum class history_op : std::uint8_t {
     // Offers `b` % 4 + 1 requests to the `a`-th segment that takes
     // appends, without waiting for them. With the high bit of `c`, to the
@@ -60,18 +54,15 @@ enum class history_op : std::uint8_t {
     settle,
     // Reads the `a`-th segment that is under its own name back.
     read,
-    // Creates the next segment.
     create,
     // Seals the `a`-th segment that takes appends.
     seal,
-    // Takes a checkpoint.
     checkpoint,
     // Removes the `a`-th segment that is not gone. One that still takes
     // appends is to be refused.
     remove,
     // Lets `a` % 16 + 1 scheduler events run with nothing waited for.
     advance,
-    // Stops the shard and starts it again.
     restart,
     // Crashes the device, stops the shard and starts it again.
     crash,
@@ -214,10 +205,6 @@ encode_history(const engine_history& history) {
        {history_op::read, 0}}};
 }
 
-// As many segments as take appends at one time, each with requests, and then
-// a cycle: the oldest is sealed, one is created in its place and takes
-// requests, a checkpoint is taken and the sealed one is removed. It ends in
-// a restart, after which everything is read back.
 [[nodiscard]] inline engine_history
 churned_history(std::uint8_t writable, unsigned cycles) {
     engine_history history;

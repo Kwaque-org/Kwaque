@@ -85,16 +85,11 @@
 
 namespace kwaque::storage {
 
-// The local life of one segment, as its owner on this shard keeps it. These
-// are local facts. Owners above storage speak of a segment's append state,
-// which has no word for a segment found again after a restart, for one that
-// failed here or for one being removed, and is not widened for them.
+// The local life of one segment, as its owner on this shard keeps it.
 enum class segment_life : std::uint8_t {
-    // Its files are made and it takes no append: it waits to be activated,
-    // with its origin, holding no writer, handle or reservation.
+    // Files made; waits for activation, holding no writer or reservation.
     prepared,
-    // Its files are being made, or it is being opened to be written;
-    // nothing is appended yet.
+    // Files being made, or opened to be written; nothing appended yet.
     creating,
     // Appended to and read.
     writable,
@@ -110,9 +105,8 @@ enum class segment_life : std::uint8_t {
     deleting,
 };
 
-// What changes a segment. Appends and reads overlap one another and every
-// one of these. Of these, one runs at a time for a segment: the next waits
-// for the one before it, or is the same request and joins it.
+// What changes a segment. Appends and reads overlap all of these; one runs
+// at a time per segment, the next waiting or joining the same request.
 enum class segment_transition : std::uint8_t {
     seal,
     index_publication,
@@ -120,21 +114,16 @@ enum class segment_transition : std::uint8_t {
     close,
 };
 
-// Whether a segment in `life` takes appends.
 [[nodiscard]] constexpr bool segment_appends(segment_life life) noexcept {
     return life == segment_life::writable;
 }
-// Whether a segment in `life` lets a new session in. A session that is in
-// reads on to the bound it took, whatever its segment becomes, until its
-// owner ends it.
+// Whether a new session may enter; one already in reads on to its bound.
 [[nodiscard]] constexpr bool
 segment_admits_readers(segment_life life) noexcept {
     return life == segment_life::writable || life == segment_life::sealing
            || life == segment_life::sealed;
 }
-// Whether `change` may begin for a segment in `life`. A change that waited
-// for another asks this again when its turn comes: what it waited for may
-// have made it moot.
+// Asked again when a waiting change's turn comes: it may have become moot.
 [[nodiscard]] constexpr bool
 segment_admits(segment_life life, segment_transition change) noexcept {
     switch (change) {
@@ -154,8 +143,6 @@ segment_admits(segment_life life, segment_transition change) noexcept {
     return false;
 }
 
-// The format's and the shard's bounds on what a table may be configured
-// with.
 inline constexpr std::uint32_t maximum_open_sealed_segments = 256;
 // Each open sealed segment's index reads through its root and at most one it
 // gave up: the shard's index roots have two places for each.
@@ -166,77 +153,48 @@ inline constexpr std::uint32_t maximum_concurrent_deletions = 4;
 inline constexpr std::uint32_t maximum_deleting_segments = 256;
 
 struct segment_table_config final {
-    // Segments that hold a writer's handles and staging: being created, or
-    // with a writer open that has not failed (appended to, being sealed, or
-    // sealed with its writer not yet closed). No more than the append owner
-    // attaches. Twice as many may be what a restart would take in as
-    // recovering: those being created, appended to or sealed, those that
-    // failed and are not sealed, and those a restart found unsealed. A
-    // creation or an activation waits while either bound is full, so what
-    // one restart finds unsealed is never more than it takes in.
+    // Segments holding a writer's handles and staging. Twice as many may be
+    // taken in as recovering; creation and activation wait while either is
+    // full.
     std::uint32_t maximum_writable{1024};
-    // Sealed segments kept open for readers: each holds its cached runs,
-    // and its generation and index once a reader came. One more makes the
-    // one that was used longest ago close first, among those nobody is in
-    // and none of whose sessions is in a read, ending its idle sessions;
-    // with none of them the one more waits, in arrival order, until one
-    // is.
+    // Sealed segments kept open for readers; one more evicts the least recently
+    // used idle one, or waits in arrival order.
     std::uint32_t maximum_open_sealed{64};
     // Seals in progress. The rest wait in the order they were asked for.
     std::uint32_t maximum_seals{4};
     // Segments prepared and not yet activated: their files are made and
     // they hold nothing else. They do not count among the writable.
     std::uint32_t maximum_prepared{1024};
-    // Segments whose files are being made at once, which count among the
-    // writable, or among the prepared for a prepare. One more waits for
-    // one of them, in arrival order.
+    // Concurrent file creations; one more waits in arrival order.
     std::uint32_t maximum_creations{2};
     // Removals that take files away at once. The rest wait their turn,
     // drained and under their deleting name.
     std::uint32_t maximum_deletions{1};
-    // Data files of removed segments each data device keeps to make new
-    // segments' files of, at most maximum_segment_spares: kept while the
-    // device is healthy and what they hold stays within the shard's share
-    // of it. Zero unlinks every one.
+    // Removed data files kept per device as spares for new segments, at most
+    // maximum_segment_spares. Zero unlinks every one.
     std::uint32_t maximum_spares{default_segment_spares};
-    // Segments being removed that the table holds an owner for: one whose
-    // removal is in flight, waiting its turn or taking its files away; and
-    // one the table had open before, whose removal settles or is owed. A
-    // removal of a segment the table had no owner for holds a place only
-    // while its attempt runs. One more waits for a place, in arrival order.
-    // A failed segment's removal takes none: it keeps the place it held
-    // among those a restart would take in, or among the prepared.
+    // Segments being removed that the table holds an owner for; one more waits
+    // in arrival order. A failed segment's removal keeps its earlier place.
     std::uint32_t maximum_deleting{16};
-    // The most segments one restart's catalog lists. What it lists beside
-    // twice the writable, the prepared and the removals is the room for
-    // sealed segments a start would still look for: one more seal waits
-    // for a told checkpoint to pass one of theirs, in arrival order.
+    // The most segments one restart's catalog lists; beyond the unsealed, room
+    // for sealed segments a start would still look for.
     std::uint32_t maximum_restart_catalog{
       static_cast<std::uint32_t>(maximum_recovery_catalog)};
     // The stride of every index this shard feeds and opens.
     sparse_index_stride stride{};
-    // What each segment's cached runs are made with.
     segment_run_limits runs{};
     byte_count feed_bytes{8_MiB};
     std::uint64_t feed_linger_nanoseconds{default_feed_linger_nanoseconds};
-    // What a generation and an index are opened and read under, and a
-    // segment is walked under.
     local_store_io_limits metadata{};
     segment_scan_limits scan{};
-    // What a seal of a failed segment reads the WAL under, and the most its
-    // writing pass joins into one write: what a restart reads and writes
-    // with (recovery_merge_limits).
+    // What a failed segment's seal reads the WAL under (recovery_merge_limits).
     wal_scan_limits wal_scan{};
     byte_count seal_write_bytes{detail::recovery_write_bytes};
     local_reader_limits readers{};
     codec::limits policy{codec::limits::defaults()};
-    // The bytes a crash restart's recovered seals would walk that the shard
-    // keeps its segments near: once the segments that take appends and were
-    // not told for it hold more, the largest of them that holds at least
-    // minimum_restart_roll_bytes is told to roll
-    // (segment_roll_reason::restart_bound), until they hold no more or none
-    // is that large. Segments found unsealed by a restart, being sealed or
-    // failed count as told.
+    // Bytes a crash restart's recovered seals would walk: above it, the largest
+    // untold appending segment of at least minimum_restart_roll_bytes is told
+    // to roll (restart_bound).
     byte_count unsealed_target{default_unsealed_target};
 
     [[nodiscard]] runtime::result<void> validate() const noexcept {
@@ -265,70 +223,52 @@ struct segment_table_config final {
         if (auto valid = wal_scan.validate(); !valid) return valid;
         return readers.validate();
     }
-    // What the budget that funds the table's writers is asked for: every
-    // writable segment open and as many of them in creation as may be,
-    // beside `reserved` for whatever else draws on it. A shard checks it
-    // with validate_segment_handles() before it creates any owner.
+    // What the writers' budget is asked for; check it with
+    // validate_segment_handles() before creating any owner.
     [[nodiscard]] constexpr segment_handle_demand
     handle_demand(std::uint32_t reserved = 0) const noexcept {
         return {maximum_writable, maximum_creations, reserved, maximum_seals};
     }
-    // What a restart's catalog lists of segments that are not sealed: twice
-    // the writable, the prepared and the removals.
     [[nodiscard]] constexpr std::uint64_t listed_unsealed() const noexcept {
         return std::uint64_t{2} * maximum_writable + maximum_prepared
                + maximum_deleting;
     }
-    // The room the catalog keeps for sealed segments a start would still
-    // look for. Not zero once validated.
+    // Room for sealed segments a start would look for; nonzero once validated.
     [[nodiscard]] constexpr std::uint32_t restart_headroom() const noexcept {
         return maximum_restart_catalog
                - static_cast<std::uint32_t>(std::min<std::uint64_t>(
                  listed_unsealed(), maximum_restart_catalog));
     }
-    // The most sealed segments a start would still look for that the table
-    // marks: one in each place of the headroom, and one in each row among
-    // what a restart would take in as recovering, which a seal of a segment
-    // listed there lends its mark (see segment_table::seal_failed()). No
-    // more than the catalog lists once validated.
+    // The most marks of sealed segments a start would still look for.
     [[nodiscard]] constexpr std::uint32_t restart_marks() const noexcept {
         return restart_headroom() + 2 * maximum_writable;
     }
 };
 
-// The restart marks of sealed segments that no told checkpoint has passed:
-// a fixed table made with its keeper, so that keeping a mark or dropping
-// those a checkpoint passes allocates nothing, and the rest keep their order.
+// Fixed, made with its keeper: keeping and dropping marks allocate nothing.
 using unpassed_restart_marks = fragment_table<restart_mark>;
 static_assert(
   default_resident_index_roots
   == 2 * segment_table_config{}.maximum_open_sealed);
 
-// A segment to create: what its owner of segments supplies. Nothing of it is
-// minted here.
+// A segment to create, as its owner of segments supplies it.
 struct segment_creation final {
     local_segment_descriptor descriptor;
     // Where it starts in its range, from its owner's record.
     model::range_logical_end logical_origin;
-    // The configured data device it is created on. With none, the shard's
-    // device table chooses; a named one is taken only if that table finds
-    // it eligible.
+    // None lets the device table choose; a named one must be eligible.
     std::optional<device_store_id> device;
     // Its retry object is reserved by the table and need not be given.
     segment_writer_config writer;
     // No batch it takes may have an append time below this: the newest its
     // range's earlier segments took. A range's first segment has none.
     runtime::wall_time append_floor{1};
-    // The readers its owner of segments already counts on it, as on the
-    // segment before it: its first group is fed for them, and each run is
-    // kept for that many reads. See establish().
+    // Readers already counted on it: its runs are kept for that many reads.
     std::uint32_t readers{0};
 };
 
-// What a segment's failure was, which decides what may be done with it while
-// the broker runs (see segment_table::seal_failed()), from its error, judged
-// as the device table judges it (device_verdict_of()), and never from
-// rethrowing what it kept.
+// A segment's failure, judged from its error as the device table judges it
+// (device_verdict_of()), never from rethrowing it.
 enum class segment_failure_kind : std::uint8_t {
     // Its device failed (fails_device()): the device table sets the device
     // aside, and the segment is sealed at the next start.
@@ -355,9 +295,7 @@ classify_segment_failure(const runtime::first_failure& failure) noexcept {
       found == runtime::file_failure_detail::descriptor_limit
       || found == runtime::file_failure_detail::admission_not_dispatched)
         return segment_failure_kind::own;
-    // No I/O failure reaches this: one of a file operation failed its device
-    // above, a cause the file layer could not name included, and nothing a
-    // segment does answers one of any other kind of operation.
+    // No I/O failure reaches this: those failed their device above.
     switch (error->code()) {
     case errc::resource_exhausted:
     case errc::queue_full:
@@ -379,8 +317,7 @@ struct segment_failed_boundary final {
     std::optional<local_reported_boundary> reported;
     std::optional<local_durable_boundary> durable;
     std::optional<local_wal_cursor> quiet;
-    // It left the append owner and its writer let go of its handles, staging
-    // and held runs.
+    // It left the append owner and its writer let go of everything it held.
     bool released{false};
     // Where a seal that keeps all of the reported prefix ends: the prefix's
     // own end where a footer ends it; inside a run its writer held, where
@@ -388,42 +325,31 @@ struct segment_failed_boundary final {
     std::optional<runtime::file_position> sealable;
 };
 
-// What activating a prepared segment supplies: where it starts in its
-// range, from its owner's activation record, and what a creation supplies
-// of the same.
+// Activation supplies the origin from its owner's activation record.
 struct segment_activation final {
     model::range_logical_end logical_origin;
     runtime::wall_time append_floor{1};
     std::uint32_t readers{0};
 };
 
-// What a seal of a failed or recovered segment while the shard runs
-// answers.
 struct segment_failed_seal final {
-    // The durable decision to seal it at the end asked for, or the one
-    // already held for it; nothing when the layout below the end could not
-    // be proved, and then where and why.
+    // The durable decision to seal at the end asked for; nothing when the
+    // layout below it could not be proved, and then where and why.
     std::optional<recovery_decision_outcome> decided;
     recovered_seal_gap gap{recovered_seal_gap::none};
     std::optional<runtime::file_position> at;
-    // For a failure of its space or its own, and for a recovered segment:
-    // the seal carried out on its device, and what the sealed segment is
-    // opened against from here on, for its owner of segments to keep. For a
-    // device failure only the decision is made: the next start carries it
-    // out.
+    // For a space or own failure and a recovered segment: the seal carried out.
+    // For a device failure only the decision; the next start carries it out.
     std::optional<recovered_seal_outcome> sealed;
     seastar::lw_shared_ptr<const sealed_segment_expectation> expected;
-    // Its device had no space for the seal, or the control record's device
-    // none for its decision or a sequence it needed, and nothing there was
-    // changed: asked again once a sample shows room, the same decision then
-    // seals it, or the decision is made then.
+    // No space for the seal or its decision, and nothing changed: asked again
+    // once a sample shows room.
     bool room_wanted{false};
     runtime::first_failure failure;
 };
 
-// Where a segment a restart found unsealed ends, as the restart published
-// it: its recovering publication's boundary R. A recovered seal ends at or
-// below it, and the segment that follows takes its append floor from it.
+// Its recovering publication's boundary R: a recovered seal ends at or below
+// it, and the successor takes its append floor from it.
 struct segment_recovered_boundary final {
     // Where R's footer ends in the file, or the data start with no footer.
     runtime::file_position file_end;
@@ -432,14 +358,10 @@ struct segment_recovered_boundary final {
     // The times R carries; none with no footer.
     std::optional<boundary_times> times;
 };
-// What a start hands the table of one segment it found unsealed.
 struct segment_recovery final {
-    // As the restart left it: its descriptor, header and origin, and its
-    // recovering publication, which pins R (`pin`), with where it lies.
+    // As the restart left it; its recovering publication pins R (`pin`).
     recovery_target target;
-    // The data device it is on.
     device_store_id device;
-    // What R covers, and its times.
     model::range_logical_end end;
     std::optional<boundary_times> times;
     // What its seal's writer is opened with; its retry object is reserved
@@ -450,13 +372,9 @@ struct segment_recovery final {
     bool set_aside{false};
 };
 
-// What a seal through the table answers: its writer's outcome and, once the
-// segment is sealed, what it is opened against from here on. Whoever owns
-// the segments keeps `expected` from this answer: the table lets a sealed
-// owner go when it needs its place, and a reader that comes later, or a
-// removal, is taken only with it. None for a segment that is not sealed,
-// and when nothing could be kept of a sealed one, which a restart reads
-// back.
+// A seal's outcome and, once sealed, what it is opened against. The owner of
+// segments keeps `expected`: the table may let a sealed owner go, and a later
+// reader or removal is taken only with it.
 struct segment_sealed final : segment_seal_outcome {
     seastar::lw_shared_ptr<const sealed_segment_expectation> expected;
     // Once sealed: when no later start of this shard names it, for its
@@ -464,32 +382,23 @@ struct segment_sealed final : segment_seal_outcome {
     std::optional<restart_mark> mark;
 };
 
-// What storage keeps in memory of one segment generation's completed facts,
-// and which of its holders keeps them; see segment_table::find_retry().
 struct retained_retry_facts final {
     retry_holder from{retry_holder::none};
     retry_facts facts;
 };
 
-// What became of a request to remove a segment.
 struct segment_removal final {
     // What the authorization was found to name. Nothing is done for any
     // answer but authorized and repeated.
     authorization_verdict verdict{authorization_verdict::unknown};
-    // The segment is gone: its directory's names are durably removed and
-    // nothing durable on this shard names it. Whoever owns the segments
-    // need not say again that it expires.
+    // Gone: nothing durable on this shard names it.
     bool gone{false};
-    // Its files are removed and its directory stays, under its deleting
-    // name, where a restart finds it: the durable checkpoint still carries
-    // an entry for the segment or has not passed its PREPAREs. The same
-    // request finishes it once a later checkpoint is durable.
+    // Files removed, directory kept under its deleting name while the durable
+    // checkpoint still needs it; the same request finishes it later.
     bool settling{false};
-    // Files of the segment that this attempt removed, and of them those
-    // kept as spares of its device.
     std::uint32_t removed{0}, recycled{0};
-    // Names in its directory that are no file of a segment: left where
-    // they are, and the directory with them.
+    // Names in its directory that are no segment file: left, with the
+    // directory.
     std::uint32_t foreign{0};
     // Why the attempt ended before the segment was gone. The segment stays
     // deleting, and the same request tries again.
@@ -499,27 +408,17 @@ struct segment_removal final {
     runtime::first_failure debt;
 };
 
-// A segment that whoever owns the segments should follow with another, and
-// why. Each reason is told once for a segment, in the first report that has
-// it; reasons that came together are in one report.
+// A segment to be followed by another, and why; each reason told once.
 struct segment_roll_report final {
     segment_context segment;
     segment_roll_reasons reasons;
 };
-// Told on the table's shard from the table's own task, outside every step of
-// a segment's owner and of the append owner, so it may call back into
-// either. It must not throw. A report asks for nothing: no segment is sealed
-// or created for it here.
+// Told on the table's shard from its own task, so it may call back into the
+// table or the append owner. Must not throw; asks for nothing.
 using segment_roll_sink
   = seastar::noncopyable_function<void(const segment_roll_report&) noexcept>;
-// Seals wait for a place among the sealed segments a restart names while the
-// checkpoint owner keeps its cutoff, or while pinned PREPAREs hold it, a
-// failed segment's or what a restart left unresolved, so that no checkpoint
-// can pass the marks that hold those places until whatever releases them:
-// how many wait, and how many places there are. Told once as the first seal
-// waits while the cutoff is so held, or as it comes to be held while seals
-// wait, and once more, with none waiting, when none does or the cutoff is
-// held no more.
+// Seals waiting for a place among the sealed a restart names while the
+// checkpoint cutoff is held: told when that starts and when it clears.
 struct sealed_places_pressure final {
     std::uint32_t waiting{0};
     std::uint32_t places{0};
@@ -528,13 +427,8 @@ struct sealed_places_pressure final {
 using sealed_places_sink
   = seastar::noncopyable_function<void(const sealed_places_pressure&) noexcept>;
 
-// A sealed segment whose publication changed after its seal, and what it is
-// opened against from now on: its index was published later, at the next
-// generation and with one more root. What its owner of segments kept from
-// its seal opens nothing from here, and this replaces it. Told on the
-// table's shard from the table's own task, outside every step of a
-// segment's owner and of the append owner, so it may call back into either.
-// It must not throw.
+// A sealed segment republished with its index after its seal: what it is
+// opened against from now on. Told as roll reports are; must not throw.
 struct segment_expectation_report final {
     segment_context segment;
     seastar::lw_shared_ptr<const sealed_segment_expectation> expected;
@@ -542,7 +436,6 @@ struct segment_expectation_report final {
 using segment_expectation_sink = seastar::noncopyable_function<void(
   const segment_expectation_report&) noexcept>;
 
-// What a session's caller may see, and how the session reads.
 struct segment_session_request final {
     model::range_logical_end visible;
     // `visible` was already cut to what this copy holds.
@@ -552,46 +445,21 @@ struct segment_session_request final {
 
 class segment_table_test_access;
 
-// The owners of this shard's segments, each found by its segment context
-// alone, and what may run together for one segment.
-//
-// An owner is one object for a segment's whole local life here: from when
-// it is created or first opened for a reader until it is closed. It holds
-// what exists for the segment in the state it is in (its writer, its
-// attachment to the append owner, the index its writer feeds, its cached
-// runs, its sessions and, once sealed, its generation and index) and nothing
-// else decides for it. Appends go to the
-// append owner through target(); everything else comes through here.
-//
-// The table is not a catalog. Which segments a store has is their owner's
-// to know and to supply; a sealed segment nothing reads has no owner here,
-// and one is made when a reader comes and unmade when the table needs its
-// place.
-//
-// What runs together is one rule; see segment_transition. A segment that
-// fails stays failed: it takes no append and no new session, the sessions it
-// has read on below what was durable, and its files stay open until its
-// owner is closed, because those sessions read through them. Nothing of a
-// segment leaves its device but through remove(), for an authorization its
-// owner of segments gave.
-//
-// Every provider outlives joined close(). close() follows the append
-// owner's, or runs while that owner still takes requests.
+// The owners of this shard's segments, found by segment context: one owner
+// per segment's local life, holding what exists for it in its state. Appends
+// go to the append owner through target(). Not a catalog: a sealed segment
+// nothing reads has no owner. A failed segment stays failed: no appends or
+// new sessions, files open until its owner closes. Only remove() takes a
+// segment off its device. Every provider outlives joined close().
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
   runtime::monotonic_clock Clock>
 class segment_table;
 
-// Carries out a durable seal decision, as execute_recovered_seal() does, with
-// the index its verifying walk builds: one sized for the segment's most data
-// and blocks under `stride`, charged to `budget`, and the sequence its
-// bundle is published under, taken from `ids`. Without either the segment is
-// sealed all the same, and its index is owed. The index is left in
-// `indexed`, the caller's, which outlives the call: the table keeps one its
-// publication could not name. The table carries a decision out this way
-// while the shard runs, and a start a decision it finds pending; `grants`,
-// `walks`, `write_bytes` and `pointer` are the execution's.
+// Carries out a durable seal decision, as execute_recovered_seal() does,
+// building the index under `stride`; without index budget or sequence the
+// segment is sealed and its index owed. `indexed` is the caller's.
 template<
   runtime::monotonic_clock Clock,
   runtime::file_system_backend Backend,
@@ -692,7 +560,6 @@ public:
         std::span<const local_device_spec> devices;
         std::uint32_t shard;
         append_type& append;
-        // The shard's checkpoint owner, when it has one.
         checkpoint_type* checkpoint;
         allocator_type& ids;
         page_cache& cache;
@@ -704,13 +571,10 @@ public:
         workload_budget& reading;
         // Funds the rebuild of an index that is owed.
         workload_budget& rebuilding;
-        // The shard's device table, when it has one: it chooses the device
-        // of a new segment and keeps the shard inside its share of each
-        // filesystem. It outlives joined close().
+        // Chooses new segments' devices and keeps the shard's share; outlives
+        // close.
         device_table* placement{nullptr};
-        // The shard's control record, and the log a seal of a failed segment
-        // makes its decision durable through, when the table seals failed
-        // segments while the shard runs (seal_failed()). Both outlive joined
+        // For sealing failed segments while running; both outlive joined
         // close().
         const local_control_owner<Backend, Owner>* control{nullptr};
         recovery_decision_log<Backend, Owner>* decisions{nullptr};
@@ -726,8 +590,6 @@ public:
         // as the table opens: see quieted().
         const auto recent = std::size_t{config.maximum_writable}
                             + config.maximum_open_sealed;
-        // Beside those: the second half of what a restart may take in as
-        // recovering, the prepared ones and the removals.
         const auto capacity = recent + config.maximum_writable
                               + config.maximum_prepared
                               + config.maximum_deleting;
@@ -795,8 +657,6 @@ public:
     }
     segment_table(const segment_table&) = delete;
     segment_table& operator=(const segment_table&) = delete;
-    // What each segment the table may hold costs it, reserved when it is
-    // made: its owner and its place among the owners.
     [[nodiscard]] static runtime::result<byte_count>
     owner_charge(const workload_budget& budget) noexcept {
         return budget.allocation_charge(
@@ -810,7 +670,6 @@ public:
           "segment table destroyed before joined close");
     }
 
-    // Owners in the table, and those of them that are sealed.
     [[nodiscard]] std::size_t size() const noexcept {
         assert_current();
         return owners_.size();
@@ -825,7 +684,6 @@ public:
         const auto* found = find(context);
         return found ? std::optional{found->life} : std::nullopt;
     }
-    // Where a writable segment's appends go, in the append owner.
     [[nodiscard]] std::optional<local_append_target>
     target(const segment_context& context) const noexcept {
         assert_current();
@@ -833,18 +691,14 @@ public:
         return found && segment_appends(found->life) ? found->target
                                                      : std::nullopt;
     }
-    // Sessions its owner has in its list.
     [[nodiscard]] std::size_t
     sessions(const segment_context& context) const noexcept {
         assert_current();
         const auto* found = find(context);
         return found ? found->sessions.size() : 0;
     }
-    // Its owner of segments says `readers` readers are established on a
-    // segment that is still appended to, at any time: what it writes is fed
-    // to the cache while that is not zero, and each run is kept for that
-    // many reads. Zero hands the question back to whether it was read
-    // lately. False when the table holds no owner for it with runs.
+    // Readers established on a segment still appended to: its writes are fed to
+    // the cache while nonzero. False when no owner with runs.
     bool
     establish(const segment_context& context, std::uint32_t readers) noexcept {
         assert_current();
@@ -853,17 +707,13 @@ public:
         found->runs->establish(readers);
         return true;
     }
-    // Whether what a segment's writer makes is fed to the cache now.
     [[nodiscard]] bool fed(const segment_context& context) const noexcept {
         assert_current();
         const auto* found = find(context);
         return found && found->runs && found->runs->fed();
     }
-    // Where what is durable in at least one place ends in a segment's
-    // file, as its runs know it now: where its own barriers reached or its
-    // owner reported, its WAL included, while it is written or sealed; the
-    // end of its extent once it is sealed. Nothing for a segment the table
-    // holds no owner with runs for.
+    // Where what is durable in at least one place ends in a segment's file, as
+    // its runs know it; nothing without an owner with runs.
     [[nodiscard]] std::optional<runtime::file_position>
     durable_position(const segment_context& context) const noexcept {
         assert_current();
@@ -873,25 +723,18 @@ public:
             return found->extent->coverage.bytes().end();
         return found->runs->durable_position();
     }
-    // Reads of the device into a tail a segment's writer was feeding, of
-    // every segment this table made runs for: it never falls, whatever has
-    // been sealed or closed since. See segment_runs::tail_device_reads().
+    // Device reads into a fed tail, over every segment; never falls.
     [[nodiscard]] std::uint64_t tail_device_reads() const noexcept {
         assert_current();
         return tail_device_reads_;
     }
-    // Tells `sink` of every sealed segment whose publication the table
-    // changed after its seal: see segment_expectation_report. Bound before
-    // the first segment is sealed; it outlives joined close().
+    // Bound before the first seal; outlives joined close().
     void report_expectations(segment_expectation_sink sink) noexcept {
         assert_current();
         expectations_ = std::move(sink);
     }
-    // What a sealed segment's owner here holds it to be, which its seal
-    // answered with: its owner of segments keeps that answer, and supplies
-    // it again when a reader comes for a segment the table has let go.
-    // Nothing for a segment that is not sealed, or that the table holds no
-    // owner for. A native allocation failure throws.
+    // What a sealed owner holds the segment to be, from its seal; nothing when
+    // not sealed or unowned. A native allocation failure throws.
     [[nodiscard]] std::optional<sealed_segment_expectation>
     expectation(const segment_context& context) const {
         assert_current();
@@ -914,14 +757,9 @@ public:
         return found ? found->debt : runtime::first_failure{};
     }
 
-    // Whether a restart of this shard would still look for a segment that
-    // is appended to no more here: the durable checkpoint carries an entry
-    // for it, or has not passed its PREPAREs in the WAL. While this holds,
-    // whoever owns the segments lists the segment in the catalog a start is
-    // given, sealed or not: a start fails on a checkpoint entry its catalog
-    // does not explain. A later checkpoint ends it, and a clean stop takes
-    // one. Always so for a segment that is still attached, and never on a
-    // shard with no checkpoint owner.
+    // Whether a restart would still look for the segment: the durable
+    // checkpoint names it or has not passed its PREPAREs. While so it must be
+    // in the catalog a start is given. Always so for an attached segment.
     [[nodiscard]] bool restart_names(const segment_context& context) const {
         assert_current();
         const auto* found = find(context);
@@ -930,16 +768,11 @@ public:
           context, found && found->quiet ? found->quiet : quiet_below(context));
     }
 
-    // Segments whose lifetime runs: each has had a group accepted and is
-    // still appended to.
     [[nodiscard]] std::size_t aging() const noexcept {
         assert_current();
         return aging_;
     }
-    // What is left of a writable segment before its next group: the bytes
-    // of blocks it still takes, how many, and when its lifetime ends.
-    // Whoever owns the segments reads it after an append it routed, and
-    // makes the successor while there is still room.
+    // What a writable segment still takes before its next group.
     [[nodiscard]] runtime::result<segment_left>
     left(const segment_context& context) const {
         assert_current();
@@ -949,15 +782,9 @@ public:
         return found->writer->left();
     }
 
-    // Starts telling `sink` why a segment should be followed by another:
-    // that a request was refused for its size, its counts or its retry
-    // state, that its lifetime ended while it was idle, or that its device
-    // was reported. Each reason is told once for a segment, and nothing is
-    // sealed or created for it. Each lifetime is an entry on the shard's
-    // `deadlines`, armed when its segment's first group is accepted: no
-    // sleep is made, so none can fail. Bound once and before the first
-    // segment is created, so that nothing is missed. Both outlive joined
-    // close().
+    // Starts telling `sink` why a segment should roll; each reason once,
+    // nothing sealed or created for it. Lifetimes are entries on `deadlines`.
+    // Bound once, before the first segment; both outlive joined close().
     [[nodiscard]] runtime::result<void>
     report_rolls(runtime::deadlines_handle deadlines, segment_roll_sink sink) {
         assert_current();
@@ -979,30 +806,20 @@ public:
         }
         return spawned;
     }
-    // Tells `sink` of the failures that are a segment's own, from what the
-    // table does with it after its writer left the append owner, or never
-    // joined it: a read, the open of its sealed generation, its seal and
-    // its creation. Each is told as damage when the segment's committed
-    // data is not what a barrier made durable, and as the segment's
-    // failure when its cause fails or fills its device. A read tells each
-    // kind once for each time the segment's runs are made. Bound before the
-    // first segment is created or opened; it outlives joined close().
+    // Tells `sink` of a segment's own failures after it left the append owner:
+    // damage when committed data is not what a barrier made durable, otherwise
+    // its failure. Bound before the first segment; outlives joined close().
     void report_failures(local_failure_sink sink) noexcept {
         assert_current();
         failures_ = std::move(sink);
     }
-    // Tells `sink` when seals wait for a place among the sealed segments a
-    // restart names that no checkpoint can free, because the checkpoint
-    // owner keeps its cutoff, and when that wait clears: see
-    // sealed_places_pressure. Bound before the first seal; it outlives
-    // joined close().
+    // See sealed_places_pressure. Bound before the first seal; outlives
+    // close().
     void report_places(sealed_places_sink sink) noexcept {
         assert_current();
         places_told_ = std::move(sink);
     }
-    // A device that is short of space, stalled or failed, as whoever
-    // watches the devices reports it: each writable segment on it is told
-    // so, once.
+    // A short, stalled or failed device: its writable segments are told once.
     void tell_device(device_store_id device) noexcept {
         assert_current();
         for (const auto& held : owners_)
@@ -1010,11 +827,8 @@ public:
                 note(*held, segment_roll_reasons{segment_roll_reason::device});
     }
 
-    // What only this shard knows of a segment, for a walk that selects
-    // what may go: what its data file holds, and whether anything here
-    // still needs it. A sealed segment the table has no owner for is known
-    // by `sealed`, which its caller then supplies; without it such a
-    // segment is unknown. Nothing is read from any device.
+    // What only this shard knows of a segment, for retention; nothing is read.
+    // An unowned sealed segment is known only by `sealed`.
     [[nodiscard]] retention_local retained(
       const segment_context& context,
       const sealed_segment_expectation* sealed = nullptr) const noexcept {
@@ -1044,22 +858,10 @@ public:
             ? retention_need::read
             : retention_need::none};
     }
-    // Checks an authorization to remove a segment against what this shard
-    // holds the segment to be, and changes nothing. A segment that is
-    // being created, appended to or sealed, by its live seal or by one of
-    // it failed or found by a restart, is refused until its owner of
-    // segments has sealed or closed it; a sealed one is authorized only by
-    // the extent it was published as; one that failed or was found by a
-    // restart only as not sealed; one whose seal failed after it began to
-    // publish its sealed pointer is not known to be either, and is
-    // authorized as neither until a restart has read what its device
-    // holds. One that is being removed answers the
-    // authorization it was accepted with as repeated, and any other as not
-    // what is held; one that is being removed with nothing accepted, which
-    // a restart found under its deleting name, takes the first that names
-    // it. A sealed segment the table has no owner for is known by `sealed`
-    // here, which is its caller's word: remove() holds it against the
-    // device before anything is done.
+    // Checks a removal authorization against what this shard holds, changing
+    // nothing. Segments being created, appended to or sealed are refused; a
+    // sealed one matches only its published extent; one whose seal failed after
+    // publishing began matches neither until a restart reads its device.
     [[nodiscard]] authorization_verdict check_deletion(
       const deletion_authorization& supplied,
       const sealed_segment_expectation* sealed = nullptr) const noexcept {
@@ -1092,13 +894,9 @@ public:
         return authorize_deletion(supplied, held);
     }
 
-    // A device's state changed, as the shard's device table reports it.
-    // The owner of the writable segments on it is told once for each. A
-    // device that failed also fails those segments, and their owner is told
-    // though it was told of the device before: they take no new session,
-    // no seal and no cut, and their admission in the append owner closes,
-    // so what they had accepted settles and nothing more is. What is
-    // sealed there is read while reads succeed.
+    // A device state change: its writable segments' owners are told once. A
+    // failed device fails them: no session, seal or cut, and their admission
+    // closes.
     void device_changed(const device_report& report) noexcept {
         assert_current();
         // A flag that cleared asks nothing of the segments, and a stale
@@ -1121,9 +919,7 @@ public:
               held->device->owner.device() != report.device
               || held->life != segment_life::writable)
                 continue;
-            // Told first, and kept to be told: the segment is failed here
-            // before its own writer has failed. Told again if the device
-            // was told of while it was only short or slow.
+            // Told first: the segment fails here before its own writer does.
             const segment_roll_reasons device{segment_roll_reason::device};
             held->told = held->told.without(device);
             noted = keep(*held, device) || noted;
@@ -1137,8 +933,6 @@ public:
         }
         if (noted) stir();
     }
-    // The data files of removed segments kept on a data device, to make
-    // new segments' files of: see segment_table_config::maximum_spares.
     [[nodiscard]] std::uint32_t spares(device_store_id device) const noexcept {
         assert_current();
         for (std::size_t i = 0; i != devices_.size(); ++i)
@@ -1146,10 +940,8 @@ public:
                 return spares_[i]->size();
         return 0;
     }
-    // What this shard's segments may still come to write, for each pool of
-    // its device table: a segment in creation its whole bound, a writable
-    // or sealing one its bound less what its data file holds. The sampler
-    // takes it off what the filesystem has before it hands out shares.
+    // What this shard's segments may still write, per device-table pool; the
+    // sampler deducts it before handing out shares.
     [[nodiscard]] std::array<byte_count, maximum_local_devices>
     owed() const noexcept {
         assert_current();
@@ -1170,21 +962,10 @@ public:
         return pools;
     }
 
-    // Takes in a segment a restart found unsealed, as the restart left it:
-    // appended to no more here, holding nothing open, its quiet mark the
-    // restart's WAL head start, below which every PREPARE of it lies. Its
-    // owner of segments is told once that it was recovered, and seals it
-    // (seal_recovered()) or removes it by an authorization that names it as
-    // not sealed. It counts among what a restart would take in as
-    // recovering, twice as many as may be writable, and not among the
-    // writable. With no such place free, as when the shard's bound shrank
-    // with its budget since the segments were written, it is made now and
-    // kept to be taken in, in the order given, as places free: before any
-    // creation or activation that waits for one, so what the next start
-    // finds unsealed never outgrows what it takes in. It is told as
-    // recovered when taken in. One whose device the start set aside is
-    // taken in the same way and answers unavailable (see set_aside()). True
-    // when it is taken in now, false when it is kept for a place.
+    // Takes in a segment a restart found unsealed: appended to no more, holding
+    // nothing open. It counts among the recovering, not the writable; with no
+    // place free it is kept and taken in, in order, ahead of waiting creations.
+    // True when taken in now.
     [[nodiscard]] runtime::result<bool> adopt_recovered(
       const segment_recovery& recovery,
       std::optional<local_wal_cursor> head_start) {
@@ -1207,9 +988,8 @@ public:
             told_recovered(*made);
             return true;
         }
-        // Kept, made now and charged as every owner the table holds is, in
-        // the one reservation the kept ones share. A row a seal lent comes
-        // back as a checkpoint passes its mark.
+        // Kept in the reservation the kept ones share. A lent row comes back as
+        // a checkpoint passes its mark.
         if (rows_lent_ != 0) ask_release();
         const auto each = owner_charge(writing_);
         if (!each) return failed(each.error().code());
@@ -1242,9 +1022,6 @@ public:
         }
         return false;
     }
-    // Where a segment a restart found unsealed ends: see
-    // segment_recovered_boundary. Nothing for a segment the table holds no
-    // recovering owner for that it took in from a restart.
     [[nodiscard]] std::optional<segment_recovered_boundary>
     recovered_boundary(const segment_context& context) const noexcept {
         assert_current();
@@ -1256,14 +1033,9 @@ public:
         return segment_recovered_boundary{
           recovered_end(*found), found->recovered_end, found->recovered_times};
     }
-    // A data device the start set aside, for `why`, what failed it there:
-    // nothing is placed on it, its spares are not touched, and every session,
-    // lookup and seal of a segment the start took in there stops unavailable
-    // from here on. A sealed segment there that the table holds no owner for
-    // is read as a device that fails while the shard runs keeps its sealed
-    // reads: while its reads succeed, each verified against what its caller
-    // holds it to be. On a device that is not there (device_gone) it stops
-    // unavailable too. Told before the first segment is taken in or created.
+    // A data device the start set aside: nothing is placed on it, and sessions,
+    // lookups and seals of segments taken in there stop unavailable. Told
+    // before the first segment is taken in or created.
     void set_aside(
       device_store_id device, const runtime::operation_error& why) noexcept {
         assert_current();
@@ -1288,15 +1060,9 @@ public:
         return false;
     }
 
-    // A writable segment failed: its writer's first failure, as the append
-    // owner's failure sink reports it. The segment takes no append and no
-    // new session from here on, and leaves the writable ones. In a task of
-    // the table's own, what it accepted settles in the append owner, WAL
-    // barriers included, and it detaches with its reported prefix, newest
-    // durable footer and completed facts; then its writer lets go of its
-    // handles, staging and held runs. Its sessions read on below their
-    // bounds. Answers the failure's kind, or nothing for a segment in any
-    // other state, whose own transition says what became of it.
+    // A writable segment's writer failed: no appends or new sessions from here.
+    // What it accepted settles, then it detaches and its writer lets go.
+    // Answers the failure's kind; nothing for a segment in any other state.
     std::optional<segment_failure_kind> fail(
       const segment_context& context,
       const runtime::first_failure& why) noexcept {
@@ -1312,8 +1078,6 @@ public:
         release(*found);
         return found->kind;
     }
-    // What a failed segment left: see segment_failed_boundary. Nothing for a
-    // segment the table holds no failed owner for.
     [[nodiscard]] std::optional<segment_failed_boundary>
     failed_boundary(const segment_context& context) const noexcept {
         assert_current();
@@ -1329,25 +1093,11 @@ public:
           sealable_end(*found)};
     }
 
-    // Creates a segment and attaches it: its files, the index and the runs
-    // its writer feeds, its place in the append owner and its cuts. The
-    // descriptor, its context included, is supplied whole, and its writer
-    // seals under the table's policy. Refused with already_exists for a
-    // context the table has an owner for. While the creations, what a
-    // restart would take in as recovering or the writable segments are as
-    // many as may be, it waits for each in that order, in arrival order,
-    // until one of them goes; `abort` ends a wait with nothing made. A
-    // creation that made nothing leaves nothing: one refused before its
-    // writer exists, and one whose directory was there before, which is
-    // another segment's under this name and is refused with already_exists
-    // too. One that fails later leaves a failed owner, since it may have
-    // left files: they are not removed here. So does one whose device
-    // failed while it was made.
-    //
-    // It seals nothing and waits for no other segment but for a place a
-    // seal frees: a successor is created, attached and appended to while
-    // its predecessor still takes appends or seals, and which of the two a
-    // request goes to is its caller's.
+    // Creates and attaches a segment from a whole descriptor; already_exists
+    // for a known context. Waits, in arrival order, while creation, recovering
+    // or writable places are full; `abort` ends a wait with nothing made. A
+    // creation that fails after making files leaves a failed owner. It seals
+    // nothing: a successor may be appended to while its predecessor still is.
     [[nodiscard]] seastar::future<runtime::result<local_append_target>> create(
       segment_creation request,
       codec::cooperative_work& work,
@@ -1374,7 +1124,6 @@ public:
         order.next(rank::adoptable);
         auto adoptable = runtime::try_get_units(adoptable_, 1);
         if (!adoptable) {
-            // A row a seal lent comes back as a checkpoint passes its mark.
             if (rows_lent_ != 0) ask_release();
             if (auto granted = co_await adoptable_.wait(1, abort); !granted)
                 co_return output{runtime::failure(granted.error())};
@@ -1452,16 +1201,13 @@ public:
         settle(*made);
         told(*made, made->failure);
         if (made->writer && created.error().code() != errc::already_exists) {
-            // It may have left files, and they are not removed here. What
-            // it was attached with takes nothing.
+            // It may have left files; they are not removed here.
             retire(*made);
             hush(*made);
             co_return output{runtime::failure(created.error())};
         }
-        // Nothing of it was made: no owner is left, its share is given
-        // back, and the same request may be made again. A close that waits
-        // for this creation takes the owner out itself; a writer that made
-        // nothing is closed on the way out.
+        // Nothing was made: no owner is left, its share is given back, and the
+        // same request may be made again.
         inside.reset();
         unplace(*made, true);
         if (!made->closing) {
@@ -1475,21 +1221,10 @@ public:
         co_return output{runtime::failure(created.error())};
     }
 
-    // Prepares a segment ahead of the request that activates it: its files
-    // are made and closed again (see segment_writer::prepare_files()), and
-    // it holds nothing else: no writer, handle, index, runs or attachment,
-    // and of its device's share only what its files take. It takes no
-    // append and no session until activate() gives it its origin. The
-    // descriptor is supplied whole and its origin is not: nothing of the
-    // segment's range is bound. Its device is chosen as for a creation,
-    // where its whole bound fits. Refused with already_exists for a context
-    // the table has an owner for, and with invalid_argument by a table that
-    // prepares none. While the creations or the prepared segments are as
-    // many as may be, it waits for each in that order, in arrival order,
-    // until one goes; `abort` ends a wait with nothing made. One that made
-    // nothing leaves nothing; one that fails later leaves a failed owner,
-    // which keeps its place among the prepared and whose files go by an
-    // authorized removal, as a prepared segment never activated does.
+    // Prepares a segment ahead of activation: its files are made and closed,
+    // and it holds nothing else and no origin. Refusals and waits are as for
+    // create(), on the creation and prepared places. A later failure leaves a
+    // failed owner whose files go by an authorized removal.
     [[nodiscard]] seastar::future<runtime::result<void>> prepare(
       segment_creation request,
       codec::cooperative_work& work,
@@ -1584,8 +1319,6 @@ public:
             co_return runtime::result<void>{};
         }
         if (!touched || prepared.error().code() == errc::already_exists) {
-            // Nothing of it was made: no owner is left, its share is given
-            // back, and the same request may be made again.
             if (placement_)
                 placement_->given(made->device->owner.device(), taken);
             if (!made->closing) erase(*made);
@@ -1599,21 +1332,10 @@ public:
         told(*made, made->failure);
         co_return runtime::failure(prepared.error());
     }
-    // Activates a prepared segment: its device's share is checked for what
-    // its files did not take, its writer opens it at `activation`'s origin,
-    // reading its files and writing and syncing nothing (see
-    // segment_writer::activate_prepared()), and it is attached with the index
-    // and runs its writer feeds, as a creation's is. Its retry object was
-    // reserved when it was prepared; one taken in by a restart reserves it
-    // here. Refused with not_found for a context the table has no owner for,
-    // and with closed for one that is not prepared. While what a restart
-    // would take in as recovering, or the writable segments, are as many as
-    // may be, it waits for each in that order, in arrival order, until a
-    // seal or a failure frees one, and then finds the segment again; `abort`
-    // ends a wait with nothing changed. A refusal, and a failure that is not
-    // its device's, leave it prepared: its files are as they were, and it
-    // keeps its place among the prepared until it is activated. A device
-    // that failed fails it.
+    // Activates a prepared segment at `activation`'s origin, writing nothing,
+    // and attaches it as a creation is; not_found or closed when not prepared.
+    // Waits for recovering and writable places. A refusal or a failure not of
+    // its device leaves it prepared.
     [[nodiscard]] seastar::future<runtime::result<local_append_target>>
     activate(
       segment_context context,
@@ -1637,7 +1359,6 @@ public:
         order.next(rank::adoptable);
         auto adoptable = runtime::try_get_units(adoptable_, 1);
         if (!adoptable) {
-            // A row a seal lent comes back as a checkpoint passes its mark.
             if (rows_lent_ != 0) ask_release();
             if (auto granted = co_await adoptable_.wait(1, abort); !granted)
                 co_return output{runtime::failure(granted.error())};
@@ -1728,9 +1449,7 @@ public:
         settle(*found);
         co_return output{runtime::failure(activated.error())};
     }
-    // Takes in the spares each data device's directory holds, at a start:
-    // see local_spares::adopt(). Those of no use, beyond the bound or empty,
-    // are removed unread.
+    // Takes in each data device's spares at a start; see local_spares::adopt().
     [[nodiscard]] seastar::future<runtime::result<local_spares_found>>
     adopt_spares(codec::cooperative_work& work) {
         assert_current();
@@ -1771,26 +1490,12 @@ public:
         return {};
     }
 
-    // Seals a writable segment, as one attempt its owner runs to the end
-    // whoever stops waiting. In order: its cuts end; its attachment's
-    // admission closes and what it accepted drains until each group's
-    // result is decided at its one durability barrier (the WAL's for a
-    // WAL-placed group, its segment's for a segment-placed one), so the
-    // writer's seal abandons nothing; it detaches, and its writer
-    // seals with the facts the detach handed over, publishing the index it
-    // fed in the same publication when it can; that publication covers the
-    // checkpoint's entries and releases the pinned PREPAREs; its sessions
-    // move to the generation and index it was published as; its runs are
-    // told; its writer closes.
-    //
-    // No append to another segment waits for any of it, and its own readers
-    // read on throughout. A request made while one runs, or after, is given
-    // that attempt's outcome. A seal that fails leaves the segment failed,
-    // with no evidence of a seal: when it failed after it began to publish
-    // its sealed pointer the device may hold the segment sealed all the
-    // same, and nothing here says which until a restart reads it. The
-    // answer of a seal that succeeded carries what the sealed segment is
-    // opened against, for its owner of segments to keep.
+    // Seals a writable segment, as one attempt run to the end whoever stops
+    // waiting: cuts end, admission closes and accepted groups drain to their
+    // one durability barrier, then it detaches and its writer seals. The
+    // publication covers the checkpoint's entries and releases pinned PREPAREs.
+    // A failed seal leaves it failed; one that failed while publishing may be
+    // sealed on disk.
     [[nodiscard]] seastar::future<segment_sealed>
     seal(segment_context context) {
         assert_current();
@@ -1826,38 +1531,12 @@ public:
         co_return co_await std::move(joined);
     }
 
-    // Seals a failed segment while the shard runs, at `end`: a
-    // complete-object boundary no higher than its reported prefix, or than
-    // where the footer closing the held run that prefix ends in ends
-    // (failed_boundary().sealable), which it must have left already
-    // (failed_boundary().released). As a restart's
-    // recovered seal does, and through the same steps: the layout below
-    // `end` is proved against the WAL from the cutoff, held from before
-    // that proof until the seal is published, up to where the WAL ended
-    // when the segment left the append owner, and no further while the WAL
-    // goes on; then a seal_at decision naming `owner_decision_id` is made
-    // durable, and the PREPAREs above `end` are discarded with it.
-    // For a failure of its space or its own, the seal is carried out at once
-    // in a seal slot on handles of its own: what only the WAL holds below
-    // `end` is written from its PREPAREs, then the retry bundle, the sealed
-    // root, the removal of every later byte, one flush, the index the walk
-    // that verified the extent built, and the sealed publication, which
-    // names it and takes over from the checkpoint's entries and the pinned
-    // PREPAREs. An index that could not be named answers from memory and is
-    // named later, in the table's own task. Its sessions are ended and its
-    // writer closes; the answer carries what the sealed segment is opened
-    // against. For a
-    // device failure only the decision is made: the device is set aside,
-    // and the next start carries it out from the same cutoff, which the
-    // checkpoint owner keeps where it is until it closes. A seal that met no
-    // space on its device is asked again once a sample shows room. The
-    // requests above `end` were never reported, and its successor takes
-    // their offsets.
-    //
-    // A seal asked before the release fail() started has ended waits for
-    // it; when no release runs, because it could not be started or ended
-    // without letting the writer go, what kept it is the answer at once.
-    // Like every seal it takes a seal slot, then its owner's turn.
+    // Seals a failed segment while running, at `end`: a complete-object
+    // boundary within failed_boundary().sealable, after its release. The layout
+    // below `end` is proved against the WAL from a held cutoff, a seal_at
+    // decision is made durable, and PREPAREs above `end` are discarded with it.
+    // For a space or own failure the seal is carried out at once; for a device
+    // failure only the decision is made, and the next start carries it out.
     [[nodiscard]] seastar::future<segment_failed_seal> seal_failed(
       segment_context context,
       runtime::file_position end,
@@ -1865,20 +1544,9 @@ public:
         return seal_unwritten(
           context, end, owner_decision_id, segment_life::failed);
     }
-    // Seals a segment a restart found unsealed while the shard runs, at
-    // `end`: a complete-object boundary in [its data start, R], R being its
-    // recovering publication's boundary (recovered_boundary()), the end its
-    // owner of segments fixed for it. Through the steps a failure seal
-    // takes, in a seal slot after its owner's turn, with no writer: the
-    // decision names the empty suffix plan, since R's footer certifies
-    // everything below `end`, so nothing is read from the WAL and no cutoff
-    // is held. Then the retry bundle and the index its verifying walk
-    // builds, the sealed root, the removal of every later byte, one flush
-    // and the sealed publication, which takes over from the PREPAREs the
-    // restart pinned above R. Its decision is retired after it. An attempt
-    // that fails leaves the segment recovering and the decision durable: the
-    // same seal, or the next start, carries it out. Refused unavailable for
-    // a segment whose device the start set aside.
+    // Seals a segment a restart found unsealed at `end` within [data start, R].
+    // R's footer certifies everything below, so nothing is read from the WAL. A
+    // failed attempt leaves the decision durable for a retry or the next start.
     [[nodiscard]] seastar::future<segment_failed_seal> seal_recovered(
       segment_context context,
       runtime::file_position end,
@@ -1887,25 +1555,10 @@ public:
           context, end, owner_decision_id, segment_life::recovering);
     }
 
-    // A session on a segment, whatever its state: through the pin of its
-    // writer's reader handle while it is appended to, and through its
-    // generation once it is sealed. `reader` is the session's budget and
-    // outlives what the session returns.
-    //
-    // A sealed segment the table has no owner for is opened from `sealed`,
-    // which its caller then supplies and which is borrowed until this
-    // returns: the open needs no owner beforehand, and the owner it makes
-    // goes when the table needs its place. Without it such a segment is
-    // not_found. While every place among the sealed is taken, the owner
-    // that was used longest ago among those nobody is in and none of whose
-    // sessions is in a read goes, its idle sessions ended; with none of
-    // them the open waits, in arrival order, until one is. A segment that
-    // is being created, or whose seal has passed the point where its writer
-    // gives a reader a pin and has not yet been published, is waited for
-    // and then opened as it is; one that failed, is being removed or is
-    // closing is refused with closed, but for a sealed owner being let go
-    // when its caller supplies `sealed`: that is waited for, and the
-    // segment opened again. `abort` ends a wait with nothing opened.
+    // A session on a segment in any state; `reader` outlives what it returns.
+    // An unowned sealed segment opens from `sealed`, evicting an idle sealed
+    // owner or waiting in arrival order. A failed, removed or closing segment
+    // is refused with closed; `abort` ends a wait.
     [[nodiscard]] seastar::future<runtime::result<segment_reader>> open_session(
       segment_context context,
       segment_session_request request,
@@ -1934,23 +1587,10 @@ public:
         }
     }
 
-    // What storage keeps of a segment generation's completed results holds of
-    // one batch identity, and of one stream's newest batch: the fact, no
-    // fact, or no summary for a segment it holds no facts for. Whichever
-    // holds them answers, and the answer says which: while the segment is
-    // attached, the builder its appends feed; from its seal's detach to its
-    // sealed publication, the source the seal reads; a failed segment's
-    // builder once it was let go; and once it is sealed, its sealed summary.
-    // What is in memory answers with no wait; the sealed summary is read
-    // through the segment's own generation, opened as a session's is when it
-    // is not open, and through the shard's page cache: the summary's
-    // directory and each page are read once for everyone who asks
-    // meanwhile, and its root is pinned only while a read runs. The first
-    // lookups after this table sealed the segment read no directory. A
-    // segment the table has no owner for is brought as open_session()
-    // brings it, from `sealed`, and taking a place among the sealed; while
-    // a lookup is in it, or a read it started runs, its owner is not let
-    // go. `abort` releases its caller alone: a read goes on for the others.
+    // Looks up a batch identity, or a stream's newest batch, in a generation's
+    // completed results, from whichever holder has them: memory answers without
+    // waiting, the sealed summary reads through the page cache. `abort`
+    // releases only its caller.
     [[nodiscard]] seastar::future<runtime::result<retry_answer>> find_retry(
       segment_context context,
       model::batch_id id,
@@ -2000,11 +1640,8 @@ public:
                 caller);
           });
     }
-    // What storage keeps in memory of a segment generation's completed
-    // facts, and which holder keeps them, as find_retry() says; none for a
-    // segment that is sealed, whose facts its sealed summary holds, and for
-    // one it keeps none of. The facts are borrowed until the next call into
-    // the table or the append owner. Nothing here allocates.
+    // The facts kept in memory and their holder; none once sealed. Borrowed
+    // until the next call into the table or append owner. Allocates nothing.
     [[nodiscard]] retained_retry_facts
     retained_retries(const segment_context& context) noexcept {
         assert_current();
@@ -2012,10 +1649,9 @@ public:
         return found ? retained(*found) : retained_retry_facts{};
     }
 
-    // A checkpoint is durable with this cut and cutoff: every sealed segment
-    // whose restart mark it passes is named by no later start, and its place
-    // goes to the next seal that waits for one. One pass over the marks no
-    // checkpoint had passed; nothing is allocated, and nothing throws.
+    // A durable checkpoint with this cut and cutoff: sealed segments whose
+    // marks it passes are named by no later start, freeing their places. No
+    // throw.
     void checkpointed(const checkpoint_mark& told) noexcept {
         assert_current();
         const bool moved = told_cutoff_ != told.cutoff;
@@ -2025,16 +1661,10 @@ public:
           [this, &told](const restart_mark& mark) noexcept {
               return told.passes(mark, *wal_owner_);
           });
-        // A release this table asked for that passed nothing: below the
-        // marks, what keeps the cutoff may be an attached segment's
-        // WAL-placed group, which only its sync lets go. The append owner
-        // is asked for those syncs once for each release, and once they
-        // settle the checkpoint owner runs again. A cutoff that then still
-        // stands is held by what no sync lets go (a scan's or seal's hold,
-        // a failed segment's pinned PREPAREs): asking again at every
-        // checkpoint told would sync the segments and write a checkpoint
-        // for each group appended meanwhile. A cutoff the checkpoint owner
-        // keeps moves for none of them.
+        // A release that passed nothing: what keeps the cutoff may be an
+        // attached segment's WAL-placed group, so the append owner is asked
+        // once per release for those syncs; asking at every checkpoint would
+        // write one per group.
         if (
           passed == 0 && release_asked_ && !holders_asked_ && checkpoint_
           && !checkpoint_->kept())
@@ -2049,11 +1679,8 @@ public:
                 owed.reset();
             }
         if (passed != 0) {
-            // Rows a seal listed sealed in place of the segment's unsealed
-            // one go back among what a restart would take in first, so the
-            // catalog's configured split returns as soon as any mark passes;
-            // the rest are places again. Units of both are alike, since the
-            // catalog's bound is on its total.
+            // Rows seals lent go back among the recovering first, so the
+            // catalog's split returns; the rest become places again.
             const auto back = std::min(passed, rows_lent_);
             rows_lent_ -= back;
             for (std::uint32_t i = 0; i != back; ++i) {
@@ -2065,30 +1692,14 @@ public:
         check_places();
         tell_places();
     }
-    // What a start's catalog lists beside its sealed segments, which the
-    // start takes in after it marks them: the unsealed segments (rows among
-    // what a restart would take in), the prepared ones and those whose
-    // removal it goes on with.
+    // A start's catalog besides its sealed segments.
     struct restart_listing final {
         std::uint32_t unsealed{0}, prepared{0}, removing{0};
     };
-    // At a start, before any seal: the sealed segments its catalog lists,
-    // each marked `mark`, so that only a checkpoint of this process passes
-    // them. Each takes a place among the sealed; those beyond them, sealed
-    // in the rows they were listed unsealed in before (see seal_failed()),
-    // take rows among what a restart would take in as recovering, as many
-    // as are free beside the `listed` unsealed segments. The process that
-    // listed them may have kept fewer prepared segments and removals than
-    // this one may (a smaller appends budget kept fewer prepared): their
-    // catalog then holds sealed rows beyond those places and rows, which are
-    // owed instead. Each owed row holds a place among the prepared, else
-    // among those being removed, beside what the start takes in of `listed`,
-    // until a told checkpoint passes `mark` (see checkpointed()), so that
-    // what the table admits beside them never takes the catalog past one
-    // restart's bound: a running shard's seal waits for a place among the
-    // sealed until a mark passes in the same way (named_place()). How many
-    // rows nothing could hold: the catalog lists more than one restart's
-    // catalog holds.
+    // At a start, before any seal: marks the catalog's sealed segments with
+    // `mark`, each taking a sealed place, then free recovering rows; rows
+    // beyond those are owed, holding prepared or removal places until a
+    // checkpoint passes `mark`. Answers how many rows nothing could hold.
     std::uint32_t seed_restart_marks(
       std::uint32_t count,
       const restart_mark& mark,
@@ -2141,54 +1752,13 @@ public:
         return left;
     }
 
-    // Removes a segment whose removal its owner of segments authorized, as
-    // one attempt the table runs to its end whoever stops waiting. The
-    // authorization is checked as check_deletion() checks it, and nothing
-    // is done unless it names what the shard holds.
-    //
-    // From the first step the segment is deleting: it takes no session,
-    // and every session it has is ended where it stands. In order then:
-    // whoever is inside leaves; its readers drain and what is open of it
-    // closes, see drain(); its directory takes its deleting name and the
-    // directory above is synced, from where the removal only goes forward
-    // and a restart resumes it; that mark stands where a sealed publication
-    // would, so it covers the checkpoint's entries and releases the pinned
-    // PREPAREs; its files go, one call at a time, when its turn among the
-    // shard's removals comes; and its directory goes last, with one more
-    // sync of the directory above. Names in it that are no file of a
-    // segment are left and counted, and the directory with them.
-    //
-    // The directory stays, and the segment is not reported gone, while the
-    // durable checkpoint carries an entry for it or has not passed its
-    // PREPAREs: a restart would look for it. A checkpoint that lets go of
-    // the entry is asked for once; when the durable checkpoint still names
-    // the segment after it, the outcome says that the removal is settling.
-    //
-    // A step that fails ends the attempt with its cause, and the segment
-    // stays deleting. The same request made again joins the attempt in
-    // flight or starts the next, which goes on where the last stopped; a
-    // directory sync that failed is not tried again on its device in this
-    // process.
-    //
-    // A segment the table holds no failed owner for takes a place among
-    // those being removed, and waits for one, in arrival order, while they
-    // are as many as may be; a failed one keeps the place it held. An owner
-    // made for a reader whose caller's word the device has not yet borne
-    // out is waited for until it has, or is unmade. Each wait finds the
-    // segment again by its context; `abort` ends it with nothing done.
-    //
-    // A segment the table has no owner for is looked for by its
-    // directory's name on every data device, which decides as it does at a
-    // restart. Under its deleting name its removal goes on, whatever
-    // authorization names it. Under neither name it is gone, and is
-    // reported so again. Whole under its own name it is removed only as
-    // the sealed segment `sealed` holds it to be, which its caller then
-    // supplies and which is borrowed until this returns, and only when the
-    // device's own sealed root says the same; without that the shard does
-    // not know it. The owner such a removal makes holds nothing, and what
-    // the removal reached is on the device: it leaves the table when the
-    // attempt ends, whether or not the segment is gone, and the same
-    // request finds it again by its name.
+    // Removes a segment its owner authorized (checked as check_deletion()
+    // does), as one attempt run to its end. The segment is deleting from the
+    // first step; once its directory's deleting name is synced the removal only
+    // goes forward and a restart resumes it. The directory stays, and the
+    // segment is not gone, while the durable checkpoint still names it. A
+    // failed step leaves it deleting; the same request resumes. `abort` ends a
+    // wait, doing nothing.
     [[nodiscard]] seastar::future<segment_removal> remove(
       deletion_authorization authorization,
       const sealed_segment_expectation* sealed = nullptr,
@@ -2208,8 +1778,7 @@ public:
                 co_return refused;
             }
             if (!found) {
-                // Its own copy first: nothing of the caller's is needed
-                // after.
+                // Its own copy first: nothing of the caller's is needed after.
                 place.reset();
                 taking.reset();
                 std::optional<sealed_segment_expectation> held;
@@ -2292,17 +1861,9 @@ public:
         }
     }
 
-    // Goes on with a removal that a restart found: a segment whose
-    // directory is under its deleting name on `device`, or one its owner of
-    // segments marks expiring and that the restart found whole there and
-    // checked against `accepted`. It is deleting from here, and the attempt
-    // goes on from wherever the one before the restart stopped: it marks
-    // what is not marked, releases what the restart pinned for the segment,
-    // takes its files away and settles as any removal does. `accepted` is
-    // the authorization its owner supplied again, and nothing when its
-    // owner still lists the segment as retained: the mark on the device
-    // decides. For a segment the table has no owner for; the owner it makes
-    // leaves when the attempt ends, as for remove().
+    // Resumes a removal a restart found, under its deleting name or marked
+    // expiring and found whole, from where it stopped. `accepted` is the
+    // re-supplied authorization; none leaves the decision to the device's mark.
     [[nodiscard]] seastar::future<segment_removal> resume_removal(
       segment_context segment,
       device_store_id device,
@@ -2376,14 +1937,9 @@ public:
         co_return co_await attempted(found, refused.verdict);
     }
 
-    // Closes one segment's owner and takes it out of the table: its
-    // readers drain and what is open of it closes, see drain(). Nothing is
-    // removed from any device: a removal in flight stops where it stands,
-    // with what it did on the device. A transition in flight is joined
-    // first, and calls made meanwhile join this one. An attachment the append
-    // owner will not let go keeps the owner, failed, with its files open: the
-    // call says why, and may be made again. A native allocation failure
-    // making the join throws, and nothing begins.
+    // Closes one owner and takes it out: readers drain and what is open closes.
+    // Nothing is removed from any device. An attachment the append owner will
+    // not release keeps the owner, failed; the call may be made again.
     [[nodiscard]] seastar::future<runtime::result<void>>
     close_segment(segment_context context) {
         assert_current();
@@ -2399,14 +1955,8 @@ public:
         co_return co_await std::move(joined);
     }
 
-    // Refuses everything new, joins every attempt in flight and closes
-    // every owner. Whoever waits for a place among the sealed is refused,
-    // and every other wait in the table ends as the owners go, or as the
-    // places kept for segments a restart found unsealed and the rows lent
-    // to marks come back once they have gone: the close returns once each
-    // caller has left. Repeated calls join the first; one that could not
-    // close an owner leaves the table open, every wait as it was, and may
-    // be made again.
+    // Refuses everything new, joins every attempt and closes every owner. One
+    // that could not close an owner leaves the table open, and may be retried.
     [[nodiscard]] seastar::future<runtime::result<void>> close() {
         assert_current();
         if (closed_) co_return runtime::result<void>{};
@@ -2431,12 +1981,8 @@ public:
             if (owners_.size() == before && find(context)) break;
         }
         if (owners_.empty()) {
-            // No seal waits for a place among the sealed a restart names: no
-            // checkpoint passes a mark once the owners are gone. Nothing
-            // takes a kept segment in once the table closes: those kept hold
-            // nothing open and go with the places handed to them; and no
-            // checkpoint gives back a row lent to a mark. So every place is
-            // free, and every caller still waiting is told.
+            // With the owners gone no checkpoint passes a mark, so every place
+            // is free and every waiting caller is told.
             named_.broken(errc::closed);
             adoptions_.clear();
             granted_ = taken_ = 0;
@@ -2498,9 +2044,8 @@ private:
     using place_waits = boost::intrusive::
       list<place_wait, boost::intrusive::constant_time_size<false>>;
     struct owner;
-    // A writable segment's lifetime as an entry on the shard's deadlines: a
-    // node in its owner, linked from its first accepted group until it ends
-    // or the owner is appended to no more. Nothing is allocated for it.
+    // A writable segment's lifetime on the shard's deadlines; allocates
+    // nothing.
     struct lifetime_entry final : runtime::wheel_entry {
         lifetime_entry() noexcept
           : wheel_entry(&lifetime_ended) {}
@@ -2513,7 +2058,6 @@ private:
         segment_table* table{nullptr};
         owner* of{nullptr};
     };
-    // One segment's owner.
     struct owner final {
         owner(
           segment_context named,
@@ -2534,9 +2078,7 @@ private:
         // Callers that are inside across a wait: its close waits for them.
         std::uint32_t inside{0};
         seastar::condition_variable left;
-        // Callers that wait for it to change: told by settle() at each of
-        // its transitions, and before it leaves the table. Each finds it
-        // again by its context.
+        // Told by settle() at each transition and before it leaves the table.
         waiter_list waiters;
         // Its places among the table's bounds, which settle() gives back
         // once its state no longer counts in them.
@@ -2547,18 +2089,14 @@ private:
         // It was published sealed: a failure after that is not one a
         // restart takes in as recovering.
         bool published{false};
-        // A seal of it while it is failed or recovering holds its turn, from
-        // where that seal found it so to its sealed publication: a removal
-        // finds it still written here meanwhile, as while its live seal
-        // runs.
+        // A failed or recovering segment's seal holds this from finding it so
+        // to its sealed publication, so a removal finds it still written.
         bool unwritten_sealing{false};
         // Such a seal of it failed after it began to publish its sealed
         // pointer, which may be durable: see maybe_sealed().
         bool unwritten_published{false};
-        // Its seal, of a segment a restart would take in as recovering, lent
-        // that row to its restart mark at its sealed publication: it counts
-        // there no more, and the row comes back as a told checkpoint passes
-        // marks (see checkpointed()).
+        // Its seal lent its recovering row to its restart mark; the row comes
+        // back as a told checkpoint passes marks.
         bool row_lent{false};
         // It failed while prepared: it keeps its place among the prepared.
         bool unactivated{false};
@@ -2588,18 +2126,14 @@ private:
         std::optional<segment_data_pin> reading;
         std::optional<runtime::file_position> sealing_bound;
 
-        // Once it is sealed: what its generation is opened against, and
-        // that generation and its index while they are open.
         std::optional<segment_immutable_expectation> extent;
         std::optional<sealed_segment_expectation> expected;
-        // What it is held to be is its caller's word, which the device has
-        // not yet borne out: an owner made for a reader, until its
-        // generation is open.
+        // Its caller's word, not yet borne out by the device: an owner made for
+        // a reader, until its generation is open.
         bool unproved{false};
         std::unique_ptr<local_generation_owner> generation;
         std::optional<local_generation_pin> pin;
         std::unique_ptr<index_type> index;
-        // What the cache holds of its sealed summary of completed results.
         seastar::lw_shared_ptr<cached_retry_summary> retries;
 
         std::unique_ptr<segment_runs> runs;
@@ -2609,36 +2143,24 @@ private:
         bool surplus{false};
         std::optional<seastar::shared_promise<segment_sealed>> sealing;
         std::optional<seastar::shared_promise<runtime::result<void>>> closing;
-        // The seals of it that wait for a place among the sealed segments a
-        // restart names, which its close or its removal ends: a roll's seal
-        // and the failure seal asked after the segment failed may both wait.
+        // Seals waiting for a sealed place; its close or removal ends them.
         place_waits placing;
-        // Once sealed, while its index answers from memory or is owed and its
-        // publication names none: its place among those whose index the
-        // table publishes, one at a time.
+        // Its place among sealed owners whose index the table still publishes.
         boost::intrusive::list_member_hook<> unpublished;
         // What ends the publication of its index in flight: its close or
         // removal.
         runtime::deadline_abort_source* publication_ended{nullptr};
 
-        // What its file holds past its data start, as the shard counts it
-        // among the bytes its segments left unsealed.
         unsealed_share unsealed;
-        // What was told of it, and what waits for the table's turn to
-        // tell; its place among those that wait.
         segment_roll_reasons told, untold;
         boost::intrusive::list_member_hook<> telling;
-        // While its lifetime runs: its place among the shard's deadlines,
-        // which tells it aged when the lifetime ends.
         lifetime_entry lifetime;
-        // While it counts among its device's writable segments in the
-        // device table: the whole bound it was admitted for, or what of it
-        // its prepared files did not take.
+        // Its device-table count: the whole bound, or what its prepared files
+        // left.
         byte_count bound;
         bool placed{false};
-        // A prepared segment's descriptor and writer configuration, its
-        // retry object reserved, which activation opens it with; and what
-        // its files take on its device. `making`: its files are being made.
+        // A prepared segment's descriptor and config; `making`: files being
+        // made.
         std::optional<local_segment_descriptor> descriptor;
         segment_writer_config config;
         byte_count prepared_bytes;
@@ -2648,21 +2170,15 @@ private:
         // above every PREPARE of it. For one a restart found unsealed, where
         // that restart's WAL began.
         std::optional<local_wal_cursor> quiet;
-        // Found unsealed by a restart: what the restart left of it, which
-        // its seal is proved and carried out against (`config` its seal's
-        // writer configuration), R's logical end and times; and whether its
-        // device was not found, so that nothing of it is read or sealed.
+        // What a restart left of an unsealed segment; its seal is proved
+        // against it.
         std::optional<recovery_target> recovered;
         model::range_logical_end recovered_end{};
         std::optional<boundary_times> recovered_times;
         bool set_aside{false};
-        // While a seal decision of it that reads the WAL may be durable and
-        // is not carried out: the cutoff that decision's plan was classified
-        // from, held from the proving pass of the seal that made it until
-        // its sealed publication or its removal, so that every later
-        // attempt, and the next start, proves from the same cutoff. At the
-        // table's close the checkpoint owner keeps it until the last
-        // checkpoint of the process (see erase()).
+        // While a WAL-reading seal decision may be durable and is not carried
+        // out: its cutoff, held until sealed publication or removal, so every
+        // later attempt and the next start prove from the same cutoff.
         std::optional<checkpoint_hold> cutoff;
         // Once it failed: of what kind, and, once released, what it left:
         // its reported prefix, newest durable footer and completed facts.
@@ -2671,15 +2187,11 @@ private:
         std::optional<local_durable_boundary> durable;
         std::optional<retry_summary_builder> facts;
         bool released{false};
-        // From its seal's detach until its writer has closed: the facts of
-        // every batch it published, which its seal reads and which answer
-        // lookups until its sealed publication, or after the seal failed.
+        // From its seal's detach until its writer closed: the facts its seal
+        // reads and lookups are answered from.
         std::optional<retry_summary_source> seal_facts;
-        // While it is removed: the authorization it was accepted with, the
-        // attempt in flight, and what this process did for its removal
-        // that the device does not say. `brought`: it was made for a
-        // removal of a segment the table had no owner for, holds nothing,
-        // and leaves when the attempt ends.
+        // While removed: its accepted authorization and attempt; `brought`:
+        // made for an unowned segment's removal, leaving when the attempt ends.
         std::optional<deletion_authorization> accepted;
         std::optional<seastar::shared_promise<segment_removal>> removing;
         bool drained{false}, resolved{false}, brought{false};
@@ -2766,8 +2278,6 @@ private:
     private:
         segment_table& table_;
     };
-    // A seal that waits for, or holds, a place among the sealed segments a
-    // restart names.
     class marking final {
     public:
         explicit marking(segment_table& table) noexcept
@@ -2869,8 +2379,6 @@ private:
       , quiet_(std::move(quiet))
       , sealing_(std::move(sealing)) {
         sealing_free_ = (std::uint32_t{1} << config.maximum_seals) - 1U;
-        // Where the WAL's cursors are compared: the shard's own control
-        // store, or the checkpoint owner's.
         if (checkpoint_) {
             wal_owner_ = checkpoint_->owner();
         } else {
@@ -2922,23 +2430,15 @@ private:
               return held->life == life;
           }));
     }
-    // What each of the table's bounds counts, from an owner's state: the
-    // places it holds are these, and settle() gives back the rest.
-    //
-    // Among the writable: being created, or a writer open that has not
-    // failed, whose handles and staging the bound funds. A failed one's
-    // writer let them go, also while it is removed.
+    // What each bound counts, from an owner's state; settle() gives back the
+    // rest. Writable: being created, or a writer open that has not failed.
     [[nodiscard]] static bool counts_writable(const owner& of) noexcept {
         return of.life == segment_life::creating
                || (of.writer && of.life != segment_life::failed && !of.discarding);
     }
-    // Among what a restart would take in as recovering: being created,
-    // written or sealed, found unsealed by a restart, or failed and not
-    // published sealed, and so also while such a failed one is removed. A
-    // preparation that failed is a prepared segment's. One whose seal lent
-    // its row to its mark is listed sealed from its sealed publication on.
-    // One sealed with no place among the sealed keeps the place it held
-    // until it goes, so that the owners never outnumber the table's rows.
+    // Recovering: created, written or sealed, found unsealed, or failed and not
+    // published sealed. A seal that lent its row counts as sealed; one sealed
+    // with no sealed place keeps its row, so owners never outnumber rows.
     [[nodiscard]] static bool counts_adoptable(const owner& of) noexcept {
         if (of.row_lent) return false;
         switch (of.life) {
@@ -2969,10 +2469,7 @@ private:
     [[nodiscard]] static bool counts_deleting(const owner& of) noexcept {
         return of.life == segment_life::deleting && !of.discarding;
     }
-    // What an owner's file holds unsealed counts among the shard's while a
-    // restart would take it in as recovering, and not once its removal or
-    // discard began; among the untold while it takes appends, is not being
-    // closed, and was not told for it.
+    // What its file holds unsealed, and among the untold while appending.
     void count_unsealed(owner& of) noexcept {
         const bool counted = counts_adoptable(of)
                              && of.life != segment_life::deleting
@@ -2986,19 +2483,14 @@ private:
             stir();
         }
     }
-    // Its writer wrote `bytes` more: the table's turn tells the largest
-    // segment once the untold bytes pass the target.
     void wrote(owner& of, std::uint64_t bytes) noexcept {
         if (unsealed_.wrote(of.unsealed, bytes) && told_) {
             restart_due_ = true;
             stir();
         }
     }
-    // In the table's turn, while the untold bytes are over the target:
-    // tells restart_bound to the largest untold segment that takes appends
-    // and holds at least the floor, one pass over the owners. True when it
-    // told one and they are still over, so that the turn tells the next
-    // after a yield. Nothing here suspends.
+    // Tells restart_bound to the largest untold appending segment over the
+    // floor; true when the turn should tell the next. Never suspends.
     bool tell_restart_bound() noexcept {
         if (!unsealed_.over()) return false;
         auto* chosen = unsealed_.largest(
@@ -3015,11 +2507,9 @@ private:
         count_unsealed(told);
         return kept && unsealed_.over();
     }
-    // The one step every change of an owner's life, and every reset of its
-    // writer, passes: it gives back each place the owner's state no longer
-    // counts in, which grants it to the first waiter for it, and tells
-    // whoever waits on the owner's state. It never takes a place: whoever
-    // changes an owner into a state that counts takes the place first.
+    // Every life change and writer reset passes here: places the state no
+    // longer counts in go back, granting waiters, and state waiters are told.
+    // It never takes a place.
     void settle(owner& of) noexcept {
         count_unsealed(of);
         if (!counts_writable(of)) of.held.writable.return_all();
@@ -3034,9 +2524,8 @@ private:
         while (!waiting.empty())
             static_cast<void>(waiting.front().tell({}));
     }
-    // A place among what a restart would take in that an owner gives back
-    // goes first to the segment a restart found unsealed that waits longest
-    // to be taken in, ahead of every creation and activation that waits.
+    // A freed recovering place goes first to the longest-waiting kept segment,
+    // ahead of every waiting creation and activation.
     void hand_over(runtime::unit_queue::units& place) noexcept {
         if (place.count() != 0 && granted_ != adoptions_.size()) {
             adoptions_[granted_++]->held.adoptable = std::move(place);
@@ -3045,14 +2534,12 @@ private:
         }
         place.return_all();
     }
-    // Whether a segment a restart found unsealed waits to be taken in.
     [[nodiscard]] bool
     waiting_adoption(const segment_context& context) const noexcept {
         for (auto i = taken_; i != adoptions_.size(); ++i)
             if (adoptions_[i]->context == context) return true;
         return false;
     }
-    // What a restart left of a segment it found unsealed, in its owner.
     static void recovered_as(
       owner& made,
       const segment_recovery& recovery,
@@ -3064,25 +2551,20 @@ private:
         made.recovered_end = recovery.end;
         made.recovered_times = recovery.times;
         made.set_aside = recovery.set_aside;
-        // What its recovered seal walks: from its data start to R. One whose
-        // placement the restart could not read (its device set aside) is
-        // walked by no seal here.
+        // Its recovered seal walks data start to R; on a set-aside device,
+        // none.
         if (made.recovered && made.recovered->placement)
             made.unsealed.bytes
               = recovered_end(made).value()
                 - made.recovered->placement->data_start.value();
     }
-    // Its owner of segments is told once that it was recovered.
     void told_recovered(owner& made) noexcept {
         if (!told_) return;
         made.untold.add(segment_roll_reasons{segment_roll_reason::recovered});
         untold_.push_back(made);
         stir();
     }
-    // Takes in, in the order they were given, the segments a restart found
-    // unsealed that were kept for a place, each once a place was handed to
-    // it: into the room the table was made with, allocating nothing. Ends
-    // when every one is taken in or the table closes.
+    // Takes in kept segments in order as places are handed; allocates nothing.
     seastar::future<> take_in() {
         for (;;) {
             while (!closing_ && taken_ != granted_
@@ -3165,12 +2647,8 @@ private:
           "no mark and no seal");
 #endif
     }
-    // Whether a segment that failed here, or that a restart found, may be
-    // sealed on its device: its live seal, or a seal of it while it was
-    // failed or recovering, failed at or after the publication of its sealed
-    // pointer, which may have become durable though the seal reported no
-    // evidence of it. Nothing is taken to be published of a seal that
-    // failed before.
+    // Whether a seal failed at or after publishing its sealed pointer, which
+    // may be durable though the seal reported none.
     [[nodiscard]] static bool maybe_sealed(const owner& failed) noexcept {
         return failed.unwritten_published
                || (failed.writer && failed.writer->seal_progress().pointer.disposition != local_publication_disposition::untouched);
@@ -3203,18 +2681,15 @@ private:
     // An owner leaves the table: whoever waits on it is told first, and
     // finds it gone; its places go with it.
     void erase(owner& gone) noexcept {
-        // A seal decision of it that reads the WAL and was not carried out
-        // is carried out by the next start, from the cutoff it was
-        // classified from: an owner that goes but by its removal leaves
-        // that cutoff kept until the last checkpoint of the process. A
-        // removal lets it go: the next start retires the decision.
+        // An undone WAL-reading decision is carried out by the next start from
+        // its cutoff, which stays kept until the last checkpoint unless it is
+        // removed.
         if (gone.cutoff && checkpoint_ && gone.life != segment_life::deleting) {
             checkpoint_->keep_cutoff();
             // Seals waiting for a place now wait for one no checkpoint can
             // free.
             tell_places();
         }
-        // Whatever it held unsealed is no longer the shard's to count.
         static_cast<void>(unsealed_.count(gone.unsealed, false, false));
         retire(gone);
         end_publication(gone);
@@ -3230,10 +2705,8 @@ private:
         static_cast<segment_table*>(table)->tell_room();
     }
 
-    // Something to tell of a segment that is appended to. It may be noted
-    // inside a step of the segment's writer or of the append owner, so it
-    // is kept for the table's own turn. What was told of the segment, or
-    // waits already, is not noted again.
+    // Noted inside writer or append-owner steps, so it is told from the table's
+    // own turn. Nothing already told or waiting is noted again.
     bool keep(owner& of, segment_roll_reasons why) noexcept {
         if (!told_ || of.life != segment_life::writable || of.closing)
             return false;
@@ -3246,9 +2719,7 @@ private:
     void note(owner& of, segment_roll_reasons why) noexcept {
         if (keep(of, why)) stir();
     }
-    // A segment's first group was accepted, once for each writer: its
-    // lifetime takes its place among the shard's deadlines, exactly, and
-    // one that has already ended is told at once.
+    // Arms a segment's lifetime at its first accepted group.
     void aged(owner& begun, runtime::monotonic_time deadline) noexcept {
         if (
           !told_ || !deadlines_ || begun.life != segment_life::writable
@@ -3265,30 +2736,23 @@ private:
         }
         ++aging_;
     }
-    // A lifetime ended: its segment is told aged, unless it is appended to
-    // no more. Runs between tasks, from the shard's deadlines; nothing is
-    // allocated and nothing waits.
+    // Runs between tasks from the deadlines; allocates and waits for nothing.
     static void lifetime_ended(runtime::wheel_entry& entry) noexcept {
         auto& ended = static_cast<lifetime_entry&>(entry);
         auto& table = *ended.table;
         --table.aging_;
         table.note(*ended.of, segment_roll_reasons{segment_roll_reason::age});
     }
-    // A segment that is appended to no more: its lifetime leaves the
-    // shard's deadlines.
     void end_lifetime(owner& gone) noexcept {
         if (gone.lifetime.cancel()) --aging_;
     }
-    // A segment that is appended to no more: nothing further is told of
-    // it, and its lifetime is no one's to wait for.
     void retire(owner& gone) noexcept {
         end_lifetime(gone);
         if (gone.telling.is_linked()) untold_.erase(untold_.iterator_to(gone));
         gone.untold = {};
         unplace(gone);
     }
-    // A segment that is written no more leaves its device's count. One
-    // that made nothing gives its share back.
+    // One that made nothing gives its share back.
     void unplace(owner& gone, bool unused = false) noexcept {
         if (!gone.placed || !placement_) return;
         placement_->unplaced(
@@ -3300,8 +2764,7 @@ private:
         wake_.broadcast();
     }
 
-    // The table's one task that tells what was noted, lifetimes that ended
-    // among it. It waits for nothing but a note.
+    // The table's one telling task; it waits only for a note.
     seastar::future<> tell_loop() {
         for (;;) {
             stirred_ = false;
@@ -3364,10 +2827,8 @@ private:
             told(of.context, of.device->owner.device(), *error);
     }
 
-    // Starts the close of an owner whose `closing` its caller has made: an
-    // attempt the table runs to its end. It may have run to that end when
-    // this returns, and the owner be gone; an attempt that could not start
-    // leaves the owner as it was.
+    // Starts closing an owner whose `closing` its caller made; it may be gone
+    // on return. An attempt that could not start leaves it as it was.
     [[nodiscard]] runtime::result<void> start_close(owner& closed) {
         runtime::result<void> spawned;
         try {
@@ -3391,10 +2852,8 @@ private:
         }
     }
 
-    // The latch of `on`, shared through the append owner with the WAL
-    // writer and every writer there (device_latch); the spares the table
-    // keeps there share it from here, so that a rename, unlink or sync of
-    // theirs that fails the device is kept in it.
+    // `on`'s latch, shared with the WAL writer and every writer there, and with
+    // the table's spares there.
     runtime::result<device_latch_ptr> latch_for(const local_device_spec& on) {
         auto latch = append_.device_latch_of(on.owner.device());
         if (!latch) return runtime::failure(latch.error());
@@ -3410,9 +2869,7 @@ private:
         config.device_latch = std::move(*latch);
         return {};
     }
-    // A removal step's outcome on `on` (a rename, unlink, directory removal
-    // or sync), kept in its device's latch (storage::latched()), which
-    // make() made for every data device.
+    // A removal step's outcome, kept in its device's latch (latched()).
     template<typename T>
     runtime::result<T>
     latched(const local_device_spec& on, runtime::result<T> outcome) {
@@ -3420,11 +2877,7 @@ private:
         return storage::latched(
           latch ? *latch : device_latch_ptr{}, std::move(outcome));
     }
-    // Makes a prepared segment's files through a writer of its own, closed
-    // again whatever it answers. `touched`: something of it may be on its
-    // device.
-    // What a prepared segment's files take on its device, and how much of
-    // it a spare held.
+    // What a prepared segment's files take on its device, and a spare's part.
     struct prepared_files final {
         byte_count bytes, spare;
     };
@@ -3476,8 +2929,6 @@ private:
         }
         return std::nullopt;
     }
-    // A prepared segment's writer, opened at its origin, then its index,
-    // runs and attachment, as create_owned() makes them.
     seastar::future<runtime::result<void>> activate_owned(
       owner& made,
       const segment_activation& activation,
@@ -3520,9 +2971,7 @@ private:
               return made.writer->activate_prepared(work);
           });
     }
-    // What follows a writer's making for a creation and an activation: the
-    // roll observer before its first group, its opening by `open`, its runs
-    // and index observer, and its attachment.
+    // What follows a writer's making for a creation and an activation.
     template<typename Open>
     seastar::future<runtime::result<void>>
     attach_owned(owner& made, std::uint32_t readers, Open open) {
@@ -3599,13 +3048,8 @@ private:
           });
     }
 
-    // A seal of a failed or recovered segment while the shard runs: see
-    // seal_failed() and seal_recovered(). One body for both; what differs
-    // is where the segment's layout and facts come from (its writer, or what
-    // the restart left of it), its quiet mark (where the WAL ended at its
-    // release, or the restart's WAL head start), whether the WAL is read
-    // under a held cutoff, and that a device failure stops after the
-    // decision.
+    // seal_failed() and seal_recovered() share this body; they differ in layout
+    // source, quiet mark, held cutoff and the device-failure stop.
     seastar::future<segment_failed_seal> seal_unwritten(
       segment_context context,
       runtime::file_position end,
@@ -3662,8 +3106,6 @@ private:
             // It may have left the table meanwhile.
             found = find(context);
         }
-        // Where its layout and facts come from: its writer, or what the
-        // restart left of it.
         const auto target = unwritten_target(*found);
         const auto& descriptor = target.descriptor;
         const auto data_start = found->writer
@@ -3676,25 +3118,14 @@ private:
             output.failure.observe(detail::path_error(errc::invalid_argument));
             co_return output;
         }
-        // A seal that places bytes only the WAL holds reads the WAL from a
-        // held cutoff: a failure seal ending above its data start, since an
-        // active publication pins no footer. A recovered seal ends within R,
-        // which its publication pins, so its plan is the empty one.
+        // A failure seal above its data start reads the WAL from a held cutoff;
+        // a recovered seal ends within R, so its plan is empty.
         const bool reads_wal = found->writer && end > *data_start;
         const stay inside{*this, *found};
-        // A place among the sealed segments a restart names, then a seal
-        // slot, then its turn: a seal of the same owner queued on the slots
-        // before it never waits on a turn this one holds. A segment listed
-        // among what a restart would take in as recovering holds its row
-        // there already: its seal lists it sealed in that row, and waits for
-        // no place, which only a told checkpoint passing marks frees and its
-        // own pinned PREPAREs can keep below them. The catalog's total is
-        // the same before its sealed publication and after. But while a
-        // segment a restart found unsealed waits for a row to be taken in,
-        // a place free at once is taken instead, so that the row goes to
-        // that segment as the seal ends: a row lent comes back only as a
-        // checkpoint passes marks, which the waiting segment's own pinned
-        // PREPAREs can keep below them until it is sealed.
+        // Sealed place, then seal slot, then turn: a seal of the same owner
+        // queued first never waits on this one's turn. A segment listed as
+        // recovering holds its row and waits for no place, unless a kept
+        // segment waits for that row.
         const marking placing{*this};
         const bool own_row = found->held.adoptable.count() == 1
                              && !(
@@ -3723,12 +3154,9 @@ private:
           [found] noexcept { found->unwritten_sealing = false; });
         seastar::abort_source abort;
         codec::cooperative_work work{config_.policy, abort};
-        // The cutoff its plan is classified from, when it reads the WAL:
-        // held by its owner from before this proving pass, or since an
-        // earlier attempt whose decision may be durable, until its sealed
-        // publication (see owner::cutoff); for a device failure kept by the
-        // checkpoint owner until it closes. A hold this attempt took is let
-        // go again when no decision of it can be durable.
+        // The cutoff its plan is classified from, held until sealed
+        // publication; a hold this attempt took is let go when no decision can
+        // be durable.
         bool holding = false, decided_maybe = false;
         if (reads_wal && checkpoint_ && !found->cutoff) {
             order.next(rank::hold);
@@ -3749,8 +3177,6 @@ private:
             output.failure.observe(snapshot.error());
             co_return output;
         }
-        // Read under the table's scan limits, its metadata as the table
-        // reads it.
         auto wal = config_.wal_scan;
         wal.metadata = config_.metadata;
         auto limits = config_.scan;
@@ -3762,12 +3188,9 @@ private:
           target,
           wal,
           found->quiet};
-        // Refused for want of space: by its device in the execution, or in
-        // a publication of the control record's device that changed nothing
-        // there (local_publication_outcome::space_refused), so that the log
-        // and the control record are not fenced and the same seal, asked
-        // again once a sample shows room, decides or carries out as this
-        // one would have.
+        // Refused for space, by its device or a control publication that
+        // changed nothing: the same seal, asked again once a sample shows room,
+        // goes on.
         const auto control_room = [&](const runtime::operation_error& why) {
             return refuses_space(why) && !decisions_->fenced()
                    && !control_->fenced();
@@ -3808,8 +3231,6 @@ private:
         if (found->kind && *found->kind == segment_failure_kind::device) {
             if (found->cutoff) {
                 checkpoint_->keep_cutoff();
-                // Seals waiting for a place now wait for one no checkpoint
-                // can free.
                 tell_places();
             }
             co_return output;
@@ -3871,9 +3292,8 @@ private:
         }
         if (!executed->seal.extent || !executed->publication) co_return output;
         // Sealed on its device: the publication takes over from the
-        // checkpoint's entries and the pinned PREPAREs, and the owner holds
-        // it as sealed from here on. What its decision was classified from
-        // is held no more.
+        // checkpoint's entries and pinned PREPAREs; its decision's cutoff is
+        // held no more.
         found->cutoff.reset();
         output.sealed->mark = own_row ? covered(
                                           *executed->publication,
@@ -3924,9 +3344,7 @@ private:
         }
         forget_facts(*found);
         found->feeding.reset();
-        // An index its walk built that its publication could not name
-        // answers from memory, frozen, as a live seal's fed one does, until
-        // it is named.
+        // An unnamed index answers from memory, frozen, until it is named.
         if (indexed && !executed->seal.index && !indexed->empty()) {
             if (!indexed->frozen()) {
                 indexed->durable(executed->seal.extent->coverage.bytes().end());
@@ -3958,11 +3376,8 @@ private:
         // write of the segment's own there would (see told()); the seal
         // stands, and the index is owed.
         if (!executed->seal.index) told(*found, executed->index_failure);
-        // Its sealed publication is durable and decides what its decision
-        // did: the decision is retired, as is every other the log holds for
-        // it but its discards, which go once no durable checkpoint carries
-        // them. A retirement that fails changes nothing here, and the next
-        // start retires the file.
+        // Its durable sealed publication retires its decision; a failed
+        // retirement changes nothing here, and the next start retires the file.
         try {
             static_cast<void>(co_await decisions_->retire_superseded(context));
         } catch (...) {
@@ -3975,9 +3390,7 @@ private:
         co_return output;
     }
 
-    // The recovery target a seal of a failed or recovered segment is proved
-    // and carried out against: its writer's, with the active publication it
-    // made at its creation, or the one the restart left.
+    // What a failed or recovered segment's seal is proved against.
     [[nodiscard]] static recovery_target unwritten_target(const owner& of) {
         if (!of.writer) return *of.recovered;
         const auto& writer = *of.writer;
@@ -3990,7 +3403,6 @@ private:
           std::nullopt,
           std::nullopt};
     }
-    // Where R's footer ends, or the data start with no footer.
     [[nodiscard]] static runtime::file_position
     recovered_end(const owner& of) noexcept {
         const auto& pin = of.recovered->pin;
@@ -4000,8 +3412,6 @@ private:
                  : of.recovered->placement->data_start;
     }
 
-    // The attempt the segment's owner runs: bounded on the shard, then one
-    // transition at a time for the segment, as every seal takes them.
     seastar::future<> run_seal(owner& sealed) {
         const stay inside{*this, sealed};
         segment_sealed outcome;
@@ -4009,9 +3419,8 @@ private:
         acquisition order;
         const marking placing{*this};
         try {
-            // A place among the sealed segments a restart names, before its
-            // slot: while the catalog has no room for one more, it waits
-            // for a told checkpoint to pass a mark, in arrival order.
+            // A sealed place before its slot, waiting for a checkpoint to pass
+            // a mark.
             auto place = co_await named_place(sealed, order);
             if (place) {
                 co_await sealed_in_slot(
@@ -4056,10 +3465,7 @@ private:
         }
     }
 
-    // Waits for a place among the sealed segments a restart names, for a
-    // seal of `sealed`, which its caller is inside: in arrival order, until a
-    // told checkpoint passes a mark (see checkpointed()). The owner's close
-    // or removal ends the wait as closed, and so does the table's.
+    // In arrival order; the owner's or the table's close ends it as closed.
     seastar::future<runtime::result<runtime::unit_queue::units>>
     named_place(owner& sealed, acquisition& order) {
         using output = runtime::result<runtime::unit_queue::units>;
@@ -4072,7 +3478,6 @@ private:
         if (named_.available_units() == 0) ask_release();
         place_wait waiting;
         sealed.placing.push_back(waiting);
-        // A place free with nobody before this seal is granted at once.
         const bool waits = named_.available_units() == 0
                            || named_.waiters() != 0;
         if (waits) {
@@ -4097,13 +3502,8 @@ private:
         for (auto& waiting : leaving.placing)
             waiting.ended.request_abort();
     }
-    // The restart mark of a segment whose sealed publication covers what
-    // the checkpoint owner pins of it, kept in the place its seal held, or
-    // in the row of `lending`, the owner its seal lists sealed where it was
-    // listed unsealed: the next cut captured when a checkpoint may still
-    // carry an entry of it, and where the WAL ended when it left the append
-    // owner. One the cover failed for is passed by no checkpoint of this
-    // process.
+    // The restart mark of a sealed segment whose publication covers its pins;
+    // one the cover failed for is passed by no checkpoint of this process.
     restart_mark covered(
       const local_object_publication& publication,
       const std::optional<local_wal_cursor>& quiet,
@@ -4119,12 +3519,8 @@ private:
         }
         return kept_mark(restart_mark{*cut, quiet}, place, lending);
     }
-    // Keeps a sealed segment's mark in its seal's place, or in the row of
-    // `lending`, which counts among what a restart would take in no more,
-    // until a told checkpoint passes it; once a quarter of the room holds
-    // marks, or a row is lent while something waits for one, asks for a
-    // checkpoint that is published whether or not its cutoff moved, which
-    // lets go of what publications covered and whose tell passes them.
+    // Keeps the mark until a told checkpoint passes it, asking for a checkpoint
+    // once a quarter of the room holds marks or a lent row is awaited.
     restart_mark kept_mark(
       const restart_mark& mark,
       runtime::unit_queue::units& place,
@@ -4146,21 +3542,14 @@ private:
         }
         return mark;
     }
-    // A row a seal lent to its mark comes back only as a told checkpoint
-    // passes marks: while a creation, an activation or a segment a restart
-    // found unsealed waits for one, a checkpoint that may pass them is asked
-    // for, as a seal that waits for a place asks.
+    // A lent row returns only as a checkpoint passes marks: ask for one.
     void ask_rows() noexcept {
         if (
           rows_lent_ != 0
           && (granted_ != adoptions_.size() || adoptable_.waiters() != 0))
             ask_release();
     }
-    // Seals wait for a place that no checkpoint can free while the
-    // checkpoint owner keeps its cutoff, or while pinned PREPAREs hold it
-    // (see local_append::holds_pinned()): told as the first waits, and again
-    // once none does or the cutoff is held no more. From the table's own
-    // steps, while the seal that waits is inside its owner.
+    // See sealed_places_pressure; from the table's own steps.
     void tell_places() noexcept {
         if (!places_told_) return;
         const bool pressed = place_waiting_ != 0 && checkpoint_
@@ -4171,31 +3560,23 @@ private:
           sealed_places_pressure{
             pressed ? place_waiting_ : 0, config_.restart_headroom()});
     }
-    // A place among the prepared or those being removed that a start's owed
-    // rows hold comes back only as a told checkpoint passes their mark: while
-    // a prepare or a removal waits for one, a checkpoint that may pass it is
-    // asked for, as a seal that waits for a place asks.
+    // Owed rows' places return only as a checkpoint passes their mark: ask.
     void ask_owed() noexcept {
         if (std::ranges::any_of(owed_, [](const auto& owed) {
                 return owed.has_value();
             }))
             ask_release();
     }
-    // One such checkpoint is asked for until a told one makes progress, by
-    // passing a mark or moving the cutoff: a cutoff that stands still below
-    // the marks is not written again for each seal that comes.
+    // Asked once until a told checkpoint makes progress, so a standing cutoff
+    // is not written again for each seal.
     void ask_release() noexcept {
         if (!checkpoint_ || release_asked_) return;
         release_asked_ = true;
         checkpoint_->release_marks();
     }
 
-    // A seal slot and then its owner's turn, held by a seal: taken in the
-    // table's one order, so that a seal of the same owner queued on the
-    // slots before it never waits on a turn this one holds; given back in
-    // the other, the turn first (or at end_turn()), then the slot's grants
-    // refilled and the slot marked free, then the slot's unit, so that a
-    // seal granted next always finds a free slot.
+    // A seal slot, then its owner's turn, taken in the table's order and given
+    // back in the other, so a seal granted next always finds a free slot.
     class held_slot final {
     public:
         held_slot(
@@ -4251,9 +3632,6 @@ private:
         held.take_turn(runtime::unit_queue::units{sealed.turn, 1});
         co_return held;
     }
-    // A seal holding its place among the sealed segments a restart names:
-    // its slot, its turn, the seal, and once the segment is sealed its
-    // writer's close. `attempted` says when the seal was tried.
     seastar::future<> sealed_in_slot(
       owner& sealed,
       runtime::unit_queue::units& place,
@@ -4284,7 +3662,6 @@ private:
             drop_fed(sealed);
             settle(sealed);
         }
-        // A seal that could not name its index: it is named later.
         if (attempted) owe_index(sealed);
     }
 
@@ -4310,7 +3687,6 @@ private:
         std::optional<local_object_sequence> object;
         if (auto reserved = co_await ids_.allocate_object(work))
             object = *reserved;
-        // Admission closes and what was accepted drains, then it detaches.
         if (auto quiet = co_await append_.quiesce(*sealed.target); !quiet) {
             fail(quiet.error());
             co_return outcome;
@@ -4321,7 +3697,6 @@ private:
             co_return outcome;
         }
         sealed.target.reset();
-        // The leaf of every batch it published, which its seal reports.
         const auto leaf = detached->leaf;
         // The facts of every batch it published are its own from here, in
         // the same step: what asks for them is answered while they are
@@ -4340,7 +3715,6 @@ private:
         // Everything accepted is durable: a session opened while the
         // writer seals reads up to here.
         sealed.sealing_bound = progress->durable.bytes;
-        // In batch identity order.
         if (auto sorted = co_await sealed.seal_facts->sort(work); !sorted) {
             fail(sorted.error());
             co_return outcome;
@@ -4360,11 +3734,8 @@ private:
             outcome = co_await sealed.writer->seal(
               summary, completed, work, segment_no_index{}, &grants);
         if (outcome.failure.failed() || !outcome.extent) {
-            // Failed here whatever its device holds: a seal that failed
-            // after it began to publish its sealed pointer may have left
-            // the segment sealed there, see maybe_sealed().
-            // A seal answers an extent or a failure: one with neither is no
-            // fact of the device.
+            // Failed here whatever its device holds (maybe_sealed()); a seal
+            // with neither an extent nor a failure is no fact of the device.
             if (!outcome.failure.failed())
                 outcome.failure.observe(
                   detail::path_error(errc::invariant_violation));
@@ -4375,8 +3746,6 @@ private:
             co_return outcome;
         }
         outcome.leaf = leaf;
-        // The publication takes over from the checkpoint's entries and the
-        // pinned PREPAREs, and is what the segment is opened against.
         bool known = false;
         try {
             if (const auto published = sealed.writer->published()) {
@@ -4408,11 +3777,8 @@ private:
         // Sealed all the same: nothing covered it here, so nothing says when
         // no start names it, and no checkpoint of this process passes it.
         if (!mark) mark = kept_mark(restart_mark{0, std::nullopt}, place);
-        // Its place among the sealed, and its sealed form when it has
-        // readers to move.
-        // From here on the segment is sealed whatever else fails: what
-        // cannot be done for its readers ends them, and is not the seal's
-        // failure.
+        // From here the segment is sealed whatever else fails: what cannot be
+        // done for its readers ends them, and is not the seal's failure.
         bool room = false;
         bool opened = false;
         if (known) {
@@ -4427,10 +3793,8 @@ private:
             });
             if (room && sealed.sessions.size() != 0)
                 opened = (co_await open_sealed(sealed, work)).has_value();
-            // One step from here to the sealed state: nothing is waited
-            // for. An index the seal could not publish answers from memory,
-            // frozen: for the sealed form now, or for the one a reader
-            // opens later.
+            // One step to the sealed state, nothing waited for; an unpublished
+            // index answers from memory, frozen.
             const bool owed = !outcome.index && !sealed.feeding->empty();
             if (owed && !sealed.feeding->frozen()) {
                 sealed.feeding->durable(outcome.extent->coverage.bytes().end());
@@ -4461,25 +3825,17 @@ private:
         // Among the sealed it is as new as one a reader just came for.
         sealed.used = ++uses_;
         sealed.runs->seal();
-        // Its summary's directory, as its seal wrote it, for the lookups
-        // that come while it stays among the sealed.
         if (room && outcome.retry) seed_retries(sealed, *outcome.retry);
         // With no place among the sealed its owner goes once its writer
         // has: nothing of it is open then but its runs.
         sealed.surplus = !room;
         // Sessions that waited past its writer's pin point open it now.
         settle(sealed);
-        // An index its device failed to publish fails the device, as a
-        // write of the segment's own there would (see told()); the seal
-        // stands, and the index is owed.
         if (!outcome.index) told(sealed, sealed.writer->seal_progress().index);
         co_return outcome;
     }
 
-    // The frozen index a segment's writer fed answers for a sealed form
-    // whose publication names none, so no walk of the data is owed. An
-    // index that cannot be taken is owed as any other is. What is left of
-    // it is empty, and stays where it is while its writer lives.
+    // The writer's frozen index answers for an unindexed sealed form.
     void adopt_fed(owner& sealed) {
         if (!sealed.keeps_fed || !sealed.index) return;
         static_cast<void>(sealed.index->adopt(std::move(*sealed.feeding)));
@@ -4497,12 +3853,8 @@ private:
               return root.kind() == local_root_kind::index;
           });
     }
-    // A sealed owner whose publication names no index although its extent
-    // holds records: the index its seal kept in memory, or one built again
-    // from the data once that was let go, is named in its publication in
-    // the table's own task, one segment at a time and funded as rebuilds
-    // are; see publish_owed_index(). Nothing for an owner that closes, is
-    // removed, goes once its seal is done, or is published already.
+    // Owes a sealed owner's index, named later in the table's task, one at a
+    // time; not for one closing, removed or already named.
     void owe_index(owner& sealed) noexcept {
         if (
           closing_ || sealed.closing || sealed.removing || sealed.surplus
@@ -4536,9 +3888,7 @@ private:
         if (leaving.publication_ended)
             leaving.publication_ended->request_abort();
     }
-    // The table's task that publishes owed indexes, each in the order it
-    // was found owing, and tells whoever owns the segments of each
-    // publication it changed, outside every step of the owner.
+    // Publishes owed indexes in order, telling each changed publication.
     seastar::future<> publish_owed() {
         const auto ended = seastar::defer(
           [this] noexcept { publishing_ = false; });
@@ -4561,16 +3911,10 @@ private:
                 expectations_({next.context, std::move(replaced)});
         }
     }
-    // One sealed owner's index_publication: its turn; its sealed form,
-    // opened if it is not, with the index its seal kept; that index built
-    // again from the data when nothing of it is in memory; then a writer
-    // opened on the segment that walks nothing names it at the next
-    // generation, and the table holds the publication that writer made.
-    // Answers that publication's expectation, or nothing: its close or
-    // removal ends it, and a refusal or a failure anywhere leaves the
-    // segment as it was, its index answering from memory or owed. An
-    // index its publication names is never replaced here. Its caller is
-    // inside `sealed` across every wait here.
+    // Names a sealed owner's index at its next generation, rebuilding it from
+    // the data if needed. Close or removal ends it; any failure leaves the
+    // segment as it was. A named index is never replaced. Its caller is inside
+    // `sealed`.
     seastar::future<seastar::lw_shared_ptr<const sealed_segment_expectation>>
     publish_owed_index(owner& sealed) {
         runtime::deadline_abort_source ended;
@@ -4666,8 +4010,6 @@ private:
                       published->roots.begin(), published->roots.end());
                     named = true;
                 } else {
-                    // Its device's failure fails the device, as a write of
-                    // the segment's own there would (see told()).
                     told(
                       sealed.context,
                       sealed.device->owner.device(),
@@ -4689,15 +4031,9 @@ private:
         co_return replaced;
     }
 
-    // Takes a place among the sealed owners, counted in `arriving_` until
-    // its owner is among them or it is given up: a free one; or, while
-    // every place is taken, the place of the owner that was used longest
-    // ago among those nobody is in, that no transition holds and none of
-    // whose sessions is in use (in a read, or opened and not yet asked for
-    // one), as a readers' cache lets go only of readers not in use. That
-    // owner's close is begun here, and its idle sessions end; the place is
-    // the taker's from now, and is free once the close returns, which the
-    // taker awaits. Nothing when neither.
+    // Takes a sealed place: a free one, or, all taken, that of the least
+    // recently used owner nobody is in and no transition or session uses, whose
+    // close is begun here; the place is free once that close returns.
     struct room_claim final {
         bool taken{false};
         owner* evicted{nullptr};
@@ -4720,13 +4056,8 @@ private:
         ++arriving_;
         return {true, victim};
     }
-    // The close of the owner a claim chose, begun before anything else
-    // runs: false when the close could not begin and the owner stays among
-    // the sealed, and the place it was to free is given up. Another caller
-    // may bring the same segment back meanwhile, with a place of its own:
-    // the owner itself says whether it went. However this ends, the owner
-    // points at nothing of it after: a close that could not even make its
-    // join throws (see close_segment()), and is one that could not begin.
+    // The chosen owner's close: false when it could not begin and the place is
+    // given up. Another caller may bring the segment back meanwhile.
     seastar::future<bool> evicted(owner& victim) {
         bool freed = false;
         victim.freed_for = &freed;
@@ -4930,10 +4261,9 @@ private:
                 // the sealed form, and the writer's close is not held.
                 if (view && read.life != segment_life::sealed) {
                     if (!read.reading) read.reading.emplace(view->pin.share());
-                    // What is durable in at least one place: what its
-                    // writer holds of it and has not written is read from
-                    // its memory. The writer's close waits for the
-                    // session's pin, and a seal's move lets go of both.
+                    // What is durable in at least one place; unwritten bytes
+                    // come from the writer's memory. The writer's close waits
+                    // for the session's pin.
                     co_return segment_reader::open(
                       *read.runs,
                       segment_data_source{std::move(view->pin)},
@@ -5002,12 +4332,10 @@ private:
             if (!read.pin) {
                 if (auto opened = co_await open_sealed(read, work); !opened)
                     co_return output{runtime::failure(opened.error())};
-                // The index its own seal fed and could not publish.
                 adopt_fed(read);
                 // Its caller's word is borne out: a removal that waited
                 // for that goes on.
                 settle(read);
-                // An index its publication does not name is named later.
                 owe_index(read);
             }
         }
@@ -5026,28 +4354,19 @@ private:
           &read.sessions);
     }
 
-    // A caller that entered an owner: inside it, and whether the table made
-    // the owner for it, a sealed one brought from what its caller holds the
-    // segment to be.
+    // An entered owner, and whether the table made it for this caller.
     struct arrival final {
         stay inside;
         bool cold{false};
         acquisition order;
     };
-    // Enters the owner `context` names, as open_session() describes: one a
-    // sealed segment the table has no owner for is brought for from
-    // `sealed`, taking a place among the sealed; one being created, or a
-    // sealed one being let go of a segment its caller holds to be sealed, is
-    // waited for and found again; one that lets no reader in is refused with
-    // closed. The caller is inside the owner when this returns; a close may
-    // begin before it resumes, which admits() then says.
+    // Enters the owner `context` names, as open_session() describes; a close
+    // may begin before the caller resumes, which admits() then says.
     seastar::future<runtime::result<arrival>> arrive(
       const segment_context& context,
       const sealed_segment_expectation* sealed,
       seastar::abort_source* abort) {
         using output = runtime::result<arrival>;
-        // Its own copy of what its caller holds the segment to be: nothing
-        // of the caller's is needed after.
         std::optional<sealed_segment_expectation> expected;
         for (;;) {
             if (closing_) co_return output{failed(errc::closed)};
@@ -5099,9 +4418,7 @@ private:
             }
             // A place taken for an owner another caller brought went back.
             if (!cold) order = acquisition{};
-            // A sealed owner being let go, of a segment its caller holds
-            // to be sealed: waited for until it goes, then opened again from
-            // what its caller holds.
+            // A sealed owner being let go: waited for, then opened again.
             if (
               found->closing && sealed && found->life == segment_life::sealed) {
                 order.next(rank::state);
@@ -5146,9 +4463,7 @@ private:
                && entered.life != segment_life::creating;
     }
 
-    // What a load of a segment's sealed retry summary reaches its root
-    // through: the owner's generation, which the load keeps open by being
-    // inside the owner for as long as it runs.
+    // Reaches the root through the owner's generation, kept open while inside.
     struct retry_root final {
         stay inside;
         [[nodiscard]] runtime::result<local_root_pin> pin() const {
@@ -5159,8 +4474,6 @@ private:
     };
     static_assert(retry_root_source<retry_root>);
 
-    // What a segment keeps in memory of its completed facts, and which of
-    // its holders keeps them: see find_retry(). Read in the step it answers.
     [[nodiscard]] retained_retry_facts retained(const owner& kept) noexcept {
         if (kept.life == segment_life::sealed) return {};
         if (kept.target)
@@ -5182,12 +4495,9 @@ private:
         return {retry_answer_state::fact, fact, from};
     }
 
-    // The lookups' shared part. What the owner keeps in memory answers in
-    // the step it is found, whatever state the owner is in; otherwise the
-    // caller enters the owner, opens its generation as a session's is
-    // opened, finds the sealed retry root its publication names and what
-    // the cache holds of it, and runs `ask` there. Whatever the owner keeps
-    // is looked at again after every wait.
+    // Memory answers in the step it is found; otherwise the caller enters the
+    // owner and asks the sealed root. Kept facts are rechecked after every
+    // wait.
     template<typename Kept, typename Ask>
     seastar::future<runtime::result<retry_answer>> retries(
       segment_context context,
@@ -5263,9 +4573,8 @@ private:
         auto& caller = abort != nullptr ? *abort : never;
         co_return co_await ask(std::move(held), retry_root{inside}, caller);
     }
-    // What the cache holds of the sealed retry summary `named`, made when
-    // first asked for, or seeded by the seal. Nothing when it cannot be
-    // made.
+    // The cache's entry for `named`, made when first asked; nothing if it
+    // cannot.
     [[nodiscard]] seastar::lw_shared_ptr<cached_retry_summary>
     retries_of(owner& read, const local_root_reference& named) noexcept {
         if (!read.retries || read.retries->reference != named) {
@@ -5290,9 +4599,7 @@ private:
         read.retries->drop();
         read.retries = nullptr;
     }
-    // The directory a live seal wrote, kept as the cache's value for the
-    // summary it published, so that the first lookups read no directory.
-    // Nothing is seeded when there is no room for it.
+    // Seeds the directory a live seal wrote, when there is room.
     void
     seed_retries(owner& sealed, const local_root_reference& named) noexcept {
         auto directory = sealed.writer->take_retry_directory();
@@ -5308,12 +4615,9 @@ private:
         std::move(*led).publish(std::move(*directory));
     }
 
-    // A segment has just left the append owner, which writes no further
-    // PREPARE for it: every one of its own lies below where the WAL ends
-    // now. Remembered for as many segments as the table opens; the oldest
-    // gives way, and where the WAL ended for it is the floor of every
-    // segment that is not remembered. Every segment of the shard is
-    // attached and detached through this table, or was there before it.
+    // A segment left the append owner: every PREPARE of it lies below where the
+    // WAL ends now. Remembered for as many segments as the table opens; older
+    // ones share the floor.
     std::optional<local_wal_cursor>
     quieted(const segment_context& context) noexcept {
         const auto end = append_.wal_end();
@@ -5333,8 +4637,6 @@ private:
         ++quiet_size_;
         return *end;
     }
-    // Under which WAL position every PREPARE of a segment lies that is
-    // attached to nothing, as far as the table knows.
     [[nodiscard]] std::optional<local_wal_cursor>
     quiet_below(const segment_context& context) const noexcept {
         if (quiet_lost_) return std::nullopt;
@@ -5345,26 +4647,11 @@ private:
         return quiet_floor_;
     }
 
-    // Ends a segment's readers and closes what is open of it, for its close
-    // and before it is removed. Its sessions were let in no more from the
-    // step before; here every one of them is ended where it stands: an idle
-    // one lets go at once, one in a read when that read returns, and its
-    // next read is refused as closed. What a session returned stays its
-    // holder's.
-    //
-    // Then, in an order in which nothing waits for what closes after it:
-    // its cuts end and its attachment drains and detaches; its index
-    // closes, which ends a rebuild and every lookup that waits for one, so
-    // the read that asked returns; its generation closes, which waits for
-    // the pins those reads held; its runs close, which waits for every
-    // session and for the loads that were asked for; its writer closes. So
-    // the wait is bounded by the reads in flight, each one read of the
-    // device. No step is skipped for the failure of one before it: what
-    // failed is kept in `kept`, the first of it, and the drain goes on.
-    //
-    // Refused, with what is open of the segment left open, when the append
-    // owner will not let its attachment go: that owner still holds its
-    // writer.
+    // Ends a segment's readers and closes what is open of it, in an order where
+    // nothing waits for what closes after it, so the wait is bounded by the
+    // reads in flight. A failed step is kept in `kept` and the drain goes on.
+    // Refused, leaving things open, when the append owner will not release the
+    // attachment.
     seastar::future<runtime::result<void>>
     drain(owner& closed, runtime::first_failure& kept) {
         std::optional<runtime::operation_error> held;
@@ -5415,13 +4702,10 @@ private:
         closed.index.reset();
         closed.generation.reset();
         closed.runs.reset();
-        // Its writer is gone: so is its place among the writable.
         settle(closed);
         co_return runtime::result<void>{};
     }
 
-    // Where a segment's directory is under either name, and the directory
-    // that holds it.
     struct removal_paths final {
         runtime::file_path above, live, deleting;
     };
@@ -5440,9 +4724,7 @@ private:
         return removal_paths{
           std::move(*above), std::move(*live), std::move(*deleting)};
     }
-    // Removes the spares of `device` beyond what creations at once can
-    // take, in a task of the table's own. One that cannot be started is
-    // left for the next report.
+    // Trims spares beyond what concurrent creations take, in the table's task.
     void trim_spares(device_store_id device) noexcept {
         for (std::size_t i = 0; i != devices_.size(); ++i) {
             if (devices_[i].owner.device() != device || !spares_[i]) continue;
@@ -5470,18 +4752,13 @@ private:
             static_cast<void>(detail::recognized_or_rethrown());
         }
     }
-    // The spares kept on `on`'s device.
     [[nodiscard]] local_spares<Backend, local_segment_name>*
     spares_on(const local_device_spec& on) noexcept {
         auto& pool = spares_[static_cast<std::size_t>(&on - devices_.data())];
         return pool ? &*pool : nullptr;
     }
-    // Where a seal that keeps all of a failed segment's reported prefix
-    // ends: its own end where the group that ends it has a footer of its
-    // own. A prefix that ends with a group its writer held, inside a run
-    // only the WAL holds, has no footer yet, whether or not it ends on a
-    // unit boundary: a seal closes the run with the footer its writer would
-    // have, as a restart closes it, and ends where that footer pads to.
+    // Where a seal keeping a failed segment's whole reported prefix ends; a
+    // prefix inside a held run ends where its closing footer pads to.
     [[nodiscard]] std::optional<runtime::file_position>
     sealable_end(const owner& found) const noexcept {
         if (!found.writer) return std::nullopt;
@@ -5504,14 +4781,9 @@ private:
         return runtime::file_position{
           end.value() + footer->encoded_bytes().value()};
     }
-    // Keeps a removed segment's data file as a spare, before the rest of
-    // its directory goes: while its device is healthy, the spares there
-    // have room and what they hold, with it, stays within the shard's share
-    // of the device. It is moved in, its directory and then the spare
-    // directory synced, under one turn of the spares. Otherwise, for a file
-    // already gone and for a move that failed, the sweep removes it
-    // with the rest; a spare directory that cannot be synced ends the
-    // attempt as any directory sync of a removal does.
+    // Keeps a removed segment's data file as a spare while its device is
+    // healthy and within share: moved in, both directories synced under one
+    // turn. A failed move leaves the file to the sweep.
     seastar::future<runtime::result<void>> recycle(
       const owner& removed,
       const removal_paths& at,
@@ -5548,18 +4820,13 @@ private:
     [[nodiscard]] bool stopped(const owner& removed) const noexcept {
         return closing_ || removed.closing.has_value();
     }
-    // Whether a restart of this shard would still look for a segment that
-    // is being removed: see local_checkpoint::names(). A shard with no
-    // checkpoint owner has no durable checkpoint to ask, and a removal on
-    // it does not wait.
+    // Whether a restart would still look for it (local_checkpoint::names()).
     [[nodiscard]] bool named(const owner& removed) const {
         // What was not covered or released may be in a checkpoint still.
         return checkpoint_
                && (!removed.resolved || named_below(removed.context, removed.quiet));
     }
-    // The same of any segment that is attached to nothing, every PREPARE of
-    // which lies under `below` in the WAL. One whose PREPAREs nothing
-    // places is taken to be named.
+    // The same for an unattached segment whose PREPAREs lie below `below`.
     [[nodiscard]] bool named_below(
       const segment_context& context,
       const std::optional<local_wal_cursor>& below) const {
@@ -5568,12 +4835,9 @@ private:
         const auto still = checkpoint_->names(context, *below);
         return !still || *still;
     }
-    // A directory sync of a removal on this owner's device failed in this
-    // process, with what: nothing more is done to a removal's directories
-    // there. It is kept whatever the sync failed with, its device's failure
-    // or not: a sync that failed for want of space or quota lost what it
-    // covered as surely (fsync(2): a write that failed for space earlier),
-    // and the latch keeps only the device's.
+    // A removal directory sync failed on this device in this process: nothing
+    // more is done to removal directories there. Kept for any error, since a
+    // sync that failed for space lost what it covered too (fsync(2)).
     [[nodiscard]] std::optional<runtime::operation_error>&
     unsynced(const owner& on) noexcept {
         return unsynced_[static_cast<std::size_t>(on.device - devices_.data())];
@@ -5587,9 +4851,7 @@ private:
         if (!latch) return runtime::failure(latch.error());
         return latch_proof(*latch);
     }
-    // Closes a failed segment's admission in the append owner: what it had
-    // accepted settles as it would, and nothing more is accepted for it.
-    // Its close or its removal detaches it.
+    // Closes a failed segment's admission: what it accepted settles.
     void hush(owner& quieted) noexcept {
         if (!quieted.target) return;
         try {
@@ -5604,12 +4866,8 @@ private:
         } catch (...) {
         }
     }
-    // Starts the release of a failed owner: see fail(). One whose close or
-    // removal has begun is left to it, as a closed gate lets no one in: the
-    // close may already be past waiting for those inside, and it detaches
-    // the segment and closes its writer itself. One that cannot be started
-    // leaves it as it is, attached until its close, and keeps why in its
-    // debt.
+    // Starts a failed owner's release (see fail()), left to a begun close or
+    // removal. One that cannot start keeps why in its debt.
     void release(owner& failed) noexcept {
         if (failed.closing || failed.removing) return;
         failed.releasing = true;
@@ -5626,9 +4884,7 @@ private:
             settle(failed);
         }
     }
-    // What could not be let go stays until its close, and is kept in its
-    // debt. Whoever waits for the release is told when it ends, however it
-    // ends.
+    // Whoever waits for the release is told however it ends.
     seastar::future<> released(owner& failed) {
         const stay inside{*this, failed};
         const auto ended = seastar::defer([this, &failed] noexcept {
@@ -5663,9 +4919,7 @@ private:
             failed.debt.observe(detail::recognized_or_rethrown());
         }
     }
-    // Whether the sealed root a generation pinned is the extent, and the
-    // history, its owner of segments holds the segment to be: what the
-    // root says of itself, never a walk of the extent.
+    // Whether the generation's pinned root matches the held extent and history.
     [[nodiscard]] static bool pinned_as(
       const local_generation_pin& pinned,
       const sealed_segment_expectation& expected) {
@@ -5678,10 +4932,8 @@ private:
                && pinned.data_end()
                     == std::optional{expected.extent.coverage.bytes().end()};
     }
-    // Holds what a caller says a sealed segment is against the device: its
-    // generation opens as the caller's publication, descriptor and roots
-    // say, and the sealed root it pins is the caller's extent. Reads its
-    // publication and its root; nothing stays open.
+    // Checks a caller's word about a sealed segment against its device: reads
+    // its publication and root; nothing stays open.
     seastar::future<runtime::result<void>> prove_sealed(
       const local_device_spec& device,
       const sealed_segment_expectation& expected,
@@ -5725,9 +4977,7 @@ private:
           unkept, [&generation] { return (*generation)->close(); });
         co_return proved;
     }
-    // The removal of a segment the table has no owner for: see remove().
-    // Nothing when another caller brought the segment while this looked for
-    // it, whose owner remove() then finds.
+    // Nothing when another caller brought the segment meanwhile.
     seastar::future<std::optional<segment_removal>> remove_unowned(
       const deletion_authorization& authorization,
       std::optional<sealed_segment_expectation> held,
@@ -5862,14 +5112,9 @@ private:
                && parse_local_sequence_name(target->value(), false);
     }
 
-    // Gives the segment's directory its deleting name and makes that name
-    // durable: one rename, which needs no new file, and one sync of the
-    // directory above, before anything inside is touched. A crash before
-    // the sync leaves the directory under one name or the other, whole.
-    // Says whether a directory is there under the deleting name: with none
-    // under either the segment is gone already. Asked again by every
-    // attempt: what the device says is what is so, and a directory an
-    // attempt before this one removed is not looked for inside.
+    // Renames the segment's directory to its deleting name and syncs the parent
+    // before touching anything inside: a crash leaves it whole under one name.
+    // Says whether a deleting directory is there.
     seastar::future<runtime::result<bool>> mark(
       const owner& removed,
       const removal_paths& at,
@@ -5939,12 +5184,8 @@ private:
         co_return output{present};
     }
 
-    // Removes from `directory`, which is a segment's deleting directory or
-    // lies in one, every file `own` says is the segment's: one call at a
-    // time, in the order they are listed, with no sync between. A name
-    // that is none of them is left and counted. A directory that is not
-    // there holds nothing, and a file already gone counts as removed:
-    // under a deleting name nothing else explains either.
+    // Removes `own`'s files one call at a time, no sync between; other names
+    // are left and counted. Missing files and directories count as removed.
     template<typename Own>
     seastar::future<runtime::result<void>> sweep(
       const owner& removed,
@@ -6029,9 +5270,6 @@ private:
         co_return detail::settled(failed);
     }
 
-    // Takes a deleting directory's files away: its bundles and their
-    // directory first, then its own three and what interrupted
-    // publications left.
     seastar::future<runtime::result<void>> empty_directory(
       const owner& removed,
       const removal_paths& at,
@@ -6069,9 +5307,8 @@ private:
           work);
     }
 
-    // The directory goes last, and the directory above is synced: one sync
-    // for the removals it covers, after which none of the segment's names
-    // comes back. A directory that still holds a name is left with it.
+    // The directory goes last, with one sync of its parent; after that none of
+    // the segment's names comes back.
     seastar::future<runtime::result<void>> remove_directory(
       const owner& removed,
       const removal_paths& at,
@@ -6118,10 +5355,8 @@ private:
         co_return detail::settled(failed);
     }
 
-    // The mark stands where a sealed publication would: it takes over from
-    // the checkpoint's entries and the pinned PREPAREs of the segment. What
-    // could not be released is owed, and asked for again by the next
-    // attempt.
+    // The mark stands where a sealed publication would. What could not be
+    // released is owed and asked for again by the next attempt.
     void resolve(owner& removed) {
         if (removed.resolved) return;
         const local_object_publication stands{
@@ -6143,18 +5378,14 @@ private:
         removed.resolved = done;
     }
 
-    // One attempt at an accepted removal, from where the device says the
-    // last one stopped.
     seastar::future<segment_removal> remove_owned(owner& removed) {
         segment_removal outcome;
         const auto owed = [&](const runtime::operation_error& why) {
             outcome.failure.observe(why);
             removed.debt.observe(why);
         };
-        // A sync that failed proved nothing of what it covered, and one
-        // that follows it on the same device proves no more; nor does any
-        // step on a device whose latch holds a failure: the next start
-        // decides.
+        // After a failed sync or a latched device failure nothing on the device
+        // proves anything: the next start decides.
         if (const auto refused = removable(removed); !refused) {
             outcome.failure.observe(refused);
             co_return outcome;
@@ -6185,21 +5416,16 @@ private:
         }
         const auto marked = co_await mark(removed, *at, work);
         if (!marked) {
-            // A segment that is not sealed is its owner's to discard
-            // whether or not its mark could be made, and a restart goes on
-            // from its owner's word: the checkpoint and the WAL are not
-            // held for a device that will not take a rename.
+            // An unsealed segment is its owner's to discard even if its mark
+            // failed: the checkpoint and WAL are not held for a device refusing
+            // renames.
             if (removed.accepted && !removed.accepted->sealed) resolve(removed);
             owed(marked.error());
             co_return outcome;
         }
         const bool present = *marked;
         resolve(removed);
-        // Its deleting name is durable, or nothing of it is left: whatever
-        // a decision held for it decided is decided, and the decision is
-        // retired, but for its discards, which go once no durable
-        // checkpoint carries them. A retirement that fails changes nothing
-        // here, and the next start retires the file.
+        // Its deleting name is durable: its decision is retired.
         if (decisions_) {
             try {
                 static_cast<void>(
@@ -6236,12 +5462,9 @@ private:
                 co_return outcome;
             }
         }
-        // The directory stays where a restart finds it while the durable
-        // checkpoint may send one to look for the segment. A checkpoint is
-        // asked for once, and is written for the covered entries alone
-        // when the cutoff stands still. One that cannot be published, or
-        // whose cutoff has not passed the segment's PREPAREs, leaves the
-        // removal to be finished by a later request.
+        // The directory stays while the durable checkpoint may send a restart
+        // to it: a checkpoint is asked for once; a later request finishes the
+        // removal.
         if (named(removed)) {
             if (!stopped(removed)) {
                 try {
@@ -6310,10 +5533,7 @@ private:
         co_return outcome;
     }
 
-    // The attempt the table runs for an accepted removal. A segment that is
-    // gone leaves the table. One that is not stays, deleting, for the next
-    // request, when the table had an owner for it before; an owner the
-    // removal made leaves all the same.
+    // A gone segment leaves the table; one owned before stays deleting.
     seastar::future<> run_removal(owner& removed) {
         segment_removal outcome;
         // As run_close() does for the seals that wait for a place, and for
@@ -6345,9 +5565,7 @@ private:
     seastar::future<> run_close(owner& closed) {
         runtime::first_failure kept;
         retire(closed);
-        // The seals of it that wait for a place among the sealed stop
-        // waiting: nobody waits for a checkpoint to make room for a segment
-        // that closes. Its index is published no more: one in flight ends.
+        // Ends seals waiting for a place and the index publication in flight.
         end_place_waits(closed);
         end_publication(closed);
         try {
@@ -6410,42 +5628,28 @@ private:
     workload_budget& rebuilding_;
     device_table* placement_;
     segment_table_config config_;
-    // What its segments left unsealed hold, and its target for them; see
-    // segment_table_config::unsealed_target.
     unsealed_bytes unsealed_;
     // In the canonical order of their contexts.
     std::vector<std::unique_ptr<owner>> owners_;
-    // Who is told why a segment should be followed by another, and the
-    // shard's deadlines the lifetimes are entries on. None: nothing is told.
     segment_roll_sink told_;
     std::optional<runtime::deadlines_handle> deadlines_;
-    // Owners with something to tell, in the order it was noted; how many
-    // lifetimes run.
     told_list untold_;
     std::size_t aging_{0};
     seastar::condition_variable wake_;
     bool stirred_{false}, untelling_{false};
     // The untold unsealed bytes passed the target since the turn looked.
     bool restart_due_{false};
-    // Who is told of seals that wait for a place no checkpoint can free;
-    // how many seals wait for a place, and whether that was told.
     sealed_places_sink places_told_;
     std::uint32_t place_waiting_{0};
     bool places_pressed_{false};
-    // Seals in their slots, and removals taking files away.
     runtime::unit_queue seals_;
     runtime::unit_queue removals_;
-    // The table's bounds, each lent to the owners that count in it; see
-    // settle(). Writable segments; twice as many that a restart would take
-    // in as recovering; creations; prepared segments; segments being
-    // removed.
+    // The table's bounds, each lent to the owners counted in it; see settle().
     runtime::unit_queue writable_;
     runtime::unit_queue adoptable_;
-    // Segments a restart found unsealed and kept for a place among
-    // `adoptable_`, in the order they were given: those before `granted_`
-    // were handed a place, those before `taken_` are in the table. Made and
-    // charged (`adopting_held_`) at the start; take_in() takes them in, one
-    // task told on `adopting_`.
+    // Kept unsealed segments awaiting a recovering place, in order: those
+    // before `granted_` were handed a place, those before `taken_` are taken
+    // in.
     std::vector<std::unique_ptr<owner>> adoptions_;
     std::size_t granted_{0}, taken_{0};
     std::optional<workload_reservation> adopting_held_;
@@ -6454,40 +5658,23 @@ private:
     runtime::unit_queue creations_;
     runtime::unit_queue prepared_;
     runtime::unit_queue deleting_;
-    // Places among the sealed segments a restart still names, as many as
-    // the catalog has room for: one for each mark no told checkpoint has
-    // passed, and one held by each seal from before its slot until its
-    // publication is covered, when the place becomes its mark's. See
-    // checkpointed(). `marking_`: seals that wait for a place or hold one.
-    // `rows_lent_`: marks kept in rows among what a restart would take in
-    // as recovering, each lent by a seal of a segment listed there, or by a
-    // start for a sealed segment the last process listed in such a row.
+    // Sealed places a restart still names: one per unpassed mark, one per seal
+    // until its publication is covered (see checkpointed()).
     runtime::unit_queue named_;
     unpassed_restart_marks marks_;
     std::uint32_t marking_{0};
     std::uint32_t rows_lent_{0};
-    // Sealed rows a start's catalog listed that no place among the sealed
-    // and no row could mark, and the places among the prepared and those
-    // being removed they hold until a told checkpoint passes their mark
-    // (see seed_restart_marks()): one entry for each mark a start seeds
-    // with.
+    // A start's owed rows and the places they hold; see seed_restart_marks().
     struct owed_rows final {
         restart_mark mark;
         std::uint32_t prepared{0}, deleting{0};
     };
     std::array<std::optional<owed_rows>, 2> owed_{};
-    // A checkpoint was asked to release marks, and none told since made
-    // progress; whether the append owner was asked to sync the attached
-    // segments for that release; and the cutoff the last one told.
     bool release_asked_{false}, holders_asked_{false};
     std::optional<local_wal_cursor> told_cutoff_;
     std::optional<local_store_context> wal_owner_;
-    // Under which WAL position every PREPARE of a segment lies: for each
-    // of the segments that left the append owner last, where the WAL ended
-    // then, oldest first; and for every other segment that is attached to
-    // nothing, the floor, which is where it ended when the oldest of them
-    // gave way, or when the table was made. Lost when the WAL could not
-    // say where it ends.
+    // Where the WAL ended as each of the last segments left the append owner,
+    // oldest first; others share the floor. Lost when the WAL could not say.
     seastar::chunked_vector<std::optional<quiet_mark>> quiet_;
     std::size_t quiet_first_{0}, quiet_size_{0};
     std::optional<local_wal_cursor> quiet_floor_;
@@ -6496,15 +5683,9 @@ private:
     // them no seal holds: a seal that holds a unit of `seals_` finds one.
     std::vector<segment_seal_grants> sealing_;
     std::uint32_t sealing_free_{0};
-    // For each device, by its place among `devices_`: whether the start
-    // set it aside, and whether it was not there (see set_aside()).
     std::array<bool, maximum_local_devices> aside_{}, gone_{};
-    // For each device, by its place among `devices_`: what a directory
-    // sync of a removal there failed with in this process.
     std::array<std::optional<runtime::operation_error>, maximum_local_devices>
       unsynced_{};
-    // For each data device, by its place among `devices_`: the spares kept
-    // there.
     std::array<
       std::optional<local_spares<Backend, local_segment_name>>,
       maximum_local_devices>
@@ -6513,22 +5694,14 @@ private:
     local_failure_sink failures_;
     // Owners about to be among the sealed: each has its place already.
     std::uint32_t arriving_{0};
-    // Opens that wait for a place among the sealed, in arrival order, and
-    // those told and not yet back to take one.
     waiter_list room_;
     std::uint32_t room_told_{0};
-    // Callers in the table, and the close that waits for them to leave;
-    // callers whose places are lent to no owner yet.
     std::uint32_t callers_{0};
     waiter_list callers_left_;
     std::uint32_t acquiring_{0};
-    // See tail_device_reads().
     std::uint64_t tail_device_reads_{0};
-    // Each verifying walk of a seal of a failed or recovered segment.
     std::uint64_t walks_{0};
-    // Sealed owners whose index is to be named in their publication, in the
-    // order they were found to owe it, and whether the table's task that
-    // names them runs. One publication runs at a time, in that task.
+    // Owners owing their index, in order; one publication at a time.
     using unpublished_list = boost::intrusive::list<
       owner,
       boost::intrusive::member_hook<
@@ -6537,8 +5710,6 @@ private:
         &owner::unpublished>>;
     unpublished_list unpublished_;
     bool publishing_{false};
-    // Indexes it published after their segments' seals, and publications
-    // begun and not returned.
     std::uint64_t index_publications_{0};
     std::uint32_t publications_in_flight_{0};
     segment_expectation_sink expectations_;

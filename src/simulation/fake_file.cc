@@ -166,9 +166,8 @@ struct fake_file_system::crash_state final {
     }
 };
 
-// A bounded CPU continuation remains owned by the crash future. Normal work
-// resumes inside a deterministic scheduler callback. After a sticky trace
-// failure only cleanup runs, yielding through the native reactor task queue.
+// A bounded CPU continuation owned by the crash future. After a sticky trace
+// failure only cleanup runs.
 struct fake_file_system::crash_pause final {
     fake_file_system& owner;
     bool await_ready() const noexcept { return false; }
@@ -789,10 +788,8 @@ public:
     }
 
     seastar::future<> flush() final {
-        // A handle opened for synchronized writes asks the device for
-        // nothing, as the native file issues no data sync for one: its
-        // writes were durable when they completed, and its flush makes
-        // nothing else durable.
+        // A handle opened for synchronized writes asks the device for nothing:
+        // its writes were durable when they completed.
         if (handle_->synchronous) {
             owner_->assert_current();
             handle_->assert_current();
@@ -840,9 +837,9 @@ public:
         return unsupported<>();
     }
 
-    // The runtime refuses a range starting before the end, and serializes
-    // writes on its handle, so a supported call is a zero-extension: the
-    // modeled truncate, with its faults, crash and durability rules.
+    // The runtime refuses a range starting before the end, so a supported call
+    // is a zero-extension: the modeled truncate, with its faults and durability
+    // rules.
     seastar::future<>
     write_zeroes(std::uint64_t position, std::uint64_t length) final {
         owner_->assert_current();
@@ -1349,9 +1346,8 @@ runtime::result<std::unique_ptr<fake_file_system>> fake_file_system::make(
       !valid) {
         return runtime::failure(valid.error());
     }
-    // Every field that changes what the device does is recorded, whatever
-    // is set, so that a replay under any other configuration refuses before
-    // a backend is published.
+    // Every field that changes what the device does is recorded, so a replay
+    // under another configuration refuses before a backend is published.
     const auto descriptor = trace_event_descriptor{
       .kind = trace_event_kind::filesystem,
       .stable_id = config.device_scope,
@@ -2331,8 +2327,8 @@ fake_file_system::create(const canonical_fake_path& path, fake_file_kind kind) {
     if (object_ids_exhausted_) {
         return runtime::failure(file_error(errc::resource_exhausted));
     }
-    // Its objects are its inodes, as a filesystem whose count is fixed when
-    // it is made has them: none left is no space.
+    // Its objects are its inodes, fixed in count when it is made: none left is
+    // no space.
     if (objects_.size() >= config_.maximum_objects) {
         return runtime::failure(
           runtime::make_file_error(
@@ -2563,10 +2559,8 @@ fake_file_system::sync_directory(const directory_cover& cover) {
 runtime::result<void> fake_file_system::apply_directory_sync(
   fake_object_id selected_id, const directory_cover* cover) {
     auto& state = std::get<directory_state>(find_inode(selected_id)->state);
-    // With no cover, or one that holds no copy because no name in the
-    // directory changed since it was taken, the sync covers the directory's
-    // whole volatile delta, every name of it settled; the namespace group
-    // and change it covers are its cover's, or the device's newest.
+    // With no cover, or one that holds no copy, the sync covers the directory's
+    // whole volatile delta.
     const bool whole = cover == nullptr || !cover->copied;
     const auto& covered = whole ? state.unsynced : cover->unsynced;
     const auto sequence = cover != nullptr ? cover->sequence
@@ -2927,7 +2921,6 @@ runtime::result<byte_count> fake_file_system::write(
           });
     }
 
-    // The new change count, stamped on every page this write changes.
     const auto stamp = file.changes + 1U;
     try {
         for (auto& update : updates) {
@@ -3074,8 +3067,6 @@ fake_file_system::prepare_truncate(fake_object_id id, std::uint64_t size) {
     }
 
     // A flush in flight covers the file as it is before this truncation.
-    // A partial resize commits later; a flush asked for meanwhile copies
-    // its own cover.
     if (size != previous_size) copy_covers(id, file);
     prepared_truncate prepared{
       .object = id,
@@ -3139,8 +3130,6 @@ void fake_file_system::commit_truncate(prepared_truncate prepared) noexcept {
       fake_storage_transaction_invariant,
       !changed || file.uncopied_covers == 0,
       "truncate committed under an uncopied flush cover");
-    // The new change count, stamped on the tail page this truncation
-    // rewrites.
     const auto stamp = file.changes + (changed ? 1U : 0U);
 
     if (!prepared.tail_node.empty()) {
@@ -3377,8 +3366,7 @@ runtime::result<void> fake_file_system::flush_written(
     const auto first_page = position / fake_file_page_bytes;
     const auto final_page = (position + length - 1U) / fake_file_page_bytes;
     // A pending truncation commits with the metadata that makes this data
-    // readable: everything applied up to this write's completion becomes
-    // durable. This write's own pages are durable even if a failed flush
+    // readable. This write's own pages are durable even if a failed flush
     // forgot the rest.
     if (file.cleared_from_page) {
         return flush(id, page_range{.first = first_page, .last = final_page});
@@ -3462,8 +3450,7 @@ void fake_file_system::forget_failed_flush(
         if (object == nullptr || object->kind != fake_file_kind::regular)
             return;
         auto& file = std::get<regular_file_state>(object->state);
-        // The writes it covered: those applied when it was asked for. Every
-        // flush of a regular file takes its cover when it is submitted.
+        // The writes it covered: those applied when it was asked for.
         const auto* io = std::get_if<native_io_operation>(&operation.payload);
         KWAQUE_INVARIANT(
           fake_storage_transaction_invariant,
@@ -3488,10 +3475,8 @@ void fake_file_system::forget_failed_flush(
 
 void fake_file_system::revert_forgotten(
   inode& object, regular_file_state& file) noexcept {
-    // Every forgotten page reads back as its durable content: without its
-    // volatile copy, a read falls through to the durable page. The change
-    // count stays, so a flush in flight whose cover was not copied covers
-    // what it covered before, which never held these pages durable anyway.
+    // Every forgotten page reads back as its durable content. The change count
+    // stays, so an uncopied cover in flight covers what it covered before.
     for (auto at = file.visible_pages.begin();
          at != file.visible_pages.end();) {
         if (forgotten(file, at->second))
@@ -3518,10 +3503,8 @@ fake_file_system::prepare_selective_crash(fake_operation_id active) {
     auto state = std::make_unique<crash_state>(active, crash_epoch_ + 1U);
     state->charge(16_KiB, policy.maximum_scratch_bytes.value());
     // Writes the device is still taking: a crash may leave any of their
-    // granules, as a direct write's sectors land apart. One the crash
-    // interrupted counts too, and so does one whose fault tears or corrupts
-    // it, laying what its fault lays; one that carries another injected
-    // fault, or would not fit the device, does not.
+    // granules. One that carries an injected fault other than a tear or
+    // corruption, or would not fit the device, does not count.
     pending_.copy_keys(pending_ids_);
     std::ranges::sort(pending_ids_);
     std::uint64_t growth = 0;
@@ -3698,8 +3681,6 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
         };
         // Undo selected mutation groups in reverse order. A retained group
         // requires the preceding prefix on every participating directory/inode.
-        // This keeps a rename's two endpoints and ancestor dependencies
-        // together.
         auto position = namespace_history_.size();
         for (auto& group : std::views::reverse(namespace_history_)) {
             check();
@@ -3813,7 +3794,6 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
                       {object.id, name, before, visible, chosen});
                     auto& staged = state.names.back();
                     if (chosen && !before) {
-                        // Copied first, as in prepared_directory_change.
                         std::string key{name};
                         directory.durable.try_emplace(std::move(key), *chosen);
                         staged.inserted = true;
@@ -3828,8 +3808,7 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
             }
             auto& file = std::get<regular_file_state>(object.state);
             // A write in flight is laid over the file as if the device had
-            // taken it without answering; its granules and the end it
-            // reaches are then drawn as a completed write's are.
+            // taken it without answering.
             std::uint64_t in_flight_end = 0;
             for (const auto& write : state.in_flight)
                 if (write.object == object.id)
@@ -3856,7 +3835,7 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
             auto size = eof ? visible_end : file.durable_size;
             // Or an end the unsynced writes reached on the way: each granule
             // boundary past the synced end survives while its own draw keeps
-            // it, as the size grows write by write.
+            // it.
             if (!eof && policy.eof_percent != 0)
                 for (auto end = (file.durable_size / policy.granule_bytes + 1U)
                                 * policy.granule_bytes;
@@ -3883,8 +3862,7 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
             word(in_flight_end);
             word(size);
             // Numeric page order is independent of hash capacity and allocation
-            // history. Sparse positions are bounded by retained logical extent
-            // and the writes in flight.
+            // history.
             for (std::uint64_t index = 0;
                  index < page_count(std::max(retained_size(file), visible_end));
                  ++index) {
@@ -4163,8 +4141,7 @@ fake_file_system::run_selective_crash(fake_operation_id active) {
         }
         open_handles_ = 0;
     }
-    // Reuse startup-bounded ID work storage, not a filesystem snapshot. New
-    // requests are excluded, and reference release only queues descendants.
+    // Reuse startup-bounded ID work storage, not a filesystem snapshot.
     collection_worklist_.reset();
     for (const auto& [id, object] : objects_) {
         static_cast<void>(object);
@@ -5535,10 +5512,8 @@ fake_file_system::apply_open(metadata_operation& metadata, bool& open_slot) {
     }
 
     // Allocate every ownership block before create/truncate can mutate
-    // namespace or file state. The native handle begins uncommitted, so
-    // unwinding these owners cannot release a reference that was never made
-    // visible. The concrete runtime handle is assembled only after commit
-    // because its lifecycle requires an explicit close once constructed.
+    // namespace or file state. The runtime handle is assembled only after
+    // commit, since it requires an explicit close once constructed.
     runtime::operation_statistics_owner statistics;
     auto handle = seastar::make_lw_shared<open_handle_state>();
     handle->synchronous = metadata.open_options.synchronous;
@@ -6126,8 +6101,7 @@ fake_file_system::apply(pending_operation& operation) {
     }
     case pending_kind::sync_directory: {
         // The directory the path named when the sync was asked for, as the
-        // native sync opens it then. A path that named no directory then is
-        // looked up now.
+        // native sync opens it then.
         auto result = metadata->sync_cover
                         ? sync_directory(*metadata->sync_cover)
                         : sync_directory(*metadata->path);
@@ -6176,9 +6150,8 @@ fake_file_system::apply(pending_operation& operation) {
         bool report_full = false;
         if (const auto cap = operation.fault.short_operation_bytes()) {
             length = std::min(length, cap->value());
-            // A zero native completion is failed forward progress, not an
-            // empty model write. Preserve bytes and EOF for the runtime owner
-            // to reject the completion and drain its accepted work.
+            // A zero native completion is failed forward progress, not an empty
+            // model write.
             if (length == 0) {
                 return pending_value{byte_count{0}};
             }
@@ -6204,10 +6177,9 @@ fake_file_system::apply(pending_operation& operation) {
         if (!written) {
             return runtime::failure(written.error());
         }
-        // A write through a handle opened for synchronized writes is durable
-        // when the device completes it, before its caller is answered: what
-        // it laid, and nothing a later write lays. One answered as failed
-        // proves nothing of what it left, and is left volatile.
+        // A write through a synchronized handle is durable when the device
+        // completes it, before its caller is answered. One answered as failed
+        // is left volatile.
         if (
           io->handle && io->handle->synchronous && written->value() != 0
           && operation.configured_action
@@ -6331,7 +6303,6 @@ void fake_file_system::finish(
 
 void fake_file_system::release_flush_cover(
   const pending_operation& operation) noexcept {
-    // A partial resize that never committed.
     if (operation.truncate_commit) --partial_resizes_;
     const auto* io = std::get_if<native_io_operation>(&operation.payload);
     if (io == nullptr || !io->cover || io->cover->copied) return;

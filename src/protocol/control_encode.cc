@@ -210,8 +210,7 @@ seastar::future<codec::result<bytes::fragmented_buffer>> encode(
       schema->message, layout.wire_bytes, work.policy(), charge, context);
     if (!cost) co_return codec::failure(cost.error());
     // Fresh setters allocate only the known graph and one string per emitted
-    // field, a subset of the parse bound. Output owns a second contiguous copy
-    // plus one prepared descriptor; its backing is frozen by the byte builder.
+    // field, a subset of the parse bound.
     const byte_count descriptor_request{
       bytes::fragmented_buffer::fragment_descriptor_size()};
     const auto descriptor = charge(descriptor_request);

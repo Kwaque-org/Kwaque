@@ -22,12 +22,8 @@ struct stalled_operation final {
 };
 
 // One stamp for each shard and device: the start of the oldest file
-// operation in flight there. A shard writes its own stamps, one store each
-// time its oldest operation changes, and any thread may read them. They are
-// made before the first file is opened and outlive the last one closed.
-//
-// Each shard's stamps are one cache line, so a shard's stores never share a
-// line with another's.
+// operation in flight there. Each shard's stamps are one cache line, so a
+// shard's stores never share a line with another's.
 class stall_stamps final {
 public:
     static constexpr std::size_t devices = file_flights::maximum_devices;
@@ -52,9 +48,8 @@ public:
                  ? &rows_[shard].starts[device]
                  : nullptr;
     }
-    // The operation that has been in flight for longest, when that is
-    // longer than `threshold`. `now` is on the clock the stamps were
-    // written from. It reads each stamp once and waits for nothing.
+    // The operation that has been in flight for longest, when that is longer
+    // than `threshold`.
     [[nodiscard]] std::optional<stalled_operation> oldest_past(
       std::uint64_t now_nanoseconds,
       std::uint64_t threshold_nanoseconds) const noexcept {

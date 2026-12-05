@@ -466,7 +466,6 @@ SEASTAR_TEST_CASE(file_owner_translates_expected_dependency_failures) {
     BOOST_REQUIRE(!flush_result.has_value());
     BOOST_CHECK(
       flush_result.error().code() == kwaque::errc::resource_exhausted);
-    // Close answers the file's first failure.
     BOOST_REQUIRE(!close_result.has_value());
     BOOST_CHECK(close_result.error() == flush_result.error());
     BOOST_CHECK_EQUAL(probe.closes, 1U);
@@ -483,7 +482,6 @@ SEASTAR_TEST_CASE(file_owner_preserves_allocation_failure_as_exceptional) {
     } catch (const std::bad_alloc&) {
         observed = true;
     }
-    // The kept exception is the close's outcome too.
     bool close_observed = false;
     try {
         static_cast<void>(co_await owner.close());
@@ -586,7 +584,6 @@ SEASTAR_TEST_CASE(file_close_keeps_an_unclassified_native_failure_on_repeat) {
       std::runtime_error("unexpected native close failure"));
     probe.close_failure = failure;
     auto owner = make_file(probe);
-    // The native close's exception is the outcome, released once and kept.
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         std::exception_ptr closed;
         try {
@@ -673,7 +670,6 @@ SEASTAR_TEST_CASE(
     BOOST_CHECK(overlapping.error().code() == kwaque::errc::invalid_argument);
     BOOST_REQUIRE(beyond.has_value());
     BOOST_CHECK(!full.has_value());
-    // The overlapping request never reached the native primitive.
     BOOST_REQUIRE_EQUAL(probe.allocations.size(), 4U);
     BOOST_CHECK_EQUAL(probe.allocations[0].first, 4096U);
     BOOST_CHECK_EQUAL(probe.allocations[0].second, 8192U);
@@ -935,8 +931,6 @@ SEASTAR_TEST_CASE(file_write_coalesces_fragment_batch_without_native_iovecs) {
     BOOST_REQUIRE(close_result.has_value());
 }
 
-// An aligned fragment that fills a complete native request is written from its
-// own storage. Smaller aligned pieces share staging; see the coalescing case.
 SEASTAR_TEST_CASE(file_aligned_fragments_keep_independent_native_dma_storage) {
     using access = kwaque::runtime::detail::fragmented_buffer_io_access;
     file_probe probe;
@@ -1240,8 +1234,7 @@ SEASTAR_TEST_CASE(
         const auto statistics = owner.statistics();
         BOOST_CHECK_EQUAL(statistics.active, 0U);
         BOOST_CHECK_EQUAL(statistics.completed, statistics.accepted);
-        // A failed mutation fences the file: a retry is refused with the
-        // same exception before any dispatch, and close answers it.
+        // A failed mutation fences the file.
         bool retry_refused = false;
         try {
             static_cast<void>(co_await owner.write(
@@ -1444,7 +1437,6 @@ SEASTAR_TEST_CASE(file_ready_native_write_preserves_dependency_failure_kinds) {
             BOOST_CHECK(!escaped);
             BOOST_CHECK(!unexpected_exception);
             BOOST_CHECK_EQUAL(allocation_observed, allocation_failure);
-            // Close answers the write's failure, kept as it was.
             BOOST_CHECK_EQUAL(close_allocation_observed, allocation_failure);
             if (allocation_failure) {
                 BOOST_CHECK(!written.has_value());
@@ -1621,7 +1613,6 @@ SEASTAR_TEST_CASE(file_geometry_is_an_owning_snapshot_with_independent_limits) {
     auto owner = make_file(probe, limits);
     const auto geometry = owner.geometry();
     auto moved = std::move(owner);
-    // Geometry must report the moved-from owner's canonical closed state.
     // NOLINTNEXTLINE(bugprone-use-after-move)
     const auto moved_from = owner.geometry();
     const auto current = moved.geometry();
@@ -1858,8 +1849,6 @@ SEASTAR_TEST_CASE(
     } catch (const detail::file_operation_exception& error) {
         rejected = error.error().code() == kwaque::errc::unavailable;
     }
-    // A native file without checked close is refused before its handle is
-    // consumed.
     // NOLINTNEXTLINE(bugprone-use-after-move)
     const bool retained = bool(native);
     co_await native.close();
@@ -2221,7 +2210,6 @@ SEASTAR_TEST_CASE(file_pipeline_honors_reduced_allocation_through_short_write) {
         const auto limited = owner.limit_write_allocation(byte_count{64_KiB});
         const auto window = owner.limit_write_concurrency(concurrency);
         auto moved = std::move(owner);
-        // A subsequent larger request must not undo a previously installed cap.
         const auto enlarged = moved.limit_write_allocation(byte_count{128_KiB});
         const auto expanded_window = moved.limit_write_concurrency(4);
         const auto layout = moved.geometry().value().write_buffers(
@@ -2519,8 +2507,7 @@ SEASTAR_TEST_CASE(
     co_await drain_reactor_tasks();
     const auto started = probe.writes.size();
     // All started requests are native-aligned aliases. The first refill needs
-    // a new aligned staging buffer; native completion and co_await allocate no
-    // test-harness storage between arming the injector and that refill.
+    // a new aligned staging buffer.
     for (std::size_t i = 0; i != started; ++i)
         finish_parked(probe, i);
     auto& injector = seastar::memory::local_failure_injector();
@@ -2568,8 +2555,7 @@ SEASTAR_TEST_CASE(
         BOOST_CHECK(rejected.error() == pressure);
         BOOST_CHECK(retried && closed);
     }
-    // A later request's rejection cannot promise that the logical write had
-    // no effect, for either serial execution or the parallel window.
+    // A later request's rejection cannot promise that the write had no effect.
     for (const std::uint32_t concurrency : {1U, 4U}) {
         file_probe probe;
         probe.write_max_length = 4_KiB;
@@ -2652,8 +2638,7 @@ SEASTAR_TEST_CASE(
         co_await drain_reactor_tasks();
         const auto shared = probe.writes.size();
         const auto busy = owner.allow_concurrent_writes(1);
-        // Exclusive work waits for every write in flight; a later
-        // single-request write keeps its arrival order behind it.
+        // Exclusive work waits for every write in flight.
         auto truncating = owner.truncate(24576);
         auto later = owner.write(
           runtime::file_position{16384}, aligned_data(4096, 'e'));

@@ -93,9 +93,8 @@ TEST(EncodedBatchTest, ReuseNeedsNoNewAliasAndNarrowerPolicyIsRevalidated) {
     EXPECT_EQ(extension.error().code(), errc::resource_exhausted);
 }
 
-// A validation decodes only under limits stricter than the batch was last
-// validated under, in some member; reusing it takes nothing to decode with,
-// and a decode handed no allowance is refused.
+// Reusing a validation takes nothing to decode with, and a decode handed no
+// allowance is refused.
 TEST(EncodedBatchTest, NeedsDecodeOnlyUnderStricterLimits) {
     seastar::abort_source abort;
     codec::cooperative_work prepare{codec::limits::defaults(), abort};
@@ -161,8 +160,6 @@ TEST(
                   get(wire, 32 + 156, 1), static_cast<std::uint8_t>(encoding));
                 if (encoding == compression::codec_id::none)
                     EXPECT_EQ(wire, assigned_wire());
-                // The encoder and the validator derive the same information
-                // from the same bytes.
                 auto bytes = buffer(wire);
                 const auto memory = reserve(bytes, work);
                 const auto again
@@ -240,7 +237,6 @@ TEST(EncodedBatchTest, StaleBodyChecksumCannotCertifyAnImmutableChild) {
     }
 }
 
-// A child's submission, verified whole under work's policy.
 model::verified_submitted_envelope verified_submission(
   std::string_view assigned,
   codec::cooperative_work& work,
@@ -260,9 +256,6 @@ codec::limits record_limit(std::uint64_t bytes) {
     return codec::limits::make(config).value();
 }
 
-// A batch made in place is the child decode-then-assign makes at the same
-// base, byte for byte (its records are the client's, under either codec),
-// with the facts its validation would state.
 TEST(EncodedBatchTest, AssignedInPlaceAsItsValidatedChild) {
     for (const bool compressed : {false, true}) {
         for (const std::size_t width : {std::size_t{7}, std::size_t{67}}) {
@@ -286,10 +279,8 @@ TEST(EncodedBatchTest, AssignedInPlaceAsItsValidatedChild) {
     }
 }
 
-// Its verification is its validation: under the policy it was verified
-// under, or a narrower one it holds under, it needs no decode allowance; a
-// narrower policy re-decodes the assigned bytes, and refuses them where they
-// do not fit.
+// Under the policy it was verified under, or a narrower one it holds under, an
+// in-place batch needs no decode allowance.
 TEST(EncodedBatchTest, InPlaceBatchReusesItsVerification) {
     for (const bool compressed : {false, true}) {
         seastar::abort_source abort;
@@ -323,10 +314,8 @@ TEST(EncodedBatchTest, InPlaceBatchReusesItsVerification) {
     }
 }
 
-// An envelope verified under limits looser than the policy in any member,
-// a binding other than the expected one and a span past the largest
-// logical end are each refused before anything is written, with the
-// envelope as it was; it then assigns.
+// A looser verification, another binding and a span past the largest logical
+// end are each refused before anything is written.
 TEST(EncodedBatchTest, InPlaceRefusalsLeaveTheEnvelope) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -337,7 +326,6 @@ TEST(EncodedBatchTest, InPlaceRefusalsLeaveTheEnvelope) {
         return !made.has_value() && made.error().code() == code
                && flat(envelope.bytes()) == submitted;
     };
-    // A refused assignment leaves the envelope as it was.
     // NOLINTBEGIN(bugprone-use-after-move)
     EXPECT_TRUE(refused(
       assign_encoded_batch_in_place(
@@ -370,16 +358,8 @@ TEST(EncodedBatchTest, InPlaceRefusalsLeaveTheEnvelope) {
     EXPECT_EQ(flat(made->bytes()), wire);
 }
 
-// A verified submission's assigned form fits the limits it was verified
-// under, its backing included: a fragment the assignment cuts into keeps the
-// whole of its allocation, and the assigned header and fixed body take a
-// fragment of their own. Under every retained cap from below the
-// submission's own backing to above its assigned form's, a submission is
-// verified exactly when that cap holds its assigned form, and what is
-// verified is never refused at acceptance: its check and its synchronous
-// share pass under the same cap. One exact fragment, a fragment four times
-// the envelope's own size (a submission read into a larger buffer) and
-// small fragments, where the assignment drops two whole ones.
+// A verified submission's assigned form fits the limits it was verified under,
+// its backing included, so what is verified is never refused at acceptance.
 TEST(EncodedBatchTest, VerifiedSubmissionPassesAcceptanceAtTheRetainedCap) {
     const auto wire = assigned_wire();
     const auto submitted = submitted_of(wire);
@@ -442,8 +422,6 @@ TEST(EncodedBatchTest, VerifiedSubmissionPassesAcceptanceAtTheRetainedCap) {
     }
 }
 
-// The synchronous share of a batch that needs no decode is the awaited
-// share's: the same bytes, facts and refusals.
 TEST(EncodedBatchTest, CheckedShareAsTheAwaitedShare) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};

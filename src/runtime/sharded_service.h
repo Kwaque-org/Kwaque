@@ -38,14 +38,9 @@ concept sharded_service_lifecycle = requires(Service& service) {
 };
 
 // Process-scoped owner for one mutable Service instance per shard. Public
-// lifecycle methods run on the constructing shard, and the supplied service
-// group must outlive all calls. Service::request_abort() must be idempotent,
-// and Service::stop() must drain its local work even if abort reports a
-// failure. A failed Service::start() must clean its own partial state; a
-// constructed Service must be destructible without stop(). Only successfully
-// started local services are stopped. Destruction is valid only before a start
-// attempt or after the lifecycle operation has completed, on the constructing
-// shard.
+// lifecycle methods run on the constructing shard. Service::request_abort()
+// must be idempotent; a constructed Service must be destructible without
+// stop(). Only successfully started local services are stopped.
 template<sharded_service_lifecycle Service>
 class sharded_service final : public shard_affine {
 private:
@@ -172,10 +167,9 @@ public:
           "sharded service owner destroyed while active");
     }
 
-    // Constructor arguments are copied by the underlying shard container. Keep
-    // them immutable and independently valid on every shard. Native remote
-    // submission moves its callback inside a noexcept boundary, so argument
-    // moves must not throw. Copy/allocation failures remain recoverable.
+    // Constructor arguments are copied by the underlying shard container.
+    // Native remote submission moves its callback inside a noexcept boundary,
+    // so argument moves must not throw.
     template<typename... Args>
     requires(
       (std::copy_constructible<Args>
@@ -210,8 +204,7 @@ public:
                 }
             }
             // Native construction can reserve its instance array before an
-            // argument or callback constructor fails. Stop also handles empty
-            // and partially constructed containers.
+            // argument or callback constructor fails.
             try {
                 co_await services_.stop();
             } catch (...) {
@@ -274,7 +267,6 @@ public:
         return state_;
     }
 
-    // The service on the owner's own shard, for synchronous work there.
     [[nodiscard]] Service& local() {
         assert_current();
         if (state_ != sharded_service_state::started) {
@@ -300,8 +292,7 @@ public:
     }
 
     // Fan-out calls are submitted to every service instance before any result
-    // is awaited. Completion waits for every call; if any fail, one failure is
-    // propagated and value results are returned in shard order.
+    // is awaited; if any fail, one failure is propagated.
     template<typename Func, typename... Args>
     requires(
       is_valid_invocation<Func, Args...>()
@@ -343,8 +334,7 @@ public:
     }
 
     // Lends `lent` to one call on the target shard's service, as
-    // runtime::borrow_on_owner does: the loan stays open until the returned
-    // future resolves.
+    // runtime::borrow_on_owner does.
     template<typename Func, typename T, typename... Args>
     requires(is_valid_borrow<Func, T, Args...>())
     [[nodiscard]] auto borrow_on_owner(
@@ -361,8 +351,7 @@ public:
     }
 
     // Lends `lent` to one call on every service instance, as
-    // runtime::borrow_on_all does: every call resolves before the loan
-    // closes, and one failure is propagated.
+    // runtime::borrow_on_all does.
     template<typename Func, typename T, typename... Args>
     requires(
       is_valid_borrow<Func, T, Args...>() && std::copy_constructible<Func>

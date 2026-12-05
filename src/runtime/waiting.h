@@ -24,16 +24,12 @@
 namespace kwaque::runtime {
 
 // The shard's two exceptions for ending an operation: made once per thread
-// and compared by pointer, so ending a wait never allocates or throws. A
-// Seastar abort source builds its default exception even when it is given
-// one (abort_source.hh 131), and a semaphore wait aborted without one makes
-// its own; neither is used on these paths.
+// and compared by pointer, so ending a wait never allocates or throws.
 [[nodiscard]] const std::exception_ptr& deadline_exceeded() noexcept;
 [[nodiscard]] const std::exception_ptr& operation_aborted() noexcept;
 
 // An operation's abort source. Aborting it plainly reports the operation
-// aborted; expire() reports its deadline passed. Both use the shard's cached
-// exceptions, so neither allocates.
+// aborted; expire() reports its deadline passed.
 class deadline_abort_source final : public seastar::abort_source {
 public:
     [[nodiscard]] std::exception_ptr
@@ -53,8 +49,7 @@ ended_by(const seastar::abort_source& source) noexcept;
 ended_by(const std::optional<std::exception_ptr>& reason) noexcept;
 
 // One operation's deadline: a wheel entry that expires the operation's abort
-// source, which every wait the operation makes follows. An abort of `parent`
-// (a caller's or the shard's stop) aborts it too.
+// source. An abort of `parent` aborts it too.
 class operation_deadline final : public wheel_entry {
 public:
     operation_deadline() noexcept
@@ -76,7 +71,6 @@ public:
         }
     }
 
-    // Follows `parent`: its abort aborts this operation.
     void follow(seastar::abort_source& parent) {
         parent_subscription_ = runtime::subscribe(
           parent, [this](const std::optional<std::exception_ptr>&) noexcept {
@@ -87,7 +81,6 @@ public:
         }
     }
 
-    // Disarms the deadline and stops following; the operation ended.
     void finish() noexcept {
         static_cast<void>(cancel());
         parent_subscription_ = {};
@@ -105,13 +98,9 @@ private:
       parent_subscription_;
 };
 
-// The shape of every waiter: an object in the waiting caller's frame,
-// linked into its owner's list, optionally into the shard's deadline wheel,
-// and subscribed to an abort source with a callback that captures one
-// pointer. Whoever takes it off its list first tells it, exactly once:
-// tell() unlinks it from the list, the wheel and the abort source, then
-// resolves the caller's future, and every later teller finds nothing to do.
-// Nothing here allocates, and tell() never suspends.
+// The shape of every waiter: an object in the waiting caller's frame.
+// Whoever takes it off its list first tells it, exactly once. Nothing here
+// allocates, and tell() never suspends.
 template<typename T>
 class waiter
   : public wheel_entry
@@ -139,10 +128,8 @@ public:
           "a waiter was destroyed while waiting");
     }
 
-    // Starts the wait: checks the abort and the deadline before linking
-    // anything, then links into `owner`, arms the deadline and subscribes to
-    // the abort source. The caller has already checked the condition it
-    // waits for. Returns the future the caller awaits.
+    // Checks the abort and the deadline before linking anything. The caller has
+    // already checked the condition it waits for.
     template<typename List, typename Deadlines>
     [[nodiscard]] seastar::future<outcome> enlist(
       List& owner,
@@ -257,20 +244,14 @@ struct no_deadlines final {
     }
 };
 
-// A FIFO wait for units with a native semaphore's rules: try_wait succeeds
-// only when nobody is queued, grants go in arrival order, a wait ends on an
-// abort or a deadline, and a broken queue fails every wait. Each waiter is an
-// object in its caller's frame: unlike a native semaphore wait, which
-// allocates its queue's first entry (abortable_fifo.hh 89-92, 213-219), and
-// an empty abort that allocates its exception (semaphore.hh 171-196), no wait
-// here allocates. Unlike the native semaphore, a waiter that leaves by abort
-// or deadline lets the waiters behind it take units that are free, so a
-// large request that gave up never strands smaller ones.
+// A FIFO wait for units with a native semaphore's rules. Each waiter is an
+// object in its caller's frame, so no wait here allocates. Unlike the native
+// semaphore, a waiter that leaves by abort or deadline lets the waiters behind
+// it take units that are free.
 class unit_queue final : public shard_affine {
 public:
     class units;
 
-    // A queued wait for `count` units.
     struct queued final : waiter<void> {
         std::size_t count{0};
     };
@@ -298,8 +279,7 @@ public:
         return broken_.has_value();
     }
 
-    // One wait for units; co_await it. It lives in the caller's frame while
-    // it waits.
+    // One wait for units; it lives in the caller's frame while it waits.
     template<typename Deadlines>
     class basic_awaiter final {
     public:
@@ -411,9 +391,8 @@ public:
 
     [[nodiscard]] std::size_t count() const noexcept { return count_; }
 
-    // Keeps the units lent: nothing is returned to the queue, now or when
-    // this is dropped. Whoever took them gives them back with signal().
-    // How many.
+    // Keeps the units lent: nothing is returned to the queue. Whoever took them
+    // gives them back with signal().
     std::size_t release() noexcept { return std::exchange(count_, 0); }
 
     void return_all() noexcept {

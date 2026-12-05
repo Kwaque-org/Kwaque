@@ -28,7 +28,6 @@ public:
         return timer_->stop();
     }
 
-    // What its timer counts, where its timer counts it.
     [[nodiscard]] decltype(auto) statistics() const
     requires requires(const Timer& counted) { counted.statistics(); }
     {

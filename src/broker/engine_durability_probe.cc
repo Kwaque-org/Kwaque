@@ -29,15 +29,10 @@
 #include <utility>
 #include <vector>
 
-// One shard's storage in a directory of a real file system, for a harness
-// that owns the device under it. `run` takes a history over a store that
-// was never used, writes down what its ledger is told and marks each
-// acknowledgement; `check` starts on what a run left, wherever the run or
-// its device ended, and reads everything back against that record.
-//
-// It prints one line of what it ran on and one with its verdict, and exits 0
-// when the verdict holds, 2 when it does not and 3 when the run met a
-// failure it reports.
+// One shard's storage on a real file system, for a harness that owns the
+// device: `run` writes a history and records each acknowledgement; `check`
+// reads what a run left back against that record. Exits 0 when the verdict
+// holds, 2 when it does not and 3 on a reported failure.
 namespace {
 using namespace kwaque;
 namespace histories = storage::testing::engine_history_contract;
@@ -48,9 +43,8 @@ using clock_type = broker::testing::native_clock;
 constexpr int exit_verdict = 2;
 constexpr int exit_failed = 3;
 
-// A long life of one shard: requests in groups of four, and every so often
-// the segment that takes them is followed by a new one and sealed, a
-// checkpoint is taken, and the oldest segment is removed.
+// One shard's long life: groups of four requests, with rolls, seals,
+// checkpoints and removal of the oldest segment.
 engine_history long_history() {
     engine_history history{{}, {{history_op::create}}};
     for (unsigned round = 0; round != 7; ++round) {
@@ -65,9 +59,7 @@ engine_history long_history() {
     }
     return history;
 }
-// Two segments: the first takes two requests and is sealed once the second
-// follows it, and the second takes two more after a checkpoint. It ends
-// with a segment that still takes appends.
+// Two segments, the second still taking appends at the end.
 engine_history short_history() {
     return {
       {},
@@ -87,8 +79,8 @@ engine_history history_named(std::string_view name) {
     throw std::runtime_error("no history of that name");
 }
 
-// The record: a line a call, each written through before the next is made.
-// The file is on another file system than the store.
+// One line per call, written through before the next, on another file system
+// than the store.
 class record_file final {
 public:
     explicit record_file(const std::string& path)
@@ -139,8 +131,8 @@ seastar::future<int> run(
   std::string mark) {
     const auto history = history_named(history_name);
     std::filesystem::create_directories(root.parent_path());
-    // Whether an appending write blocks its submitter here, as the reactor's
-    // own qualification measures it.
+    // Whether an appending write blocks its submitter, as the reactor measures
+    // it.
     std::string appending = "unknown";
     try {
         appending = seastar::filesystem_has_good_aio_support(
@@ -176,8 +168,8 @@ seastar::future<int> run(
                   ++marks;
                   if (written) written->line("mark " + std::to_string(marks));
                   if (!mark.empty()) {
-                      // Nothing new is asked of the store until the mark
-                      // is in the log.
+                      // Nothing new is asked of the store until the mark is in
+                      // the log.
                       const auto command = mark + " kwaque."
                                            + std::to_string(marks);
                       if (std::system(command.c_str()) != 0)
@@ -206,9 +198,8 @@ seastar::future<int> run(
     };
     const auto config
       = storage::testing::local_engine_contract::configuration();
-    // The reactor never slept during the run, so each kernel stall is a call
-    // of its thread that blocked. With a record or a mark command some of
-    // them are the probe's own.
+    // The reactor never slept, so each kernel stall is a blocking call of its
+    // thread; with a record or mark command some are the probe's own.
     std::printf(
       "kwaque-durability-profile appending_io=%s stalls=%llu stall_ms=%lld "
       "run_ms=%lld marks=%llu recorded=%d marked=%d wal_preallocation=%llu "

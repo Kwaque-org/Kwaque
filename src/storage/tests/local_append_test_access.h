@@ -81,8 +81,7 @@ public:
         return owner.slots_[slot]->order->available_units();
     }
     // Holds the formation entrance as a formation in progress holds it:
-    // requests accepted meanwhile join one forming group, which forms on
-    // release.
+    // requests accepted meanwhile join one forming group.
     template<
       runtime::file_system_backend Backend,
       typename Owner,
@@ -109,7 +108,6 @@ public:
             local_append<Backend, Owner, Clock>::tell_frozen(slot);
         });
     }
-    // The requests waiting for an attachment's acceptance order.
     template<
       runtime::file_system_backend Backend,
       typename Owner,
@@ -184,7 +182,6 @@ public:
       local_append<Backend, Owner, Clock>& owner, local_append_target target) {
         return owner.slots_[target.slot_]->latched;
     }
-    // The group commit the owner was made with.
     template<
       runtime::file_system_backend Backend,
       typename Owner,

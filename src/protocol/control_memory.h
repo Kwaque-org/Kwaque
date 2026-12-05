@@ -13,26 +13,11 @@ struct control_parse_cost final {
 };
 
 // An allocation-free upper bound for a FRESH, non-arena generated message and
-// one exact contiguous input copy. Uses actual generated sizeof values and
-// the bounded schema graph, string/array growth and unknown-field allocations.
-// Includes migration overlap and the generated state of failed parse prefixes.
-//
-// Conditional on preflight enforcing this schema's field/byte/repeated limits,
-// whole-message wire bounds, UTF-8 for known text, depth and aggregate
-// tag+packed-element work count. The UTF-8 guard also keeps malformed ingress
-// out of the native diagnostic-logging allocation path.
-// This calculation neither parses nor validates input, reserves memory, nor
-// constitutes a transferable admission token. Before native parsing, the owner
-// debits generated_peak as metadata and input_copy as staging from its existing
-// residual. The input parser's backing/aliases and native infrastructure/frame
-// costs remain separately reserved. Conversion output must be admitted while
-// these temporary owners are live; refund them only after joined destruction.
-//
-// charge is the caller's verified monotone, nonallocating served-capacity
-// bound. No generated cache, arena, global allocator hook, or unknown group is
-// covered. The synchronous calculation visits only the fixed schema graph and a
-// bounded sequence of allocation-size buckets; it does not inspect payload
-// bytes.
+// one exact contiguous input copy, including migration overlap and failed parse
+// prefixes. Conditional on preflight enforcing this schema's limits, UTF-8 and
+// depth. It neither parses, validates nor reserves: before native parsing the
+// owner debits generated_peak and input_copy from its residual. charge is the
+// caller's verified monotone, nonallocating served-capacity bound.
 [[nodiscard]] codec::result<control_parse_cost> bound_control_parse(
   control_message,
   byte_count wire_bytes,

@@ -60,9 +60,8 @@ constexpr byte_count maximum{8_MiB};
 
 using observation::prepared_abort_source;
 
-// The returned charge is unchanged. Only these isolated cancellation cases
-// request abort at a reached accounting boundary, without another task or an
-// allocation in the callback. Each process runs one operation on one reactor.
+// Only these isolated cancellation cases request abort at a reached
+// accounting boundary, without another task or an allocation in the callback.
 struct abort_point final {
     seastar::abort_source& source;
     std::uint64_t remaining;
@@ -338,7 +337,6 @@ void lz4_operation(std::string_view scenario) {
         input = std::move(encoded.value);
     }
     if (corrupt) {
-        // Truncate the footer through the public immutable-owner operation.
         const auto prefix = input.size().checked_sub(byte_count{1}).value();
         auto truncated = input.share(byte_count{}, prefix).value();
         input = std::move(truncated);

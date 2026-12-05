@@ -12,8 +12,7 @@ namespace kwaque::storage {
 inline constexpr std::uint32_t maximum_consume_streams = 1'000'000;
 // The most pins of one root or generation any configuration allows: what a
 // shard serving the most streams derives, with its page cache running the
-// most loads (64) at once. A pin is a count and a reservation, with no
-// table, so the bound costs nothing until pins are held.
+// most loads (64) at once.
 inline constexpr std::uint32_t maximum_reader_pins
   = 2 * (maximum_consume_streams + 64) + 8;
 struct local_reader_limits final {
@@ -52,15 +51,11 @@ public:
     [[nodiscard]] seastar::future<runtime::result<local_root_page>>
     read(page_ordinal, codec::cooperative_work&) const;
     // One page of an index, decoded once from its exact bytes under the
-    // reference the root pins it with. Any other root is wrong_context. An
-    // index is opened by its root alone, so this is where a page is first
-    // read and verified.
+    // reference the root pins it with. Any other root is wrong_context.
     [[nodiscard]] seastar::future<runtime::result<local_index_page>>
     read_index(page_ordinal, codec::cooperative_work&) const;
-    // One page of a sealed retry summary, decoded once from its exact bytes
-    // under the reference the root pins it with. Any other root is
-    // wrong_context. Order across pages is the caller's to check: a page is
-    // read on its own.
+    // One page of a sealed retry summary, decoded once from its exact bytes.
+    // Order across pages is the caller's to check.
     [[nodiscard]] seastar::future<runtime::result<local_retry_page>>
     read_retries(page_ordinal, codec::cooperative_work&) const;
 
@@ -82,8 +77,7 @@ struct local_root_page final {
     bytes::fragmented_buffer bytes;
 };
 
-// The anchors of one verified index page. The page keeps its root pinned for
-// as long as it lives.
+// The anchors of one verified index page, which keeps its root pinned.
 struct local_index_page final {
     workload_reservation reservation;
     local_root_pin pin;
@@ -91,8 +85,7 @@ struct local_index_page final {
 };
 
 // The completed-retry entries of one verified page of a sealed summary, in
-// batch identity order. The page keeps its root pinned for as long as it
-// lives.
+// batch identity order, which keeps its root pinned.
 struct local_retry_page final {
     workload_reservation reservation;
     local_root_pin pin;
@@ -101,19 +94,17 @@ struct local_retry_page final {
     std::span<const completed_retry> entries() const&& = delete;
 };
 
-// One immutable opened root with its exact page file (and, for sealed retry,
-// its separate data-file footer). Retirement stops new pins, close drains all
-// pin/operation descendants before checked file close. Close never unlinks.
-// Workload and directory ownership outlive this owner, its pins and returned
-// pages; each read borrows its work input until joined completion.
+// One immutable opened root with its exact page file. Retirement stops new
+// pins, close drains all pin/operation descendants before checked file close.
+// Close never unlinks. Workload and directory ownership outlive this owner,
+// its pins and returned pages.
 class local_root_owner final : public runtime::shard_affine {
 public:
     local_root_owner(const local_root_owner&) = delete;
     local_root_owner& operator=(const local_root_owner&) = delete;
     ~local_root_owner();
     [[nodiscard]] runtime::result<local_root_pin> pin();
-    // Pins alive now, shared descendants included. With none, nothing reads
-    // through this root and close() has nothing to wait for.
+    // Pins alive now, shared descendants included.
     [[nodiscard]] std::uint32_t pins() const noexcept;
     void retire() noexcept;
     [[nodiscard]] seastar::future<runtime::result<void>> close();
@@ -146,8 +137,8 @@ private:
 };
 
 namespace detail {
-// Exact bounded read against an already retained checked file, including
-// size/position arithmetic. No hidden open and no descriptor lifecycle change.
+// Exact bounded read against an already retained checked file. No hidden
+// open and no descriptor lifecycle change.
 [[nodiscard]] seastar::future<runtime::result<bytes::fragmented_buffer>>
 read_local_extent(
   runtime::file&, runtime::file_position, byte_count, codec::cooperative_work&);
@@ -267,10 +258,9 @@ local_root_owner::open(
                 failed.observe(detail::path_error(errc::malformed_data));
                 break;
             }
-            // An index is opened by its root alone: the root's digest is
-            // pinned, it names every page by digest, and the file is as long
-            // as the pages it names. Each page is verified when it is read.
-            // Every other root has all of its pages read and checked here.
+            // An index is opened by its root alone: each page is verified when
+            // it is read. Every other root has all of its pages read and
+            // checked here.
             if (reference.kind() != local_root_kind::index) {
                 local_bundle_verifier verifier{*bundle, work.policy()};
                 runtime::file_position at{

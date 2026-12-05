@@ -20,8 +20,7 @@ public:
 
     [[nodiscard]] constexpr value_type value() const noexcept { return value_; }
 
-    // Native initialization can throw. Growing traversals must bound their own
-    // synchronous byte work; this update neither retains nor copies the span.
+    // This update neither retains nor copies the span.
     void extend(std::span<const char> data) {
         if (data.empty()) {
             return;
@@ -30,8 +29,7 @@ public:
           absl::crc32c_t{value_}, std::string_view{data.data(), data.size()}));
     }
 
-    // Append an already checked suffix without reading its bytes again. Both
-    // CRCs use finalized values; the suffix length must describe those bytes.
+    // Append an already checked suffix without reading its bytes again.
     void extend_checksum(value_type suffix, std::size_t length) {
         value_ = static_cast<value_type>(absl::ConcatCrc32c(
           absl::crc32c_t{value_}, absl::crc32c_t{suffix}, length));

@@ -167,9 +167,8 @@ void observer_control(std::unique_ptr<char[]>& startup_owner) {
     require(
       resized.live_upper_bound == 0, "observer retained a freed reallocation");
 
-    // Neither a pre-existing native owner nor an owner allocated before the
-    // reactor starts belongs to this interval. The latter is a system free,
-    // which has its own native statistics counter.
+    // Neither a pre-existing native owner nor one allocated before the reactor
+    // starts belongs to this interval.
     auto* preexisting = std::malloc(47);
     if (!preexisting) std::abort();
     opaque(preexisting);
@@ -329,8 +328,8 @@ void envelope(std::string_view scenario) {
     auto body = make_body(size);
     seastar::abort_source setup_abort;
     codec::cooperative_work setup{codec::limits::defaults(), setup_abort};
-    // Initialization is intentionally excluded from these warmed owner cases;
-    // its cold peak is separately recorded and combined by the driver.
+    // Initialization is excluded from these warmed cases; its cold peak is
+    // recorded separately.
     static_cast<void>(crc(body));
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};

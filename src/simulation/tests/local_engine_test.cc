@@ -42,17 +42,12 @@ using namespace kwaque::storage;
 using namespace kwaque::storage::testing::store_contract;
 using namespace kwaque::simulation::testing::local_store_fixture;
 
-// The file a contract asks about before the operation it sets to fail, and
-// how many of those operations the fake had been asked for on it then, found
-// by a run with nothing set to fail. Creation order is deterministic, so a
-// later environment makes the file the same object, and its next such
-// operation is the one to fail.
+// Found by a run with nothing set to fail: creation order is deterministic, so
+// a later environment makes the file the same object.
 struct write_target final {
     std::uint64_t object{0}, writes{0};
     runtime::builtin_fault_point point{
       runtime::builtin_fault_point::file_write};
-    // The contract's question for the run that finds the file: nothing is
-    // set to fail.
     auto finder(fake_file_system& files) {
         return [this, &files](const runtime::file_path& path) {
             const auto found = take(
@@ -65,8 +60,7 @@ struct write_target final {
             return false;
         };
     }
-    // The fault the next run is given: that next operation fails before its
-    // effect, with `detail`.
+    // That next operation fails before its effect, with `detail`.
     [[nodiscard]] std::vector<fault_rule>
     fails(runtime::file_failure_detail detail) const {
         return {fails_at(1, point, object, writes + 1, detail)};
@@ -76,8 +70,7 @@ struct write_target final {
         return fails(runtime::file_failure_detail::no_space);
     }
 };
-// The fake, with every removal answered by `thrown` instead, when one is
-// set: as a removal under which something threw.
+// Answers every removal with `thrown`, when one is set.
 class throwing_removals final {
 public:
     using directory_cursor_type = fake_file_system::directory_cursor_type;
@@ -127,13 +120,8 @@ private:
     fake_file_system& files_;
 };
 static_assert(runtime::file_system_backend<throwing_removals>);
-// The reads the fake is asked for of the store's WAL files while a start
-// carries out a seal decision: from the start's first write, which is the
-// first of its executions (a start writes nothing before them), to the first
-// write of the segment's data file, which the execution makes once it has
-// proved and placed what its decision places. None when that span was not
-// watched whole, or read nothing of the data file, as the execution's
-// verifying walk does.
+// The WAL reads from a start's first write to its first write of the segment's
+// data file; none when that span was not watched whole.
 class wal_reads final {
 public:
     explicit wal_reads(fake_file_system& files)
@@ -208,8 +196,6 @@ SEASTAR_TEST_CASE(local_engine_fake_started_and_restarted) {
     });
 }
 
-// The stop comes while the start, advanced one scheduler event at a time,
-// reads the store.
 SEASTAR_TEST_CASE(local_engine_fake_stopped_while_starting) {
     co_await with_reserved_store([](
                                    auto& files,
@@ -246,7 +232,6 @@ SEASTAR_TEST_CASE(local_engine_fake_derived_segments) {
     });
 }
 
-// Several lives and crashes: room in the trace for every event.
 SEASTAR_TEST_CASE(local_engine_fake_decisions_retired_at_start) {
     co_await with_reserved_store(
       [](auto&&... shared) {
@@ -271,7 +256,6 @@ SEASTAR_TEST_CASE(local_engine_fake_failure_seal_holds_cutoff) {
     });
 }
 
-// A crash between two lives: room in the trace for every event.
 SEASTAR_TEST_CASE(local_engine_fake_pending_decision_executed_at_start) {
     co_await with_reserved_store(
       [](auto&&... shared) {
@@ -282,7 +266,6 @@ SEASTAR_TEST_CASE(local_engine_fake_pending_decision_executed_at_start) {
       {.long_run = true});
 }
 
-// A crash between two lives: room in the trace for every event.
 SEASTAR_TEST_CASE(local_engine_fake_live_seal_withheld_on_control_device) {
     co_await with_reserved_store(
       [](auto&&... shared) {
@@ -293,7 +276,6 @@ SEASTAR_TEST_CASE(local_engine_fake_live_seal_withheld_on_control_device) {
       {.long_run = true});
 }
 
-// A crash between two lives: room in the trace for every event.
 SEASTAR_TEST_CASE(local_engine_fake_failure_seal_withheld_on_latched_device) {
     co_await with_reserved_store(
       [](auto&&... shared) {
@@ -304,9 +286,7 @@ SEASTAR_TEST_CASE(local_engine_fake_failure_seal_withheld_on_latched_device) {
       {.long_run = true});
 }
 
-// The segment on a data device of its own beside the store's, on the same
-// fake file system. A crash between two lives: room in the trace for every
-// event.
+// The segment on a data device of its own beside the store's.
 SEASTAR_TEST_CASE(
   local_engine_fake_failure_seal_withheld_on_latched_data_device) {
     co_await with_reserved_store(
@@ -335,9 +315,8 @@ SEASTAR_TEST_CASE(
       {.long_run = true});
 }
 
-// The sync of the directory of checkpoint bundles after the bundle's rename
-// fails for its device; a run with nothing failing finds that directory and
-// its syncs first.
+// The sync of the checkpoint bundles' directory after the rename fails for its
+// device.
 SEASTAR_TEST_CASE(local_engine_fake_checkpoint_failure_latches_device) {
     write_target found{.point = runtime::builtin_fault_point::directory_sync};
     co_await with_reserved_store([&found](auto& files, auto&&... shared) {
@@ -363,9 +342,7 @@ SEASTAR_TEST_CASE(local_engine_fake_checkpoint_withheld_on_latched_device) {
     });
 }
 
-// A data device of its own beside the store's, on the same fake file
-// system, for `body(files, owner, spec, data, budget, reserve, drive,
-// timer)`.
+// A data device of its own beside the store's, on the same fake file system.
 namespace {
 template<typename Body>
 auto with_data_device(Body body) {
@@ -389,9 +366,7 @@ auto with_data_device(Body body) {
         co_await body(files, both, spec, data, budget, reserve, drive, timer);
     };
 }
-// A step of the removal fails for its device, as `which` says. A run with
-// nothing failing finds the removed segment's directory, or the data
-// device's shard directory, and its count first.
+// A step of the removal fails for its device, as `which` says.
 template<typename Found>
 auto on_data_device(
   Found found, storage::testing::local_engine_contract::removal_failure which) {
@@ -465,8 +440,7 @@ SEASTAR_TEST_CASE(local_engine_fake_spare_directory_failure_latches_device) {
 }
 
 // A segment's write on a data device of its own is refused for want of
-// permission: a run with nothing failing finds the segment's data file and
-// its writes first.
+// permission.
 SEASTAR_TEST_CASE(local_engine_fake_data_device_permission_sets_aside) {
     const auto detail = runtime::file_failure_detail::permission;
     write_target found{.point = runtime::builtin_fault_point::file_write};
@@ -520,10 +494,8 @@ SEASTAR_TEST_CASE(local_engine_fake_found_sealed_reported) {
       {.long_run = true});
 }
 
-// The recovered seal's first write to its segment's data file after its
-// decision meets no space; a run with nothing failing finds that write's
-// file and count first. Several lives and crashes: room in the trace for
-// every event.
+// The recovered seal's first write to its data file after its decision meets no
+// space.
 SEASTAR_TEST_CASE(local_engine_fake_recovered_decision_carried_at_start) {
     write_target found;
     // Made on each run's file system, and kept here for as long as it runs.
@@ -550,7 +522,6 @@ SEASTAR_TEST_CASE(local_engine_fake_recovered_decision_carried_at_start) {
       {.faults = found.no_space(), .long_run = true});
 }
 
-// Three lives, each ended by a crash: room in the trace for every event.
 SEASTAR_TEST_CASE(local_engine_fake_two_crashes_taken_in) {
     co_await with_reserved_store(
       [](auto&&... shared) {
@@ -560,10 +531,9 @@ SEASTAR_TEST_CASE(local_engine_fake_two_crashes_taken_in) {
       {.long_run = true});
 }
 
-// The failure seal's first write to its segment's data file after its
-// decision meets no space; a run with nothing failing finds that write's
-// file and count first. With `stopped`, the shard is stopped and started
-// again after the attempt; otherwise the same seal is asked again.
+// The failure seal's first write after its decision meets no space. With
+// `stopped`, the shard is stopped and started again after the attempt;
+// otherwise the same seal is asked again.
 namespace {
 seastar::future<> attempt_keeps_cutoff(bool stopped) {
     write_target found;
@@ -595,7 +565,6 @@ SEASTAR_TEST_CASE(local_engine_fake_failure_seal_attempt_left_to_start) {
     co_await attempt_keeps_cutoff(true);
 }
 
-// Three lives: room in the trace for every event.
 SEASTAR_TEST_CASE(local_engine_fake_recovered_seals_take_sealed_places) {
     co_await with_reserved_store(
       [](auto&&... shared) {
@@ -641,10 +610,8 @@ SEASTAR_TEST_CASE(local_engine_fake_release_held_back) {
     });
 }
 
-// The failing segment's next write to its data file, the release's write of
-// the run it held, meets no space; a run with nothing failing finds that
-// write's file and count first. With `waiting`, a live seal waits for the
-// one place meanwhile.
+// The release's write of the run the failing segment held meets no space. With
+// `waiting`, a live seal waits for the one place meanwhile.
 namespace {
 seastar::future<> own_row(bool waiting) {
     write_target found;
@@ -682,12 +649,9 @@ SEASTAR_TEST_CASE(local_engine_fake_placed_by_default) {
     });
 }
 
-// The device crashes and is down while the shard stops, so nothing of the
-// shard changes it after the crash.
-// Each kind with the WAL's unit its segments' (8 KiB); and the two that read
-// what follows the damage, and write it back, with a WAL unit of 4 KiB
-// beside segments of 8 KiB, so that a start that took the one unit for the
-// other would misread either.
+// The two kinds that read past the damage also run with a WAL unit of 4 KiB
+// beside segments of 8 KiB, so a start that took the one unit for the other
+// would misread either.
 SEASTAR_TEST_CASE(local_engine_fake_damaged_head) {
     using damage = storage::testing::local_engine_contract::head_damage;
     using storage::testing::alignment;
@@ -784,9 +748,8 @@ SEASTAR_TEST_CASE(local_engine_fake_temporaries_kept_before_bootstrap) {
     });
 }
 
-// The device is filled by a file beside the store: truncated to all its free
-// bytes but those to keep, and removed to give them back, its removal
-// synced so that its bytes are free.
+// The device is filled by a file beside the store, truncated to all its free
+// bytes but those to keep.
 namespace {
 struct device_filler final {
     template<typename Driver>
@@ -822,11 +785,8 @@ struct device_filler final {
 };
 } // namespace
 
-// The control reserve at the engine's defaults, a table of 1,024 writable
-// segments: its pin table of twice as many and the default discards, under
-// the default metadata limits, 3,072 entries in pages of 240, so 13 pages, a
-// root, four control records, a decision and a directory's block, 20 units
-// of 64 KiB.
+// At the engine's defaults the control reserve is 20 units of 64 KiB: 13 pages,
+// a root, four control records, a decision and a directory's block.
 SEASTAR_TEST_CASE(local_engine_control_reserve_at_defaults) {
     checkpoint_limits limits{
       .metadata = storage::testing::store_contract::limits()};
@@ -859,10 +819,8 @@ SEASTAR_TEST_CASE(local_engine_fake_failure_seal_wants_room_for_decision) {
     });
 }
 
-// The body made ahead of a fresh file is found by a run with nothing
-// failing, and creation order makes it the same object in a later
-// environment: its one flush is refused for want of space under a device
-// that forgets what a failed flush covered.
+// The body made ahead of a fresh file has its one flush refused for want of
+// space, under a device that forgets what a failed flush covered.
 namespace {
 seastar::future<>
 body_reused(std::vector<fault_rule> faults, std::uint64_t& object, bool finds) {
@@ -927,8 +885,7 @@ SEASTAR_TEST_CASE(local_engine_fake_rotation_refused_for_space) {
     });
 }
 
-// Each spare's next open is refused for want of descriptors; a run with
-// nothing refused finds the spares and their opens so far, first.
+// Each spare's next open is refused for want of descriptors.
 SEASTAR_TEST_CASE(local_engine_fake_spare_refused_keeps_count) {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> found;
     co_await with_reserved_store([&found](auto& files, auto&&... shared) {
@@ -985,7 +942,6 @@ SEASTAR_TEST_CASE(local_engine_fake_bundle_published_in_reserve) {
     });
 }
 
-// The shard stopped while the device stays full and its rotation refused.
 SEASTAR_TEST_CASE(local_engine_fake_stopped_while_refused_for_space) {
     co_await with_reserved_store([](auto&&... shared) {
         using storage::testing::local_engine_contract::space_refusal_end;
@@ -995,12 +951,7 @@ SEASTAR_TEST_CASE(local_engine_fake_stopped_while_refused_for_space) {
     });
 }
 
-// The spare a restart makes meets a failure in its making; a run with
-// nothing failing finds the spare first, and creation order makes it the
-// same object in a later environment: its one flush fails for its device,
-// its first write is refused for want of permission or of descriptors, or
-// its flush fails for want of space and then its unlink fails for its
-// device.
+// The spare a restart makes meets a failure in its making, as `how` says.
 namespace {
 seastar::future<>
 spare_failed(storage::testing::local_engine_contract::spare_failure how) {
@@ -1078,9 +1029,6 @@ SEASTAR_TEST_CASE(local_engine_fake_wal_spare_left_unlinked) {
       storage::testing::local_engine_contract::spare_failure::space_left);
 }
 
-// The body made ahead for the WAL's next file has its zeros' flush fail
-// for its device: a run with nothing failing finds the body's file first,
-// and creation order makes it the same object in a later environment.
 SEASTAR_TEST_CASE(local_engine_fake_wal_body_failed_for_device) {
     std::uint64_t object = 0;
     co_await with_reserved_store([&object](auto& files, auto&&... shared) {
@@ -1116,9 +1064,8 @@ namespace {
 bool full_sweeps() { return std::getenv("KWAQUE_FULL_SWEEPS") != nullptr; }
 } // namespace
 
-// A removal cut after every number of scheduler events, once with unsynced
-// names reverting at the crash and once with all of them surviving. Each
-// cut is its own store, started three times.
+// A removal cut after every number of scheduler events, with unsynced names
+// reverting at the crash or all surviving.
 SEASTAR_TEST_CASE(local_engine_fake_removal_crash_at_every_cut) {
     for (const auto survive : {false, true}) {
         const auto crash = survive ? std::optional{fake_crash_policy{
@@ -1156,16 +1103,12 @@ SEASTAR_TEST_CASE(local_engine_fake_removal_crash_at_every_cut) {
               },
               {.crash = crash});
         BOOST_REQUIRE(finished);
-        // Several operations lie between the first and the last effect.
         BOOST_CHECK(cut > 8);
     }
 }
 
-// The same removal of a segment a durable checkpoint names, cut as the
-// sweep above cuts it: after every number of scheduler events where names
-// revert, and every third where they survive (every one under full sweeps).
-// At some cut of each sweep, the pending removal keeps the directory for
-// that checkpoint.
+// At some cut of each sweep, the pending removal keeps the directory a durable
+// checkpoint names.
 SEASTAR_TEST_CASE(
   local_engine_fake_removal_under_checkpoint_crash_at_every_cut) {
     for (const auto survive : {false, true}) {
@@ -1238,9 +1181,6 @@ SEASTAR_TEST_CASE(local_engine_fake_last_block_damage_told) {
           });
 }
 
-// A start's unlink of a retired decision fails; a run with nothing failing
-// finds the decision's file and its removals first. Several lives and a
-// crash: room in the trace for every event.
 SEASTAR_TEST_CASE(local_engine_fake_decision_unlink_failed_at_start) {
     write_target found{.point = runtime::builtin_fault_point::file_remove};
     co_await with_reserved_store(
@@ -1261,9 +1201,8 @@ SEASTAR_TEST_CASE(local_engine_fake_decision_unlink_failed_at_start) {
        .long_run = true});
 }
 
-// An unlink under which something threw: an exception of a family an
-// operation expects is a failed unlink; any other is a defect, and leaves
-// the unlink as itself. A removal that throws removes nothing.
+// An exception of a family an operation expects is a failed unlink; any other
+// is a defect. A removal that throws removes nothing.
 SEASTAR_TEST_CASE(local_engine_fake_unlink_rethrows_what_it_does_not_know) {
     co_await with_local_store(
       [](auto& files, auto&, auto& spec, auto&, auto drive, auto&)
@@ -1300,15 +1239,9 @@ SEASTAR_TEST_CASE(local_engine_fake_unlink_rethrows_what_it_does_not_know) {
       });
 }
 
-// A flush of a segment's data file fails for its device while a start
-// carries out its decision (`deciding`), or before its recovering
-// publication, on the one device that also holds the control record; a run
-// with nothing failing finds the file and its flushes first. Several lives
-// and a crash: room in the trace for every event.
-//
-// With `crashed`, the failed flush does to what it covered what that mode
-// says, and the device crashes after the start that succeeds: what the
-// failed flush covered survives only where it was written again.
+// A segment's data-file flush fails for its device during a start, on the
+// device that also holds the control record. With `crashed`, what the failed
+// flush covered survives only where it was written again.
 namespace {
 seastar::future<> control_device_failure_fails_start(
   bool deciding, std::optional<fake_failed_flush> crashed = std::nullopt) {
@@ -1420,10 +1353,8 @@ SEASTAR_TEST_CASE(
       true, fake_failed_flush::forget_device);
 }
 
-// The failure seal's one flush meets no space and does to what it covered
-// what `mode` says; a run with nothing failing finds the segment's data file
-// and its flushes first. The seal asked again with room seals the segment,
-// and the device crashes. Two lives: room in the trace for every event.
+// The failure seal's one flush meets no space; asked again with room, it seals
+// the segment.
 namespace {
 seastar::future<>
 failure_seal_retried_after_failed_flush(fake_failed_flush mode) {
@@ -1483,8 +1414,7 @@ SEASTAR_TEST_CASE(
 }
 
 // A recovered seal's decision meets the sync of the decisions' directory
-// failing for its device; a run with nothing failing finds the directory
-// and its syncs first. Two lives: room in the trace for every event.
+// failing for its device.
 SEASTAR_TEST_CASE(local_engine_fake_decision_log_fence_told) {
     write_target found{.point = runtime::builtin_fault_point::directory_sync};
     co_await with_reserved_store(
@@ -1523,9 +1453,8 @@ SEASTAR_TEST_CASE(local_engine_fake_retired_defect_kept) {
       });
 }
 
-// A segment's barrier flush fails for the device that holds the WAL and the
-// control record, with `detail`; a run with nothing failing finds the
-// segment's file and its flushes first.
+// A segment's barrier flush fails, with `detail`, for the device that holds the
+// WAL and the control record.
 namespace {
 seastar::future<>
 combined_device_segment_failure(runtime::file_failure_detail detail) {
@@ -1554,15 +1483,13 @@ SEASTAR_TEST_CASE(local_engine_fake_combined_device_segment_failure) {
       runtime::file_failure_detail::device_io);
 }
 
-// The same with a failure whose cause the file layer could not name.
 SEASTAR_TEST_CASE(local_engine_fake_combined_device_segment_failure_unnamed) {
     co_await combined_device_segment_failure(
       runtime::file_failure_detail::unknown);
 }
 
-// A segment's creation meets its window's flush failing for the device
-// that holds the WAL; a run with nothing failing finds the segment's data
-// file and that flush, its latest, first.
+// A segment's creation meets its window's flush failing for the device that
+// holds the WAL.
 SEASTAR_TEST_CASE(local_engine_fake_creation_failure_latches_device) {
     write_target found{.point = runtime::builtin_fault_point::file_flush};
     co_await with_reserved_store([&found](auto& files, auto&&... shared) {
@@ -1586,12 +1513,8 @@ SEASTAR_TEST_CASE(local_engine_fake_creation_failure_latches_device) {
          runtime::file_failure_detail::device_io)}});
 }
 
-// The WAL's barrier flush fails for the device that holds it and the data,
-// with `detail`, and does to what it covered what `mode` says
-// (forget_device: every write the device had not made durable is lost); a
-// run with nothing failing finds the WAL's head and its flushes first. The
-// device crashes and is down while the shard stops. Two lives: room in the
-// trace for every event.
+// The WAL's barrier flush fails for the device that holds it and the data, and
+// does to what it covered what `mode` says.
 namespace {
 seastar::future<> combined_device_wal_failure(
   fake_failed_flush mode,
@@ -1663,18 +1586,14 @@ SEASTAR_TEST_CASE(
     co_await combined_device_wal_failure(fake_failed_flush::forget_device);
 }
 
-// The same with a failure whose cause the file layer could not name: an I/O
-// failure of no known errno fails its device as an I/O error does.
+// An I/O failure of no known errno fails its device as an I/O error does.
 SEASTAR_TEST_CASE(local_engine_fake_combined_device_wal_failure_unnamed) {
     co_await combined_device_wal_failure(
       fake_failed_flush::forget_device, runtime::file_failure_detail::unknown);
 }
 
-// The fresh flush of what a start wrote into a segment from the WAL fails
-// for its device and does to what it covered what `mode` says; a run with
-// nothing failing finds the segment's data file and its flushes first. Each
-// crash takes the device down while the shard stops. Four lives: room in
-// the trace for every event.
+// The fresh flush of what a start wrote into a segment from the WAL fails for
+// its device, as `mode` says.
 namespace {
 seastar::future<> recovered_flush_failed(fake_failed_flush mode) {
     write_target found{.point = runtime::builtin_fault_point::file_flush};
@@ -1727,12 +1646,8 @@ seastar::future<> recovered_flush_failed(fake_failed_flush mode) {
        .failed_flush = mode});
 }
 
-// A segment writer's barrier flush meets no space and does to what it
-// covered what `mode` says; a run with nothing failing finds the segment's
-// data file and its flushes first. With `crashes` the device crashes after
-// the barrier; else the shard stops and starts again first, and the device
-// crashes after that start. Each crash takes the device down while the
-// shard stops. Three lives: room in the trace for every event.
+// A segment barrier flush meets no space, as `mode` says. With `crashes` the
+// device crashes after the barrier, else after a restart.
 seastar::future<> segment_barrier_failed(fake_failed_flush mode, bool crashes) {
     write_target found{.point = runtime::builtin_fault_point::file_flush};
     co_await with_reserved_store(
@@ -1784,10 +1699,7 @@ seastar::future<> segment_barrier_failed(fake_failed_flush mode, bool crashes) {
       {.faults = found.no_space(), .long_run = true, .failed_flush = mode});
 }
 
-// A segment-placed group's barrier flush meets no space and does to what it
-// covered what `mode` says; a run with nothing failing finds the segment's
-// data file and its flushes first. Three lives: room in the trace for every
-// event.
+// A segment-placed group's barrier flush meets no space, as `mode` says.
 seastar::future<> segment_placed_barrier_failed(fake_failed_flush mode) {
     const bool keeps = mode == fake_failed_flush::retain
                        || mode == fake_failed_flush::revert;
@@ -1843,9 +1755,8 @@ seastar::future<> segment_placed_barrier_failed(fake_failed_flush mode) {
 } // namespace
 
 namespace {
-// The contract's `watch`: the native writes the fake applies to one file
-// from the call on, as (position, length), answered and ended by the
-// callable it returns.
+// The contract's `watch`: the native writes to one file from the call on, as
+// (position, length).
 auto watched_writes(fake_file_system& files) {
     return [&files](const runtime::file_path& path) {
         using seen_type = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
@@ -1873,11 +1784,8 @@ auto watched_writes(fake_file_system& files) {
     };
 }
 
-// A segment writer's barrier flush meets no space and does to what it
-// covered what `mode` says; a run with nothing failing finds the segment's
-// data file and its flushes first. The failure seal follows, then a crash
-// that takes the device down while the shard stops. Two lives: room in the
-// trace for every event. `held` says where the second batch's block ends.
+// A failed barrier flush, then the failure seal and a crash. `held` says where
+// the second batch's block ends.
 seastar::future<> failure_seal_after_failed_barrier(
   fake_failed_flush mode,
   storage::testing::local_engine_contract::failed_barrier_block held) {
@@ -1933,9 +1841,8 @@ seastar::future<> failure_seal_after_failed_barrier(
       {.faults = found.no_space(), .long_run = true, .failed_flush = mode});
 }
 
-// The store fixture's, with a third budget of `restart_bytes`, which the
-// body's last start runs its recovery under, on the environment `options`
-// set out (a long run's unless given).
+// The store fixture's, with a third budget of `restart_bytes` for the last
+// start's recovery.
 template<typename Func>
 seastar::future<> with_restart_budget(
   byte_count restart_bytes,
@@ -2001,13 +1908,8 @@ seastar::future<> with_restart_budget(
 }
 } // namespace
 
-// 8,192 batches under a restart budget of 7 MiB and 624 KiB, the least it
-// passes with and 1 MiB. A start that writes them again keeps nothing that
-// grows with the PREPAREs, its queued ones in a pool of a fixed size: it
-// needs 6,930,432 at 8,192 and at 16,384 batches, and 6,406,144 at 1,024,
-// whose one write is sized to a smaller extent. A start that kept 128 bytes
-// more for each of the 8,192 PREPAREs would reach the budget's edge, and
-// one that kept any more would be refused.
+// A start that writes 8,192 batches again keeps nothing that grows with the
+// PREPAREs, under the least budget it passes with and 1 MiB.
 SEASTAR_TEST_CASE(local_engine_fake_wal_held_batches_rewritten_within_budget) {
     constexpr std::uint32_t batches = 8192;
     constexpr byte_count bytes{7_MiB + 624_KiB};
@@ -2038,13 +1940,8 @@ SEASTAR_TEST_CASE(local_engine_fake_wal_held_batches_rewritten_within_budget) {
       });
 }
 
-// A held run of 64 batches of 60,000 bytes under a restart budget of 6 MiB
-// and 544 KiB, the least it passes with and 1 MiB. A start that fills the
-// run from the WAL holds at most the tail passes' window of its PREPAREs,
-// 1 MiB here, and one write of 32 KiB: it needs 5,799,936, the same at 32,
-// 64 and 96 batches. A start that held 1 MiB more of the run's 3.84 MB
-// would reach the budget's edge, and one that held any more would be
-// refused.
+// A start that fills a held run from the WAL holds at most the tail passes'
+// window of its PREPAREs and one write, the same at 32, 64 and 96 batches.
 SEASTAR_TEST_CASE(local_engine_fake_held_run_tail_written_within_budget) {
     constexpr std::uint32_t blocks = 64;
     constexpr byte_count bytes{6_MiB + 544_KiB};
@@ -2126,30 +2023,23 @@ failure_seal_over_held_run(std::uint32_t blocks) {
 }
 } // namespace
 
-// A failure seal over a held run of 96 batches of 60,000 bytes, whose need
-// above what the shard holds once it is done is at most 6 MiB. A seal that
-// holds the run whole, each found batch charged its 60,000 bytes, needs
-// 3,016,160 bytes and 60,000 a batch: 8,776,160. One that holds one write of
-// 1 MiB needs 5,216,960, the same at 32, 64, 96 and 128 batches.
+// A failure seal holds one write of 1 MiB, never the run whole: at most 6 MiB
+// over 96 batches.
 SEASTAR_TEST_CASE(local_engine_fake_failure_seal_over_held_run) {
     const auto most = co_await failure_seal_over_held_run(96);
     BOOST_REQUIRE_LE(most, 6_MiB);
 }
 
-// A failure seal over a held run of 2 batches of 60,000 bytes, an extent
-// far below the seal's 1 MiB write, whose need is at most 4.5 MiB. A seal
-// that reserves the whole 1 MiB write needs 5,216,960, as it does over any
-// run; one that sizes its write to the extent, 128 KiB here, needs
-// 3,773,824.
+// Over a short held run, the failure seal sizes its write to the extent, not
+// its 1 MiB limit.
 SEASTAR_TEST_CASE(local_engine_fake_failure_seal_over_short_held_run) {
     const auto most = co_await failure_seal_over_held_run(2);
     BOOST_REQUIRE_LE(most, byte_count{4_MiB + 512_KiB}.value());
 }
 
 namespace {
-// A start that writes again `batches` small batches it finds intact under
-// their footers, the WAL holding their PREPAREs, with the restart write at
-// its 1 MiB limit, and its need of its restart budget.
+// A start that writes again `batches` small intact batches, and its need of its
+// restart budget.
 seastar::future<std::uint64_t> merge_over_short_run(std::uint32_t batches) {
     std::uint64_t most = 0;
     co_await with_restart_budget(
@@ -2181,9 +2071,8 @@ seastar::future<std::uint64_t> merge_over_short_run(std::uint32_t batches) {
       });
     co_return most;
 }
-// A start that fills a lost held run of `blocks` batches of 60,000 bytes
-// from the WAL and writes it, with the restart write's limit at 2 MiB,
-// twice its default, and its need of its restart budget.
+// A start that fills a lost held run of `blocks` batches from the WAL with a
+// 2 MiB restart write, and its need of its restart budget.
 seastar::future<std::uint64_t> tail_over_short_run(std::uint32_t blocks) {
     std::uint64_t most = 0;
     co_await with_restart_budget(
@@ -2219,25 +2108,16 @@ seastar::future<std::uint64_t> tail_over_short_run(std::uint32_t blocks) {
 }
 } // namespace
 
-// A start whose merge writes again 2 small batches found intact: an extent
-// of a few units, far below the 1 MiB restart write. A merge that sizes its
-// write to the extent needs 2,701,344, and the least restart budget it
-// passes with is 2,850,816; its need must be at most that budget and 1 MiB.
-// A merge that reserves the whole 1 MiB write needs 4,882,848.
+// A merge over 2 small intact batches sizes its write to the extent, not to
+// the 1 MiB restart write.
 SEASTAR_TEST_CASE(local_engine_fake_merge_write_sized_to_short_run) {
     const auto most = co_await merge_over_short_run(2);
     BOOST_TEST_MESSAGE("merge need " << most);
     BOOST_REQUIRE_LE(most, byte_count{3_MiB + 736_KiB}.value());
 }
 
-// A start whose tail walk fills and writes a lost held run of 2 batches of
-// 60,000 bytes: an extent far below the restart write's limit, 2 MiB here.
-// A tail walk that sizes its write to the extent, 128 KiB, needs 3,759,136,
-// and the least restart budget it passes with is 4,014,080; its need must
-// be at most that budget and 1 MiB. A tail walk that reserves the whole
-// 2 MiB write needs 5,913,632. One that reserves the default 1 MiB limit
-// needs 4,863,520, within that bound, so the limit is raised here: the walk
-// sized to its extent needs the same under either.
+// A tail walk over a short lost held run sizes its write to the extent, not the
+// restart write's limit.
 SEASTAR_TEST_CASE(local_engine_fake_tail_write_sized_to_short_run) {
     const auto most = co_await tail_over_short_run(2);
     BOOST_TEST_MESSAGE("tail need " << most);
@@ -2246,12 +2126,9 @@ SEASTAR_TEST_CASE(local_engine_fake_tail_write_sized_to_short_run) {
 
 namespace {
 using tail_damage = storage::testing::local_engine_contract::tail_damage;
-// A start over `segments` segments whose tails after their first damage
-// hold `batches` PREPAREs each (wal_held_tail_streamed_within_budget()),
-// under a restart budget of `bytes`, and what it wrote back. A crash that
-// zeroes the first granule keeps every write before it. With `most`, the
-// start advances one event at a time and `most` is its need of its restart
-// budget.
+// A start over `segments` segments whose tails hold `batches` PREPAREs each,
+// under a restart budget of `bytes`, and what it wrote back. With `most`,
+// `most` is its need.
 seastar::future<std::string> streamed_tail(
   std::uint32_t segments,
   std::uint32_t batches,
@@ -2317,24 +2194,16 @@ seastar::future<std::string> streamed_tail(
 }
 } // namespace
 
-// 16,384 small batches the WAL holds after their segment's first damage,
-// every run written and none synced, lost by an ordinary crash, under a
-// restart budget of 8 MiB and 416 KiB. A start that keeps an entry for each
-// PREPARE of a tail keeps 16,384 of 304 bytes, in lists of 64 that the test
-// charge prices 32 KiB each: 8 MiB beside what the start needs anyway. One
-// that keeps the span of a tail and reads its PREPAREs again from the WAL,
-// holding at most the tail passes' window of them (1 MiB here), needs
-// 7,766,016 bytes here and when the tail begins at the first block of intact
-// runs, the same at 4,096 and 16,384 batches.
+// A tail of 16,384 lost PREPAREs is kept as a span and read again from the WAL,
+// never as an entry per PREPARE: the start fits 8 MiB and 416 KiB.
 SEASTAR_TEST_CASE(
   local_engine_fake_wal_held_tail_streamed_within_budget_unsynced_lost) {
     static_cast<void>(co_await streamed_tail(
       1, 16384, tail_damage::unsynced_lost, byte_count{8_MiB + 416_KiB}));
 }
 
-// The same batches with every write kept and the segment's first 512 bytes
-// zeroed: the tail begins at its first block, and every run after it is
-// found intact and written again.
+// The tail begins at the segment's first block, and every run after it is found
+// intact and written again.
 SEASTAR_TEST_CASE(
   local_engine_fake_wal_held_tail_streamed_within_budget_first_granule_zeroed) {
     static_cast<void>(co_await streamed_tail(
@@ -2344,10 +2213,8 @@ SEASTAR_TEST_CASE(
       byte_count{8_MiB + 416_KiB}));
 }
 
-// A tail of 64 PREPAREs, one of 65, and two of 65 whose PREPAREs
-// interleave, which the tail passes read again in one interval of the WAL
-// that holds both spans. Each start writes back what a store whose runs were
-// all synced holds.
+// Each start writes back what a store whose runs were all synced holds,
+// including interleaved tails read in one WAL interval.
 SEASTAR_TEST_CASE(local_engine_fake_tails_written_back) {
     for (const auto [segments, batches] :
          {std::pair{1U, 64U}, std::pair{1U, 65U}, std::pair{2U, 65U}}) {
@@ -2365,11 +2232,7 @@ SEASTAR_TEST_CASE(local_engine_fake_tails_written_back) {
 
 namespace {
 // A device as deep as a store of `segments` segment writers and its WAL may
-// submit at once (each writer's concurrent writes, the WAL's descriptors and
-// a barrier of each), up to what the fake holds in flight, with a handle and
-// room for the files of each segment beside a long run's, on a shard whose
-// classes hold that many writers, and a scheduler that runs the events of a
-// start over that many segments.
+// submit at once, on a shard that holds that many writers.
 environment_options held_store_device(std::uint32_t segments) {
     const auto store
       = storage::testing::local_engine_contract::streamed_tail_configuration();
@@ -2389,15 +2252,8 @@ environment_options held_store_device(std::uint32_t segments) {
 }
 } // namespace
 
-// Held runs in 16 and in 64 segments at once, 400 small batches a segment,
-// every run written and synced, under a restart budget of 9 MiB and 672
-// KiB: each start is ready and writes every batch again, and its need is
-// told. A merge that kept each segment's queue and the slots and PREPAREs of
-// the run it walks would keep about 320 KB a segment, so 16 segments alone
-// would need 14.9 MB and 64 about 28.8 MB. One that keeps one pool of fixed
-// records for every segment, and counts the open runs when the pool fills,
-// needs 8,568,832 bytes at 16 and 8,830,976 at 64: only its tables of a
-// fixed size a segment grow with them.
+// A merge keeps one pool of fixed records for every segment: held runs in 64
+// segments fit the budget that 16 do.
 SEASTAR_TEST_CASE(local_engine_fake_held_runs_within_budget) {
     for (const std::uint32_t segments : {16U, 64U}) {
         std::uint64_t most = 0;
@@ -2439,9 +2295,8 @@ SEASTAR_TEST_CASE(local_engine_fake_held_runs_within_budget) {
 }
 
 namespace {
-// The contract's `count`: the native writes the fake applies to any of some
-// files from the call on, answered by the callable it returns, until another
-// count begins.
+// The contract's `count`: native writes to any of some files from the call on,
+// until another count begins.
 auto counted_writes(fake_file_system& files) {
     return [&files](std::span<const runtime::file_path> paths) {
         auto count = std::make_shared<std::uint64_t>(0);
@@ -2459,9 +2314,8 @@ auto counted_writes(fake_file_system& files) {
     };
 }
 
-// The contract's `count`: the bytes the fake reads of a file from the call
-// on, until another count begins, answered by the callable it returns for
-// any range of the file.
+// The contract's `count`: the bytes the fake reads of a file from the call on,
+// until another count begins.
 auto counted_reads(fake_file_system& files) {
     return [&files](const runtime::file_path& path) {
         using extent = std::pair<std::uint64_t, std::uint64_t>;
@@ -2490,8 +2344,7 @@ auto counted_reads(fake_file_system& files) {
 
 namespace {
 // What a start over `segments` interleaved tails of `batches` lost PREPAREs
-// each read of the WAL (wal_read_by_tails()), on a device as deep as their
-// store.
+// each read of the WAL.
 seastar::future<storage::testing::local_engine_contract::tails_read>
 tails_read(std::uint32_t segments, std::uint32_t batches) {
     storage::testing::local_engine_contract::tails_read read;
@@ -2530,11 +2383,8 @@ tails_read(std::uint32_t segments, std::uint32_t batches) {
 }
 } // namespace
 
-// Tails that interleave in the WAL, lost by an ordinary crash: eight of 128
-// PREPAREs, whose spans each hold nearly the whole WAL, and 64 of four. A
-// start reads the WAL as its merge does, twice from the cutoff and once on
-// to the file's end, and the union of the tails' spans twice more, once to
-// prove what it fills and once to write it; never once for each tail.
+// A start reads the WAL as its merge does and the union of the tails' spans
+// twice more; never once for each tail.
 SEASTAR_TEST_CASE(local_engine_fake_interleaved_tails_read_once) {
     for (const auto [segments, batches] :
          {std::pair{8U, 128U}, std::pair{64U, 4U}}) {
@@ -2559,10 +2409,8 @@ SEASTAR_TEST_CASE(local_engine_fake_interleaved_tails_read_once) {
 }
 
 namespace {
-// A start over `segments` interleaved tails of four lost PREPAREs each
-// (wal_held_tail_streamed_within_budget()) under a restart budget of
-// `bytes`, on a device as deep as their store. With `most`, the start
-// advances one event at a time and `most` is its need.
+// A start over `segments` interleaved tails of four lost PREPAREs each under a
+// restart budget of `bytes`. With `most`, `most` is its need.
 seastar::future<> short_tails(
   std::uint32_t segments, byte_count bytes, std::uint64_t* most = nullptr) {
     co_await with_restart_budget(
@@ -2618,23 +2466,15 @@ seastar::future<> short_tails(
 }
 } // namespace
 
-// Short tails in many segments: 64 and 256 segments of four lost PREPAREs
-// each, interleaved, under one restart budget of 9 MiB and 256 KiB. A start
-// that kept a tail's PREPAREs in a list of its own would keep a list of a
-// chunk for each segment, 32 KiB under the test charge: 8 MiB at 256
-// segments beside what the start needs anyway, which refused it. One that
-// keeps a span a tail needs at least 4,358,144 bytes at 64 segments and
-// 7,602,176 at 256: its tables of a fixed size a segment, about 7 KB, and
-// at 256 a scan's working set beside a walk's once the tail pass's window
-// fills during its scan; nothing grows with the PREPAREs.
+// Short tails in 64 and 256 segments fit one restart budget: nothing grows with
+// the PREPAREs.
 SEASTAR_TEST_CASE(local_engine_fake_short_tails_within_budget) {
     for (const std::uint32_t segments : {64U, 256U})
         co_await short_tails(segments, byte_count{9_MiB + 256_KiB});
 }
 
 namespace {
-// What a start over the store of tails_read_apart() read of its WAL, with
-// the tails, or with every segment found whole.
+// What a start over the store of tails_read_apart() read of its WAL.
 seastar::future<storage::testing::local_engine_contract::apart_read>
 read_apart(bool damaged) {
     storage::testing::local_engine_contract::apart_read read;
@@ -2674,10 +2514,8 @@ read_apart(bool damaged) {
 }
 } // namespace
 
-// Two tails far apart in the WAL, with a segment's whole runs between
-// them: the start reads the WAL between the tails exactly as a
-// start that finds every segment whole does, its merge's own scan; its tail
-// passes read each tail's span and nothing between them.
+// Between two distant tails the start reads the WAL exactly as a start that
+// finds every segment whole; its tail passes read nothing between them.
 SEASTAR_TEST_CASE(local_engine_fake_distant_tails_read_apart) {
     const auto whole = co_await read_apart(false);
     const auto tails = co_await read_apart(true);
@@ -2690,15 +2528,8 @@ SEASTAR_TEST_CASE(local_engine_fake_distant_tails_read_apart) {
       "a start's tail passes read the WAL between two tails far apart");
 }
 
-// Four tails of 16 lost PREPAREs each, interleaved, written back by the
-// writing tail pass with the least window, which holds none of them: each
-// tail is served from the scan's hands at each of its PREPAREs, sixteen
-// times, and its walk suspended between them, writing what it assembled
-// through its last whole unit. The start is cut after each of its writes to
-// the four data files (a write a PREPARE, 64 in all, each cut a store of its
-// own) by a crash that keeps half of what was not synced, granule by
-// granule: the next start writes back the same bytes whatever the cut, and
-// the start no cut reaches fills every slot from the WAL.
+// A tail pass that serves each PREPARE alone, cut after each of its writes: the
+// next start writes back the same bytes whatever the cut.
 SEASTAR_TEST_CASE(local_engine_fake_tail_pass_crash_at_every_write) {
     constexpr std::uint32_t segments = 4, batches = 16;
     auto device = held_store_device(segments);
@@ -2755,10 +2586,8 @@ SEASTAR_TEST_CASE(local_engine_fake_tail_pass_crash_at_every_write) {
     BOOST_REQUIRE_EQUAL(cut - 2, segments * batches);
 }
 
-// A start over a tail of 512 lost PREPAREs, which its walks read again from
-// the WAL, cut after each of its writes to the segment's data file by a
-// crash that keeps half of what was not synced, granule by granule: the
-// next start writes back the same bytes whatever the cut.
+// A streamed tail cut after each of its writes: the next start writes back the
+// same bytes whatever the cut.
 SEASTAR_TEST_CASE(local_engine_fake_streamed_tail_crash_at_every_write) {
     std::optional<std::string> first;
     bool finished = false;
@@ -2804,18 +2633,11 @@ SEASTAR_TEST_CASE(local_engine_fake_streamed_tail_crash_at_every_write) {
     BOOST_TEST_MESSAGE(
       "a streamed tail's writing walk cut at " << cut - 1 << " writes");
     BOOST_REQUIRE(finished);
-    // Several writes lie between the first and the last.
     BOOST_REQUIRE_GT(cut, 4U);
 }
 
-// Held runs in four segments whose PREPAREs interleave, every run synced,
-// under a start whose merge holds one walk open and serves a queue every
-// eight PREPAREs: each walk is suspended mid-run whenever another's queue
-// runs, and writes what it assembled through its last whole unit. The start
-// is cut after each of its writes to the four data files by a crash that
-// keeps half of what was not synced, granule by granule: the next start
-// writes back the same bytes whatever the cut, and the start the last cut
-// does not reach finds every run intact and writes it again.
+// A merge whose walks are suspended mid-run, cut after each of its writes: the
+// next start writes back the same bytes whatever the cut.
 SEASTAR_TEST_CASE(local_engine_fake_merge_suspension_crash_at_every_write) {
     std::optional<std::string> first;
     bool finished = false;
@@ -2864,15 +2686,11 @@ SEASTAR_TEST_CASE(local_engine_fake_merge_suspension_crash_at_every_write) {
     }
     BOOST_TEST_MESSAGE("suspended walks cut at " << cut - 1 << " writes");
     BOOST_REQUIRE(finished);
-    // Several writes lie between the first and the last.
     BOOST_REQUIRE_GT(cut, 4U);
 }
 
-// Held runs in four segments at once, 400 small batches a segment, every run
-// synced, on a record pool that holds them all and on one of 64 records,
-// which counts every open run once more than 32 of its records wait: each
-// start is ready with every batch written again, and writes back the same
-// bytes.
+// A record pool smaller than the open runs writes back the same bytes as one
+// that holds them all.
 SEASTAR_TEST_CASE(local_engine_fake_held_runs_folded) {
     std::optional<std::string> whole;
     for (const std::uint32_t records : {2048U, 64U}) {
@@ -2941,12 +2759,7 @@ SEASTAR_TEST_CASE(local_engine_fake_damaged_pin_before_streamed_tail) {
       {.long_run = true});
 }
 
-// Held runs in one to four segments at once, 400 small batches a segment,
-// every run written and synced: each start is ready and writes every batch
-// again. What it needs of its restart budget is told, not bounded: past the
-// second segment, whose walk is the second the merge holds open, each
-// segment adds what the merge keeps of the run it is walking and of its
-// queue, about 330 KiB here under the test charge.
+// The restart budget's need across one to four segments is told, not bounded.
 SEASTAR_TEST_CASE(local_engine_fake_held_runs_across_segments) {
     for (std::uint32_t segments = 1; segments <= 4; ++segments) {
         std::uint64_t most = 0;
@@ -2989,8 +2802,7 @@ SEASTAR_TEST_CASE(local_engine_fake_held_runs_across_segments) {
 }
 
 namespace {
-// The order of the writes the fake submits: for each object, the index of
-// its first and its last.
+// For each object, the index of its first and its last submitted write.
 class write_order final {
 public:
     explicit write_order(fake_file_system& files)
@@ -3030,11 +2842,8 @@ private:
     std::uint64_t count_{0};
 };
 
-// A restart over one segment with a lost held run of `blocks` batches of
-// 60,000 bytes, whose reads and publication run under a maintenance budget
-// of `bytes` and whose WAL writer runs under that same budget when
-// `shared`, else under the foreground's, which has the handles of the WAL's
-// owners and of one writable segment.
+// A restart over one lost held run whose WAL writer shares the maintenance
+// budget when `shared`, else runs on the foreground's.
 seastar::future<
   storage::testing::local_engine_contract::successor_order_outcome>
 successor_order_under(byte_count bytes, bool shared, std::uint32_t blocks = 2) {
@@ -3087,14 +2896,8 @@ std::string described(
 }
 } // namespace
 
-// A restart over one segment whose lost held run of 2 batches of 60,000
-// bytes its publication writes again from the WAL, with its reads and its
-// publication on a maintenance budget of 4 MiB, and its WAL writer on that
-// same budget. Run at once, the successor's activation meets what the
-// publication holds and is refused, queue_full before the successor is
-// prepared; it is activated once, so the start fails. Run in order, as
-// admission they share has it, the start is ready with its publication
-// complete, and the successor's first write follows the publication's last.
+// Under shared admission the successor is activated after the publications; at
+// once, its activation would be refused queue_full and the start fail.
 SEASTAR_TEST_CASE(local_engine_fake_successor_after_publications_when_shared) {
     const auto outcome = co_await successor_order_under(
       byte_count{4_MiB}, true);
@@ -3107,10 +2910,8 @@ SEASTAR_TEST_CASE(local_engine_fake_successor_after_publications_when_shared) {
         << described(outcome));
 }
 
-// The same restart with its WAL writer on the foreground's budget, which
-// shares no admission with the maintenance budget: the publication and the
-// successor run at once, and the successor's first write comes before the
-// publication's last.
+// On a budget that shares no admission, the successor's first write comes
+// before the publication's last.
 SEASTAR_TEST_CASE(local_engine_fake_successor_beside_publications_when_apart) {
     const auto outcome = co_await successor_order_under(
       byte_count{4_MiB}, false);
@@ -3123,9 +2924,8 @@ SEASTAR_TEST_CASE(local_engine_fake_successor_beside_publications_when_apart) {
         << described(outcome));
 }
 
-// The same over a held run of 80 batches lost: the publications' writing
-// tail pass reads the run again from the WAL, over the chain the merge read,
-// while the successor is prepared and activated beside it.
+// The publications' writing tail pass rereads the run from the WAL while the
+// successor is prepared beside it.
 SEASTAR_TEST_CASE(local_engine_fake_successor_beside_streamed_publication) {
     const auto outcome = co_await successor_order_under(
       byte_count{11_MiB}, false, 80);
@@ -3145,10 +2945,8 @@ struct pools_run final {
     storage::testing::local_engine_contract::restart_pools_outcome outcome;
     std::uint64_t finding_refused{0}, publishing_refused{0};
 };
-// restart_pools() over `sealed` and `unsealed` generations on a fake with
-// `faults`, its inventory on a maintenance budget of `finding` and its
-// publications on one of `publishing`, the rest as with_restart_budget()
-// gives them. `before(files, paths)` runs before the publications.
+// restart_pools() over `sealed` and `unsealed` generations, its inventory on a
+// budget of `finding` and its publications on one of `publishing`.
 template<typename Before>
 seastar::future<pools_run> restart_pools_under(
   std::vector<fault_rule> faults,
@@ -3252,10 +3050,7 @@ std::string described(const pools_run& run) {
 }
 } // namespace
 
-// Four sealed generations found at once on an inventory budget of 2.5 MiB,
-// which holds fewer finds than run: a find refused beside the others waits
-// for one to end and is found again, and every sealed generation answers
-// with its sealed extent and times.
+// A find refused beside the others waits for one to end and is found again.
 SEASTAR_TEST_CASE(local_engine_fake_sealed_finds_answer_their_extents) {
     const auto run = co_await restart_pools_under(
       {},
@@ -3273,12 +3068,9 @@ SEASTAR_TEST_CASE(local_engine_fake_sealed_finds_answer_their_extents) {
     BOOST_CHECK_GE(run.finding_refused, 1U);
 }
 
-// A lone sealed generation found on the least inventory budget it is found
-// on, searched to the byte, and then on the fewest tasks it is found with:
-// at each it answers with its sealed extent and times, and a byte or a task
-// less fails it. The find takes no pin of its own: the pins' open reads the
-// extent and times under the one pin it takes, and its refusal fails the
-// find, so no budget answers a find without them.
+// A byte or a task less than the least budget fails a lone find. The find takes
+// no pin of its own: the pins' open reads the extent and times under its one
+// pin.
 SEASTAR_TEST_CASE(local_engine_fake_lone_sealed_find_at_least_budget) {
     const auto found_on = [](std::uint64_t bytes, std::uint32_t tasks) {
         return restart_pools_under(
@@ -3317,7 +3109,6 @@ SEASTAR_TEST_CASE(local_engine_fake_lone_sealed_find_at_least_budget) {
     };
     const auto bytes = co_await least(by_bytes, 64_KiB, 8_MiB);
     const auto tasks = co_await least(by_tasks, 1, 256);
-    // At the least: answered with the extent; one less: failed.
     const auto check =
       [](const char* name, std::uint64_t at, auto run) -> seastar::future<> {
         const auto answered = co_await run(at);
@@ -3361,10 +3152,8 @@ data_file_count data_file_of(
       found.value(),
       take(fake_file_test_access::occurrences(files, found, point))};
 }
-// Three writable generations restarted with their publications all at
-// once; the second's next operation at `point` on its data file, once they
-// start, fails with `detail`. A first run finds that operation, the second
-// fails it.
+// Three publications at once; the second's next operation at `point` fails with
+// `detail`.
 seastar::future<pools_run> second_publication_failing(
   runtime::builtin_fault_point point, runtime::file_failure_detail detail) {
     data_file_count seen;
@@ -3389,10 +3178,8 @@ seastar::future<pools_run> second_publication_failing(
 }
 } // namespace
 
-// A recovered generation whose fresh flush meets no space while the other
-// publications run fails for good: it is not published again, it keeps its
-// publication as it was, and the restart is incomplete. The others are
-// published.
+// A recovered generation whose fresh flush meets no space fails for good, and
+// the restart is incomplete.
 SEASTAR_TEST_CASE(local_engine_fake_publication_space_fails_for_good) {
     const auto run = co_await second_publication_failing(
       runtime::builtin_fault_point::file_flush,
@@ -3412,10 +3199,8 @@ SEASTAR_TEST_CASE(local_engine_fake_publication_space_fails_for_good) {
     BOOST_CHECK(outcome.failed_as_before);
 }
 
-// A recovered generation whose data file meets the descriptor limit when it
-// is opened while the other publications run is refused for room: it waits
-// for another publication to end, is published again and the restart is
-// complete.
+// A publication refused for descriptors waits for another to end and is
+// published again.
 SEASTAR_TEST_CASE(local_engine_fake_publication_descriptors_tried_again) {
     const auto run = co_await second_publication_failing(
       runtime::builtin_fault_point::file_open,

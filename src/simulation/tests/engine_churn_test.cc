@@ -14,18 +14,10 @@
 #include <cstdio>
 #include <utility>
 
-// One shard's storage with as many segments taking appends as its engine is
-// set to let, and a cycle in which the oldest of them is sealed, another is
-// created in its place and takes requests, a checkpoint is taken and the
-// sealed one is removed. Four is the most the store's handle credits pay
-// for. A restart follows, and everything is read back.
-//
-// Three things are held of it. The ledger holds. The store leaves no budget
-// charged, no file open and no operation pending, which its fixture
-// requires. And between the first start and the restart nothing allocates
-// more than one allocation may be: not the engine, and not the device, the
-// scheduler or the driver under it. The read-back that follows the restart
-// reads a whole data file into one string and is outside that.
+// Segments sealed, created, checkpointed and removed in a cycle at the engine's
+// writable limit, then a restart and a read-back. The ledger holds, the store
+// leaves nothing charged, open or pending, and nothing between the first start
+// and the restart allocates more than one allocation may be.
 namespace {
 using namespace kwaque;
 namespace fixture = simulation::testing::engine_history_fixture;

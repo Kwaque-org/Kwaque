@@ -17,15 +17,9 @@ runtime::result<void> mismatch() {
       runtime::operation_error{
         errc::wrong_context, runtime::operation_kind::file});
 }
-// The status of `path`, not following a link, or why it could not be had,
-// never as an exception: as the file layer answers a failed operation
-// (runtime::detail::map_file_operation_error()), but for a path that is not
-// there. Every path asked here, the root and each directory above it, its
-// mount marker and the lock file in it, is there for as long as the device
-// is mounted where the store put it: one that is not is the device gone
-// (device_gone), not found, so that a data device that went away while a
-// seal ran is set aside as a failed device is, and is told apart from one
-// that is not its own.
+// The status of `path`, not following links, as a result. A path that is not
+// there is the device gone (device_gone), not found, so a data device that
+// went away is set aside as a failed one.
 seastar::future<runtime::result<seastar::stat_data>> stat_of(std::string path) {
     try {
         co_return co_await seastar::file_stat(
@@ -93,8 +87,7 @@ storage_directories::acquire(
                 errc::invalid_argument, runtime::operation_kind::file});
         result->entries_.push_back(entry{spec, {}, {}});
     }
-    // Check the complete device set before changing even broker-owned PID
-    // files.
+    // Check the whole device set before changing even broker-owned PID files.
     for (const auto& entry : result->entries_) {
         auto checked = co_await check_directory(entry.spec);
         if (!checked) co_return runtime::failure(checked.error());

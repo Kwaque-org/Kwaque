@@ -139,8 +139,7 @@ seastar::future<> application_state::shutdown_once(
           first_failure, "services", [this] { return lifecycle_->stop(); });
     }
 
-    // HTTP callbacks are unregistered before runtime metrics and their targets
-    // disappear. PID ownership covers all cleanup and persistent bookkeeping.
+    // HTTP callbacks go before the metrics and targets they reach.
     admin_server_.reset();
     environments_.reset();
     resource_registry_.reset();

@@ -59,7 +59,6 @@ void say(std::string_view what, const recovery_case_result& result) {
 }
 } // namespace
 
-// Each damage is what its name says, byte for byte.
 BOOST_AUTO_TEST_CASE(storage_recovery_fuzz_a_damage_is_what_it_says) {
     const std::string page(4096, 'x');
     const auto file = page + page + page;
@@ -137,8 +136,6 @@ BOOST_AUTO_TEST_CASE(storage_recovery_fuzz_an_overlong_record_is_sealed) {
       == record);
 }
 
-// Each rule holds for a start that keeps it and breaks for one that does
-// not.
 BOOST_AUTO_TEST_CASE(storage_recovery_fuzz_each_rule_can_break) {
     recovery_seen baseline;
     baseline.ready = baseline.restarted = true;
@@ -197,8 +194,6 @@ SEASTAR_THREAD_TEST_CASE(storage_recovery_fuzz_dropped_blocks_are_written) {
     BOOST_CHECK_EQUAL(result.seen.materialized, 2U);
 }
 
-// With nothing done to it the image is started on as the engine's own case
-// starts on it.
 SEASTAR_THREAD_TEST_CASE(storage_recovery_fuzz_the_undamaged_image_starts) {
     const auto result = exercise_recovery_case(
       control(0, image_damage::none), {});
@@ -209,7 +204,6 @@ SEASTAR_THREAD_TEST_CASE(storage_recovery_fuzz_the_undamaged_image_starts) {
     BOOST_CHECK_EQUAL(result.seen.recovered, 2U);
 }
 
-// Every seed is one damage, and the start on it breaks no rule.
 SEASTAR_THREAD_TEST_CASE(storage_recovery_fuzz_every_seed_breaks_no_rule) {
     std::size_t seeds = 0;
     for (const auto& entry : std::filesystem::directory_iterator{corpus()}) {
@@ -236,9 +230,8 @@ SEASTAR_THREAD_TEST_CASE(storage_recovery_fuzz_every_seed_breaks_no_rule) {
     BOOST_CHECK_EQUAL(seeds, 34U);
 }
 
-// An earlier control record in the newer one's place says the store was
-// never used, beside a WAL it never handed out and segments its owner lists.
-// The start refuses it before it writes anything.
+// An earlier control record in the newer one's place, beside a WAL it never
+// handed out, is refused before the start writes anything.
 SEASTAR_THREAD_TEST_CASE(
   storage_recovery_fuzz_a_stale_control_record_is_refused) {
     const auto result = exercise_recovery_case(
@@ -253,8 +246,7 @@ SEASTAR_THREAD_TEST_CASE(
       == make_error_code(kwaque::errc::wrong_context).message());
 }
 
-// A start that hangs, throws or runs something out is its own word and
-// never a rule that held.
+// A start that hangs, throws or runs something out is never a rule that held.
 BOOST_AUTO_TEST_CASE(storage_recovery_fuzz_the_words_are_the_wrappers) {
     for (const std::string_view word :
          {"baseline", "wrote", "spared", "hang", "exhausted", "threw"}) {
@@ -264,9 +256,8 @@ BOOST_AUTO_TEST_CASE(storage_recovery_fuzz_the_words_are_the_wrappers) {
     }
 }
 
-// One bit flipped in every page of every file of the image, once inside
-// what the page holds and once in its last byte: whatever the start makes
-// of each, it breaks no rule.
+// One bit flipped in every page of every file of the image, inside what the
+// page holds and in its last byte.
 SEASTAR_THREAD_TEST_CASE(storage_recovery_fuzz_a_flipped_bit_in_every_page) {
     for (std::size_t file = 0; file != image_files; ++file) {
         for (std::size_t page = 0; page != 4; ++page) {

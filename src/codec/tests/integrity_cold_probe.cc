@@ -142,11 +142,8 @@ int cold_xxh3() {
     return 0;
 }
 
-// The process has not touched the selected engine before this call. Warm only
-// the clock, and keep all formatting and result validation outside the sample.
-// Native statistics include critical allocations, unlike the failure injector.
-// They cover the current reactor, not alien threads. Requested bytes and
-// allocator page occupancy are not peak live capacity.
+// The process has not touched the selected engine before this call; formatting
+// and validation stay outside the sample.
 template<typename Function, typename Validate>
 int measure_first_use(
   const char* backend,
@@ -207,9 +204,8 @@ int measure_first_use(
       large,
       foreign,
       fallback);
-    // The threshold is reset in each fresh process; its first violation cannot
-    // be hidden by the native warning backoff. Warnings are not an exact count
-    // of oversized calls after that first violation.
+    // The threshold is reset in each fresh process, so its first violation
+    // cannot be hidden by the warning backoff.
     require(
       large == 0,
       "cold native call exceeded the contiguous allocation ceiling");
@@ -317,8 +313,8 @@ int cold_crc_injection(unsigned ordinal) {
       abort_enabled ? "true" : "false",
       observed ? "ok" : "failed");
     std::fflush(stdout);
-    // Failed native initialization can retain an unpublished engine. Observe
-    // the failure in isolation; do not resume it or claim cleanup/rollback.
+    // Failed native initialization can retain an unpublished engine: observe
+    // the failure in isolation only.
     std::_Exit(observed ? isolated_failure_observed : 1);
 #else
     std::printf(

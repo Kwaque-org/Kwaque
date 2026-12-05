@@ -970,9 +970,8 @@ SEASTAR_TEST_CASE(wal_writer_fake_rotation_ready_successor) {
       });
 }
 
-// A successor's making ahead fails at its body's first write, and the
-// rotation makes its successor itself. A run with nothing failing finds the
-// body first: the one file under a temporary name among the WAL's.
+// A successor's making ahead fails at its body's first write, and the rotation
+// makes its successor itself.
 SEASTAR_TEST_CASE(wal_writer_fake_rotation_failed_body_falls_back) {
     struct {
         std::uint64_t object{0}, writes{0};
@@ -1057,11 +1056,9 @@ SEASTAR_TEST_CASE(wal_writer_fake_rotation_failed_body_falls_back) {
               runtime::file_failure_detail::no_space))))));
 }
 
-// A group inside the WAL's zero-written window is one synchronized write:
-// once it completes it is durable with no flush, and a crash then keeps it:
-// the file's durable bytes, which are what a crash restores, hold it. The
-// same group in a file with no window is an ordinary write, which its
-// completion does not make durable, and a crash then loses it.
+// A group inside the WAL's zero-written window is one synchronized write,
+// durable at completion with no flush; in a file with no window it is an
+// ordinary write, which a crash then loses.
 SEASTAR_TEST_CASE(wal_writer_fake_synchronized_write_survives_crash) {
     for (const bool synchronized : {true, false}) {
         co_await with_wal_environment(
@@ -2119,9 +2116,8 @@ seastar::future<std::size_t> wal_namespace_history(
         control.reset();
     }
     take(failed.outcome());
-    // The device stayed down from the crash while these stale owners were
-    // joined and closed, so they changed nothing, and restart sees only what
-    // survived.
+    // The device stayed down while these stale owners were joined and closed,
+    // so restart sees only what survived.
     files.power_on();
     const auto paths = take(local_paths::make(spec.root));
     const auto control_path = take(paths.control(0));
@@ -3003,10 +2999,9 @@ SEASTAR_TEST_CASE(wal_group_commit_later_write_progress_during_captured_flush) {
                           !waiting.available()
                             && writer.statistics().flush_calls == 0,
                           "flush overtook a lower incomplete write");
-                        // Advance only bounded write-completion ticks. A
+                        // Advance only bounded write-completion ticks: a
                         // generic pump-until waiter could jump to the delayed
-                        // flush while a native notification continuation is
-                        // still queued.
+                        // flush while a native notification is still queued.
                         for (unsigned step = 0;
                              step != 64
                              && fake_file_test_access::submitted(

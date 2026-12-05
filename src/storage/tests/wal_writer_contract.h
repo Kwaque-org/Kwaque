@@ -19,17 +19,14 @@ inline wal_writer_config configuration() {
     // These contracts run the writer with nothing that reclaims its files;
     // one that bounds them lower says so.
     config.retained_files = maximum_retained_wal_files;
-    // The profile they were written for: files grow through ordinary
-    // writes, so none is held whole or kept for reuse, and none is made
-    // ahead. The defaults are run by cases of their own (with_defaults()).
+    // Files grow through ordinary writes: none is held whole, kept for reuse,
+    // or made ahead.
     config.preallocation_bytes = {};
     config.prepare_ahead = false;
     return config;
 }
-// The same writer at the production defaults: whole files zero-written and
-// held from the first start, reclaimed ones kept as spares, each successor
-// made ahead of a spare. Fewer files than the default are kept, each of
-// configuration()'s 1 MiB: the cases rotate at most twice before a reclaim.
+// The writer at the production defaults: whole files zero-written and held from
+// the first start, reclaimed ones kept as spares, each successor made ahead.
 inline wal_writer_config with_defaults() {
     auto config = configuration();
     const wal_writer_config defaults{config.alignment, config.capacity_bytes};
@@ -99,9 +96,8 @@ inline wal_child_expectation child_context(model::cluster_id cluster) {
 // The broker time every offered child was assigned at.
 inline constexpr runtime::wall_time offered_time{1};
 
-// The child arrives in fragments of `width` bytes. Small ones exercise
-// fragmented input; a child of several KiB takes larger ones, as one read
-// off the network does, or its parser's bookkeeping passes the child limits.
+// A child of several KiB takes larger fragments, or its parser's bookkeeping
+// passes the child limits.
 inline seastar::future<admitted_wal_batch> offer(
   workload_budget& budget,
   std::string wire,
@@ -533,8 +529,8 @@ seastar::future<> exercise(
             // NOLINTEND(bugprone-use-after-move)
         }
         {
-            // Force the native preemption seam, without another scheduler or
-            // elapsed-time wait. The busy slot stays held through validation.
+            // Force the native preemption seam; the busy slot stays held
+            // through validation.
             auto child = co_await offer(
               budget, assigned_wire(true, 48, true), work);
             auto other = co_await offer(budget, assigned_wire(), work);

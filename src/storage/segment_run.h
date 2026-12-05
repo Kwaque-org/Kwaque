@@ -37,14 +37,11 @@
 
 namespace kwaque::storage {
 
-// One block of a run: what it covers, when it was appended, and where in the
-// run it and the encoded batch it carries lie. Its records begin where the
-// block before it ends them, or where the run begins them: only their end is
-// kept, and segment_run::physical() says the span.
+// One block of a run. Its records begin where the block before it ends them:
+// only their end is kept, and segment_run::physical() says the span.
 struct segment_run_block final {
     model::range_logical_span logical;
     model::segment_relative_end physical_end;
-    // The broker time its block is stamped with.
     runtime::wall_time append_time;
     // From the run's first byte to the block's.
     std::uint64_t offset;
@@ -53,7 +50,6 @@ struct segment_run_block final {
     // From the block's first byte to its batch's, and the batch's length.
     std::uint32_t batch_offset;
     std::uint32_t batch_bytes;
-    // Which of the run's parts holds it.
     std::uint32_t part;
 };
 
@@ -67,9 +63,7 @@ static_assert(
   std::size_t{maximum_run_blocks} * sizeof(segment_run_block)
   <= maximum_contiguous_allocation_bytes - 64);
 
-// What reading and checking a run may take.
 struct segment_run_limits final {
-    // What the budget is charged for one allocation.
     bytes::allocation_charge_fn charge{nullptr};
     // The most bytes read or fed as one run, a multiple of the segment's
     // alignment. A longer stretch between two anchors is read in parts,
@@ -85,10 +79,7 @@ struct segment_run_limits final {
 
 // Where a run begins, and what the block there must be: the block at that
 // position whose first record has that offset and that place among the
-// segment's records. An anchor says the first two. The third follows from
-// them in an extent that was appended to, where every block keeps every
-// record: the extent's physical origin plus the distance from its logical
-// origin.
+// segment's records.
 struct segment_run_start final {
     runtime::file_position position;
     model::range_logical_offset base;
@@ -101,13 +92,8 @@ struct segment_run_start final {
   const segment_history_context&, const sparse_index_entry& anchor) noexcept;
 
 // The complete blocks of a segment, and the footers between them, from one
-// block start to another: from an anchor to the next, when it is a run the
-// cache keeps. Each block was checked where it lies when the run was read,
-// or was written by the segment's own writer, and is not checked again.
-//
-// The bytes are the read's own buffers, or copies of what the writer wrote,
-// and nothing else is kept: a batch handed out is a share of them. What a
-// run is charged is what those buffers and its tables cost.
+// block start to another. Each block was checked where it lies when the run was
+// read, or was written by the segment's own writer, and is not checked again.
 class segment_run final {
 public:
     explicit segment_run(runtime::file_position begin) noexcept
@@ -157,7 +143,6 @@ private:
         mutable bytes::fragmented_buffer bytes;
     };
     runtime::file_position begin_;
-    // Where its first block's records begin among the segment's.
     model::segment_relative_end physical_begin_{};
     std::uint64_t size_{0};
     std::uint64_t charge_{0};
@@ -191,14 +176,12 @@ public:
     [[nodiscard]] segment_run finish() && noexcept { return std::move(run_); }
 
 private:
-    // Prices what the run holds now.
     [[nodiscard]] runtime::result<void> price() noexcept;
     const workload_budget* budget_;
     segment_run run_;
     std::uint64_t buffers_{0};
 };
 
-// What a check of the bytes of a run leaves.
 struct checked_segment_run final {
     segment_run run;
     // The bytes ended inside an object: that object's whole length. Nothing
@@ -206,25 +189,13 @@ struct checked_segment_run final {
     std::optional<byte_count> cut;
 };
 
-// Checks `bytes`, read at `start`, as blocks and the footers between them,
-// each where it lies, and makes the run of them. Every block is checked with
-// check_segment_block(): nothing is decompressed and no record is walked. A
-// footer is passed over once its header's checksum says how long it is.
-//
-// The first block must be the one `start` names. Every later block must
-// begin where the one before it ended among the segment's records, and at or
-// after where it ended in logical offsets. With `whole`, the bytes must
-// begin with that block, end where an object ends and hold no more than
-// maximum_run_blocks blocks: that is a run the cache keeps. Without it the
-// walk stops at the last complete object that fits, for a reader that reads
-// a stretch in parts; such a part may begin with the footer the part before
-// it stopped at, and may hold nothing but footers.
-//
-// A first object that is not the block `start` names fails with
-// wrong_context: what led there was wrong. A checksum that does not match is
-// corrupt_data, and anything else the bytes fail is malformed_data. `budget`
-// prices what the run holds; nothing is reserved here, and whoever calls has
-// admitted the bytes and the check's own work.
+// Checks `bytes`, read at `start`, as blocks and the footers between them, and
+// makes the run of them; nothing is decompressed and no record is walked. With
+// `whole`, the bytes must begin with the block `start` names, end where an
+// object ends and hold no more than maximum_run_blocks blocks. A first object
+// that is not that block fails with wrong_context, a checksum that does not
+// match is corrupt_data, and anything else malformed_data. Nothing is reserved
+// here.
 [[nodiscard]] seastar::future<runtime::result<checked_segment_run>>
 check_segment_run(
   bytes::fragmented_buffer bytes,
@@ -262,11 +233,9 @@ private:
     std::variant<local_generation_pin, segment_data_pin> pin_;
 };
 
-// How a reader of a segment that is still appended to reads what is durable
-// in at least one place and not in the segment's file yet: the bytes from a
-// position to an end, as shares of what the segment's writer holds of them.
-// Refused with out_of_range when any of them is in the file by now, or was
-// never made. Whatever it refers to outlives the session it is given to.
+// How a reader of a segment that is still appended to reads what is durable in
+// at least one place and not in the segment's file yet. Refused with
+// out_of_range when any of it is in the file by now, or was never made.
 using segment_read_held
   = seastar::noncopyable_function<runtime::result<bytes::fragmented_buffer>(
     runtime::file_position, runtime::file_position)>;
@@ -292,7 +261,6 @@ inline constexpr std::uint32_t maximum_fed_runs = 64;
 
 struct segment_runs_config final {
     segment_run_limits limits;
-    // The most bytes of written groups that wait to be copied.
     byte_count feed_bytes{8_MiB};
     // How long after it was last read a segment is still fed.
     std::uint64_t feed_linger_nanoseconds{default_feed_linger_nanoseconds};
@@ -310,10 +278,8 @@ struct segment_runs_config final {
     // at least three quarters of the allocation it keeps alive is shared,
     // and only the others are copied.
     bool copy_fed{false};
-    // Where the shard counts every read of the device into a tail a
-    // segment's writer feeds, beside each segment's own count: see
-    // segment_runs::tail_device_reads(). It outlives the runs, so what a
-    // segment counted stays counted once it is sealed or closed.
+    // Where the shard counts every read of the device into a tail a segment's
+    // writer feeds (segment_runs::tail_device_reads()). It outlives the runs.
     std::uint64_t* tail_device_reads{nullptr};
     // Told each time where its writer's bytes end in the file moves on, by
     // how many bytes, so that the shard can sum what its segments left
@@ -321,34 +287,11 @@ struct segment_runs_config final {
     seastar::noncopyable_function<void(std::uint64_t) noexcept> wrote{};
 };
 
-// The cached runs of one segment, and the tail its writer feeds.
-//
-// A run is found by the logical offset its first block begins with, in this
-// segment's own index and nowhere else. One the cache keeps reaches from one
-// anchor to the next and is read with one admitted read, as the cache's own
-// work, for everyone who misses it together. A stretch that is not such a
-// run, or one the cache has no room for, is read for its reader alone under
-// that reader's budget.
-//
-// While something reads the segment its writer's observer hands over a share
-// of each group once its bytes are made. They are taken here, off the
-// writer's path, into the run the segment is filling, which ends where the
-// index chooses the next anchor: a fed run and one read back from the device
-// are the same entry under the same key. Each part's cost is taken before it
-// is made, and a run there is no room for is dropped and read later from the
-// device or from the writer. A reader that comes before the feed's own work
-// took what it wants takes it itself; see catch_up().
-//
-// What may be read is what is durable in at least one place: below where the
-// segment's own barriers reached, or where its owner reported it durable,
-// its WAL included. A fed run answers from the cache once that has passed
-// it; until then, and while it is still filling, what lies below it is read
-// through tail(). The device is read only below where the writer's bytes in
-// the file end; what lies between there and what may be read is in the
-// writer's memory.
-//
-// `cache` and `budget` outlive it, and it outlives the writer whose observer
-// it gave. close() is joined before it is destroyed.
+// The cached runs of one segment, and the tail its writer feeds. What may be
+// read is what is durable in at least one place: below where the segment's own
+// barriers reached, or where its owner reported it durable, its WAL included.
+// `cache` and `budget` outlive it, and it outlives the writer whose observer it
+// gave. close() is joined before it is destroyed.
 class segment_runs final : public runtime::shard_affine {
 public:
     [[nodiscard]] static runtime::result<std::unique_ptr<segment_runs>> make(
@@ -386,10 +329,8 @@ public:
     void establish(std::uint32_t readers) noexcept;
     [[nodiscard]] bool fed() const noexcept { return wanted_; }
 
-    // Of a segment whose writer reports here: where what is durable in at
-    // least one place ends, and where its bytes in the file end. Nothing is
-    // readable of one that never had a writer report here, and all of what
-    // is readable of it is in its file.
+    // Of a segment whose writer reports here: where what is durable in at least
+    // one place ends, and where its bytes in the file end.
     [[nodiscard]] runtime::file_position durable_position() const noexcept {
         return readable_;
     }
@@ -411,29 +352,17 @@ public:
     // below `target` and is not answered by floor() yet.
     [[nodiscard]] std::optional<segment_tail>
     tail(model::range_logical_offset target) noexcept;
-    // A reader that neither of those answered takes, before it reads
-    // anything, what the writer handed over and the feed's own work has
-    // not taken yet: in order and as that work would, up to the group that
-    // holds `target`. It stops short at a group after one that was not kept,
-    // at a lapse the feed's work has not handled, once the segment is
-    // drained or its seal handled, and once one run's worth of bytes was
-    // copied; the rest is the feed's own work. Nothing is taken when no
-    // group waiting holds `target`. True when something was taken: the
+    // A reader that neither of those answered takes, before it reads anything,
+    // what the writer handed over and the feed's own work has not taken yet, up
+    // to the group that holds `target`. True when something was taken: the
     // reader looks again.
     bool catch_up(model::range_logical_offset target) noexcept;
 
     // The run from `start` to `end`, held: from the cache, from the load in
     // flight, or read once as the cache's own work for everyone who asks
-    // meanwhile. `end` is where the next anchor's block begins, or where
-    // the extent ends, and lies at or below `bound`. `readers` are the reads
-    // known to be still to come. Refused with queue_full or out_of_range
-    // when the cache cannot keep it.
-    //
-    // `lender` is the budget of a reader that was refused so: the run is
-    // then read all the same, once for everyone who misses it together,
-    // under a reservation of that budget, and kept by nothing once they let
-    // go. Refused as before when that budget cannot hold it either, and its
-    // reader then reads alone.
+    // meanwhile. Refused with queue_full or out_of_range when the cache cannot
+    // keep it; with `lender`, the budget of a reader that was refused so, it is
+    // read under a reservation of that budget.
     [[nodiscard]] seastar::future<runtime::result<cache_ref<segment_run>>>
     fetch(
       segment_run_start start,
@@ -470,18 +399,14 @@ public:
       seastar::abort_source& caller);
 
     // Starts the read of the run from `start` to `end` for nobody in
-    // particular: the run a reader expects to want next. As fetch() reads
-    // it, and kept for `readers` reads. It takes a load slot and the run's
-    // bytes without waiting or is dropped, and nobody waits for it, so a
-    // reader that does not come for it owes nothing. True when a read was
-    // started.
+    // particular, kept for `readers` reads. It takes a load slot and the run's
+    // bytes without waiting or is dropped. True when a read was started.
     bool prefetch(
       segment_run_start start,
       runtime::file_position end,
       const segment_data_source& source,
       runtime::file_position bound,
       std::uint32_t readers);
-    // Reads started for nobody in particular.
     [[nodiscard]] std::uint64_t prefetches() const noexcept {
         return prefetched_;
     }
@@ -497,11 +422,8 @@ public:
         return runs_.holds(base);
     }
 
-    // The segment is sealed: nothing more is written to it, and all of it is
-    // in its file. The run that was filling is whole, and answers from the
-    // cache like any other once it is readable; nothing a reader holds
-    // changes, and the runs the cache keeps are the sealed segment's runs.
-    // Called once the seal is done.
+    // The segment is sealed: nothing more is written to it, and all of it is in
+    // its file. Called once the seal is done.
     void seal() noexcept;
 
     // What the segment's writer is given to report to: `index` chooses the
@@ -526,18 +448,9 @@ public:
     [[nodiscard]] std::uint64_t dropped() const noexcept { return dropped_; }
 
     // The segment's readers are drained: for its close, and before it is
-    // removed. From its first step no session is let in and no read is
-    // asked for; a session that is in keeps what the cache holds and is
-    // refused what is not there. A read asked for before that step ends,
-    // also one that had not reached the device yet. Then the feed ends,
-    // every session and every such read is waited for, and every run is let
-    // go. A run something still holds lives on with its charge: what was
-    // read is its holder's, and no file is needed for it.
-    //
-    // No step is skipped for the failure of one before it. What failed is
-    // kept, and is what this returns and failure() says. Called once: a
-    // call while a drain is in flight is refused, and one after it returns
-    // what the drain kept.
+    // removed. A run something still holds lives on with its charge. No step is
+    // skipped for the failure of one before it; what failed is what this
+    // returns and failure() says. Called once.
     [[nodiscard]] seastar::future<runtime::result<void>> close();
     [[nodiscard]] const runtime::first_failure& failure() const& noexcept {
         return debt_;
@@ -611,7 +524,6 @@ private:
       bytes::fragmented_buffer& bytes,
       const workload_reservation& paid) noexcept;
     void drop() noexcept;
-    // Wakes the feed's own work.
     void stir() noexcept;
     // What may be read reaches at least where the segment's own barriers
     // or its owner's reports have; `index` is told.
@@ -620,7 +532,6 @@ private:
     void device_read(runtime::file_position at) noexcept;
     // The feed's own work: takes what the writer handed over, in order.
     seastar::future<> copy();
-    // Takes the group the writer handed over first.
     void take_front() noexcept;
     void take(fed_group& group);
     // Takes `[from, until)` of a group, which holds `count` of its blocks
@@ -654,7 +565,6 @@ private:
     bool finished_{false};
     std::uint64_t prefetched_{0};
     runtime::first_failure debt_;
-    // Damage of its committed data, and a read its device failed, were told.
     bool damage_told_{false}, device_told_{false};
     // The run that is filling is missing bytes, or there is none: nothing
     // is copied until the next anchor.

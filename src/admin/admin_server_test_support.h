@@ -40,12 +40,9 @@ struct leased_endpoint final {
     }
 };
 
-// Returns a loopback address that no concurrent test process uses, with a
-// fixed port, so a server never binds a port a probe released. Linux routes
-// all of 127.0.0.0/8 to loopback. The lease is an abstract Unix socket named
-// after the address, shared with the Python smoke harness and released by the
-// kernel at process exit. Candidates come from the process ID, not a random
-// source, and 127.0.0.0/16 is left to developer brokers.
+// Returns a loopback address that no concurrent test process uses, so a
+// server never binds a port a probe released. The lease is an abstract Unix
+// socket named after the address, shared with the Python smoke harness.
 inline leased_endpoint lease_loopback_endpoint(std::uint16_t port = 9644) {
     static std::vector<int> leases;
     constexpr unsigned octets = 254U * 256U * 254U;

@@ -36,7 +36,6 @@ public:
         seals,
         removals,
     };
-    // Callers that wait for a unit of `which`.
     template<
       runtime::file_system_backend Backend,
       typename Owner,
@@ -45,7 +44,6 @@ public:
     waiters(segment_table<Backend, Owner, Clock>& table, bound which) {
         return queue(table, which).waiters();
     }
-    // Units of `which` nobody holds.
     template<
       runtime::file_system_backend Backend,
       typename Owner,
@@ -125,7 +123,6 @@ public:
         const auto* found = table.find(context);
         return found && found->unwritten_sealing;
     }
-    // Callers that wait for a segment's owner to change.
     template<
       runtime::file_system_backend Backend,
       typename Owner,
@@ -140,7 +137,6 @@ public:
             ++waiting;
         return waiting;
     }
-    // Writers of the table's segments whose window extension is in flight.
     template<
       runtime::file_system_backend Backend,
       typename Owner,
@@ -155,7 +151,6 @@ public:
                 ++extending;
         return extending;
     }
-    // The shard's page cache the table reads through.
     template<
       runtime::file_system_backend Backend,
       typename Owner,
@@ -230,7 +225,6 @@ public:
         const auto* found = table.find(context);
         return found ? found->inside : 0;
     }
-    // Index publications that have begun on an owner and not returned.
     template<
       runtime::file_system_backend Backend,
       typename Owner,
@@ -332,7 +326,6 @@ public:
     extent_walks(const segment_table<Backend, Owner, Clock>& table) noexcept {
         return table.walks_ + table.rebuilds_.walks();
     }
-    // Indexes the table published after their segments' seals.
     template<
       runtime::file_system_backend Backend,
       typename Owner,

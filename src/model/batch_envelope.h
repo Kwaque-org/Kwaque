@@ -15,15 +15,10 @@ namespace detail {
 class batch_envelope_access;
 } // namespace detail
 
-// One family-1 envelope, verified whole: its exact bytes, what its fixed body
-// states, the checksums the verification read, and the limits it was verified
-// under. Its body CRC was checked against these bytes, and its fixed-body CRC
-// is the running CRC at the end of the fixed body, so assignment derives the
-// assigned body CRC without reading the records again. Its assigned form fits
-// those limits, its backing as charged under the charge it was verified with
-// included: `assign_in_place` refuses only a binding or a span, and every
-// later check of the assigned bytes under those limits passes. Moving empties
-// the byte owner; scalar metadata stays readable.
+// One family-1 envelope, verified whole. Its fixed-body CRC is the running CRC
+// at the end of the fixed body, so assignment derives the assigned body CRC
+// without reading the records again; `assign_in_place` refuses only a binding
+// or a span. Moving empties the byte owner; scalar metadata stays readable.
 class verified_submitted_envelope final {
 public:
     verified_submitted_envelope(const verified_submitted_envelope&) = delete;
@@ -108,8 +103,7 @@ private:
 
 // One family-2 envelope assigned in place: a fresh extension-free header and
 // the assigned fixed body in one fragment, then the submitted record region's
-// own fragments, never copied. What the batch states, and the limits it was
-// verified under, travel with the bytes.
+// own fragments, never copied.
 class assigned_envelope final {
 public:
     assigned_envelope(const assigned_envelope&) = delete;
@@ -168,15 +162,9 @@ private:
 inline constexpr std::size_t assigned_envelope_prefix_bytes{
   codec::envelope_prefix_bytes + assigned_batch_fixed_bytes.value()};
 
-// Verifies exactly one submitted envelope under work's policy: its header,
-// body CRC, fixed body, every record and its digest, as decoding does, and
-// that its assigned form fits the policy as the codec checks a buffer: its
-// body 16 bytes longer, its header extension-free, and its header and fixed
-// body in a fragment of their own before the record region's fragments,
-// each of which keeps all of its allocation, charged under memory's charge.
-// Consumes input before the first await, also on refusal. Input is already
-// reserved once; memory excludes that reservation, and the decode's temporary
-// aliases and expansion are gone before the result is published.
+// Verifies exactly one submitted envelope under work's policy, as decoding
+// does, and that its assigned form fits the policy as the codec checks a
+// buffer. Consumes input before the first await, also on refusal.
 [[nodiscard]] seastar::future<codec::result<verified_submitted_envelope>>
 verify_submitted_envelope(
   bytes::fragmented_buffer&& input,
@@ -188,24 +176,18 @@ verify_submitted_envelope(
 // Assigns the submission at base in one synchronous step: a fresh 32-byte
 // header (family 2, the body 16 bytes longer, no extensions) and the
 // submitted fixed body with the span after it, in one fragment, followed by
-// the submitted record region's fragments. The body CRC is derived from the
-// verified one and the fixed body's, and the header CRC computed over the
-// new header. Refuses a binding other than `expected` with wrong_context and
-// a span past the largest logical end with out_of_range, before anything
-// is written; the envelope is then left as it was. Allocates the fragment
-// and its fragment list, and throws when that fails, also leaving the
-// envelope as it was. Consumes the envelope only on success.
+// the submitted record region's fragments. Refuses a binding other than
+// `expected` with wrong_context and a span past the largest logical end with
+// out_of_range; a refusal or a throw leaves the envelope as it was.
 [[nodiscard]] result<assigned_envelope> assign_in_place(
   verified_submitted_envelope&& envelope,
   range_logical_end base,
   const producer_stream_binding& expected);
 
 namespace detail {
-// The assigned body's CRC from the submitted one: the fixed body's running
-// CRC extended over the 16 span bytes gives the assigned fixed body's, and
-// the two differ only by the span, so one combination over the record
-// region's length moves the verified CRC onto the assigned body. Reads no
-// record byte.
+// The assigned body's CRC from the submitted one: the two differ only by the
+// span, so one combination over the record region's length moves the verified
+// CRC onto the assigned body. Reads no record byte.
 [[nodiscard]] std::uint32_t assigned_body_crc32c(
   std::uint32_t fixed_crc,
   std::span<const char, 16> span,

@@ -60,7 +60,6 @@ result<lineage_model> lineage_model::make(
         if (range.topic != topic) return failure(errc::wrong_context);
         value.ranges_[value.range_count_++] = range;
     }
-    // Build both directions from the supplied successor/predecessor relation.
     // No borrowed pointer or numeric identity ordering becomes topology.
     for (const auto& edge : edges) {
         const auto parent = value.index_of(edge.predecessor);

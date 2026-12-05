@@ -21,18 +21,11 @@ struct stall_judge_config final {
     std::chrono::milliseconds period{1000};
 };
 
-// The one thread of the process that is no shard's, which judges whether a
-// file operation has been in flight for too long. A shard cannot judge its
-// own: it may be asleep inside the submission of the very operation, and
-// then runs no timer. This thread reads each shard's stamps on the host's
-// monotonic clock, which is the clock they are written from, and calls
-// `ended` once for the first operation past the threshold. It waits for no
-// shard and takes no lock a shard holds.
-//
-// `ended` runs on this thread and may not return: its owner withdraws
-// readiness and ends the process there. The stamps and whatever `context`
-// refers to outlive stop(). Start it before the first file is opened and
-// stop it after the last is closed.
+// The one thread that is no shard's, which judges whether a file operation has
+// been in flight too long: a shard cannot judge its own, as it may be asleep
+// inside that submission. It calls `ended` once for the first operation past
+// the threshold, and takes no lock a shard holds. `ended` may not return. Start
+// it before the first file is opened and stop it after the last is closed.
 class stall_judge final {
 public:
     using ended_fn = void (*)(void* context, const stalled_operation&) noexcept;
@@ -51,7 +44,6 @@ public:
     [[nodiscard]] result<void> start();
     // Joins the thread. A stop after `ended` returned finds it gone.
     void stop() noexcept;
-    // What ended the judging, once something did.
     [[nodiscard]] std::optional<stalled_operation> ended() const;
 
 private:

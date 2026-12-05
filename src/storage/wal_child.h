@@ -18,10 +18,9 @@ struct wal_child_limits final {
 };
 struct wal_prepared_children;
 
-// Accounting accompanies exact bytes through both destinations. The supplied
-// common reservation already covers the entire backing, original descriptors,
-// possible sharing controls and any opaque deleter ownership. It must not also
-// be used to fund unrelated allocations. Extraction transfers both owners.
+// The supplied common reservation already covers the entire backing,
+// original descriptors, possible sharing controls and any opaque deleter
+// ownership. It must not also be used to fund unrelated allocations.
 class admitted_wal_batch final {
 public:
     struct contents final {
@@ -73,10 +72,9 @@ struct wal_prepared_children final {
     wal_child_expectation expected;
 };
 
-// Consumes before the first await, also on entered rejection. Frame allocation
-// failure before entry leaves the source intact. Borrow work only until joined
-// completion. The outputs contain no work/abort borrow and carry no assigned
-// WAL extent, acceptance, write completion or durability claim.
+// Consumes before the first await, also on entered rejection. The outputs
+// carry no assigned WAL extent, acceptance, write completion or durability
+// claim.
 [[nodiscard]] seastar::future<runtime::result<wal_prepared_children>>
 prepare_wal_children(
   admitted_wal_batch&&,
@@ -86,10 +84,8 @@ prepare_wal_children(
   codec::cooperative_work&);
 
 // prepare_wal_children for a batch that needs no decode under `policy`, in
-// one synchronous step that walks no record: the same context check, alias
-// and reservations, but no execution allowance, since nothing of it runs
-// past the call. Refused invalid_argument for a batch that would decode.
-// Consumes the input, also on refusal.
+// one synchronous step that walks no record. Refused invalid_argument for a
+// batch that would decode. Consumes the input, also on refusal.
 [[nodiscard]] runtime::result<wal_prepared_children> prepare_wal_children_now(
   admitted_wal_batch&&,
   wal_child_expectation,

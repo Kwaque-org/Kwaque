@@ -13,15 +13,10 @@
 #include <optional>
 
 namespace kwaque::storage {
-// When no later start of its shard names a sealed segment: once a durable
-// checkpoint whose cut is at least `cut()` and whose cutoff is at least
-// `quiet()` has been told. `cut()` is the first checkpoint cut captured
-// after the segment's sealed publication covered it, when the durable
-// checkpoint, or the cut being published, may carry an entry of it; zero
-// when no checkpoint can. `quiet()` is the WAL position above its last
-// PREPARE, and none when nothing says where: such a mark is passed by no
-// checkpoint of this process. Cuts are numbered above the floor its owner
-// of segments hands each start, so marks compare across starts.
+// No later start of its shard names a sealed segment once a durable checkpoint
+// whose cut is at least `cut()` and whose cutoff is at least `quiet()` has been
+// told. Cuts are numbered above the floor each start is handed, so marks
+// compare across starts.
 class restart_mark final {
 public:
     restart_mark() noexcept = default;
@@ -68,23 +63,18 @@ struct checkpoint_mark final {
 
 struct segment_seal_outcome {
     runtime::first_failure failure;
-    // Present together only after durable sealed-pointer publication. These
-    // are segment installation facts, not a combined local append result.
+    // Present together only after durable sealed-pointer publication.
     std::optional<local_footer_reference> boundary;
     std::optional<local_root_reference> retry;
     std::optional<segment_immutable_expectation> extent;
-    // The index root the sealed publication names. Absent when the seal was
-    // given no index, the extent is empty, or the index could not be
-    // published: the segment is sealed all the same and is indexed later.
+    // The index root the sealed publication names; absent when none was
+    // published, and the segment is then indexed later.
     std::optional<local_root_reference> index;
     // With the extent: the times its sealed root carries, all zero for an
     // extent with no block.
     std::optional<boundary_times> times;
-    // The content leaf of the sealed extent's batches, from whoever saw
-    // them: the append owner as each was published durable, or the walk
-    // that verified the extent for a seal of a segment no live writer
-    // sealed. None when this seal saw none of them, as a seal that found
-    // the segment already sealed.
+    // The content leaf of the sealed extent's batches; none when this seal saw
+    // none of them.
     std::optional<segment_content_leaf> leaf;
 };
 struct segment_seal_progress final {
@@ -101,40 +91,22 @@ struct segment_seal_progress final {
 
 // A seal given this publishes no index.
 struct segment_no_index final {};
-// Anything else a seal is given as its index source is asked once, after the
-// sealed root is durable and before the sealed publication:
-//
-//   publish(files, ownership, spec, shard, context, budget, limits, work)
-//     -> future<runtime::result<local_root_reference>>
-//
-// with the sealed coverage and extent digest as the context. It publishes one
-// immutable index bundle and returns its root, which the seal then names in
-// its one publication. An index is derived: a refusal, a failure or an
-// exception here is recorded and never fails the seal, and what a source
-// leaves behind unnamed is an object nothing references.
-//
-// A recovered segment was not written by this process, so nothing reported
-// its blocks. A source that also has
-//
-//   block(const complete_block_descriptor&) noexcept
-//
-// is given every block of the walk that verifies the extent before a
-// recovered seal, in file order, so the extent is read once for both. A walk
-// that fails has still offered the blocks before its failure, so a source is
-// good for one attempt.
-//
-// What a source refers to is borrowed until the seal is joined, which the
-// segment's close does even when the seal's caller stopped waiting.
+// Any other index source is asked once, after the sealed root is durable and
+// before the sealed publication, publish(files, ownership, spec, shard,
+// context, budget, limits, work) ->
+// future<runtime::result<local_root_reference>>, with the sealed coverage and
+// extent digest as the context. An index is derived: a refusal, failure or
+// exception is recorded and never fails the seal. A source that also has
+// block(const complete_block_descriptor&) noexcept is given every block of a
+// recovered seal's verifying walk, in file order. What a source refers to is
+// borrowed until the seal is joined.
 template<typename Index>
 inline constexpr bool segment_seal_indexes
   = !std::same_as<Index, segment_no_index>;
 
 namespace detail {
-// The source owns an immutable, already charged, finite summary.
-// read(first,count,work) returns exactly that slice in a bounded vector, whose
-// transient allocation is funded by this working budget. Replaying a slice
-// must return identical facts. No history is retained by the page adapter;
-// The bundle verifier checks the second pass against the exact PageRefs.
+// The source owns an immutable, already charged summary; read(first,count,work)
+// returns exactly that slice, identically on replay.
 template<typename Source>
 struct segment_retry_pages final {
     Source* source;

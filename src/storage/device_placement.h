@@ -27,10 +27,8 @@
 
 namespace kwaque::storage {
 
-// How often the space sampler reads each filesystem by default
-// (space_sampler_config::period_nanoseconds). An owner refused for want of
-// space asks again no sooner: an earlier try finds what the last sample
-// found.
+// How often the space sampler reads each filesystem by default. An owner
+// refused for want of space asks again no sooner.
 inline constexpr std::uint64_t space_sample_period_nanoseconds{1'000'000'000};
 
 // What a shard holds a device to be. The worst that holds is the state.
@@ -50,7 +48,6 @@ enum class device_state : std::uint8_t {
     // It failed. Nothing returns it in this process.
     failed,
 };
-// Why a device failed.
 enum class device_failure : std::uint8_t {
     none,
     io_error,
@@ -59,29 +56,12 @@ enum class device_failure : std::uint8_t {
     permission
 };
 
-// What a storage failure does to its device, judged once here over the
-// whole error, its file failure's detail and its code; every owner that
-// asks whether a failure is its device's, or a refusal for want of space,
-// asks this (fails_device(), refuses_space()).
-// - Space or quota that ran out comes back: no new segment until a sample
-//   shows room (full).
-// - An I/O error, a file system turned read-only and a device that is gone
-//   fail it, and nothing returns it in this process: a failure that may
-//   have come after an operation began proves nothing of what the device
-//   kept.
-// - So does an I/O failure whose cause the file layer could not name: it
-//   cannot be told apart from the device's own (the file systems' own
-//   corruption answers are among them), and one that is not the device's
-//   costs that device's availability, never what it made durable.
-// - So does permission refused on the store's own files: their mode or an
-//   attribute was changed under the store, and every later write there is
-//   refused the same way. It is found before the operation starts and
-//   casts no doubt on what the device kept: the device is set aside for
-//   its availability.
-// - Descriptors exhausted are the process's, a refusal before dispatch
-//   never reached the device, and any other code, with no detail, is the
-//   file system's named answer (not found, already there, ...) or the
-//   store's own state: none is the device's.
+// What a storage failure does to its device, judged once here for every owner
+// (fails_device(), refuses_space()). Space or quota that ran out comes back
+// once a sample shows room (full). An I/O error, a read-only file system, a
+// device that is gone, an I/O failure of no known cause and permission refused
+// on the store's own files fail it for the life of the process. Descriptors
+// exhausted, a refusal before dispatch and any other code are not the device's.
 struct device_verdict final {
     device_state state{device_state::healthy};
     device_failure cause{device_failure::none};
@@ -112,7 +92,6 @@ device_verdict_of(const runtime::operation_error& why) noexcept {
     }
     return {};
 }
-// Whether `why` fails the device it arose on (device_verdict_of()).
 [[nodiscard]] inline bool
 fails_device(const runtime::operation_error& why) noexcept {
     return device_verdict_of(why).state == device_state::failed;
@@ -149,20 +128,15 @@ struct device_placement_config final {
     }
 };
 
-// One filesystem's sample as a shard is handed it: whether it could be
-// read, the bytes this shard may promise to new segments on it, and whether
-// its free inodes were below its floor.
+// One filesystem's sample as a shard is handed it.
 struct device_pool_share final {
     bool sampled{false};
     bool read_only{false};
     byte_count share;
     bool inodes_short{false};
 };
-// A device whose state changed, for whoever acts on it: its segments' owner
-// is told, and the segments of a failed device are failed. Each flag is told
-// when it is raised and again when it is `cleared`: low, full and stalled,
-// and stale for a pool whose sample grew too old or could not be read, told
-// cleared when a sample makes it fresh. Failed is never cleared.
+// A device whose state changed, for whoever acts on it. Each flag is told when
+// it is raised and again when it is `cleared`; failed is never cleared.
 struct device_report final {
     device_store_id device;
     device_state state{device_state::healthy};
@@ -175,16 +149,10 @@ struct device_report final {
 using device_sink
   = seastar::noncopyable_function<void(const device_report&) noexcept>;
 
-// One shard's view of the store's data devices: what each one's state is,
-// how many of the shard's writable segments are on it, and how much of its
-// filesystem the shard may still promise. It chooses the device of a new
-// segment and keeps the shard inside its share.
-//
-// Devices on one filesystem are one pool: one share, taken from by each.
-// The shares come from the one sampler of the process; nothing here
-// crosses shards. Every time is the caller's monotonic clock. Given the
-// shard's deadlines, which outlive it, each pool's sample is an entry there
-// until it grows too old, so that its going stale is told when it happens.
+// One shard's view of the store's data devices: each one's state, the shard's
+// writable segments on it, and what of its filesystem the shard may still
+// promise. Devices on one filesystem are one pool with one share; nothing here
+// crosses shards.
 class device_table final : public runtime::shard_affine {
 public:
     static constexpr std::size_t maximum_devices = maximum_local_devices;
@@ -260,8 +228,6 @@ public:
         const auto* found = find(device);
         return found ? found->cause : device_failure::none;
     }
-    // The shard's writable segments on a device, and what it may still
-    // promise on the device's filesystem.
     [[nodiscard]] std::uint32_t
     writable(device_store_id device) const noexcept {
         const auto* found = find(device);
@@ -272,13 +238,11 @@ public:
         return found ? shares_[found->pool].share : byte_count{};
     }
 
-    // The device of a new segment whose whole obligation is `bound`: among
-    // the devices that are healthy and whose share covers it, the one with
-    // the fewest of this shard's writable segments, then the larger share,
-    // then the lower identity. The same table chooses the same device.
-    // `named` is taken when it is eligible and refused when it is not.
-    // With no eligible device the refusal says why the best one was not:
-    // resource_exhausted for space, unavailable otherwise.
+    // The device of a new segment whose whole obligation is `bound`: among the
+    // healthy devices whose share covers it, the fewest of this shard's
+    // writable segments, then the larger share, then the lower identity. With
+    // none eligible the refusal is resource_exhausted for space, unavailable
+    // otherwise.
     [[nodiscard]] runtime::result<device_store_id> choose(
       byte_count bound,
       runtime::monotonic_time now,
@@ -327,10 +291,8 @@ public:
         ++found->writable;
         take(shares_[found->pool], bound);
     }
-    // A prepared segment's files took `bytes` of the device's share before
-    // the segment counts among its writable ones, which its activation
-    // places with the rest of its bound; and what a preparation that made
-    // nothing gives back.
+    // A prepared segment's files took `bytes` of the device's share before its
+    // activation places the rest of its bound.
     void taken(device_store_id device, byte_count bytes) noexcept {
         assert_current();
         auto* found = find(device);
@@ -353,13 +315,9 @@ public:
         give(shares_[found->pool], unused);
     }
 
-    // The sampler asks what the shard owes, before it reads a filesystem.
-    // From the answer until the shares arrive the shard goes on promising
-    // from its last good shares, and what it places meanwhile is in no owed
-    // count the sample takes off: sampled() takes it from the new shares,
-    // so nothing is refused for room a sample shows. What the window placed
-    // beyond its new share is promised twice once, an estimate of placements
-    // and not of bytes written, which the next pass counts as owed.
+    // The sampler asks what the shard owes before it reads a filesystem. Until
+    // the shares arrive the shard promises from its last good shares, and what
+    // it places meanwhile is taken from the new ones.
     void await_shares() noexcept {
         assert_current();
         ++asks_;
@@ -369,12 +327,9 @@ public:
             shares_[pool].returned = {};
         }
     }
-    // The shares of one sample, a pool each. A pool that could not be
-    // sampled has no share and is stale; one that is read-only failed. A
-    // pool with no room, or whose free inodes are below their floor, is low,
-    // and returns once its share covers the smallest bound it refused since
-    // it last had room. A device a write found full returns on a sample
-    // asked after that refusal that shows room and inodes above the floor.
+    // The shares of one sample, a pool each. An unsampled pool is stale and a
+    // read-only one failed; a pool with no room or short of inodes is low until
+    // its share covers the smallest bound it refused.
     void sampled(
       std::span<const device_pool_share> shares,
       runtime::monotonic_time now) noexcept {
@@ -438,10 +393,8 @@ public:
         }
         flush();
     }
-    // When a device's oldest operation in flight started, as its file
-    // system says; none when nothing is in flight. Older than the first
-    // threshold the device is stalled, and it returns when that operation
-    // has ended.
+    // When a device's oldest operation in flight started; older than the
+    // threshold the device is stalled until that operation ends.
     void aged(
       device_store_id device,
       std::optional<runtime::monotonic_time> oldest,
@@ -583,8 +536,6 @@ private:
             return device_state::stale;
         return of.low ? device_state::low : device_state::healthy;
     }
-    // One flag of a device changed: whoever acts on it is told, with what
-    // the flag means, when it is raised and when it is cleared.
     void
     set(bool& flag, bool raised, entry& of, device_state meaning) noexcept {
         if (flag == raised) return;

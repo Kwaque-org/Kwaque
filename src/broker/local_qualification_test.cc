@@ -20,9 +20,8 @@ namespace {
 using namespace kwaque;
 using storage::testing::store_contract::require;
 using storage::testing::store_contract::take;
-// The native allocator counts oversized allocations even when their callers
-// are inside shared libraries. Its threshold is inclusive; the storage limit
-// allows exactly 128 KiB, so reject starting at the next byte.
+// The native threshold is inclusive and the limit allows exactly 128 KiB, so
+// reject from the next byte.
 static_assert(std::has_single_bit(maximum_contiguous_allocation_bytes));
 constexpr std::size_t allocation_warning_threshold
   = maximum_contiguous_allocation_bytes + 1;

@@ -83,13 +83,10 @@ trace_limits file_trace_limits() {
     return *made;
 }
 
-// A fixed one-file durability fixture. Every invocation begins with durable
-// 'a' bytes; flush and crash receive the same volatile 'b' overwrite, and a
-// synchronized write writes 'b' through a handle opened for synchronized
-// writes. A directory sync makes `Names` new names in the file's directory
-// durable, each `NameBytes` long at least. Setup, state restoration,
-// snapshot checks, and bounded trace renewal are excluded from time,
-// allocation, and task measurements by the native timing regions.
+// A fixed one-file durability fixture: every invocation begins with durable 'a'
+// bytes and receives the same volatile 'b' overwrite. Setup, restoration,
+// snapshot checks and trace renewal are excluded from measurements by the
+// native timing regions.
 template<file_case Selected, std::uint32_t Names = 0, std::size_t NameBytes = 0>
 class fake_file_fixture {
 public:
@@ -181,8 +178,6 @@ public:
             std::rethrow_exception(failure);
         }
         if constexpr (Selected == file_case::crash) {
-            // The crash left the device down; the next invocation opens it
-            // again.
             files_->power_on();
             ++generation_;
         }
@@ -385,9 +380,8 @@ private:
     std::uint64_t generation_{1};
 };
 
-// Isolate the atomic page transition from scheduler admission. Each iteration
-// starts with the same durable image and 512 volatile overrides; preparation,
-// mutation, and node reclamation are measured as one complete truncate.
+// Isolate the atomic page transition from scheduler admission: preparation,
+// mutation and node reclamation are measured as one complete truncate.
 class dirty_truncate_fixture {
 public:
     dirty_truncate_fixture()

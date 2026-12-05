@@ -39,8 +39,8 @@ environment_config config(environment_options options = {}) {
           std::move(options), publication_profile)));
 }
 
-// Establish the external parent-chain precondition without consuming the
-// fault occurrence reserved for the publication operation being tested.
+// Establish the parent chain without consuming the fault occurrence reserved
+// for the publication operation being tested.
 void stabilize_root(fake_file_system& files) {
     take(
       fake_file_test_access::sync_directory(
@@ -160,14 +160,9 @@ SEASTAR_TEST_CASE(
     }
 }
 
-// A publication refused for want of space, or quota, as its temporary is
-// made or written, before it is written whole and with no rename attempted,
-// leaves nothing visible once its temporary is unlinked: the publisher is not
-// fenced, and the same publication is asked again: refused the same way at
-// each new temporary's first write, and published once its making alone was
-// refused (a rule on new files only). One refused for want of space once the
-// temporary was written whole, at its sync, or once the rename was
-// attempted, fences the publisher, as any failure does there.
+// A publication refused for want of space before it is written whole leaves
+// nothing visible and does not fence the publisher; one refused at its sync or
+// after the rename was attempted fences it.
 SEASTAR_TEST_CASE(local_publication_space_refusal_fences_only_once_written) {
     for (const auto detail :
          {runtime::file_failure_detail::no_space,
@@ -232,10 +227,7 @@ SEASTAR_TEST_CASE(local_publication_space_refusal_fences_only_once_written) {
                       BOOST_CHECK(result.disposition == disposition);
                       BOOST_CHECK_EQUAL(result.space_refused, unwritten);
                       BOOST_CHECK_EQUAL(publisher.fenced(), !unwritten);
-                      // What a refusal for space is answered by reads it in
-                      // place: the refusal's kind, which the append owner's
-                      // check is, and the outcome's fields the WAL writer's
-                      // check reads. None allocates, the allocator's
+                      // Reading a refusal for space allocates nothing, with the
                       // injector armed to fail the first allocation.
                       {
                           const runtime::operation_error other{
@@ -278,7 +270,6 @@ SEASTAR_TEST_CASE(local_publication_space_refusal_fences_only_once_written) {
                         take(co_await drive.lifecycle(files.exists(temporary))),
                         point == runtime::builtin_fault_point::file_rename);
                       if (unwritten) {
-                          // The same publication, asked again.
                           auto again = co_await drive.lifecycle(
                             publisher.publish(
                               {owner(), generation(1), {}},

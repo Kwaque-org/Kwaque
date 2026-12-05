@@ -53,11 +53,9 @@ using enum recovery_classification;
 // clang-format off
 constexpr std::array cases{
     //                                                   prep excl blk pin cov ord ident place contig
-    // Both copies. A scanned block never lies inside pinned evidence, and a
-    // block at the slot proves the slot is placed. One found after the
-    // recovered boundary is taken when a footer the walk reaches covers it,
-    // and otherwise waits as a candidate: its group was never certified.
-    // Taken, a found copy is evidence, and restart writes the slot again.
+    // A scanned block never lies inside pinned evidence. One found after the
+    // recovered boundary is taken when a footer the walk reaches covers it, and
+    // otherwise waits as a candidate.
     recovery_case{"@satisfied",           satisfied,   batch(t1, f0, t1, a0, t1, t1, t1, a1, xx)},
     recovery_case{"@adopt",               materialize, batch(t1, f0, t1, a0, f0, t1, t1, a1, t1)},
     recovery_case{"@found_candidate",     candidate,   batch(t1, f0, t1, a0, f0, t1, t1, a1, f0)},
@@ -75,9 +73,8 @@ constexpr std::array cases{
     recovery_case{"@candidate",           candidate,   batch(t1, f0, f0, f0, f0, t1, a0, t1, f0)},
     recovery_case{"@tail_misplaced",      conflict,    batch(t1, f0, f0, f0, f0, t1, a0, f0, xx)},
     recovery_case{"@tail_out_of_order",   conflict,    batch(t1, f0, f0, f0, f0, f0, a0, xx, xx)},
-    // At or after a sealed root, whose cold extent is not read: the seal's
-    // end left the slot out, and its decision discarded the PREPARE. Out of
-    // WAL order, it is a conflict like any other.
+    // At or after a sealed root: the seal's end left the slot out, and its
+    // decision discarded the PREPARE.
     recovery_case{"@excluded",            discarded,   batch(t1, t1, a0, a0, a0, t1, a0, a0, a0)},
     recovery_case{"@excluded_out_of_order", conflict,  batch(t1, t1, a0, a0, a0, f0, a0, a0, a0)},
     // A block without a surviving PREPARE: ordinary for a segment-placed

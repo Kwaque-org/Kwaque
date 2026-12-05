@@ -195,10 +195,9 @@ inline std::string assigned_wire(
     body += records;
     return frame(std::move(body), 2, h);
 }
-// The submission an assigned child is assigned from: a family-1 envelope
-// whose fixed body lacks the child's 16-byte span, with the same records.
-// Assigning it at the child's base with the child's binding gives the child
-// back, header and checksums included.
+// The submission an assigned child is assigned from: a family-1 envelope whose
+// fixed body lacks the child's 16-byte span. Assigning it at the child's base
+// with the child's binding gives the child back.
 inline std::string submitted_of(std::string_view assigned) {
     const auto h = static_cast<std::size_t>(get(assigned, 10, 2));
     std::string body{assigned.substr(h)};
@@ -209,7 +208,6 @@ inline std::string submitted_of(std::string_view assigned) {
         - model::submitted_batch_fixed_bytes.value());
     return frame(std::move(body), 1, 32);
 }
-// The binding the fixture children carry, at `generation`.
 inline model::producer_stream_binding
 child_binding(std::uint64_t generation = 1, std::uint8_t segment = 0x30) {
     return model::producer_stream_binding::make(
@@ -266,8 +264,7 @@ inline std::int64_t max_record_time(std::string_view child) {
     }
     return base + latest;
 }
-// Stamps unless given: an append time of 1 ns and the data start, which
-// certifies nothing.
+// Stamps unless given: an append time of 1 ns and the data start.
 inline std::string block_wire(
   std::string child = assigned_wire(),
   segment_block_expectation expected = block_expected(),

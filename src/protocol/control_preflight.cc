@@ -32,9 +32,8 @@ public:
         return codec::error{code, context_.family, field, context_.origin + at};
     }
 
-    // Unlike canonical raw integers, legal non-minimal encodings are accepted.
-    // Check final bits before shifting and never read beyond the current
-    // region.
+    // Legal non-minimal encodings are accepted. Check final bits before
+    // shifting and never read beyond the current region.
     codec::result<std::uint64_t> varint(std::size_t end, unsigned bits) {
         std::uint64_t value = 0;
         for (unsigned shift = 0; shift < bits; shift += 7U) {

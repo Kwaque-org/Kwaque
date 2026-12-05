@@ -31,8 +31,7 @@ struct local_recovery_generation final {
     // Only the index is missing or damaged: derived state that can be rebuilt
     // from data. Missing or damaged mandatory evidence is an error instead.
     std::optional<runtime::operation_error> index_rebuild;
-    // A sealed publication's extent and times, read from its sealed root
-    // under the pin the open takes. Absent for any other state.
+    // A sealed publication's extent and times. Absent for any other state.
     std::optional<segment_immutable_expectation> sealed;
     std::optional<boundary_times> sealed_times;
 };
@@ -45,7 +44,6 @@ namespace detail {
 validate_recovery_publication(const local_object_publication&);
 // Each root's context from independent state only: the verified history, the
 // publication's own references and, for an index, the sealed root they pin.
-// Nothing is taken from the root bytes the open authenticates.
 [[nodiscard]] runtime::result<std::vector<local_bundle_context>>
 recovery_root_contexts(
   const local_device_spec& spec,
@@ -56,10 +54,9 @@ recovery_root_contexts(
 } // namespace detail
 
 namespace detail {
-// The sealed root `root` names: read once from the segment's data file and
-// verified against its reference under `history`, its handle and file closed
-// whatever the read answers. wrong_context when the root there is not a
-// sealed one.
+// The sealed root `root` names, read once from the segment's data file and
+// verified against its reference under `history`. wrong_context when the
+// root there is not a sealed one.
 template<runtime::file_system_backend Backend>
 seastar::future<runtime::result<sealed_footer>> read_sealed_root(
   Backend& files,
@@ -117,8 +114,7 @@ seastar::future<runtime::result<sealed_footer>> read_sealed_root(
 }
 
 // open_recovery_generation once the segment is loaded and its publication
-// selected: validates the publication's state against its pins and opens
-// them through the generation owner.
+// selected.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<local_recovery_generation>> open_recovery_pins(
   Backend& files,
@@ -219,9 +215,7 @@ seastar::future<runtime::result<local_recovery_generation>> open_recovery_pins(
 // Selects the segment's publication by its fixed path, validates its state
 // against its pins, and opens its boundary and roots through the generation
 // owner: each boundary and root must match its pinned identity and position
-// exactly, so a correct checksum on the wrong object, digest, page or
-// position rejects. The descriptor and origin are the independent catalog
-// entry; nothing is inferred from names. Reads only.
+// exactly. Reads only.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<local_recovery_generation>>
 open_recovery_generation(

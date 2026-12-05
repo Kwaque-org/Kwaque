@@ -18,11 +18,9 @@ inline constexpr std::uint64_t zero_write_chunks = 64;
 // so its size, not the zero-written range, bounds the backing.
 [[nodiscard]] bytes::fragmented_buffer make_zero_chunk(byte_count size);
 
-// Zero-writes [begin, end). A range aligned to the file's writes and starting
-// at or past its end is zeroed in place where the file system and device
-// offer it; otherwise through bounded runtime writes of at most
-// zero_write_chunks shares of chunk, which is borrowed until completion. The
-// bytes are the same either way.
+// Zero-writes [begin, end), in place where the file system and device offer
+// it; otherwise through bounded runtime writes of at most zero_write_chunks
+// shares of chunk, which is borrowed until completion.
 [[nodiscard]] seastar::future<runtime::result<void>> zero_fill(
   runtime::file& file,
   bytes::fragmented_buffer& chunk,
@@ -32,10 +30,8 @@ inline constexpr std::uint64_t zero_write_chunks = 64;
 
 // Allocates [begin, end) whole, then zero-writes it (zero_fill()) and
 // flushes it under `metadata`, so that its blocks are written extents inside
-// the file's size: the whole range first, since the zero writes alone
-// fragment the file into many small extents. The first step that fails is
-// answered, and nothing after it is tried; its caller keeps what fails the
-// device as it keeps any failure of its own steps.
+// the file's size. The first step that fails is answered, and nothing after
+// it is tried.
 [[nodiscard]] seastar::future<runtime::result<void>> zero_range(
   runtime::file& file,
   bytes::fragmented_buffer& chunk,

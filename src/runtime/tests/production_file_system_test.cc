@@ -467,9 +467,7 @@ SEASTAR_TEST_CASE(production_directory_cursor_can_close_before_first_next) {
       });
 }
 
-// A directory kept open to be synced takes no listing slot: more of them
-// stay open and sync than may list at once. A cursor takes its slot with its
-// first page and gives it back only once it and that page are gone.
+// A directory kept open to be synced takes no listing slot.
 SEASTAR_TEST_CASE(
   production_directory_cursor_takes_its_slot_with_the_first_page) {
     return seastar::tmp_dir::do_with(
@@ -498,9 +496,7 @@ SEASTAR_TEST_CASE(
               auto refused = co_await held[listing].next({});
               BOOST_REQUIRE(!refused.has_value());
               BOOST_CHECK(refused.error().code() == kwaque::errc::queue_full);
-              // The refusal latched nothing, and syncing needs no slot.
               BOOST_CHECK((co_await held[listing].sync()).has_value());
-              // A closed cursor's page still holds its slot.
               BOOST_REQUIRE((co_await held[0].close()).has_value());
               BOOST_CHECK(!(co_await held[listing].next({})).has_value());
               pages[0].reset();
@@ -645,8 +641,7 @@ SEASTAR_TEST_CASE(
           BOOST_CHECK(!files.verified_directory(name(root / "c" / "b")));
           BOOST_CHECK(files.verified_directory(name(root / "c")));
 
-          // Bounded: an overlong path is never remembered, and many entries
-          // displace older ones without losing the latest.
+          // Bounded: an overlong path is never remembered.
           const auto overlong = "/" + std::string(300, 'x');
           files.remember_directory(overlong);
           BOOST_CHECK(!files.verified_directory(overlong));

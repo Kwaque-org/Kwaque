@@ -14,14 +14,10 @@
 
 namespace kwaque::storage::testing {
 
-// Nanoseconds kept in one histogram of fixed size and written an interval at
-// a time. When an interval ends, its buckets that hold anything are kept and
-// the histogram is cleared, so the run's distribution is the sum of its
-// intervals and its total is every value recorded; nothing is reset by
-// reading it. The range is 1,024 ns to 2^36 ns (about 69 s); each power of
-// two is cut into 512 buckets, so a bucket is at most 0.2% of its lower
-// limit wide. A value below the range counts in the first bucket and one
-// above it in the last, which has no upper limit.
+// Nanoseconds in one fixed-size histogram, written an interval at a time: the
+// run's distribution is the sum of its intervals. The range is 1,024 ns to 2^36
+// ns, each power of two cut into 512 buckets; values outside it count in the
+// first or last bucket.
 class interval_histogram final {
 public:
     using buckets = seastar::metrics::internal::
@@ -37,8 +33,7 @@ public:
     static constexpr std::size_t maximum_values = (128 * 1024 - 64)
                                                   / sizeof(kept);
 
-    // Room for `values` values, in intervals of `period` nanoseconds counted
-    // from `epoch`. Everything it needs is allocated here.
+    // Everything it needs is allocated here.
     interval_histogram(
       std::uint64_t epoch, std::uint64_t period, std::size_t values)
       : current_(std::make_unique<buckets>())

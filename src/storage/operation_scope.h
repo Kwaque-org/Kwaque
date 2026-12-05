@@ -102,10 +102,8 @@ public:
           });
     }
 
-    // Bind at startup to the environment's early stop notification. Accepted
-    // work retains this scope's independent task lifetime and file intents.
-    // Wake must synchronously notify the already-running consumer; it must not
-    // launch replacement workers or acquire a new runtime/workload lease.
+    // Binds to the early stop notification at startup. Wake must notify the
+    // running consumer synchronously, never launch workers or take leases.
     [[nodiscard]] runtime::result<void>
     bind_shutdown(seastar::abort_source& source, wake_type wake) {
         assert_current();

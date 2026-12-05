@@ -173,9 +173,8 @@ void hashes(const script& input) {
     if (input.initially_aborted()) {
         abort.request_abort_ex(std::make_exception_ptr(17));
     }
-    // A queued abort may run after publication on a ready path. Either a
-    // correct published value or a typed abort is valid; this is not a proof
-    // of actual suspension, which has separate deterministic coverage.
+    // A queued abort may run after publication on a ready path: either a
+    // correct value or a typed abort is valid.
     const auto results = with_queued_abort(abort, input.queued_abort(), [&] {
         auto crc = codec::crc32c_cooperatively(
                      std::move(crc_input), work, seed, anchor)
@@ -377,8 +376,7 @@ void collections(const script& input) {
     require(decoded && *decoded == item_count{count});
     require(
       inserted == count && parser.at_end() && parser.checkpoint_depth() == 0);
-    // The successful constructor transfers disposal to this caller. Keep it
-    // on the same work account after the verification child has completed.
+    // Disposal is this caller's, on the same work account.
     while (!result->empty()) {
         work.drain(byte_count{2U * sizeof(entry)}, item_count{2}).get();
         result->pop_front();
@@ -445,7 +443,7 @@ void exercise(const std::vector<char>& bytes) {
         break;
     }
     // Keep the original dispatch for every byte, including older reproductions
-    // using this marker. The envelope exercise adds separately joined work.
+    // using this marker.
     if (input.control[0] == 4U) {
         envelopes(input);
     }

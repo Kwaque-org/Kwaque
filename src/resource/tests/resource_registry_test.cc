@@ -75,7 +75,6 @@ SEASTAR_TEST_CASE(
         auto original_workload = manager.acquire_workload(
           workload_class::metadata);
         auto moved_workload = std::move(original_workload);
-        // A moved-from lease is deliberately invalid and must reject access.
         // NOLINTNEXTLINE(bugprone-use-after-move)
         BOOST_CHECK_THROW(
           static_cast<void>(original_workload.scheduling_group()),
@@ -226,8 +225,7 @@ struct group_specific_failure {
 SEASTAR_TEST_CASE(resource_registry_rolls_back_inside_native_group_creation) {
     const auto shards = seastar::this_smp_shard_count();
     BOOST_REQUIRE_LE(shards, probe_shards);
-    // The first key must be constructed before the second throws, so rollback
-    // must destroy real initialized state as well as release the group slot.
+    // The first key must be constructed before the second throws.
     co_await seastar::scheduling_group_key_create(
       seastar::make_scheduling_group_key_config<group_specific_lifetime>());
     co_await seastar::scheduling_group_key_create(
@@ -265,8 +263,7 @@ SEASTAR_TEST_CASE(resource_registry_rolls_back_inside_native_group_creation) {
               live_group_specifics[shard].load(), baseline[shard]);
         }
     }
-    // A second creation may wait behind failed construction. It must observe
-    // the fully restored shard set, not reuse a slot during remote teardown.
+    // A second creation may wait behind failed construction.
     failed_group_shard.store(shards - 1U);
     group_constructor_failures.store(0);
     auto first = seastar::create_scheduling_group("failed_parallel_group", 100);
@@ -358,9 +355,7 @@ SEASTAR_TEST_CASE(native_group_allocation_failure_restores_every_shard) {
         bool reached_success = false;
         for (std::size_t point = 0; point < 512; ++point) {
             std::optional<seastar::scheduling_group> group;
-            // Allocate the names before arming injection. Both are longer than
-            // the inline string capacity, so a copy in a noexcept forwarding
-            // overload would terminate instead of returning a failed future.
+            // Allocate the names before arming injection.
             seastar::sstring name{"allocation_probe"};
             seastar::sstring short_name{"allocation_short_probe"};
             auto& injector = seastar::memory::local_failure_injector();

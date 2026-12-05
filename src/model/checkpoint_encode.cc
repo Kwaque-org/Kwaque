@@ -22,8 +22,7 @@ using bytes::fragmented_buffer;
 using bytes::fragmented_buffer_builder;
 using detail::checkpoint_error;
 
-// Uniform tails give an exact backing bound. Descriptor storage is reserved
-// once before appending; no per-cursor allocation or growing metadata array.
+// Uniform tails give an exact backing bound.
 codec::result<bytes::fragmented_buffer_builder_config> body_staging(
   byte_count body,
   const codec::limits& policy,

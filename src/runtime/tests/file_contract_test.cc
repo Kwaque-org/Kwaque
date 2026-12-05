@@ -331,7 +331,6 @@ TEST(FileContractTest, SpaceSamplesCheckUnitsSentinelsAndOrdering) {
       file_system_space::from_blocks(1, maximum - 1, 0, 0, false, 0, 0));
     EXPECT_FALSE(
       file_system_space::make(byte_count{maximum}, {}, {}, false, 0, 0));
-    // Inodes: the count and what is left of it, zero when it says nothing.
     EXPECT_EQ(sample->inodes(), 0U);
     EXPECT_EQ(sample->free_inodes(), 0U);
     const auto counted = file_system_space::from_blocks(
@@ -380,12 +379,8 @@ TEST(FileContractTest, FileFailureDetailsPreserveRealCausesWithoutGuessing) {
         std::error_code{EDQUOT, std::system_category()},
         kwaque::errc::resource_exhausted,
         file_failure_detail::quota},
-      // What the block layer answers a dispatched write or flush for a
-      // device that timed out, a medium, target, transport or protection
-      // error, a reservation conflict or a command past its duration limit,
-      // and what a file system answers when it finds itself damaged: the
-      // device failed. A named detail fixes the code, as a failure injected
-      // with it carries it.
+      // What the block layer or a damaged file system answers: the device
+      // failed. A named detail fixes the code.
       sample{
         std::error_code{ETIMEDOUT, std::system_category()},
         kwaque::errc::io_failure,

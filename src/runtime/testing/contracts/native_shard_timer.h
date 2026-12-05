@@ -10,7 +10,6 @@
 // run a store natively.
 namespace kwaque::runtime::testing {
 
-// The shard's deadlines on the production alarm.
 using native_deadlines
   = basic_deadlines<production::alarm, production::monotonic_clock>;
 // The production timer with the shard's deadlines beside it: what a store's

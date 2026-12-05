@@ -13,8 +13,8 @@ error framing_error(
       reason, context.family, static_cast<std::uint16_t>(field), position};
 }
 
-// The only owner here is the header alias. Keep its cleanup outside the try
-// block so native failures cannot bypass joined teardown. No body is shared.
+// Keep the header alias's cleanup outside the try block so native failures
+// cannot bypass joined teardown.
 seastar::future<result<void>> check_header(
   bytes::fragmented_buffer_parser& input,
   byte_count header_bytes,
@@ -130,7 +130,7 @@ seastar::future<result<envelope_body_extent>> native_inspect(
         co_return codec::failure(ready.error());
     }
     // Header integrity now permits interpreting the family and compatibility
-    // fields. None of these checks allocates a body or invokes its decoder.
+    // fields.
     const auto writer_anchor = framing_error(
       errc::success, context, envelope_field::writer_version, *start + 6);
     const auto minimum_reader_anchor = framing_error(
@@ -229,8 +229,8 @@ seastar::future<result<envelope_body_extent>> native_inspect(
         co_return codec::failure(
           allocation_cost_error(crc_input.error(), body_context, body_start));
     }
-    // This existing driver consumes and drains its alias before completion.
-    // Its descriptor reservation can be reused only after the awaited call.
+    // This driver drains its alias; its descriptor reservation is reusable only
+    // after the awaited call.
     const auto checksum = co_await google_crc32c_cooperatively(
       std::move(*crc_input), work, 0, body_anchor);
     if (!checksum) {

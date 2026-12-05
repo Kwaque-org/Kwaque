@@ -33,7 +33,6 @@
 
 namespace {
 
-// A value a call may carry between shards.
 struct shard_sum final {
     std::uint64_t value;
 };
@@ -129,12 +128,10 @@ SEASTAR_TEST_CASE(each_call_runs_as_its_target_and_answers_on_the_caller) {
           *target,
           target->shards().invoke_on(
             shard, seastar::default_smp_service_group(), [&target] {
-                // The backend's per-shard parts answer for this shard.
                 BOOST_CHECK(target->owner().is_current());
                 return virtual_index();
             }));
         BOOST_CHECK_EQUAL(ran_as, shard);
-        // The answer arrives as the caller.
         BOOST_CHECK_EQUAL(virtual_index(), 0U);
     }
     co_await stop(*target);
@@ -160,9 +157,8 @@ SEASTAR_TEST_CASE(invoke_on_owner_runs_as_the_owner_and_keeps_its_arguments) {
     co_await stop(*target);
 }
 
-// Each virtual shard mints from its own stream, keyed by the environment,
-// its incarnation and the shard (incarnation × 8 + shard), so no two shards
-// or lives share an identity.
+// Each virtual shard mints from its own stream keyed by incarnation × 8 +
+// shard, so no two shards or lives share an identity.
 SEASTAR_TEST_CASE(each_shard_and_life_mints_its_own_identities) {
     using octets = std::array<std::uint8_t, runtime::identity_entropy_bytes>;
     std::set<octets> seen;
@@ -272,7 +268,6 @@ SEASTAR_TEST_CASE(timers_and_deadlines_belong_to_their_shard) {
             const auto slept = co_await target->timer().sleep_until(
               monotonic_time{now + 5 * millisecond}, abort);
             BOOST_CHECK(slept.has_value());
-            // The sleep resumed as this shard.
             BOOST_CHECK_EQUAL(virtual_index(), 3U);
             runtime::unit_queue queue{0};
             const auto waited = co_await queue.wait(
@@ -289,7 +284,7 @@ SEASTAR_TEST_CASE(timers_and_deadlines_belong_to_their_shard) {
 }
 
 // A virtual shard numbers, rate-bounds and stamps its own events in its own
-// log, as a shard's own sink does.
+// log.
 SEASTAR_TEST_CASE(each_shard_numbers_and_bounds_its_own_events) {
     auto target = make(2);
     co_await start(*target);
@@ -396,7 +391,6 @@ SEASTAR_TEST_CASE(a_pair_keeps_admission_order_unless_reordering_is_on) {
         reordered_with += co_await second_runs_first(seed, true) ? 1U : 0U;
     }
     BOOST_CHECK_EQUAL(reordered_without, 0U);
-    // Both orders occur across seeds.
     BOOST_CHECK_GT(reordered_with, 0U);
     BOOST_CHECK_LT(reordered_with, 48U);
 }

@@ -18,10 +18,9 @@ inline constexpr std::chrono::seconds header_timeout{5};
 inline constexpr std::chrono::seconds exchange_timeout{15};
 inline constexpr std::size_t metrics_snapshot_bytes = 640_KiB;
 // Snapshot caps count only enabled series, so they do not grow with the shard
-// count. The metric schema budgets each shard at three quarters of each cap.
+// count.
 inline constexpr std::size_t metrics_snapshot_families = 256;
 inline constexpr std::size_t metrics_snapshot_series = 1024;
-// The metric schema budgets every shard against these three quarters.
 static_assert(metric_shard_families_cap * 4U == metrics_snapshot_families * 3U);
 static_assert(metric_shard_series_cap * 4U == metrics_snapshot_series * 3U);
 // Unaggregated exposition is about 18 KiB per shard and is streamed rather
@@ -31,8 +30,7 @@ inline constexpr std::size_t metrics_response_bytes_per_shard = 128_KiB;
 // lifetime its connection is allowed.
 inline constexpr std::chrono::milliseconds metrics_snapshot_wait
   = exchange_timeout;
-// A scrape retains one foreign pointer and a bounded number of iterator
-// positions per shard; it submits only one cross-shard collection at a time.
+// A scrape submits only one cross-shard collection at a time.
 inline constexpr std::size_t max_scrape_shards = 1024;
 inline constexpr float scheduling_shares = 100.0F;
 

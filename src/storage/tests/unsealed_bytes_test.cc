@@ -13,10 +13,7 @@
 #include <vector>
 
 // A shard's unsealed bytes at the scales a shard runs at, with the policy
-// alone: each segment a share, each group a write, each tell a roll whose
-// seal takes a while, the told segment taking no more appends and its
-// successor taking them. What a segment table does with the same calls is
-// checked through the table by its own contract.
+// alone.
 namespace {
 using namespace kwaque;
 using namespace kwaque::storage;
@@ -32,9 +29,8 @@ struct segment final {
     std::uint64_t told_bytes{0};
 };
 
-// One shard: writable segments in a ring, each taking appends while untold;
-// a told one is followed by a fresh successor in its place, and is sealed,
-// leaving the sums, once the shard has appended `seal_bytes` more.
+// One shard: writable segments in a ring; a told one is followed by a fresh
+// successor and sealed once the shard has appended `seal_bytes` more.
 class shard final {
 public:
     shard(
@@ -48,7 +44,6 @@ public:
             add();
     }
 
-    // A group of `bytes` to the writable segment at `at`.
     void append(std::size_t at, std::uint64_t bytes) {
         auto& to = *live_[at];
         appended_ += bytes;
@@ -81,7 +76,6 @@ public:
     [[nodiscard]] const segment& live(std::size_t at) const noexcept {
         return *live_[at];
     }
-    // Whether a segment may be told: untold and at least the floor.
     [[nodiscard]] bool tellable() {
         return bytes_.largest(all_, [](const segment& one) {
             return &one.share;
@@ -140,13 +134,8 @@ private:
 };
 } // namespace
 
-// 64 segments taking appends evenly against a 4 GiB target: the untold
-// bytes pass the target by no more than one group while a segment that may
-// be told holds the floor, and by no more than the writable segments at the
-// floor otherwise (64 of 128 MiB is 8 GiB: until segments reach it, none
-// may be told); and all of them pass the larger of the two by no more than
-// one group and what the shard appended while the seals it asked for ran.
-// Each segment is told once, none below the floor.
+// The untold bytes pass the target by no more than one group while a segment
+// may be told; each segment is told once, none below the floor.
 SEASTAR_THREAD_TEST_CASE(unsealed_bytes_track_the_target) {
     constexpr std::uint64_t group = mib;
     constexpr std::uint64_t target = 4_GiB;
@@ -167,11 +156,8 @@ SEASTAR_THREAD_TEST_CASE(unsealed_bytes_track_the_target) {
         BOOST_REQUIRE_GE(told, minimum_restart_roll_bytes.value());
 }
 
-// 1,024 segments taking appends evenly against a 160 MiB target, a shard's
-// share at 64 shards: no segment is told below 128 MiB, and the shard rolls
-// for its target at most once for each 128 MiB it appends. With no floor
-// the largest would be told at about twice the target over the writable
-// segments, a third of a MiB.
+// No segment is told below 128 MiB, and the shard rolls at most once for each
+// 128 MiB it appends.
 SEASTAR_THREAD_TEST_CASE(unsealed_bytes_never_roll_below_the_floor) {
     constexpr std::uint64_t group = mib;
     constexpr std::uint64_t target = 160 * mib;
@@ -186,11 +172,7 @@ SEASTAR_THREAD_TEST_CASE(unsealed_bytes_never_roll_below_the_floor) {
     BOOST_CHECK_EQUAL(one.told_twice(), 0U);
 }
 
-// 64 idle segments above the floor, largest first, and one small one
-// taking appends: each time the untold bytes pass the target the largest
-// idle one is told, so they are told largest first, and never the small
-// one, where telling only the segment that writes would tell the small one
-// alone.
+// Idle segments are told largest first, never the small one taking appends.
 SEASTAR_THREAD_TEST_CASE(unsealed_bytes_tell_idle_segments_largest_first) {
     constexpr std::uint64_t target = 4_GiB;
     shard one{1, target, minimum_restart_roll_bytes.value(), 1_GiB};
@@ -214,9 +196,7 @@ SEASTAR_THREAD_TEST_CASE(unsealed_bytes_tell_idle_segments_largest_first) {
     BOOST_CHECK_EQUAL(one.told_twice(), 0U);
 }
 
-// A restart whose recovered segments hold the whole target tells no
-// segment that takes appends until those alone pass the target: what was
-// recovered counts as told.
+// What was recovered counts as told.
 SEASTAR_THREAD_TEST_CASE(unsealed_bytes_count_recovered_as_told) {
     constexpr std::uint64_t target = 1_GiB;
     shard one{4, target, minimum_restart_roll_bytes.value(), 64 * mib};
@@ -232,8 +212,6 @@ SEASTAR_THREAD_TEST_CASE(unsealed_bytes_count_recovered_as_told) {
     BOOST_CHECK_GT(one.appended(), target);
 }
 
-// What a segment's writer tells allocates nothing, with every allocation
-// set to fail where the build can make it fail.
 SEASTAR_THREAD_TEST_CASE(unsealed_bytes_written_allocates_nothing) {
     unsealed_bytes bytes{byte_count{64 * mib}, byte_count{mib}};
     std::vector<unsealed_share> shares(16);

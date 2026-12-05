@@ -43,7 +43,6 @@ enum class wal_scan_stop : std::uint8_t {
     unwritten,
     // A prefix, header or PREPARE extends past the file end.
     torn,
-    // A header or body checksum does not match.
     corrupt,
     // Garbage, or an integrity-valid PREPARE with malformed content.
     malformed,
@@ -78,20 +77,16 @@ struct wal_scanned_prepare final {
     // Its claims are as its checksums keep them, and only its stamps are
     // evidence: of this file's certified end and its target's.
     bool survival{false};
-    // Its WAL file's data start, which decoding it again needs beside its
-    // incarnation, the file's alignment and its replay profile (`prepare`).
+    // Its WAL file's data start, which decoding it again needs.
     runtime::file_position data_start{};
 };
 
 // One scanned file. A rotated file's predecessor cursor in its successor
 // sealed its prefix after a completed barrier, so anything but `end` there is
 // damage to certified bytes. The head has no such record: where its content
-// stops says nothing about whether those bytes were ever certified. Where a
-// scan begins in any file, the checkpoint cutoff, is certified all the same:
-// a file shorter than it, or than its sealed end, is refused, never scanned.
+// stops says nothing about whether those bytes were ever certified.
 struct wal_file_scan final {
     model::wal_incarnation_id incarnation;
-    // Its layout, from its descriptor: what decoding its PREPAREs needs.
     storage_alignment alignment;
     replay_profile profile;
     runtime::file_position data_start;
@@ -112,17 +107,14 @@ struct wal_file_scan final {
     wal_scan_stop stop{wal_scan_stop::end};
     std::optional<codec::error> cause;
     // A rotated file's bytes after its sealed end, which are never content.
-    // Only the envelope prefix at the sealed end is examined: the slack is
-    // nonzero unless that prefix reads as zeros, so slack shorter than a
-    // prefix counts as nonzero. It is reported, never acted on.
+    // Only the envelope prefix at the sealed end is examined. It is reported,
+    // never acted on.
     byte_count slack;
     bool nonzero_slack{false};
 };
 
 enum class wal_scan_verdict : std::uint8_t {
-    // Every rotated file's sealed prefix scanned intact.
     intact,
-    // Damage inside a rotated file's sealed prefix; scanning stopped there.
     corrupt,
 };
 struct wal_scan_result final {
@@ -133,7 +125,6 @@ struct wal_scan_result final {
     // The chain's files by name, oldest first: all of them, or the oldest
     // that fit when the chain has more than a shard may hold.
     retained_wal chain;
-    // How many files the chain has.
     std::uint64_t chain_files{0};
     // The end of the head's content; a successor's predecessor cursor names
     // exactly this. Absent for a store whose WAL was never activated.
@@ -143,23 +134,17 @@ struct wal_scan_result final {
 struct wal_scan_limits final {
     local_store_io_limits metadata{};
     scan_reader_limits reader{};
-    // One PREPARE decode beyond its input: aliases, validation scratch and
-    // decoded metadata. Reserved once for the scan.
+    // One PREPARE decode beyond its input, reserved once for the scan.
     byte_count working_bytes{8_MiB};
-    // The codec's own metadata ceiling. An object read across windows is
-    // shared fragment by fragment, so a large object's share descriptors
-    // outgrow a small allowance; this one covers the largest admitted object.
+    // The codec's own metadata ceiling, covering the largest admitted object.
     byte_count decode_metadata_bytes{1_MiB};
-    // Hash each resolved PREPARE's exact envelope for its visitor.
     bool digests{false};
     // Read the head on after its content, once, for intact PREPAREs of its
-    // incarnation: their stamps prove what they cover certified, and each is
-    // visited as a survival.
+    // incarnation: their stamps prove what they cover certified.
     bool prove{false};
-    // A WAL still written is read to here and no further: no file after this
-    // one's is read, and its file ends here for the scan, as though it were
-    // its sealed end, which ends its content. A writer issues its writes one
-    // at a time, so no complete write lies past one that is still running.
+    // A WAL still written is read to here and no further, as though it were
+    // its file's sealed end. A writer issues its writes one at a time, so no
+    // complete write lies past one that is still running.
     std::optional<local_wal_cursor> live_end{};
 
     [[nodiscard]] runtime::result<void> validate() const noexcept;
@@ -174,7 +159,6 @@ struct wal_chain_link final {
     runtime::file_position data_start;
 };
 
-// Per-PREPARE state the resolving decode reports back to the scan.
 struct wal_resolution final {
     model::wal_incarnation_id incarnation;
     storage_alignment alignment;
@@ -261,20 +245,16 @@ seastar::future<codec::result<wal_prepare_expectation>> resolve_wal_prepare(
       target.profile};
 }
 
-// Where a head's content ends and why. A write is certified only whole: its
-// last member, the one that sets ends_write, is intact. Members of a write
-// that stops before it are uncertified survivals, never content.
 struct wal_head_content final {
     runtime::file_position end;
     wal_scan_stop stop{wal_scan_stop::end};
     std::optional<codec::error> cause;
 };
 
-// Reads the head from `begin` to `end` up to its first damage, checking each
-// PREPARE's integrity and claims but decoding no child, and returns the end
-// of its last complete write. Zeros where a write would begin are unwritten
-// space; inside a write, or the file ending there, they are a tear. A begin
-// off the boundary is inside a write.
+// Reads the head from `begin` to `end` up to its first damage and returns
+// the end of its last complete write. Zeros where a write would begin are
+// unwritten space; inside a write, or the file ending there, they are a tear.
+// A begin off the boundary is inside a write.
 inline seastar::future<runtime::result<wal_head_content>> scan_wal_head_content(
   runtime::file& file,
   workload_budget& budget,
@@ -397,10 +377,8 @@ inline seastar::future<runtime::result<wal_head_content>> scan_wal_head_content(
 
 // Reads a head after its content to the reader's end, once, for intact
 // PREPAREs of its incarnation at their own positions: each raises the
-// file's proven end by its WAL stamp and is visited as a survival. An object
-// whose header checksum holds is passed over by that verified length, and
-// anything else at the next alignment boundary, where a write can begin.
-// False once the visitor stops.
+// file's proven end by its WAL stamp and is visited as a survival. False
+// once the visitor stops.
 template<typename Visitor>
 seastar::future<runtime::result<bool>> probe_wal_head(
   scan_reader& reader,
@@ -500,18 +478,14 @@ seastar::future<runtime::result<bool>> probe_wal_head(
 // end: any damage there is corruption of certified bytes and stops the scan.
 // A file shorter than its sealed end, or than the cutoff inside it, the
 // head's included, lost certified bytes: the scan is refused (wrong_context,
-// which a restart takes as a corrupt store) before anything of it is read,
-// as the chain walk refuses it. The head is scanned to its first damage,
-// which ends its content without changing any byte; its content is its whole
-// writes before that damage, found by a first pass over their claims, and a
-// write that stops before its ends_write member is not content. Each
-// PREPARE's claimed target is resolved through `resolve` before its full
-// contextual decode; `resolve(const segment_context&)` returns
-// future<result<optional<wal_target>>> from independent catalog state, with
-// nullopt for an unknown target and an error for an unavailable one.
-// `resolve` stays alive and exclusive until joined completion. Visitors
-// borrow their argument through a joined call; prepare visitors return
-// future<result<bool>> (false stops), file visitors future<result<void>>.
+// which a restart takes as a corrupt store) before anything of it is read.
+// The head is scanned to its first damage, which ends its content without
+// changing any byte; a write that stops before its ends_write member is not
+// content. `resolve(const segment_context&)` returns
+// future<result<optional<wal_target>>>, with nullopt for an unknown target
+// and an error for an unavailable one; it stays alive and exclusive until
+// joined completion. Prepare visitors return future<result<bool>> (false
+// stops), file visitors future<result<void>>.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
@@ -590,7 +564,6 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
         output.complete = true;
         co_return output;
     }
-    // The walk ran from the head down; the names go oldest first.
     output.chain_files = chain.size();
     for (std::size_t named = chain.size(); named != 0; --named)
         if (!output.chain.extend(chain[named - 1].incarnation)) break;
@@ -656,12 +629,6 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                     break;
                 }
                 report.file_bytes = *size;
-                // A file shorter than its sealed end, or than where the scan
-                // begins in it, lost bytes that were certified: a durable
-                // cutoff never passes the WAL's durable end. The chain walk
-                // refused such a file before it was opened; one that is
-                // shorter now than the walk found it is refused the same way,
-                // never ended as a tear, the head's included.
                 if (
                   (link->sealed_end && link->sealed_end->value() > *size)
                   || report.begin.value() > *size) {
@@ -684,9 +651,6 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                     report.stop = wal_scan_stop::torn;
                     break;
                 }
-                // A rotated file's sealed end is a write's end. The head's
-                // content ends with its last complete write, found first,
-                // so no member of a later write is ever visited.
                 std::optional<detail::wal_head_content> content;
                 if (head && !bounded) {
                     state.reset(report.begin);
@@ -706,8 +670,6 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                     break;
                 }
                 reader = std::move(*made);
-                // The end of the last whole write the scan passed, and the
-                // WAL stamp of the last PREPARE, which never moves back.
                 auto write_end = report.begin;
                 auto stamp = link->data_start;
                 for (;;) {
@@ -727,8 +689,6 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                                       : slot->kind == scan_slot_kind::corrupt
                                         ? wal_scan_stop::corrupt
                                         : wal_scan_stop::malformed;
-                        // The head's content ended where the first pass
-                        // found its damage.
                         if (content && slot->kind == scan_slot_kind::end) {
                             report.stop = content->stop;
                             report.cause = content->cause;
@@ -899,7 +859,6 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                   || report.stop != wal_scan_stop::end
                   || report.file_bytes == link->sealed_end->value())
                     break;
-                // Slack is never content; only its first prefix is examined.
                 report.slack = byte_count{
                   report.file_bytes - link->sealed_end->value()};
                 co_await reader->close();
@@ -970,11 +929,10 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
 }
 
 // Resolves claimed targets against a caller-supplied catalog of expected
-// descriptors and headers: the independent catalog state. Each entry is
-// verified on its device through resolve_local_segment once and then reused.
-// A claim outside the catalog is unknown; a catalog entry missing from every
-// device, or on an unavailable device, is an error. Backend, ownership,
-// devices, catalog, budget and work outlive this object and the scan using it.
+// descriptors and headers. A claim outside the catalog is unknown; a catalog
+// entry missing from every device, or on an unavailable device, is an error.
+// Backend, ownership, devices, catalog, budget and work outlive this object
+// and the scan using it.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 class local_wal_target_catalog final {
 public:
@@ -993,8 +951,6 @@ public:
       workload_budget& budget,
       local_store_io_limits limits,
       codec::cooperative_work& work) {
-        // The placements, and the entries' places in their segments'
-        // canonical order, each a table in fragments.
         const auto resolved = chunked_allocation_charge(
           budget, catalog.size(), sizeof(std::optional<wal_target>));
         const auto order = chunked_allocation_charge(
@@ -1060,8 +1016,7 @@ public:
         co_return resolved_[i];
     }
     // Entry `index` as the caller already located it through
-    // resolve_local_segment: it is not resolved again. Only a placement of
-    // that entry's segment, alignment and profile is taken.
+    // resolve_local_segment: it is not resolved again.
     [[nodiscard]] runtime::result<void>
     located(std::size_t index, const wal_target& value) noexcept {
         if (index >= catalog_.size())

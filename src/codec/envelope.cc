@@ -36,8 +36,6 @@ result<void> validate_prefix_work(
     return {};
 }
 
-// The fixed prefix is already present/representable. No family lookup or
-// variable input access occurs during this admission calculation.
 result<void> validate_prefix_extents(
   std::uint16_t header_bytes,
   std::uint32_t body_bytes,
@@ -173,7 +171,7 @@ result<encoded_envelope_prefix> encode_envelope_prefix(
         return codec::failure(valid.error());
     }
     // A forged enum value is a caller error, not permission to emit an unknown
-    // family. Read-side compatibility is deliberately absent from this leaf.
+    // family.
     const auto family = static_cast<std::uint16_t>(fields.family);
     const auto descriptor = lookup_format(family);
     if (!descriptor) {

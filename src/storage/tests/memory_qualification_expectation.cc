@@ -11,8 +11,6 @@ namespace kwaque::storage::qualification {
 
 // Encoding a sealed segment's expectation allocates nothing; decoding one
 // allocates its publication's roots and their contexts, one allocation each.
-// The in-memory expectation's size is reported beside the encoding's. A
-// segment's content leaf folds a batch with no allocation.
 void expectation_operation(std::string_view name) {
     if (name == "segment-leaf-fold") {
         const auto span = model::range_logical_span::make(

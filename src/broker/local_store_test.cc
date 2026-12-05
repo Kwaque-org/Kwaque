@@ -75,8 +75,7 @@ SEASTAR_TEST_CASE(local_store_native_bootstrap_and_control) {
                 const auto invalid = co_await ownership->validate(spec);
                 BOOST_REQUIRE(!invalid);
                 BOOST_CHECK(invalid.error().code() == errc::wrong_context);
-                // A root that is not there at all is the device gone, not
-                // found.
+                // A missing root is the device gone, not found.
                 std::filesystem::remove(root);
                 const auto gone = co_await ownership->validate(spec);
                 BOOST_REQUIRE(!gone);

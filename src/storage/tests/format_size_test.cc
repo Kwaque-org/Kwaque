@@ -67,9 +67,7 @@ auto placed(
       codec::limits::defaults(),
       owner);
 }
-// Checks one envelope inside a write against arithmetic written out here:
-// an ending envelope pads its end to the next boundary, a continuing one not
-// at all, and either is found only at its own position.
+// Checks one envelope inside a write against arithmetic written out here.
 void expect_placed(
   std::uint64_t position, std::uint64_t unpadded, std::uint64_t align) {
     using storage::envelope_placement;
@@ -227,8 +225,7 @@ TEST(StorageSizeTest, RetryPageCapacityCountsHeaderExtensionsAndAlignment) {
           layout(4096, 100, 384U * 160U, multiple, page),
           errc::resource_exhausted);
     }
-    // The same contents fit a larger owner; the page's whole-object cap is
-    // independently restrictive.
+    // The page's whole-object cap is independently restrictive.
     EXPECT_TRUE(layout(4096, 100, 408U * 160U, 512, ordinary));
 }
 
@@ -299,8 +296,7 @@ TEST(StorageSizeTest, LargestChildFitsAndOneAdditionalByteFails) {
 
 TEST(
   StorageSizeTest, MaximumSelectedWriterFitsButStandaloneCapIsNotFreeOverhead) {
-    // Complete assigned envelope: maximum header + fixed context + selected
-    // writer's largest record frame. The outer header has its own overhead.
+    // Maximum header + fixed context + selected writer's largest record frame.
     constexpr std::uint64_t child = 4096U + 184U + 8389659U;
     for (const std::uint64_t fixed : {120U, 136U}) {
         const auto result = layout(4096, fixed, child, 65536);

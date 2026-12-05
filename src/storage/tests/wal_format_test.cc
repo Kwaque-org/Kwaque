@@ -485,8 +485,7 @@ TEST(WalFormatTest, RelocatedPrepareFeedsSegmentWriterWithoutReencodingChild) {
           result.value.batch().info().context.submitted().binding().segment(),
           id<model::segment_id>(0x30));
         const auto original = result.value.batch().info();
-        // The block made from a PREPARE carries its append time and target
-        // stamp, so restart can make the same block again.
+        // The block carries its append time and target stamp, for restart.
         const auto stamps = result.value.stamps();
         auto child = std::move(result.value).release_batch();
         const auto block = encode_segment_block(
@@ -515,9 +514,7 @@ TEST(WalFormatTest, RelocatedPrepareFeedsSegmentWriterWithoutReencodingChild) {
     }
 }
 
-// Inside a WAL write the PREPAREs are contiguous; only the last sets
-// ends_write and pads to the next boundary. One padding value is accepted
-// per PREPARE, so the middle of a write never reads as its end.
+// Only a write's last PREPARE sets ends_write and pads.
 TEST(WalFormatTest, EndsWriteFlagDecidesThePaddingAtAnyPosition) {
     // 1113 + 423 ends exactly on a boundary.
     for (const std::uint64_t position :
@@ -563,8 +560,6 @@ TEST(WalFormatTest, EndsWriteFlagDecidesThePaddingAtAnyPosition) {
             EXPECT_EQ(
               decoded->value.wal_extent().end().value(),
               position + literal.size());
-            // The other flag value under the same bytes: its padding no
-            // longer agrees with the flag.
             auto flipped = literal;
             put(flipped, 32 + 126, ends ? 0U : 1U, 2);
             repair(flipped);
@@ -953,8 +948,7 @@ TEST(WalFormatTest, UsesOneParentCheckpointAndPreservesExistingMarks) {
     }
 }
 
-// Prebuild the abort exception so even the cancellation probe keeps the
-// allocator-profile callback nonallocating. There are no abort subscriptions.
+// Prebuilt, so the cancellation probe keeps the profile callback nonallocating.
 class prepared_abort_source final : public seastar::abort_source {
     std::exception_ptr stopped_{
       std::make_exception_ptr(seastar::abort_requested_exception{})};
@@ -994,8 +988,6 @@ TEST(WalFormatTest, CancellationAfterChildAndPaddingValidationPreventsCommit) {
           = decode_wal_prepare(input, wal_expected(), memory, work).get();
         if (!cancel) {
             ASSERT_TRUE(result.has_value());
-            // The final charge query measures the retained child only after
-            // complete model validation and every padding byte have passed.
             last = accounting_calls;
             ASSERT_GT(last, 0U);
             EXPECT_TRUE(input.at_end());
@@ -1065,10 +1057,7 @@ TEST(WalFormatTest, PreflightSharesContextAndGeometryWithoutConsumingTheChild) {
     EXPECT_EQ(
       flat(*encoded), wal_wire(assigned_wire(true, 48, true), expected));
 }
-// The bound plans the child's exact fragments. A child within the builder's
-// copy threshold is packed into one owner when the admitted prefix/padding
-// backing covers it; a larger child keeps its fragments and reaches the
-// planned ceiling exactly. extra = 1 crosses the ceiling in both shapes.
+// The bound covers the encoder's exact fragments at the fragment ceiling.
 TEST(WalFormatTest, GroupMemoryBoundCoversTheEncoderAtTheFragmentCeiling) {
     for (const bool packed : {true, false}) {
         for (const std::size_t extra : {0U, 1U}) {
@@ -1208,7 +1197,6 @@ TEST(
     EXPECT_TRUE(unrouted.seen.empty());
     EXPECT_EQ(left.value(), 0U);
 
-    // A resolver refusal is returned unchanged and consumes nothing.
     recorder refused{std::nullopt, errc::not_found};
     auto [missing, rest] = decode(wal_wire(), refused);
     ASSERT_FALSE(missing);
@@ -1216,7 +1204,6 @@ TEST(
     EXPECT_EQ(refused.seen.size(), 1U);
     EXPECT_EQ(rest.value(), 0U);
 
-    // Every claim is still compared with the selected context.
     auto moved = expected;
     moved.wal = wal_write_context::make(
                   expected.wal.incarnation(),

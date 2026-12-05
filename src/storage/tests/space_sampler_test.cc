@@ -59,10 +59,8 @@ local_device_spec whole_store() {
       {10, 9}};
 }
 
-// Three shards' device tables and what each owes, on one thread, with a
-// filesystem whose numbers the test sets. `between` runs once a pass, after
-// the first call of one kind and before the first of the other: between the
-// question and the reading, whichever comes first.
+// Three shards' device tables and what each owes, on one thread. `between`
+// runs once a pass: between the question and the reading.
 struct shards final {
     shards() {
         for (auto& table : tables)
@@ -121,8 +119,6 @@ struct shards final {
                  config)
           .value();
     }
-    // A provider of `kind` was called: the first call of the other kind in a
-    // pass runs `between` first.
     void step(int kind) {
         if (first == 0) {
             first = kind;
@@ -158,9 +154,8 @@ struct shards final {
 };
 } // namespace
 
-// Each shard is handed an even part of what the filesystem has after its
-// floor and after what every shard still owes. A shard promises only inside
-// its part, so what the shards promise together never passes what is there.
+// A shard promises only inside its part, so what the shards promise
+// together never passes what is there.
 SEASTAR_TEST_CASE(space_sampler_shares_under_several_shards) {
     shards store;
     store.owes = {byte_count{4_GiB}, byte_count{2_GiB}, byte_count{}};
@@ -176,8 +171,6 @@ SEASTAR_TEST_CASE(space_sampler_shares_under_several_shards) {
         BOOST_CHECK_EQUAL(store.share(shard).value(), 43_GiB / 3);
         BOOST_CHECK(store.state(shard) == device_state::healthy);
     }
-    // One shard promises a segment: it comes off that shard's part alone,
-    // and off everyone's at the next sample.
     BOOST_REQUIRE(store.tables[0]
                     ->choose(byte_count{10_GiB}, clock_type::now())
                     .has_value());
@@ -191,19 +184,14 @@ SEASTAR_TEST_CASE(space_sampler_shares_under_several_shards) {
     co_await sampler->sample();
     for (std::uint32_t shard = 0; shard != 3; ++shard)
         BOOST_CHECK_EQUAL(store.share(shard).value(), 33_GiB / 3);
-    // What the shards may promise and what they owe stay inside what the
-    // filesystem has after its floor.
     BOOST_CHECK_LE(3 * (33_GiB / 3) + 16_GiB, 50_GiB - 1_GiB);
 
-    // Another program takes the space: it shows at the next sample, and
-    // nothing new is promised.
     store.available = byte_count{12_GiB};
     co_await sampler->sample();
     for (std::uint32_t shard = 0; shard != 3; ++shard) {
         BOOST_CHECK_EQUAL(store.share(shard).value(), 0U);
         BOOST_CHECK(store.state(shard) == device_state::low);
     }
-    // It returns when there is room again.
     store.available = byte_count{50_GiB};
     co_await sampler->sample();
     for (std::uint32_t shard = 0; shard != 3; ++shard)
@@ -211,9 +199,7 @@ SEASTAR_TEST_CASE(space_sampler_shares_under_several_shards) {
     BOOST_CHECK_EQUAL(sampler->samples(), 4U);
 }
 
-// A filesystem that cannot be read, or a shard that cannot be asked what it
-// owes, leaves every shard with no share: the last good number is not used,
-// and the sampling goes on.
+// The last good number is not used, and the sampling goes on.
 SEASTAR_TEST_CASE(space_sampler_failed_sample_gives_no_shares) {
     shards store;
     auto sampler = store.sampler();
@@ -229,8 +215,7 @@ SEASTAR_TEST_CASE(space_sampler_failed_sample_gives_no_shares) {
     store.readable = true;
     co_await sampler->sample();
     BOOST_CHECK(store.state(1) == device_state::healthy);
-    // One shard does not answer: what it owes is unknown, so nothing is
-    // promised by anyone.
+    // What one shard owes is unknown, so nothing is promised by anyone.
     store.deaf = 1;
     co_await sampler->sample();
     BOOST_CHECK(!sampler->last(0).sampled);
@@ -240,7 +225,6 @@ SEASTAR_TEST_CASE(space_sampler_failed_sample_gives_no_shares) {
     store.deaf.reset();
     co_await sampler->sample();
     BOOST_CHECK(store.state(0) == device_state::healthy);
-    // A filesystem that turned read-only fails its devices on every shard.
     store.read_only = true;
     co_await sampler->sample();
     for (std::uint32_t shard = 0; shard != 3; ++shard)
@@ -249,8 +233,7 @@ SEASTAR_TEST_CASE(space_sampler_failed_sample_gives_no_shares) {
 }
 
 // Started, it samples every period from the shard's deadlines until it is
-// stopped: no sleep is made. A pass that throws is followed by a sample at the
-// next period, and the count of failed passes starts again.
+// stopped: no sleep is made.
 SEASTAR_TEST_CASE(space_sampler_samples_every_period) {
     shards store;
     space_sampler_config config;
@@ -289,9 +272,6 @@ SEASTAR_TEST_CASE(space_sampler_samples_every_period) {
     if (failed) std::rethrow_exception(failed);
 }
 
-// A pass that throws is counted, its shards handed nothing sampled, and the
-// next pass samples again; three in a row tell the internal failure, once,
-// whatever follows.
 SEASTAR_TEST_CASE(space_sampler_three_failed_passes_report_internal) {
     shards store;
     auto sampler = store.sampler();
@@ -322,9 +302,7 @@ SEASTAR_TEST_CASE(space_sampler_three_failed_passes_report_internal) {
     BOOST_CHECK(store.state(0) == device_state::healthy);
 }
 
-// Free inodes below a hundredth of the filesystem's mark its pool low on
-// every shard, with bytes to spare; a filesystem that reports no inodes is
-// never short of them.
+// A filesystem that reports no inodes is never short of them.
 SEASTAR_TEST_CASE(space_sampler_inodes_below_the_floor_are_low) {
     shards store;
     auto sampler = store.sampler();
@@ -346,14 +324,8 @@ SEASTAR_TEST_CASE(space_sampler_inodes_below_the_floor_are_low) {
     BOOST_CHECK(store.state(1) == device_state::healthy);
 }
 
-// A history of creations, writes and samples on three shards, with a write
-// or a creation between each pass's question and its reading. After every
-// step, what the shards still owe and may still promise together stays
-// inside what the filesystem has past its floor, so nothing is promised
-// twice, also for what files grew by during a sample; and a creation inside
-// a sample's window is placed whenever the shard's last share covers it. The
-// one excess is what a shard placed in a window beyond its new part, until
-// the next sample counts it among what that shard owes.
+// After every step what the shards still owe and may still promise together
+// stays inside what the filesystem has past its floor.
 SEASTAR_TEST_CASE(space_sampler_history_promises_nothing_twice) {
     for (std::uint32_t seed = 1; seed <= 32; ++seed) {
         BOOST_TEST_CONTEXT("seed " << seed) {
@@ -368,8 +340,6 @@ SEASTAR_TEST_CASE(space_sampler_history_promises_nothing_twice) {
             };
             std::vector<segment> segments;
             std::uint64_t used = store.capacity.value() / 2;
-            // Placed in the current sample's window, and what the last
-            // sample's windows placed beyond their shards' new parts.
             std::array<std::uint64_t, 3> windowed{};
             std::uint64_t excess = 0;
             // Each shard's share when the pass began, less what it placed in
@@ -389,9 +359,6 @@ SEASTAR_TEST_CASE(space_sampler_history_promises_nothing_twice) {
                 const auto bound = 1_GiB + stream.next() % (4 * 1_GiB);
                 const auto share = inside ? last[shard]
                                           : store.share(shard).value();
-                // A pool that went low takes nothing until a sample shows
-                // room for what it refused; one that is healthy takes what
-                // its share covers.
                 const bool healthy = store.state(shard)
                                      == device_state::healthy;
                 const auto chosen = store.tables[shard]->choose(
@@ -433,8 +400,6 @@ SEASTAR_TEST_CASE(space_sampler_history_promises_nothing_twice) {
                     << promised << " bytes past a floor of " << floor
                     << " with " << store.available.value() << " available");
             };
-            // Around each pass: the shares it began with, and what its
-            // windows placed beyond their shards' new parts.
             const auto begin_pass = [&] {
                 windowed = {};
                 for (std::uint32_t shard = 0; shard != 3; ++shard)

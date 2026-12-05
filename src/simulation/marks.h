@@ -13,8 +13,7 @@
 
 namespace kwaque::simulation {
 
-// How often each coverage mark was hit in one simulated run. Each run counts
-// its own; nothing is global and nothing registers itself.
+// How often each coverage mark was hit in one simulated run; nothing is global.
 class mark_counters final : public runtime::reactor_affine {
 public:
     explicit mark_counters(
@@ -80,8 +79,8 @@ private:
     std::uint64_t start_;
 };
 
-// The window for a product mark on a backend that counts marks. It does not
-// compile for a backend without marks.
+// The window for a product mark; it does not compile for a backend without
+// marks.
 template<typename Backend>
 requires Backend::marks_enabled
 [[nodiscard]] mark_window

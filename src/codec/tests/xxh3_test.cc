@@ -127,9 +127,8 @@ TEST(CodecXxh3Test, SmallFragmentsMatchOneShotAcrossBlockBoundaries) {
     }
 }
 
-// A compact value schema: for every prefix length below 430 of a repeated
-// word, the sum of both halves modulo 61 selects one character. It crosses
-// every XXH3 size path, including the first long-input stripes.
+// One character per prefix length below 430 of a repeated word, crossing every
+// XXH3 size path.
 std::string value_schema(std::string_view repeat, std::size_t limit) {
     constexpr std::string_view encode{
       "abcdefghijklmnopqrstuvwxyz123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"};

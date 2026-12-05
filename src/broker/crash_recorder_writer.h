@@ -47,8 +47,7 @@ struct crash_write_operations final {
     int (*fsync)(int) noexcept;
 };
 
-// Owns all writable storage before publication to signal handlers. A successful
-// claim transfers exclusive access to the prepared message and serialization.
+// Owns all writable storage before publication to signal handlers.
 class prepared_crash_writer final {
 public:
     prepared_crash_writer();
@@ -56,7 +55,6 @@ public:
     prepared_crash_writer(const prepared_crash_writer&) = delete;
     prepared_crash_writer& operator=(const prepared_crash_writer&) = delete;
 
-    // Takes descriptor ownership only after successfully preparing storage.
     // Initialization and destruction require signal handlers to be detached.
     void initialize(int descriptor, std::string_view version);
 

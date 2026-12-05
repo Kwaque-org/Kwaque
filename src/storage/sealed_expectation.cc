@@ -85,10 +85,9 @@ bool same_context(
     return false;
 }
 
-// Where the publication's roots break the rules a sealed one keeps, as its
-// own reader holds them: index, then sealed retry, each at most once and
-// aligned to the segment, and a sealed-retry root that is the sealed root
-// the boundary names, the file ending where it ends. Nothing when they hold.
+// Where the publication's roots break the rules a sealed one keeps, as its own
+// reader holds them: index, then sealed retry, each at most once and aligned to
+// the segment. Nothing when they hold.
 enum class root_fault : std::uint8_t { none, root, boundary, file_end };
 struct root_check final {
     root_fault fault{root_fault::none};
@@ -125,12 +124,8 @@ root_check check_roots(
     return {};
 }
 
-// Where the history and the extent break what their readers hold them to:
-// the data start as a footer's location is held, nonzero, aligned and at or
-// before the sealed root; the extent as the extent verifier admits one,
-// inside the history, aligned, no more records than offsets and bytes for
-// any record, and before the sealed root that follows it; and the file no
-// longer than the descriptor allows. Nothing when they hold.
+// Where the history and the extent break what their readers hold them to.
+// Nothing when they hold.
 enum class extent_fault : std::uint8_t { none, history, extent, file_end };
 extent_fault check_extent(
   const local_segment_descriptor& descriptor,

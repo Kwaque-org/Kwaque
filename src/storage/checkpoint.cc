@@ -24,10 +24,9 @@ struct segment_less final {
     }
 };
 
-// Adds one value to a sorted table that never holds more than `bound`. An
-// empty table is reserved for the bound first, so its first fragment is
-// allocated once at its final size and every later one whole, as the table
-// is charged. Reserving invalidates positions, so the place is taken first.
+// The table never holds more than `bound`, so an empty one is reserved for
+// the bound first. Reserving invalidates positions, so the place is taken
+// first.
 template<typename Vector, typename At, typename Value>
 void insert_at(Vector& values, At at, Value value, std::size_t bound) {
     const auto index = at - values.begin();
@@ -35,13 +34,12 @@ void insert_at(Vector& values, At at, Value value, std::size_t bound) {
     values.push_back(std::move(value));
     std::rotate(values.begin() + index, values.end() - 1, values.end());
 }
-// Drops the last `count` values. Dropping none must not reach the table:
-// that would release an empty table's reserved fragment.
+// Dropping none must not reach the table: that would release an empty
+// table's reserved fragment.
 template<typename Vector>
 void drop_last(Vector& values, std::size_t count) {
     if (count != 0) values.pop_back_n(count);
 }
-// Removes [first, last) from a table, keeping the order of the rest.
 template<typename Vector, typename At>
 void erase_range(Vector& values, At first, At last) {
     const auto count = static_cast<std::size_t>(last - first);
@@ -50,8 +48,7 @@ void erase_range(Vector& values, At first, At last) {
     drop_last(values, count);
 }
 
-// What a fragmented table of up to `count` elements is charged: its first
-// fragment is reserved for exactly what fits of them, and every later one is
+// The first fragment is reserved for exactly what fits, and every later one is
 // allocated whole.
 template<typename T>
 runtime::result<byte_count>
@@ -234,14 +231,13 @@ checkpoint_pins::make(workload_budget& budget, checkpoint_pin_limits limits) {
     const auto charge = footers->checked_add(*discards);
     if (!charge)
         return runtime::failure(detail::path_error(errc::out_of_range));
-    // The segments covered between two cuts, in one allocation: nothing is
-    // allocated where a publication covers one or a cut is adopted.
+    // In one allocation: nothing is allocated where a publication covers one or
+    // a cut is adopted.
     const auto counted = std::min<std::size_t>(
       limits.segments, maximum_covered_segments);
     const auto covered = budget.allocation_charge(
       byte_count{counted * sizeof(segment_context)});
     if (!covered) return runtime::failure(covered.error());
-    // And the discards covered and not yet retired, in one more.
     const auto retiring = budget.allocation_charge(
       byte_count{limits.decisions * sizeof(retiring_discard)});
     if (!retiring) return runtime::failure(retiring.error());
@@ -272,8 +268,7 @@ bool checkpoint_pins::names(const segment_context& segment) const noexcept {
 
 void checkpoint_pins::retire_after(
   std::uint64_t sequence, std::uint64_t after_cut) noexcept {
-    // Reserved for the limit, so nothing here allocates; the oldest is let
-    // go when it is full.
+    // Reserved for the limit, so nothing here allocates.
     if (retiring_.size() == retiring_.capacity()) {
         if (retiring_.empty()) return;
         retiring_.erase(retiring_.begin());
@@ -337,7 +332,6 @@ checkpoint_pins::observe(const local_durable_boundary& boundary) {
         *pending = boundary;
         return {};
     }
-    // Already the footer its entry pins.
     if (pinned && at == entry->locator) return {};
     if (!pinned && segments_ == limits_.segments)
         return runtime::failure(detail::path_error(errc::resource_exhausted));
@@ -418,8 +412,7 @@ runtime::result<void> checkpoint_pins::number_above(std::uint64_t floor) {
 
 runtime::result<std::uint64_t>
 checkpoint_pins::cover(const local_object_publication& publication) {
-    // What a restart mark of the segment names once the cover is done: the
-    // next cut captured, while a checkpoint may still carry an entry of it.
+    // The next cut captured, while a checkpoint may still carry an entry of it.
     const auto marked = [this, &publication]() noexcept -> std::uint64_t {
         return names(publication.segment) ? cut_ + 1 : 0;
     };
@@ -455,10 +448,9 @@ checkpoint_pins::cover(const local_object_publication& publication) {
             ++last;
         const auto carried = static_cast<std::uint32_t>(last - first)
                              - (pinned ? 1U : 0U);
-        // Its discards are decided by this publication. One the durable
-        // checkpoint carries, or the cut being published may, is retired
-        // once a cut taken after this one is adopted; one no cut took, at
-        // once.
+        // One the durable checkpoint carries, or the cut being published may,
+        // is retired once a cut taken after this one is adopted; one no cut
+        // took, at once.
         for (auto at = first; at != last; ++at)
             if (
               at->disposition
@@ -491,7 +483,6 @@ checkpoint_pins::cover(const local_object_publication& publication) {
 
 runtime::result<checkpoint_capture> checkpoint_pins::capture(
   const local_store_context& owner, local_wal_cursor end) {
-    // The discards whose PREPARE the end has passed.
     std::size_t passed = 0;
     for (const auto& held : discards_) {
         const auto order = held.prepare.compare(owner, end, owner);
@@ -499,8 +490,7 @@ runtime::result<checkpoint_capture> checkpoint_pins::capture(
             return runtime::failure(detail::path_error(errc::wrong_context));
         if (*order == std::strong_ordering::less) ++passed;
     }
-    // Every entry the cut can end with, and each footer it reads. An empty
-    // cut still holds one entry's worth.
+    // An empty cut still holds one entry's worth.
     const auto count = entries_.size() + pending_.size() + passed;
     const auto table = table_charge<local_checkpoint_entry>(
       *budget_, std::max<std::size_t>(count, 1));
@@ -515,7 +505,6 @@ runtime::result<checkpoint_capture> checkpoint_pins::capture(
             return runtime::failure(detail::path_error(errc::out_of_range));
         charge = *both;
     }
-    // No cut follows the last number a cut can have.
     if (cut_ == std::numeric_limits<std::uint64_t>::max())
         return runtime::failure(detail::path_error(errc::out_of_range));
     auto held = budget_->try_reserve(charge);
@@ -558,8 +547,7 @@ runtime::result<void> checkpoint_pins::adopt(checkpoint_capture&& cut) {
       [](const held_discard& left, const local_checkpoint_entry& right) {
           return left.pin.canonical_less(right);
       };
-    // An entry is still wanted while this owner tracks what it pins. What a
-    // publication covered since the cut is tracked no longer.
+    // What a publication covered since the cut is tracked no longer.
     const auto covered = [&](const local_checkpoint_entry& pin) {
         if (pin.disposition == local_checkpoint_disposition::segment_boundary) {
             const auto entry = std::lower_bound(
@@ -580,9 +568,8 @@ runtime::result<void> checkpoint_pins::adopt(checkpoint_capture&& cut) {
           discards_.begin(), discards_.end(), pin, held_less);
         return held == discards_.end() || !(held->pin == pin);
     };
-    // This cut is the durable checkpoint now: what was covered before it
-    // was taken is in no checkpoint, and what was covered since is in this
-    // one.
+    // What was covered before this cut is in no checkpoint, and what was
+    // covered since is in this one.
     covered_.clear();
     uncounted_ = false;
     const auto kept = std::remove_if(
@@ -593,7 +580,6 @@ runtime::result<void> checkpoint_pins::adopt(checkpoint_capture&& cut) {
       });
     drop_last(table, static_cast<std::size_t>(table.end() - kept));
     // A footer the cut pinned waits no longer; one observed since still does.
-    // One pass over the waiting footers, each looked up in the cut's.
     const auto still = std::remove_if(
       pending_.begin(),
       pending_.end(),
@@ -606,7 +592,6 @@ runtime::result<void> checkpoint_pins::adopt(checkpoint_capture&& cut) {
           return refreshed != adopted.refresh_.end() && *refreshed == waiting;
       });
     drop_last(pending_, static_cast<std::size_t>(pending_.end() - still));
-    // A discard the cut carries is an entry now.
     const auto waiting = std::remove_if(
       discards_.begin(), discards_.end(), [&](const held_discard& held) {
           const auto found = std::lower_bound(
@@ -660,7 +645,6 @@ runtime::result<checkpoint_resume> resume_from_checkpoint(
   recovery_inventory& inventory,
   table_view<recovery_decision_record> decisions) {
     checkpoint_resume output;
-    // A segment's entries are adjacent, so each segment is located once.
     recovery_entry* found = nullptr;
     std::size_t target = 0;
     for (const auto& entry : table) {
@@ -682,8 +666,8 @@ runtime::result<checkpoint_resume> resume_from_checkpoint(
                 if (candidate.state == recovery_entry_state::target) ++target;
             }
         }
-        // A pin for a segment the catalog does not hold: what replaced the
-        // reclaimed WAL is gone, and nothing here explains it.
+        // What replaced the reclaimed WAL is gone, and nothing here explains
+        // it.
         if (!found)
             return runtime::failure(detail::path_error(errc::not_found));
         // A prepared segment was never written: nothing durable names it.
@@ -692,9 +676,8 @@ runtime::result<checkpoint_resume> resume_from_checkpoint(
             ++output.conflicts;
             continue;
         }
-        // Its own sealed or deleting publication, or a durable seal decision
-        // still to be carried out, decides the segment whatever end it
-        // chose; the entry leaves with the next checkpoint.
+        // Its own sealed or deleting publication, or a pending seal decision,
+        // decides the segment; the entry leaves with the next checkpoint.
         if (
           found->state != recovery_entry_state::target
           || found->publication.state == local_object_state::sealed
@@ -729,7 +712,6 @@ runtime::result<checkpoint_resume> resume_from_checkpoint(
                 ++output.raised;
             } else if (
               pin->position() == reference->position() && *pin != *reference)
-                // Two durable records pin one position as different bytes.
                 return runtime::failure(detail::path_error(errc::corrupt_data));
             continue;
         }
@@ -755,7 +737,6 @@ runtime::result<loaded_checkpoint> admit_checkpoint_table(
   workload_budget& budget,
   const local_root_reference& reference,
   const local_checkpoint_root& root) {
-    // An empty table still holds one entry's worth, as a cut does.
     const auto charge = table_charge<local_checkpoint_entry>(
       budget, std::max<std::size_t>(root.entry_count, 1));
     if (!charge) return runtime::failure(charge.error());
@@ -809,8 +790,7 @@ checkpoint_pages::next(codec::cooperative_work& work) {
       std::min<std::size_t>(capacity, entries->size() - first));
     if (count == 0)
         co_return runtime::failure(path_error(errc::invalid_argument));
-    // The page's entries are copied once for the encoder, within the working
-    // budget the page is encoded under.
+    // Copied once for the encoder, within the page's working budget.
     const byte_count requested{count * sizeof(local_checkpoint_entry)};
     const auto served = limits.charge(requested);
     if (

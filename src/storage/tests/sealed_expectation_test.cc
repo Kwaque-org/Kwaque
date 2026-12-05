@@ -100,7 +100,6 @@ void expect_refused(
     EXPECT_EQ(decoded.error().code(), code);
     EXPECT_EQ(decoded.error().byte_offset(), offset);
 }
-// One seed of the expectation's fuzz corpus, as replayed.
 std::vector<char> seed(std::string_view name) {
     const auto* directory = std::getenv("TEST_SRCDIR");
     const auto* workspace = std::getenv("TEST_WORKSPACE");
@@ -204,7 +203,6 @@ TEST(SealedExpectationTest, RoundTripsWhatASealPublishes) {
     }
 }
 
-// Whatever would not come back as it is given is refused at encode.
 TEST(SealedExpectationTest, EncodeRefusesWhatDoesNotFollowFromTheRest) {
     using mutation = void (*)(sealed_segment_expectation&);
     const std::array<mutation, 20> mutations{
@@ -304,7 +302,6 @@ TEST(SealedExpectationTest, EncodeRefusesWhatDoesNotFollowFromTheRest) {
     }
 }
 
-// One field out of its bounds at a time, every other one as encoded.
 TEST(SealedExpectationTest, DecodeRefusesEveryFieldOutOfItsBounds) {
     const auto good = encoded(sealed(true));
     ASSERT_EQ(good.size(), 416U);
@@ -401,10 +398,8 @@ TEST(SealedExpectationTest, DecodeRefusesEveryFieldOutOfItsBounds) {
     }
 }
 
-// The corpus the fuzzer starts from: the two encodings a seal makes, and
-// four refused ones, each the two-root encoding with one change. A layout
-// change that leaves a seed stale fails here, not in the replay, which
-// requires nothing of an input's outcome.
+// The corpus the fuzzer starts from: the two encodings a seal makes and four
+// refused ones. A stale seed fails here, not in the replay.
 TEST(SealedExpectationTest, EverySeedIsWhatItsNameSays) {
     const auto two = encoded(sealed(true));
     EXPECT_EQ(seed("two_roots"), two);
@@ -428,10 +423,8 @@ TEST(SealedExpectationTest, EverySeedIsWhatItsNameSays) {
       seed("root_pages_past_limit"), errc::resource_exhausted, 296 + 24);
 }
 
-// What a start makes from what it read is refused before it is encoded
-// when the publication is not sealed or the extent does not begin at the
-// segment's origin, and when a root names a context no sealed publication's
-// root has.
+// Refused when the publication is not sealed, the extent does not begin at the
+// segment's origin, or a root names a context no sealed root has.
 TEST(SealedExpectationTest, ExpectSealedRefusesWhatIsNotASealedSegment) {
     const auto value = sealed(true);
     const auto make = [&value](

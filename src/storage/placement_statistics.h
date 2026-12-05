@@ -40,15 +40,12 @@ struct local_append_statistics final {
     // Segment barriers run because a segment-placed portion's result waited
     // for one, and those run because a sync was asked.
     std::uint64_t barriers{0}, syncs{0};
-    // Rounds that asked a sync of every segment whose groups a WAL file
-    // behind the head still holds, at a rotation or at the retained limit,
-    // and the syncs they asked.
+    // Rounds that asked a sync of every segment a WAL file behind the head
+    // still holds groups of, and the syncs they asked.
     std::uint64_t sync_rounds{0}, round_syncs{0};
-    // Bytes in runs held open, and how many runs; bytes the segments'
-    // reported prefixes cover past their newest durable footers, which only
-    // the WAL holds durable; and the shard's WAL files from the oldest one
-    // holding a group not yet durable in its segment through the head, none
-    // when there is no such group.
+    // Bytes and runs held open; bytes past the newest durable footers that only
+    // the WAL holds durable; and the shard's WAL files from the oldest holding
+    // a group not yet durable in its segment.
     std::uint64_t held_bytes{0}, held_runs{0}, unsynced_bytes{0},
       unsynced_files{0};
 };

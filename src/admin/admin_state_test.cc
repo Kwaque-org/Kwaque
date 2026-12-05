@@ -42,7 +42,6 @@ TEST(AdminStateTest, ReadinessTracksListenerAndDrainLifecycle) {
     EXPECT_FALSE(state.draining());
     EXPECT_DOUBLE_EQ(state.startup_duration_seconds(), 1.25);
 
-    // A draining broker is leaving service but must not be restarted.
     state.begin_shutdown();
     state.begin_shutdown();
     EXPECT_TRUE(state.live());
@@ -204,11 +203,9 @@ TEST(AdminStateTest, AnOlderBroadcastChangesNothing) {
     EXPECT_FALSE(shard.state.ready());
 }
 
-// Two shards each hold and release both reasons; their statements reach the
-// owner duplicated and in any order, and the owner's broadcasts reach a shard
-// in any order. After every statement the owner holds exactly the newest
-// statement of each shard it has seen, and after every broadcast the shard
-// holds the set of the newest version it has seen, never an older one.
+// After every statement the owner holds exactly the newest statement of each
+// shard it has seen, and after every broadcast the shard holds the set of the
+// newest version it has seen, never an older one.
 TEST(
   AdminStateTest, DuplicatesAndReorderingNeverAnswerReadyWhileAReasonIsHeld) {
     struct statement final {
@@ -216,7 +213,6 @@ TEST(
         readiness_reasons reasons;
         std::uint64_t sequence;
     };
-    // A fixed-seed stream for the orders.
     std::uint64_t seed = 0x7265616479000001;
     const auto next = [&seed] {
         seed += UINT64_C(0x9e3779b97f4a7c15);
@@ -274,9 +270,6 @@ TEST(
             EXPECT_EQ(shard.state.reasons(), sent.at(newest)) << round;
             EXPECT_EQ(shard.state.ready(), shard.state.reasons() == 0) << round;
         }
-        // Every statement has arrived, in whatever order: the owner holds
-        // exactly the latest of each shard, and so does the shard after the
-        // broadcasts, in whatever order they came.
         const auto held = static_cast<readiness_reasons>(latest[0] | latest[1]);
         EXPECT_EQ(owner.reasons(), held) << round;
         EXPECT_EQ(shard.state.reasons(), held) << round;

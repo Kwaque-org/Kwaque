@@ -42,12 +42,11 @@ enum class retention_need : std::uint8_t {
 };
 // What only this shard knows of one supplied segment.
 struct retention_local final {
-    // What its data file holds on its device.
     byte_count bytes;
     retention_need need{retention_need::unknown};
-    // It is being removed already. It counts among those that may go
-    // whatever a rule or the bound says of it, so that whoever asked for
-    // its removal is offered it again and asks again.
+    // It is being removed already: it counts among those that may go whatever a
+    // rule or the bound says, so whoever asked for its removal is offered it
+    // again.
     bool going{false};
 };
 
@@ -57,9 +56,8 @@ enum class retention_stop : std::uint8_t {
     exhausted,
     // A rule selects the next segment, and it ends past the bound.
     bound,
-    // The next segment is selected by neither rule: it is not older than
-    // the cutoff, and removing it would take the range below its target.
-    // Nothing holds retention back here.
+    // The next segment is selected by neither rule: nothing holds retention
+    // back here.
     kept,
     // A rule selects the next segment, and something on this shard still
     // needs it; or the shard does not know the segment, and so not what a
@@ -90,16 +88,8 @@ struct retention_candidates final {
 };
 
 // Selects the segments of one range that may go, as a prefix of what was
-// supplied: oldest first, stopping at the first that may not. A segment
-// may go by age when it was sealed before the cutoff, and by size when the
-// range holds its target or more and would still hold it without the
-// segment. It does not go when it ends past the bound or when something
-// local still needs it. The rules are asked first, so the reason a walk
-// ended says whether retention is satisfied there or held back.
-//
-// `local` holds what the shard knows of each supplied segment, in the same
-// order. Nothing is read, no clock among them, and nothing is removed: a
-// candidate authorizes nothing.
+// supplied: oldest first, stopping at the first that may not. Nothing is read
+// and nothing is removed: a candidate authorizes nothing.
 [[nodiscard]] inline retention_candidates select_retention(
   const retention_request& request,
   std::span<const retention_local> local) noexcept {
@@ -110,9 +100,8 @@ struct retention_candidates final {
         const auto more = local[i].bytes.value();
         held = more > UINT64_MAX - held ? UINT64_MAX : held + more;
     }
-    // Nothing goes by size while the range holds less than its target.
-    // Beyond that, what it holds over the target is the most the size rule
-    // frees.
+    // Nothing goes by size while the range holds less than its target, and then
+    // no more than it holds over the target.
     const bool sized = request.target && held >= request.target->value();
     auto excess = sized ? held - request.target->value() : std::uint64_t{0};
     for (std::size_t i = 0; i != request.segments.size(); ++i) {
@@ -150,11 +139,9 @@ struct retention_candidates final {
     return selected;
 }
 
-// What a segment's owner holds it to be when it authorizes its removal:
-// the segment, and either the sealed extent it was published as or that it
-// was never sealed and is to be discarded. The local publication's
-// generation is no part of it: that moves when an index is published, and
-// no owner outside sees it.
+// What a segment's owner holds it to be when it authorizes its removal. The
+// local publication's generation is no part of it: that moves when an index is
+// published.
 struct deletion_authorization final {
     segment_context segment;
     std::optional<segment_immutable_expectation> sealed;

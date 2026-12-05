@@ -30,9 +30,8 @@ constexpr std::array cases{
     // WAL: no PREPARE and no segment byte.
     local_verdict_case{"@unfrozen",             not_written, every,        of(W::none), of(S::unfrozen), every},
     local_verdict_case{"@unfrozen_offered",     impossible,  every,        offered,     of(S::unfrozen), every},
-    // Only a WAL-placed group offers members, and every frozen one does. Its
-    // segment group is submitted or dropped only once the WAL answered, and
-    // submitted only if the WAL accepted it.
+    // Only a WAL-placed group offers members; its segment group is submitted
+    // only if the WAL accepted it.
     local_verdict_case{"@segment_offered",      impossible,  of(P::segment), offered,   in_order,        every},
     local_verdict_case{"@wal_unoffered",        impossible,  of(P::wal),  of(W::none),  in_order,        every},
     local_verdict_case{"@unanswered_settled",   impossible,  of(P::wal),  of(W::deciding),

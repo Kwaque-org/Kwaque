@@ -19,18 +19,11 @@ struct cache_hook_access;
 // the entry.
 enum class cache_queue : std::uint8_t { small, main, ghost };
 
-// What the policy asks before it takes an entry, and tells when it has.
-//
-// The function is given a candidate and the queue it would leave. Returning
-// false keeps the entry where it is: an entry in use is not evicted, and the
-// policy goes on to the next.
-//
-// An entry that leaves the small queue is remembered: it goes onto the ghost
-// queue when the function returns, so the function must leave the entry
-// valid and where its owner can find it again. What it frees is the entry's
-// value. An entry that leaves the main queue, or that the ghost queue stops
-// remembering, has left the policy entirely and is unlinked already, so the
-// function may destroy it. The ghost queue takes no refusal.
+// What the policy asks before it takes an entry; false keeps the entry where it
+// is. An entry that leaves the small queue goes onto the ghost queue when the
+// function returns, so the function must leave it valid. One that leaves the
+// main queue, or the ghost queue, is unlinked already and may be destroyed. The
+// ghost queue takes no refusal.
 template<typename F, typename E>
 concept cache_evictor = requires(F func, E& entry, cache_queue from) {
     requires noexcept(func(entry, from));
@@ -46,16 +39,8 @@ concept cache_cost = requires(F func, const E& entry) {
     { func(entry) } -> std::same_as<std::uint64_t>;
 };
 
-// What the policy keeps in each entry.
-//
-// An entry that replaces one the ghost queue remembers starts from that
-// entry's hook: a copy carries what was remembered and none of the queues.
-//
-// An owner that knows how many uses of an entry are still to come says so
-// before the entry is put in the cache. Such an entry waits in the main
-// queue for them, and each of them, as it comes, is taken off what is
-// expected and earns the entry nothing more. A use nobody announced is
-// counted, up to three, and earns a further turn as in any cache.
+// What the policy keeps in each entry. An owner that knows how many uses of an
+// entry are still to come says so before the entry is put in the cache.
 class cache_hook final {
 public:
     cache_hook() noexcept = default;
@@ -72,7 +57,6 @@ public:
         expected_ = static_cast<std::uint8_t>(
           std::min<std::uint32_t>(uses, max_expected));
     }
-    // Marks a use of the entry.
     void touch() noexcept {
         if (expected_ > 0) {
             --expected_;
@@ -115,40 +99,11 @@ private:
 };
 
 // The order in which a bounded cache gives its entries up: three queues, the
-// small, the main and the ghost.
-//
-// A new entry waits in the small queue. When that queue is over its share
-// its oldest entry goes: to the main queue if it was used more than once
-// meanwhile, and otherwise out, remembered by the ghost queue. An entry that
-// comes back while it is remembered enters the main queue at once. The main
-// queue gives its oldest entry another turn for each use it still has, up to
-// three, and evicts the first that has none. The ghost queue remembers an
-// entry until as much has left the small queue since as the main queue
-// holds.
-//
-// An entry with uses still expected (see cache_hook) enters the main queue
-// at once, and while they are to come the main queue gives it another turn,
-// `expected_turns` times at most. What was used has less left to come, not
-// more: of two entries that were announced, the one all its uses have reached
-// goes first.
-//
-// The policy holds no capacity of its own to enforce: its owner asks for one
-// entry at a time, as often as it needs room. An entry that refuses stays,
-// so the order is not strictly first in, first out.
-//
-// One request does a bounded amount of work that frees nothing, counted in
-// each queue against `effort_cap` for every entry the request has freed, and
-// that many before the first:
-//
-// - It gives the main queue's entries that many further turns. After that it
-//   takes the oldest entry whatever it has left, so a cache whose every
-//   value was used or is waited for still makes room, in the order the
-//   values came.
-// - It passes that many refusals by, and that many promotions out of the
-//   small queue, and then gives the queue up for this request. What it
-//   passed over goes to the back of the queue, in order, so that the next
-//   request continues from where this one stopped. Short of that bound an
-//   entry that refused keeps its place.
+// small, the main and the ghost. A new entry waits in the small queue; one the
+// ghost queue remembers, or with uses still expected (see cache_hook), enters
+// the main queue at once. Its owner asks for one entry at a time, and one
+// request does a bounded amount of work that frees nothing, `effort_cap` in
+// each queue for every entry the request has freed.
 template<
   typename T,
   cache_hook T::* Hook,
@@ -176,7 +131,6 @@ public:
         // Entries the ghost queue holds, expired ones included.
         std::uint64_t ghost_queue_entries;
     };
-    // What the evictions of one request have done so far.
     struct effort final {
         std::uint64_t freed{0};
         // Promotions and refusals passed by in the small queue.
@@ -359,12 +313,10 @@ private:
             if (hook.freq_ > 1) {
                 hook.freq_ = 0;
 
-                // evict from small queue
                 it = small_fifo_.erase(it);
                 const auto cost = cost_(entry);
                 small_queue_size_ -= cost;
 
-                // promote to main queue
                 main_fifo_.push_back(entry);
                 hook.location_ = cache_hook::location::main;
                 main_queue_size_ += cost;
@@ -379,11 +331,9 @@ private:
             // cost is read first.
             const auto cost = cost_(entry);
             if (evict_(entry, cache_queue::small)) {
-                // evict from small queue
                 it = small_fifo_.erase(it);
                 small_queue_size_ -= cost;
 
-                // insert into ghost queue
                 ghost_fifo_.push_back(entry);
                 hook.location_ = cache_hook::location::ghost;
                 hook.ghost_insertion_time_ = ghost_queue_age_;
@@ -420,7 +370,6 @@ private:
                     --hook.freq_;
                 }
 
-                // promote within main queue
                 it = main_fifo_.erase(it);
                 main_fifo_.push_back(entry);
                 ++spent.main_turns;
@@ -432,12 +381,10 @@ private:
             auto next = main_fifo_.erase(it);
             hook.location_ = cache_hook::location::none;
             if (evict_(entry, cache_queue::main)) {
-                // evict from main queue
                 main_queue_size_ -= cost;
                 ++spent.freed;
                 return true;
             }
-            // the entry declined eviction; restore its position
             main_fifo_.insert(next, entry);
             hook.location_ = cache_hook::location::main;
             ++spent.main_refused;

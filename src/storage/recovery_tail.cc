@@ -46,9 +46,7 @@ bool recovered_layout_failure(errc code) noexcept {
 }
 
 namespace {
-// An identity's fields, packed in order into one buffer and hashed by one
-// call, where a hasher updated field by field pays a call a field; a
-// PREPARE's identity is taken twice, for its record and in its tail walk.
+// An identity's fields, packed in order into one buffer and hashed by one call.
 // Every field is fixed-width: 16-byte ids and digests, 8-byte integers.
 class identity_fields final {
 public:
@@ -226,7 +224,6 @@ runtime::result<recovery_run_writer> recovery_run_writer::make(
       !std::has_single_bit(write_bytes.value()) || write_bytes.value() < unit
       || write_bytes > runtime::maximum_file_io_bytes)
         return runtime::failure(path_error(errc::invalid_argument));
-    // Fragments of the largest chargeable allocation.
     const auto cap = largest_chargeable(budget, alignment.bytes());
     if (!cap) return runtime::failure(cap.error());
     const auto fragment = std::min(cap->value(), write_bytes.value());

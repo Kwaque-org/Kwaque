@@ -52,7 +52,6 @@ void event_sequence::finish(const event& value, bool committed) noexcept {
     }
     auto& bound = bounds_[event_rate_bound_slot(value.kind())];
     if (committed) {
-        // The event carried every drop so far.
         bound.pending = 0;
     } else {
         // An event that was never emitted does not spend its kind's grant.

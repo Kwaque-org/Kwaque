@@ -60,8 +60,6 @@ public:
               "no metric family capacity remains for the boundary fixture");
         }
         // Register before sampling, then approach the byte boundary from above.
-        // Rejected shapes fail preflight without building intermediate caches
-        // whose vector sizes would seed unrelated native allocator free pools.
         for (std::size_t index = initial_families; index < limits.families;
              ++index) {
             boundary_groups_.emplace_back();
@@ -233,8 +231,6 @@ TEST(AdminMemoryTest, NativeReservationContainsStartupScrapesAndShutdown) {
 #else
     // Run alone in a fresh process. Ballast is retained on every source shard,
     // so transient extra page consumption cannot escape through sampling gaps.
-    // Preexisting small-pool pages and the test-runner fiber are baseline.
-    // Admin fiber stacks created after ballast use the constrained native heap.
     const auto endpoint = kwaque::admin::detail::lease_loopback_endpoint();
     seastar::sharded<shard_pressure> pressure;
     pressure.start().get();

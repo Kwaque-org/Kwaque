@@ -70,8 +70,8 @@ struct dns_answer final {
 
 class dns_result final {
 public:
-    // Answers retain resolver response-arrival order. Their position expresses
-    // no connection preference; dial policy must attempt the bounded set.
+    // Answers retain resolver response-arrival order; their position expresses
+    // no connection preference.
     [[nodiscard]] static result<dns_result>
     make(std::vector<dns_answer> answers, std::size_t maximum_answers) noexcept;
 
@@ -95,9 +95,8 @@ struct dns_config final {
     bool operator==(const dns_config&) const = default;
 };
 
-// Serializes access to one native resolver while bounding fibers waiting for
-// that resolver. The active query owns its native semaphore unit until lookup
-// completion; aborting a waiter never affects the active query.
+// Serializes access to one native resolver. Aborting a waiter never affects
+// the active query.
 class dns_admission final : public shard_affine {
 public:
     class reservation final {

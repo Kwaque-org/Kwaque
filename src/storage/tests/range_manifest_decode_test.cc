@@ -804,9 +804,8 @@ std::string ending_footer(
       {history, covered.bytes().end()});
 }
 
-// Fixture construction supplies exact stored bytes through the public extent
-// verifier. Callers retain only the returned scalar proof, never a history.
-// A block's extent is the block and the footer that ends its write.
+// Fixture extents come from the public extent verifier; a block's extent is the
+// block and the footer that ends its write.
 verified_extent supplied_extent(unsigned kind, codec::cooperative_work& work) {
     if (kind == 0 || kind == 1) {
         const bool sparse = kind == 1;
@@ -1111,9 +1110,8 @@ TEST(
         value,
         crc_only.finish(work).value()),
       errc::invalid_argument);
-    // A valid alternative encoding at identical coordinates has different
-    // exact bytes. Metadata/coordinate equality cannot authenticate that swap.
-    // Its footer ends the write on the same boundary.
+    // A valid alternative encoding at identical coordinates has different exact
+    // bytes; metadata equality cannot authenticate that swap.
     const auto compressed = data_block(100, 0, 512, false, 0x30, 1, true);
     auto replacement = extent_verifier::make(
                          history(0x30, 1),

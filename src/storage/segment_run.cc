@@ -30,7 +30,6 @@ namespace {
 runtime::operation_error run_error(errc code) noexcept {
     return runtime::operation_error{code, runtime::operation_kind::file};
 }
-// Why the buffer refused a share of itself.
 errc share_code(std::error_code source) noexcept {
     for (const auto code :
          {errc::resource_exhausted, errc::out_of_range, errc::invalid_argument})
@@ -42,12 +41,9 @@ constexpr auto block_family = static_cast<std::uint16_t>(
 constexpr auto footer_family = static_cast<std::uint16_t>(
   codec::format_family::durable_boundary_footer);
 
-// What a failed check of one object means for the run. A failure that says
-// nothing about the bytes is itself. A checksum that does not match is
-// damage wherever it is. An object that is whole and is not the one named
-// says, at the run's first object, that what led there was wrong: only an
-// object whose own checksums hold can say that. Anything else the bytes fail
-// is the data's, at the first object as at any other.
+// What a failed check of one object means for the run: a checksum mismatch is
+// damage; a whole object that is not the one named says, at the run's first
+// object, that what led there was wrong.
 runtime::operation_error object_error(errc code, bool first) noexcept {
     switch (code) {
     case errc::aborted:
@@ -64,10 +60,8 @@ runtime::operation_error object_error(errc code, bool first) noexcept {
         return run_error(errc::malformed_data);
     }
 }
-// Whether a fed fragment is shared rather than copied: its bytes fill at
-// least three quarters of the allocation it keeps alive, so that what a run
-// keeps is never more than 4/3 of what it presents. A sparse one, a small
-// batch in a large frame, is copied.
+// A fed fragment is shared when its bytes fill at least three quarters of the
+// allocation it keeps alive, so a run keeps at most 4/3 of what it presents.
 bool dense(const bytes::fragmented_buffer& bytes, std::size_t at) noexcept {
     const auto presented = bytes.fragment_at(at);
     const auto backing = bytes.fragment_retained_bytes(at);
@@ -320,11 +314,8 @@ seastar::future<runtime::result<checked_segment_run>> check_segment_run(
             co_return failed(errc::malformed_data);
         if (!*prefix && !body_extent_field(prefix->error()))
             co_return failed(errc::malformed_data);
-        // What the prefix alone says of the object. A block is checked
-        // whole below, header first. Anything else is believed, or held
-        // against the data, only once the header's own checksum holds: its
-        // extents passed, so its length is usable even when a body extent
-        // was refused.
+        // What the prefix alone says of the object; anything else is believed
+        // only once the header's own checksum holds.
         std::optional<errc> refusal;
         std::uint64_t length = 0;
         bool footer = false;
@@ -365,13 +356,11 @@ seastar::future<runtime::result<checked_segment_run>> check_segment_run(
                 co_return failed(errc::resource_exhausted);
             }
             if (!*verified) co_return failed(verified->error().code());
-            // A size its checksum proves and only the limits refuse is a
-            // limit, never damage; a length or a kind it proves is what
-            // was written there.
+            // A size its checksum proves and only the limits refuse is a limit,
+            // never damage.
             if (refusal) co_return failed(*refusal);
-            // A run the cache keeps begins with a block: a footer where a
-            // block was named is not what was named. Anywhere else it is
-            // passed over.
+            // A run the cache keeps begins with a block: a footer where a block
+            // was named is not what was named.
             if (first && whole) co_return failed(errc::wrong_context);
             offset += length;
             continue;
@@ -418,9 +407,8 @@ seastar::future<runtime::result<checked_segment_run>> check_segment_run(
         if (!*checked) co_return failed(checked->error().code());
         const auto covered = (*checked)->coverage;
         const auto begins = covered.logical().begin().value();
-        // The first block is the one the start names. A later one begins at
-        // or after the end of the one before it. Its checksums held: it is
-        // whole, and it is another block.
+        // The first block is the one the start names; a later one begins at or
+        // after the end of the one before it.
         if (first ? begins != logical : begins < logical)
             co_return failed(errc::wrong_context);
         blocks.push_back(
@@ -444,8 +432,6 @@ seastar::future<runtime::result<checked_segment_run>> check_segment_run(
     segment_run_builder builder{start.position, budget};
     if (auto added = builder.part(std::move(bytes)); !added)
         co_return output{runtime::failure(added.error())};
-    // Each block's records begin where the one before it ends them, as the
-    // walk checked.
     auto records = start.physical;
     for (const auto& block : blocks) {
         const auto spanned = model::segment_relative_span::make(
@@ -596,9 +582,8 @@ segment_runs::tail(model::range_logical_offset target) noexcept {
 
 runtime::result<byte_count>
 segment_runs::estimate(std::uint64_t length) const noexcept {
-    // A read returns one buffer for each contiguous allocation's worth, and a
-    // copy is made the same way. Their bookkeeping and the run's own tables
-    // are small beside them; the run is charged exactly once it is there.
+    // Buffers and copies are made per contiguous allocation; the run is charged
+    // exactly once it is there.
     const auto extra = budget_.allocation_charge(byte_count{1_KiB});
     if (!extra) return runtime::failure(extra.error());
     auto total = extra->value();
@@ -629,10 +614,9 @@ seastar::future<runtime::result<segment_run>> segment_runs::load(
   runtime::file_position bound,
   seastar::abort_source& stop) {
     using output = runtime::result<segment_run>;
-    // Whoever asked for this was let in before any drain began, and holds
-    // the drain's gate: the read ends, and the drain waits for it. A drain
-    // turns readers away where they come in, not here, where a load the
-    // cache has already started and counted would be given up half way.
+    // Whoever asked was let in before any drain began, and the drain waits for
+    // the read; a drain turns readers away where they come in, never half way
+    // through a load.
     const auto& limits = config_.limits;
     codec::cooperative_work work{limits.policy, stop};
     // What the check takes beyond the run, for as long as it runs.
@@ -703,9 +687,7 @@ seastar::future<runtime::result<cache_ref<segment_run>>> segment_runs::fetch(
       loaded || lender == nullptr || closing_
       || !page_cache::unkept(loaded.error().code()))
         co_return loaded;
-    // No room for it as the cache's own: under its reader's reservation,
-    // which holds what the run is estimated at and what its buffers'
-    // bookkeeping and its entry turn out to cost.
+    // No room as the cache's own: funded under its reader's reservation.
     std::optional<runtime::result<workload_reservation>> funding;
     try {
         funding.emplace(lender->try_reserve(
@@ -756,9 +738,7 @@ segment_runs::read_alone(
     for (int attempt = 0; attempt < 2; ++attempt) {
         const auto admitted = estimate(enclosing(start.position, wanted));
         if (!admitted) co_return output{runtime::failure(admitted.error())};
-        // The run's own, for as long as anything holds it: what it is
-        // estimated at, and room for what its buffers' bookkeeping and its
-        // entry turn out to cost.
+        // The run's own, for as long as anything holds it.
         auto kept = budget.try_reserve(
           byte_count{admitted->value() + admitted->value() / 8 + 4_KiB});
         if (!kept) co_return output{runtime::failure(kept.error())};
@@ -822,8 +802,6 @@ segment_runs::read_held(
     if (!working) co_return output{runtime::failure(working.error())};
     auto wanted = std::min(
       end.value() - start.position.value(), limits.run_bytes.value());
-    // Once more, with exactly its length, for a first block that one read's
-    // worth does not hold.
     for (int attempt = 0; attempt < 2; ++attempt) {
         // A seal that moved the session meanwhile let go of the writer:
         // everything is in the file.
@@ -833,8 +811,6 @@ segment_runs::read_held(
           start.position,
           runtime::file_position{start.position.value() + wanted});
         if (!bytes) co_return output{runtime::failure(bytes.error())};
-        // The run's own, for as long as anything holds it: what the shares
-        // keep alive, and room for its entry and its tables.
         const auto admitted = budget.buffer_charge(*bytes);
         if (!admitted) co_return output{runtime::failure(admitted.error())};
         auto kept = budget.try_reserve(
@@ -849,7 +825,6 @@ segment_runs::read_held(
             std::move(*led).fail(checked.error());
             co_return output{runtime::failure(checked.error())};
         }
-        // Nothing fit: the first object is longer than one read's worth.
         if (checked->run.end() == start.position) {
             const auto whole = checked->cut.value_or(byte_count{});
             std::move(*led).fail(run_error(errc::out_of_range));
@@ -909,9 +884,8 @@ void segment_runs::seal() noexcept {
     if (closing_ || sealed_) return;
     sealed_ = true;
     wanted_ = false;
-    // All of a sealed segment is in its file, wherever its writer's bytes
-    // had reached: a seal while the shard runs writes through a handle of
-    // its own, of which the writer's observer is never told.
+    // All of a sealed segment is in its file: a seal writes through a handle of
+    // its own, which the writer's observer is never told of.
     written_.reset();
     stir();
 }
@@ -1101,9 +1075,8 @@ bool segment_runs::append(
     try {
         auto slice = group.bytes.share(byte_count{from}, byte_count{length});
         if (!slice) return false;
-        // What the part keeps alive is taken before it is made, and made
-        // exact once it is there: the allocations of the fragments it
-        // shares, and copies of the others.
+        // What the part keeps alive is taken before it is made, and made exact
+        // once it is there.
         std::uint64_t room = 0, copying = 0;
         for (std::size_t at = 0; at < slice->fragment_count(); ++at) {
             if (config_.copy_fed || !dense(*slice, at)) {
@@ -1226,9 +1199,7 @@ void segment_runs::take_front() noexcept {
 bool segment_runs::catch_up(model::range_logical_offset target) noexcept {
     assert_current();
     if (closing_ || finished_ || lapsed_) return false;
-    // The first group waiting whose blocks reach past `target`: it holds
-    // `target` unless that lies before it, in a group already taken or one
-    // that was not kept.
+    // The first waiting group whose blocks reach past `target`.
     std::size_t holder = 0;
     while (holder < waiting_.size()
            && (waiting_[holder].blocks.empty()

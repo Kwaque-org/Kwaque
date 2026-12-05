@@ -30,7 +30,6 @@ constexpr std::uint64_t first_end = 911;
 std::uint64_t aligned_up(std::uint64_t value) {
     return (value + 511U) / 512U * 512U;
 }
-// Where a footer that starts at `at` ends.
 std::uint64_t footer_end(std::uint64_t at) {
     return aligned_up(at + 32U + durable_footer_fixed_bytes.value());
 }
@@ -447,8 +446,8 @@ TEST(
           {},
           extent_integrity::crc32c_and_digest)
           .value();
-    // Each group is one write: a block and the footer that ends it on the
-    // next boundary, so every group spans one unit.
+    // Each group is one write: a block and the footer that ends it on the next
+    // boundary.
     codec::xxh3_128_hasher expected_hasher;
     for (std::uint64_t i = 0; i < objects; ++i) {
         const auto at = (i + 1) * width;
@@ -756,7 +755,6 @@ TEST(
                      {},
                      extent_integrity::crc32c_and_digest)
                      .value();
-    // Each group is one write: its block, then its footer to the boundary.
     std::array<std::string, 2> blocks;
     std::array<std::uint64_t, 3> begins{512};
     for (std::uint64_t group = 0; group != 2; ++group) {
@@ -1049,9 +1047,8 @@ TEST(ExtentVerifierTest, TypedFooterCannotBypassPlacementPolicyOrCancellation) {
 TEST(ExtentVerifierTest, TypedFooterStillChecksTheActualHistoryCrc) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
-    // Two blocks of one size, times and coverage that differ only in their
-    // certified end, so only the checksum tells their footers apart. A block
-    // at 1024 may certify the data start or itself.
+    // Two blocks that differ only in their certified end, so only the checksum
+    // tells their footers apart.
     const auto expected = block_expected(0x30, 1, 1024);
     const auto mine = block_wire(data_child(), expected);
     const auto theirs = block_wire(
@@ -1094,11 +1091,8 @@ TEST(ExtentVerifierTest, TypedFooterStillChecksTheActualHistoryCrc) {
     EXPECT_FALSE(footer.bytes().empty());
 }
 
-// Append times never decrease along a segment's blocks, as a time index
-// never goes back; equal ones are accepted. Record times may go either way.
-// A recycled file's earlier block, of another segment, where this segment's
-// next block belongs: another context, never damage, and nothing of it is
-// taken.
+// A recycled file's earlier block of another segment is another context, never
+// damage.
 TEST(ExtentVerifierTest, AnotherSegmentsBlockIsAnotherContextNotDamage) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -1141,8 +1135,6 @@ TEST(ExtentVerifierTest, AppendTimesNeverDecreaseAlongASegment) {
         }
         ASSERT_TRUE(fed.has_value());
         const auto evidence = walk.finish(work).value();
-        // Both blocks hold the same records, so they share the latest
-        // record time.
         EXPECT_EQ(
           evidence.boundary().times,
           (boundary_times{
@@ -1211,7 +1203,6 @@ TEST(ExtentVerifierTest, FinishAtThePrefixMatchesTheSuppliedExtent) {
     const auto bytes = first + second;
     EXPECT_EQ(
       prefix.digest()->bytes(), codec::xxh3_128(bytes.data(), bytes.size()));
-    // Closed by finishing.
     EXPECT_FALSE(
       feed_block(open, data_block(102, 2, first_end + second.size()), work));
     // A rewrite's coverage is never inferred from a prefix.

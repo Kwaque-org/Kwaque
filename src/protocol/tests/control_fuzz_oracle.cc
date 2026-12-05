@@ -27,9 +27,8 @@ namespace native = kwaque::control::v1;
 using google::protobuf::Descriptor;
 using field = google::protobuf::FieldDescriptor;
 
-// Public coded-stream scalar decoding is intentionally a different primitive
-// from the production octet probe. Check its consumed extent/high bits before
-// accepting its otherwise truncating tag/length representations.
+// Public coded-stream scalar decoding truncates: check its consumed extent/high
+// bits before accepting a tag or length.
 bool number(
   std::string_view bytes,
   std::size_t& at,

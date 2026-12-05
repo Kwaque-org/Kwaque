@@ -244,8 +244,7 @@ seastar::future<runtime::result<void>> local_bundle_verifier::next(
       || bytes.fragment_count() > 1024)
         co_return runtime::failure(detail::path_error(errc::wrong_context));
     // The original page remains alive for write while the parser owns a share.
-    // Admit both before creating that alias; conservatively double-charge
-    // backing rather than silently omit the source descriptors/control words.
+    // Admit both before creating that alias.
     const auto cost = bytes.allocation_cost(bundle_.limits_.charge);
     if (!cost)
         co_return runtime::failure(

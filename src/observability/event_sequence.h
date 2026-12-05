@@ -83,7 +83,6 @@ public:
         assert_current();
         return last_sequence_;
     }
-    // Rate-bounded events dropped on this shard.
     [[nodiscard]] std::uint64_t suppressed_total() const noexcept {
         assert_current();
         return suppressed_total_;

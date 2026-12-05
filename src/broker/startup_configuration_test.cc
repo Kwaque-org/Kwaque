@@ -72,8 +72,7 @@ SEASTAR_TEST_CASE(admin_startup_abort_precedes_listener_admission) {
     kwaque::admin::admin_server server;
     seastar::abort_source abort;
     auto starting = server.start("127.0.0.1", port, 2, &abort);
-    // The remote-shard setup response cannot be processed until this owner
-    // yields. Cancel while setup is admitted but listener creation is not.
+    // Cancel while setup is admitted but listener creation is not.
     BOOST_REQUIRE(!starting.available());
     abort.request_abort();
     bool canceled = false;

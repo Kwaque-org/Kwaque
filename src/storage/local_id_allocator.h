@@ -24,11 +24,9 @@ template<typename High>
 using local_id_type = typename decltype(local_id_value(High{}))::value_type;
 } // namespace detail
 
-// The control owner outlives this allocator. Reopening starts with no cached
-// range: every unused ID in an earlier durable reservation is burned. Only
-// one allocator may issue IDs for a control, preserving issuance order as well
-// as uniqueness across durable blocks.
-// Join close before closing control; destroy both before stopping the workload.
+// Reopening burns every unused ID of an earlier durable reservation. Only one
+// allocator may issue IDs for a control. Join close before closing control;
+// destroy both before stopping the workload.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 class local_id_allocator final : public runtime::shard_affine {
 public:
@@ -121,9 +119,8 @@ private:
         if (auto admitted = admits(work); !admitted)
             return seastar::make_ready_future<result_type>(
               runtime::failure(admitted.error()));
-        // A range with IDs left serves them while another range refills:
-        // the refill edits its own high mark only. One refill at a time: an
-        // allocation that finds one in flight joins it and asks again once
+        // A range with IDs left serves them while another range refills; an
+        // allocation that finds a refill in flight joins it and asks again once
         // it ends.
         if (range.remaining != 0)
             return seastar::make_ready_future<result_type>(serve(range));
@@ -144,10 +141,7 @@ private:
         return {};
     }
     // The joiner holds the gate as the refill does, so a close returns only
-    // once every allocation that joined has resumed and left. Once no refill
-    // runs it is admitted again, then served from its range or refills it
-    // itself: one wait for each refill that ran before it, and no frame
-    // more.
+    // once every allocation that joined has resumed and left.
     template<typename High>
     seastar::future<runtime::result<detail::local_id_type<High>>> after_refill(
       detail::local_id_range<High>& range,

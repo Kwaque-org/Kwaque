@@ -92,7 +92,6 @@ seastar::future<> age_boundaries(
     config.admission.working_bytes = byte_count{1_MiB};
     auto description = contract::descriptor();
     description.maximum_lifetime = runtime::monotonic_duration{10};
-    // What the segment tells of itself; outlives its close.
     std::optional<runtime::monotonic_time> ends;
     segment_roll_reasons refused;
     std::uint32_t refusals = 0;
@@ -199,7 +198,6 @@ seastar::future<> age_boundaries(
           require(
             synced.receipt.has_value(),
             "age expiry revoked accepted durability");
-          // After the group that froze late.
           auto later = co_await contract::execution_child(102, work);
           const auto roll = take(
             writer.prepare_group(std::span{&later, 1}, work));

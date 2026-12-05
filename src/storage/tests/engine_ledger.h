@@ -16,22 +16,13 @@
 
 namespace kwaque::storage::testing {
 
-// What the driver of one shard's storage did and what it was told, and what
-// that permits a later read or a restart to show. Nothing here comes from
-// the engine but the results it handed its caller: no cursor of its own, no
-// checkpoint and no scan of it supplies an expectation.
-//
-// A request reported durable is read back exactly, in its segment's order,
-// until its segment's removal is reported. A request with no result may be
-// there or not, and never makes one that was reported durable wrong. A
-// result that arrives once a crash has begun is not a result. What is not
-// an order of requests, a segment's name, is kept as the set of states its
-// history allows: a request with no result widens the set and what is seen
-// later narrows it.
-//
-// What it is told can be written down, a line a call, and told to another
-// ledger later: one that hears the same lines in the same order knows the
-// same. That is how what a process was told outlives the process.
+// What the driver of one shard's storage did and was told, and what that
+// permits a later read or restart to show; nothing comes from the engine but
+// the results it handed its caller. A request reported durable is read back
+// exactly, in its segment's order, until its segment's removal is reported; one
+// with no result may be there or not. Its lines can be told to another ledger
+// later, which then knows the same: that is how what a process was told
+// outlives the process.
 class engine_ledger final {
 public:
     using segment_id = std::uint64_t;
@@ -61,7 +52,6 @@ public:
         // The driver's own calls contradict each other.
         misuse,
     };
-    // Where a segment's directory is.
     enum class name : std::uint8_t { absent = 1, own = 2, deleting = 4 };
     // How a restart's catalog lists a segment.
     enum class listing : std::uint8_t { none, kept, expiring };
@@ -82,7 +72,6 @@ public:
         unknown,
     };
 
-    // The first verdict that was not `holds`, and what it was about.
     [[nodiscard]] verdict first() const noexcept { return first_; }
     [[nodiscard]] const std::string& about() const noexcept { return about_; }
 
@@ -191,10 +180,9 @@ public:
         }
     }
 
-    // One request, from the offer to its result. `logical` is where its
-    // records begin. Requests take their order in their segment in the
-    // order they are offered, in rising order of `logical`; one that was
-    // offered may have been accepted whatever its caller came to hear.
+    // One request, from the offer to its result. Requests take their order in
+    // their segment in the order they are offered; one that was offered may
+    // have been accepted whatever its caller came to hear.
     [[nodiscard]] request_id
     offer(segment_id segment, std::uint64_t logical, std::string bytes) {
         write("offer", segment, logical, &bytes);
@@ -343,7 +331,6 @@ public:
             all.push_back(id);
         return all;
     }
-    // The requests of a segment that were reported durable, in its order.
     [[nodiscard]] std::size_t acknowledged(segment_id segment) const noexcept {
         const auto found = segments_.find(segment);
         if (found == segments_.end()) return 0;
@@ -353,7 +340,6 @@ public:
           }));
     }
 
-    // Where a segment's directory was seen.
     verdict named(segment_id segment, name seen) {
         auto* found = known(segment);
         if (!found) return fail(verdict::misuse, "name of no segment");
@@ -439,7 +425,6 @@ public:
         }
         return verdict::holds;
     }
-    // A segment whose data file is not there to read.
     verdict image_missing(segment_id segment) {
         const auto* found = known(segment);
         if (!found) return fail(verdict::misuse, "image of no segment");
@@ -484,7 +469,6 @@ private:
         bool fenced;
     };
     struct segment final {
-        // Every request offered to it, in the order they were offered.
         std::vector<request_id> order;
         std::uint8_t names{0};
         bool made{false}, failed{false}, sealing{false}, sealed{false},
@@ -524,7 +508,6 @@ private:
         return fail(what, std::to_string(subject));
     }
 
-    // One call as a line: its name, its numbers, and its bytes in hex.
     void write(
       std::string_view verb,
       std::optional<std::uint64_t> first = std::nullopt,
@@ -545,7 +528,6 @@ private:
         }
         lines_(text);
     }
-    // The next word of a line, taken off its front.
     [[nodiscard]] static std::string_view word(std::string_view& text) {
         const auto end = std::min(text.find(' '), text.size());
         const auto found = text.substr(0, end);
@@ -590,7 +572,6 @@ private:
     std::function<void(const std::string&)> lines_;
 };
 
-// A verdict as one word, for a line a harness reads.
 [[nodiscard]] constexpr std::string_view
 verdict_name(engine_ledger::verdict verdict) noexcept {
     using enum engine_ledger::verdict;

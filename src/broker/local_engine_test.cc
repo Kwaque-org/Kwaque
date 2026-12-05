@@ -23,32 +23,7 @@
 #include <string>
 #include <utility>
 
-// The storage contracts that need the shard's second budget, the engine
-// itself, or more than one device, on the production file system.
-//
-// What still runs on the simulated file system only, and why:
-//  - the engine's removal cut after every scheduler event, every crash
-//    sweep, and every history with a crash in it: a native device cannot be
-//    crashed or stepped one event at a time;
-//  - the checkpoint runs cut at every event, and the checkpoint
-//    regressions: the same;
-//  - a segment refused for the streams it holds: the limit is reached
-//    before any I/O, so the backend changes nothing;
-//  - the append cases that fail or delay a chosen flush (pressure before a
-//    freeze, coalesced barriers, independent segment outcomes, a detached
-//    deadline, barrier order, reordered completions, a WAL failure after a
-//    segment, a close during a slow flush, a WAL that stops before
-//    acceptance): a native file system fails and delays nothing on request;
-//  - what is open while a group is in flight, and two requests of a segment
-//    under one footer: natively an I/O may overtake an acceptance, so the
-//    cases below look only at what holds once the requests are durable;
-//  - adding a device to a store, and the check of every device before any
-//    is changed: both crash the device, and one holds two owners of a
-//    directory at once, which a host lock refuses;
-//  - the engine cases that set a fault on a chosen operation, fill the
-//    device, crash it, or step a start or a seal one scheduler event at a
-//    time: the device-failure, full-device, failed-flush mode, restart
-//    budget and restart job pool cases, for the reasons above.
+// Cases that crash, fault or step a device stay on the simulated file system.
 namespace {
 using namespace kwaque;
 namespace contract = storage::testing::local_append_contract;
@@ -58,13 +33,11 @@ namespace successor = storage::testing::recovery_successor_contract;
 using clock_type = broker::testing::native_clock;
 using verdict = storage::testing::engine_ledger::verdict;
 
-// The churn below: this many segments take appends at one time, and this
-// many times the oldest of them gives way to a new one.
+// Segments appended to at once, and how often the oldest gives way.
 constexpr std::uint8_t churn_writable = 4;
 constexpr unsigned churn_cycles = 16;
 
-// One device in a directory of its own: the body takes the appends' budget
-// and the reserve.
+// One device in its own directory, with the appends' budget and the reserve.
 template<typename Func>
 seastar::future<> with_reserved_store(Func function) {
     co_await seastar::tmp_dir::do_with(
@@ -90,8 +63,7 @@ seastar::future<> with_local_store(Func function) {
     });
 }
 
-// The checked-in store image on three directories, and the engine started
-// on it.
+// The checked-in store image on three directories, with the engine started.
 seastar::future<> on_the_image(bool sealed) {
     co_await seastar::tmp_dir::do_with(
       runtime::testing::test_directory_template(),
@@ -121,8 +93,7 @@ seastar::future<> on_the_image(bool sealed) {
               });
         }));
 }
-// The same image after a crash lost segment A's blocks, and the engine
-// started on it twice.
+// The image after a crash lost segment A's blocks, started twice.
 seastar::future<> materialized_on_the_image() {
     co_await seastar::tmp_dir::do_with(
       runtime::testing::test_directory_template(),
@@ -145,8 +116,6 @@ seastar::future<> materialized_on_the_image() {
               });
         }));
 }
-// Three directories of their own, as the image is laid out on, and `body`
-// run on them.
 template<typename Body>
 seastar::future<> on_three_directories(Body body) {
     co_await seastar::tmp_dir::do_with(
@@ -374,11 +343,7 @@ SEASTAR_TEST_CASE(local_checkpoint_native_retained_limit_pressure) {
     });
 }
 
-// Defaults written in two places are one fact. The decision log's default
-// is twice the table's default writable segments and the checkpoint's
-// default discards. The bootstrap configuration's WAL keys default to the
-// WAL writer's defaults, and its retained files are read within the WAL
-// writer's own bounds.
+// Defaults stated in two places agree.
 SEASTAR_TEST_CASE(local_engine_defaults_agree) {
     BOOST_REQUIRE_EQUAL(
       storage::default_recovery_decisions,
@@ -404,8 +369,6 @@ SEASTAR_TEST_CASE(local_engine_defaults_agree) {
     co_return;
 }
 
-// A relief at the retained limit refused for want of space, with requests
-// holding units forming.
 SEASTAR_TEST_CASE(local_append_native_relief_refused_for_space) {
     co_await with_reserved_store([](auto&&... shared) {
         return contract::relief_refused_for_space<clock_type>(shared...);
@@ -431,9 +394,7 @@ SEASTAR_TEST_CASE(local_append_native_obligations_track_segments) {
     });
 }
 
-// One life with everything a history can ask, a clean restart and a second
-// life, with a ledger of what the driver did and was told: after the
-// restart every segment is found under one of its names and read back.
+// A life, a clean restart and a second life: every segment reads back.
 SEASTAR_TEST_CASE(engine_history_native_a_life_is_read_back) {
     co_await with_reserved_store(
       [](
@@ -463,14 +424,8 @@ SEASTAR_TEST_CASE(engine_history_native_a_life_is_read_back) {
       });
 }
 
-// Segments are created, sealed and removed in a cycle with as many taking
-// appends as the engine is set to let: each time the oldest is sealed,
-// another takes its place and its requests, a checkpoint is taken and the
-// sealed one is removed. Beside the shard a task of the appends' own group
-// does nothing but yield, and how long it waited for a turn is how long the
-// shard's work kept the reactor from a request. Nothing is drained for it:
-// the reactor is never idle. Its longest wait is told, and is held to no
-// bound until a measured run has set one.
+// Segment churn beside a task that only yields; its longest wait is reported
+// and held to no bound until a measured run sets one.
 SEASTAR_TEST_CASE(
   engine_history_native_segments_churn_beside_a_foreground_task) {
     co_await with_reserved_store(
@@ -525,26 +480,21 @@ SEASTAR_TEST_CASE(
       });
 }
 
-// The engine starts on a store image it never wrote: every record, the WAL
-// and both segments are the checked-in files, in three directories.
 SEASTAR_TEST_CASE(engine_fixture_native_started_on_the_image) {
     co_await on_the_image(false);
 }
 
-// The same image with its first segment sealed: a reader is given the two
-// requests the image holds, byte for byte.
+// A reader is given the image's two requests, byte for byte.
 SEASTAR_TEST_CASE(engine_fixture_native_sealed_segment_read_from_the_image) {
     co_await on_the_image(true);
 }
 
-// The same image after a crash lost segment A's blocks while the WAL kept
-// their PREPAREs: the start writes them back before it publishes A.
+// The start writes back from the WAL's PREPAREs before it publishes A.
 SEASTAR_TEST_CASE(engine_fixture_native_lost_blocks_written_from_the_wal) {
     co_await materialized_on_the_image();
 }
 
-// The same image with one data device lost, then back: the shard serves the
-// rest and the lost device's segment answers unavailable.
+// The lost device's segment answers unavailable; the rest is served.
 SEASTAR_TEST_CASE(engine_fixture_native_lost_device_set_aside) {
     co_await lost_device_on_the_image();
 }

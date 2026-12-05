@@ -350,8 +350,7 @@ using control_max_frag512 = measurement<frame_kind::handshake_request, 3, 512>;
         return measure<operation::framed_decode>();                            \
     }
 // Compare each exact case against itself in a saved baseline binary using the
-// paired driver. Different operation names intentionally measure different
-// work.
+// paired driver.
 CONTROL_BENCHMARKS(control_error)
 CONTROL_BENCHMARKS(control_request)
 CONTROL_BENCHMARKS(control_request_frag7)

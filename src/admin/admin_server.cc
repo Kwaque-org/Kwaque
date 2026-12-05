@@ -48,8 +48,7 @@ send(std::unique_ptr<seastar::http::reply> reply, json_response response) {
       std::move(reply));
 }
 
-// Serves a fixed JSON resource. The native server suppresses the body of a
-// HEAD reply while keeping its status and headers.
+// The native server suppresses the body of a HEAD reply.
 class json_route final : public seastar::httpd::handler_base {
 public:
     explicit json_route(std::function<json_response()> respond)
@@ -166,9 +165,7 @@ struct admin_shards final {
 namespace {
 
 // Every shard's latest statement reaches the owner before any shard starts,
-// so a reason held before the start finishes keeps the broker unready even
-// while that shard's own message is still on its way. Each shard starts with
-// the settled set.
+// so a reason held before the start finishes keeps the broker unready.
 seastar::future<>
 start_every_shard(detail::admin_shards& shards, double seconds) {
     auto& states = shards.states;
@@ -409,8 +406,6 @@ seastar::future<> admin_server::begin_shutdown() {
         return seastar::make_ready_future<>();
     }
     impl_->draining_ = true;
-    // Publish local health before waiting for acknowledgements from other
-    // shards.
     impl_->shards_.states.local().begin_shutdown();
     return seastar::with_gate(impl_->operations_, [this] {
         return impl_->shards_.states.invoke_on_all(

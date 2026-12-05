@@ -19,9 +19,7 @@ enum class extent_integrity {
 class extent_verifier;
 struct resumed_extent;
 
-// Where a CRC-only walk stands between two objects: everything resuming it
-// there needs beside its history and its policy, so that nothing it verified
-// is read again (extent_verifier::position(), resume()).
+// Where a CRC-only walk stands, enough to resume it without reading again.
 struct extent_position final {
     storage::coverage expected;
     extent_layout_kind kind{extent_layout_kind::initial_append};
@@ -34,13 +32,9 @@ struct extent_position final {
     std::uint32_t crc{0};
 };
 
-// The digest half of a deferred-digest walk. Callers supply the same stored
-// bytes, in file order, after the owning verifier accepted them. It also
-// recomputes CRC32C over exactly the bytes it hashed; finish compares that
-// with the verifier's CRC, so the digest cannot describe other bytes.
-// Borrow each input until joined completion; one operation at a time. Any
-// failure or exception closes the walk. It is independent of the verifier's
-// own operations, so the two may run concurrently.
+// The digest half of a deferred-digest walk: fed the same bytes in file order
+// after the verifier accepted them; finish compares CRCs, so the digest covers
+// exactly those bytes. One operation at a time; any failure closes it.
 class extent_digest_walk final {
 public:
     extent_digest_walk(extent_digest_walk&&) noexcept;
@@ -68,12 +62,9 @@ private:
     bool active_{false}, closed_{false};
 };
 
-// Bounded in-memory evidence over one independently specified extent. No file
-// reads, descriptor vector or retained historical buffers. Callers supply each
-// complete object exactly once, in file order. Only family-4 data blocks count
-// as blocks/physical records; earlier family-6 envelopes contribute bytes/CRC.
-// Rewrite mode allows removed logical spans only inside the supplied coverage;
-// it does not establish removal authority or earlier survivor membership.
+// Bounded in-memory evidence over one extent: each object supplied once, in
+// file order. Only family-4 data blocks count as records. Rewrite mode does
+// not establish removal authority.
 class extent_verifier final {
 public:
     [[nodiscard]] static codec::result<extent_verifier> make(
@@ -83,14 +74,9 @@ public:
       extent_layout_kind kind = extent_layout_kind::initial_append,
       codec::field_context context = {},
       extent_integrity integrity = extent_integrity::crc32c);
-    // Initial-append walks only: continue after a footer whose exact bytes an
-    // independent record pinned. Those bytes must match the pinned identity
-    // before they are decoded at the pinned position, and the footer must
-    // name the complete prefix from the origins to itself. The walk then
-    // starts just after the footer from its boundary fields, so the history it
-    // covers is neither read nor hashed again; every later footer is checked
-    // against that seeded prefix. CRC evidence only: a prefix cannot seed an
-    // exact-byte extent digest. Source and memory are as for add_footer.
+    // Initial-append only: continues after a footer whose exact bytes an
+    // independent record pinned, without reading the prefix again. CRC evidence
+    // only: a prefix cannot seed an exact-byte digest.
     [[nodiscard]] static seastar::future<codec::result<resumed_extent>> resume(
       footer_expectation pinned,
       codec::immutable_object_digest digest,
@@ -99,9 +85,7 @@ public:
       codec::decode_budget memory,
       codec::cooperative_work& work,
       codec::field_context context = {});
-    // A CRC-only walk continued where position() left it: the same expected
-    // coverage, layout and running fields, under `policy`. Only what make()
-    // checks of them, and that the fields lie inside the expected coverage.
+    // A CRC-only walk continued where position() left it, under `policy`.
     [[nodiscard]] static codec::result<extent_verifier> resume(
       segment_history_context history,
       const extent_position& where,
@@ -112,27 +96,15 @@ public:
     extent_verifier(extent_verifier&&) noexcept;
     extent_verifier& operator=(extent_verifier&&) = delete;
 
-    // Between completed initial-append groups only. Origins stay fixed; the
-    // previous expectation must be fully supplied, including its footer bytes.
-    // Equal coverage is a checked no-op. Byte-only growth admits a footer.
-    // Entered failures close the walk without resetting accumulated integrity.
+    // Between completed initial-append groups only; origins stay fixed. A
+    // failure closes the walk without resetting its integrity.
     [[nodiscard]] codec::result<void> extend_expected(
       storage::coverage, codec::cooperative_work&, codec::field_context = {});
 
-    // Consumes source before the first await (outer frame allocation failure
-    // precedes transfer). Source is already reserved, including descriptors and
-    // promotion. memory excludes source, this verifier and all other
-    // live/native/ frame costs. The same policy and one exclusive work/abort
-    // account apply throughout a call. All temporary owners are joined before
-    // state advances. Keep this verifier alive/unmoved and do not call another
-    // method while an operation is pending. After entry, every
-    // error/exception/abort closes it; no partial prefix can be used afterward.
-    // Successful calls retain no source bytes.
-    // Digest mode additionally requires the caller's reservation for the native
-    // hash state and its small owning allocation for this verifier's lifetime.
-    // Native state is created lazily after admission and never moved across an
-    // await. Digest updates cannot roll back: any later failure closes the
-    // walk.
+    // Consumes source before the first await. Keep this verifier alive and
+    // unmoved, one call at a time; every failure after entry closes it, and no
+    // partial prefix is usable. Digest mode needs the caller's reservation for
+    // the native hash state; digest updates cannot roll back.
     [[nodiscard]] seastar::future<codec::result<void>> add_block(
       bytes::fragmented_buffer&& source,
       model::batch_decode_expectation expected,
@@ -140,10 +112,8 @@ public:
       codec::cooperative_work& work,
       codec::field_context context = {});
 
-    // Borrow the codec-minted owner alive and unmoved through completion.
-    // Equal policy and placement reuse validation; other policies decode the
-    // exact bytes with admitted temporaries. Hashing never creates an alias.
-    // memory excludes the source and this verifier, as for the raw entrance.
+    // Borrows the codec-minted owner through completion; equal policy and
+    // placement reuse its validation.
     [[nodiscard]] seastar::future<codec::result<void>> add_block(
       const segment_block& source,
       model::batch_decode_expectation expected,
@@ -157,10 +127,8 @@ public:
       codec::cooperative_work&,
       codec::field_context = {}) = delete;
 
-    // Verify this earlier footer as a complete context-bound envelope. Its
-    // referenced history is checked when it names the current full prefix or
-    // when referenced evidence is supplied. Other references are not followed
-    // and never enlarge this verifier's coverage. No recursive rehash occurs.
+    // Verifies an earlier footer as a complete envelope; references to other
+    // than the current prefix are not followed and never enlarge coverage.
     [[nodiscard]] seastar::future<codec::result<void>> add_footer(
       bytes::fragmented_buffer&& source,
       codec::decode_budget memory,
@@ -168,9 +136,7 @@ public:
       std::optional<verified_extent> referenced = std::nullopt,
       codec::field_context context = {});
 
-    // Borrow a codec-owned footer. Matching policy/placement reuse its checked
-    // descriptor; narrower/different policy takes the complete decoder path.
-    // The same input reservation, history evidence and joined lifetime apply.
+    // A codec-owned footer, under the same reservation and lifetime rules.
     [[nodiscard]] seastar::future<codec::result<void>> add_footer(
       const encoded_durable_footer& source,
       codec::decode_budget memory,
@@ -183,17 +149,13 @@ public:
     // because trailing removed spans cannot be inferred from a prefix.
     [[nodiscard]] codec::result<verified_extent> checkpoint(
       codec::cooperative_work& work, codec::field_context context = {});
-    // Requires exactly the supplied byte/physical coverage and (for initial
-    // append) contiguous dense original logical coverage. Success and failure
-    // both close the verifier. Empty rewritten coverage preserves the supplied
-    // original logical span, but cannot manufacture an empty durable footer.
+    // Requires exactly the supplied coverage; success and failure both close
+    // it. Empty rewritten coverage cannot make an empty durable footer.
     [[nodiscard]] codec::result<verified_extent>
     finish(codec::cooperative_work& work, codec::field_context context = {});
-    // Initial-append walks only: finish exactly at the complete prefix
-    // accepted so far, as though it had been the supplied coverage. A walk
-    // that requested a digest has hashed exactly those bytes. This serves a
-    // walk that knows its end byte but not the logical and physical ends
-    // there. Success and failure both close the verifier.
+    // Initial-append only: finishes at the prefix accepted so far, for a walk
+    // that knows only its end byte. Success and failure both close the
+    // verifier.
     [[nodiscard]] codec::result<verified_extent> finish_prefix(
       codec::cooperative_work& work, codec::field_context context = {});
     // Deferred-digest walks only: once, before any bytes are supplied, start

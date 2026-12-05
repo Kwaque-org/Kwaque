@@ -21,11 +21,9 @@ struct envelope_parts final {
 [[nodiscard]] byte_count minimum_padding(
   byte_count unpadded_bytes, storage_alignment alignment) noexcept;
 
-// A write is the bytes one gathered write puts in a file. It begins on an
-// alignment boundary and its envelopes are contiguous; only an envelope that
-// ends a padded span pads, to the next boundary. So no write shares an
-// alignment unit with another, and a barrier never certifies a unit that a
-// later write changes.
+// Only an envelope that ends a padded span pads, to the next boundary: no write
+// shares an alignment unit with another, and a barrier never certifies a unit
+// that a later write changes.
 enum class envelope_placement : std::uint8_t {
     // Another envelope of the same span follows: no padding.
     continues,
@@ -40,9 +38,8 @@ enum class envelope_placement : std::uint8_t {
   byte_count unpadded_bytes,
   storage_alignment alignment) noexcept;
 
-// Checked logical geometry only. No buffer allocation, byte encoding, integrity
-// or complete-object validation is performed. Zero owner limits are real zero
-// allowances; larger owner limits cannot widen the supplied codec policy.
+// Checked logical geometry only: no allocation, encoding or validation. Zero
+// owner limits are real zero allowances.
 class aligned_envelope_layout final {
 public:
     // A start-aligned object: it begins on a boundary and ends its own span,
@@ -110,10 +107,8 @@ private:
     std::optional<runtime::file_position> position_;
 };
 
-// Largest positive complete child that can fit after fixed_body_bytes. This is
-// an allowance, not validation of the child's own minimum size/grammar/caps.
-// The final chosen layout must still be checked with make(). This one is for
-// a start-aligned object.
+// Largest complete child that can fit after fixed_body_bytes in a start-aligned
+// object: an allowance, not validation; check the final layout with make().
 [[nodiscard]] result<byte_count> max_child_bytes(
   byte_count header_bytes,
   byte_count fixed_body_bytes,
@@ -130,11 +125,9 @@ private:
   const codec::limits& policy,
   codec::envelope_extent_limits owner_limits) noexcept;
 
-// Synchronous borrowed leaf: the owner first admits bytes.size() byte work and
-// one item against its shared work account, and keeps the span alive through
-// this call. Oversized pieces reject before inspection. The owner checks total
-// declared padding against the layout and visits all its pieces; this function
-// proves only that the supplied bounded piece is zero. It never moves a cursor.
+// The owner first admits bytes.size() byte work and one item, and keeps the
+// span alive through this call. Proves only that the supplied piece is zero;
+// never moves a cursor.
 [[nodiscard]] result<void> validate_zero_padding(
   std::span<const char> bytes, const codec::limits& policy) noexcept;
 

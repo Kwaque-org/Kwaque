@@ -43,11 +43,8 @@
 #include <vector>
 
 // One shard's storage composed as the engine composes it, on native files
-// with real flushes, through the file system the storage benchmarks observe:
-// the WAL and the control record on one device, segment data on the same
-// one or on one or two others, a budget for appends and one for what appends
-// must not be able to starve, and a timer. What a benchmark times is its
-// own; this only builds, starts and stops.
+// with real flushes. What a benchmark times is its own; this only builds,
+// starts and stops.
 namespace kwaque::storage::testing::engine_bench_support {
 namespace measured = local_storage_bench_support;
 namespace appends = local_append_contract;
@@ -60,11 +57,9 @@ using owner_type = store_contract::ownership_input;
 using engine_type = local_engine<measured::file_system, owner_type, clock>;
 using runtime::testing::native_timer;
 
-// The engine's limits under the tests' allocation profile, for `writable`
-// segments taking appends at once. Identities come from the control record
-// in the product's blocks of 256: a block that runs out is replaced by a
-// durable control publication, which the tests' block of 4 would put into
-// one creation or seal in four.
+// Identities come from the control record in the product's blocks of 256: a
+// block that runs out is replaced by a durable control publication, which
+// the tests' block of 4 would put into one creation or seal in four.
 inline local_engine_config configuration(std::uint32_t writable) {
     auto config = engines::configuration();
     config.table.maximum_writable = writable;
@@ -72,9 +67,8 @@ inline local_engine_config configuration(std::uint32_t writable) {
     return config;
 }
 
-// Where one store lies: the directory that holds the WAL and the control
-// record, and those that hold segment data. With no data directory the
-// first holds everything, as one device does.
+// Where one store lies. With no data directory the first holds everything,
+// as one device does.
 struct store_layout final {
     std::filesystem::path control;
     std::vector<std::filesystem::path> data;
@@ -89,8 +83,7 @@ struct direct_driver final {
 };
 
 // One store and its engine. The engine is made by each start and is let go
-// by its stop, so a store can be started again by a new one, as a process
-// would start it.
+// by its stop, so a store can be started again by a new one.
 struct bench_store final {
     measured::file_system& files;
     owner_type& owner;
@@ -104,8 +97,7 @@ struct bench_store final {
     lifecycle::told heard;
 };
 
-// A new engine over the store, started with what its owner of segments
-// lists. The report is the caller's to judge.
+// A new engine over the store. The report is the caller's to judge.
 inline seastar::future<engine_start>
 start(bench_store& store, std::span<const recovery_catalog_entry> catalog) {
     require(!store.engine, "a store is started by one engine at a time");
@@ -189,10 +181,9 @@ made(std::filesystem::path root) {
 }
 } // namespace detail
 
-// Runs `function(store)` over a store laid out as `layout` says, with the
-// shard's resource owners `manager` hands out. The device set is
-// initialized first. An engine the function left running is stopped, and a
-// budget left charged is the function's failure.
+// Runs `function(store)` over a store laid out as `layout` says. An engine
+// the function left running is stopped, and a budget left charged is the
+// function's failure.
 template<typename Func>
 seastar::future<> with_bench_store(
   resource::resource_manager& manager,

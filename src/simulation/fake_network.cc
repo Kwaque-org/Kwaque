@@ -986,8 +986,7 @@ public:
     bool terminal_schedule_failed_{false};
     bool activated_{false};
 
-    // IDs increase at insertion. Intrusive order adds no allocation and
-    // survives packet-slot reuse and key-ordered link-map insertion/erasure.
+    // IDs increase at insertion; intrusive order adds no allocation.
     void track_packet(packet_state& packet) noexcept {
         KWAQUE_INVARIANT(
           fake_network_state_invariant,
@@ -2807,9 +2806,6 @@ seastar::future<runtime::result<fake_connection>> fake_network::connect(
   runtime::network_connection_limits limits,
   seastar::abort_source& caller_abort) {
     assert_current();
-    // A connection's events run as the virtual shard that schedules them,
-    // not as the shard owning the end they complete, so both ends stay on
-    // the first virtual shard.
     if (runtime::current_shard() != seastar::this_shard_id()) {
         return ready_failure<fake_connection>(errc::unavailable);
     }

@@ -147,8 +147,7 @@ TEST(OperationErrorTest, SchedulerBudgetVocabularyIsStableAndBounded) {
       "operation=scheduler error=kwaque:8 sequence=41 limit=40");
 }
 
-// Failures outside the outcome registry: journal recovery refusals, the
-// metadata group's own errors, a range engine's own errors.
+// Failures outside the outcome registry.
 TEST(OperationErrorTest, ReplicatedStateKindsAreAppended) {
     static_assert(static_cast<std::uint8_t>(operation_kind::journal) == 13);
     static_assert(static_cast<std::uint8_t>(operation_kind::metadata) == 14);

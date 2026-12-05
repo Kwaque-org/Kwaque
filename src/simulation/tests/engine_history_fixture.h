@@ -28,7 +28,6 @@
 namespace kwaque::simulation::testing::engine_history_fixture {
 namespace histories = kwaque::storage::testing::engine_history_contract;
 
-// The crash policy a history's header asks of the device.
 inline std::optional<fake_crash_policy>
 survival(const storage::testing::history_header& header) {
     using storage::testing::history_survival;
@@ -122,9 +121,8 @@ inline std::vector<stored_file> stored_files(fake_file_system& files) {
     return stored;
 }
 
-// What a caller looks at or does around a run, each with the device as it
-// stands: as a crash is about to be taken; before a start that follows a
-// crash, once the device is back; and when the run is over.
+// What a caller looks at or does around a run: before a crash, before the start
+// after one, and when the run is over.
 struct around final {
     std::function<void(fake_file_system&, std::uint32_t)> crashing;
     std::function<void(
@@ -137,12 +135,9 @@ struct around final {
     std::function<bool(const histories::history_step&, bool)> ended;
 };
 
-// One run of a history over a store of its own. The device is down from
-// each crash to the start after it, and what the crash left running is
-// stopped: each start after a crash checks that the stop joined it, holding
-// no file and no operation (nothing runs between the device's return and
-// that check). A run whose length its caller did not choose is a
-// `long_run`.
+// One run of a history over a store of its own. The device is down from each
+// crash to the start after it, and each such start checks that the stop joined
+// what the crash left running.
 inline seastar::future<histories::history_report> run(
   const storage::testing::engine_history& history,
   histories::history_cuts cuts,
@@ -168,7 +163,6 @@ inline seastar::future<histories::history_report> run(
               if (looked.crashing) looked.crashing(files, life);
               return seastar::make_ready_future<>();
           };
-          // A crash was taken since the last start.
           bool crashed = false;
           hooks.after_crash = [&crashed](std::uint32_t) {
               crashed = true;

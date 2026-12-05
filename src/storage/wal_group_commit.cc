@@ -20,9 +20,8 @@ runtime::operation_error commit_error(errc code) noexcept {
 }
 
 // Conservative layout bounds for the native shared-future peer storage.
-// Include the timer even though this API does not install timed peers. Native
-// FIFO chunks contain 128 entries; every potential chunk is admitted up front.
-// These types describe allocation geometry only, not another wait queue.
+// Native FIFO chunks contain 128 entries; every potential chunk is admitted
+// up front. These types describe allocation geometry only.
 template<typename Value>
 struct shared_peer_value_layout final {
     seastar::promise<Value> promise;
@@ -384,8 +383,7 @@ wal_group_commit::capture(runtime::monotonic_time now) {
     }
     if (!sealed && !stopped_ && !rotating_ && now < selected.deadline_)
         return std::nullopt;
-    // Membership is now frozen. Its final complete ticket remains owned by
-    // the selected last node, rather than a separately sampled writer cursor.
+    // Membership is now frozen.
     auto& last = selected.nodes_[selected.groups_ - 1];
     last->sealed = true;
     if (forming_tail_ == last) forming_tail_ = {};
@@ -626,9 +624,7 @@ runtime::result<void> wal_group_commit::start_flush(wal_flush_capture capture) {
 }
 seastar::future<> wal_group_commit::flush_owned(
   wal_flush_capture capture, seastar::gate::holder holder) {
-    // Manual execution holds the gate through publication. The automatic
-    // service and joined drain already own their worker and pass an empty
-    // holder.
+    // Manual execution holds the gate through publication.
     static_cast<void>(holder);
     flushing_ = joining_ = true;
     wal_barrier_outcome outcome;

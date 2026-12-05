@@ -100,8 +100,6 @@ json_response readiness_response(bool ready, readiness_reasons held) {
           "broker_not_ready",
           held != 0 ? "broker withdrew its readiness" : "broker is not ready");
         if (held != 0) {
-            // An extension member naming each held reason, before the
-            // document's closing brace.
             body.pop_back();
             body += R"(,"reasons":[)";
             bool first = true;

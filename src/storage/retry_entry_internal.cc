@@ -22,8 +22,7 @@ codec::result<completed_retry> read_retry_entry(
                       *stream,
                       model::batch_sequence{load<32, std::uint64_t>(raw)})
                       .value();
-    // Reject the key before decoding its value or inserting the entry. The
-    // summary walker supplies the preceding page's last full key as well.
+    // The summary walker supplies the preceding page's last full key as well.
     if (previous && !previous->canonical_less(id))
         return codec::failure(page_error(errc::malformed_data, c));
     const auto topic = detail::read_id<72, model::topic_id>(raw, c);

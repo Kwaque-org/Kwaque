@@ -20,10 +20,8 @@ void require(bool value) {
     if (!value) __builtin_trap();
 }
 
-// Independent native context, wire preflight and overwritten destination. Only
-// the algorithm is shared with the production reader, not its cursor/allocator
-// or profile-validation helpers. Invalid profiles never allocate payload
-// scratch.
+// Independent native context, wire preflight and overwritten destination; only
+// the algorithm is shared with the production reader.
 std::optional<std::string>
 reference_decode(std::string_view frame, std::size_t expected) {
     if (frame.size() < 5) return std::nullopt;
@@ -224,8 +222,6 @@ void exercise_compression_case(std::span<const std::uint8_t> script) {
     else {
         const auto encoded = flatten(result->value);
         require(native_decode(encoded, expected) == payload);
-        // Independent encoder and a different input layout exercise the reverse
-        // path.
         auto other = layout(
           native_frame(payload), std::max(width, std::size_t{7}));
         auto other_memory = reserve(other);

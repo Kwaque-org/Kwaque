@@ -12,11 +12,8 @@ namespace kwaque::model::detail {
 // Internal composition under an owning envelope transaction. The caller has
 // validated independent expectations, family/integrity and exact body bounds,
 // admitted the parent and body alias, and owns final cleanup/poll/commit.
-// original is the pre-body-alias residual; remaining excludes that alias.
-// Returned residuals become usable only after the envelope's temporary owners
-// are destroyed. These helpers validate the entire model body, including the
-// digest
-// when original content is present; they do not certify envelope bytes alone.
+// These helpers validate the entire model body, including the digest when
+// original content is present.
 seastar::future<codec::result<decoded_submitted_batch>> decode_submitted_body(
   bytes::fragmented_buffer_parser& input,
   batch_decode_expectation expected,
@@ -44,7 +41,6 @@ template<bool Assigned>
 using fixed_context = std::
   conditional_t<Assigned, assigned_batch_context, submitted_batch_context>;
 
-// What a fixed body states, checked against its expectation and policy.
 template<bool Assigned>
 struct fixed_fields final {
     fixed_context<Assigned> context;
@@ -57,10 +53,9 @@ struct fixed_fields final {
     runtime::wall_time max_record_time{};
 };
 
-// Checks every field of a fixed body: the profile before what it governs,
-// the identity and binding against what is expected, the counts and record
-// region extents against the policy. Errors name the field at its offset
-// from context's origin. Allocates nothing and never suspends.
+// Checks every field of a fixed body against its expectation and the policy.
+// Errors name the field at its offset from context's origin. Allocates nothing
+// and never suspends.
 template<bool Assigned>
 [[nodiscard]] codec::result<fixed_fields<Assigned>> parse_fixed(
   const fixed_body<Assigned>& fixed,
@@ -79,15 +74,11 @@ extern template codec::result<fixed_fields<true>> parse_fixed<true>(
   const codec::limits&,
   codec::field_context);
 
-// The record walk's checks, made record by record as each is scanned:
-// logical deltas strictly increase, and in dense data number the records
-// from zero with the first at the timestamp base; the headers walked never
-// exceed the fixed body's count. Once every retained record is walked, the
-// count must be exact and the latest record time is the walk's. Allocates
-// nothing and never suspends, so a walk over windows keeps it between them.
+// The record walk's checks, made record by record as each is scanned.
+// Allocates nothing and never suspends, so a walk over windows keeps it
+// between them.
 class record_walk final {
 public:
-    // Which check a record failed.
     enum class refusal : std::uint8_t {
         order,
         headers,
@@ -107,7 +98,6 @@ public:
         return item_count{policy.config().max_batch_headers.value() - walked_};
     }
 
-    // Checks one scanned record with its fields and header count.
     [[nodiscard]] std::optional<refusal> add(
       range_logical_count delta,
       std::int64_t timestamp_delta,
@@ -127,13 +117,11 @@ public:
     // Whether every original record was retained: then the records are
     // numbered from zero, and the batch's fingerprint is computed again.
     [[nodiscard]] bool dense() const noexcept { return dense_; }
-    // Whether the headers walked are exactly the fixed body's count.
     [[nodiscard]] bool headers_complete() const noexcept {
         return walked_ == headers_;
     }
     // The latest record time walked: the timestamp base plus the largest
-    // delta. Each record's time was checked representable when it was
-    // scanned.
+    // delta.
     [[nodiscard]] std::optional<runtime::wall_time>
     max_record_time() const noexcept {
         return checked_timestamp_from_delta(

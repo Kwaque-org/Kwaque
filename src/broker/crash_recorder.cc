@@ -65,8 +65,7 @@ public:
         const auto mask = fatal_mask();
         const auto result = ::pthread_sigmask(SIG_BLOCK, &mask, &previous_);
         if (result != 0) {
-            // Proceeding cannot safely acquire the signal lock or release its
-            // writer. Valid masks cannot fail on the supported native runtime.
+            // Valid masks cannot fail on the supported runtime.
             ::_exit(128 + SIGABRT);
         }
     }
@@ -263,8 +262,7 @@ crash_recorder::~crash_recorder() {
         try {
             detach_handlers(writer_);
         } catch (...) {
-            // Destruction still removes the published pointer under the signal
-            // lock. A failed restoration cannot leave a dangling writer.
+            // Destruction removes the published pointer under the signal lock.
         }
     }
 }
@@ -285,7 +283,6 @@ seastar::future<> crash_recorder::prune(seastar::abort_source& abort) {
                 throw std::runtime_error(
                   "crash report directory entry limit exceeded");
             }
-            // Count every entry before filtering, including unrelated names.
             if (entry->name.size() > 255U) {
                 throw std::runtime_error(
                   "crash report filename limit exceeded");
@@ -405,8 +402,7 @@ seastar::future<> crash_recorder::start(
     abort.check();
     co_await sync_directory_checked(directory_.native());
     abort.check();
-    // Fatal handlers need a plain descriptor, without DMA alignment
-    // constraints.
+    // Fatal handlers need a plain descriptor, without DMA alignment.
     const int descriptor = ::open(
       report_path_.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (descriptor < 0) {

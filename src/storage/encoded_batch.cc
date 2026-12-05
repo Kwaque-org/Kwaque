@@ -100,9 +100,9 @@ codec::result<kwaque::bytes::buffer_allocation_cost> inspect(
     return *cost;
 }
 
-// What every validation of a batch checks before it decides whether to
-// decode it, awaited or not: its bytes' resource bounds under `policy`, then
-// its facts against `expected`.
+// What every validation of a batch checks before it decides whether to decode
+// it: its bytes' resource bounds under `policy`, then its facts against
+// `expected`.
 codec::result<void> checked_facts(
   const kwaque::bytes::fragmented_buffer& bytes,
   assigned_batch_info info,

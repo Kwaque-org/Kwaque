@@ -119,7 +119,6 @@ TEST(MetricSchemaTest, DeviceChainStepAndRefusalLabelsHaveClosedValueSets) {
         "forwarded_traffic",
         "storage_pressure"}));
     EXPECT_EQ(kwaque::metric_refusal_label, "refusal");
-    // The definite append refusals, codes 203 to 223, in code order.
     EXPECT_EQ(
       kwaque::metric_refusal_label_values,
       (std::array<std::string_view, 21>{

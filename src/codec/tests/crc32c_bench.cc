@@ -36,8 +36,8 @@ namespace {
 constexpr std::size_t bytes_per_run = 4_MiB;
 constexpr std::uint32_t seed = 0;
 
-// Keep the same input-memory barrier on both sides; consuming the result alone
-// does not prevent an inline checksum from being hoisted out of the loop.
+// The same input-memory barrier on both sides; consuming the result alone does
+// not prevent hoisting.
 [[gnu::always_inline]] inline void clobber_memory() {
     // Empty compiler barrier prevents hoisting; it emits no instructions.
     // NOLINTNEXTLINE(portability-no-assembler)
@@ -353,8 +353,7 @@ public:
 
     template<bool Google>
     seastar::future<std::size_t> execute() {
-        // Identical owning shares and work snapshots are prepared before
-        // timing.
+        // Prepared before timing.
         auto input = source_.share();
         seastar::abort_source abort;
         cooperative_work work{limits::defaults(), abort};

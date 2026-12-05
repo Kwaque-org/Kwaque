@@ -20,12 +20,9 @@ struct assigned_batch_info final {
     bool operator==(const assigned_batch_info&) const noexcept = default;
 };
 
-// Exactly one validated family-2 envelope. Compression and optional extensions
-// are retained verbatim. Metadata is never independently attached to arbitrary
-// bytes. This is format evidence, not persistence or completed-request
-// evidence. Moves/extraction empty the byte owner; scalar metadata stays
-// readable. Borrows end on move/destruction. Consuming operations reject an
-// extracted owner.
+// Exactly one validated family-2 envelope: format evidence, not persistence or
+// completed-request evidence. Moves and extraction empty the byte owner;
+// borrows end on move or destruction.
 class encoded_assigned_batch final {
 public:
     encoded_assigned_batch(const encoded_assigned_batch&) = delete;
@@ -48,12 +45,9 @@ public:
     // decode, validate() uses nothing of its memory but the charge.
     [[nodiscard]] bool needs_decode(const codec::limits& policy) const noexcept;
 
-    // Borrow this owner exclusively through joined completion. memory excludes
-    // its backing/descriptors/promotion and other live/native/frame costs.
-    // Check current expectations and resource bounds every time. Reuse semantic
-    // validation only for no-stricter limits; otherwise decode these exact
-    // bytes under the new policy. Temporary raw records/parser are drained on
-    // all exits.
+    // Borrow this owner exclusively through joined completion. Semantic
+    // validation is reused only under no-stricter limits; otherwise these exact
+    // bytes are decoded under the new policy.
     [[nodiscard]] seastar::future<codec::result<void>> validate(
       model::batch_decode_expectation expected,
       codec::decode_budget memory,
@@ -115,15 +109,11 @@ no_decode_allowance(kwaque::bytes::allocation_charge_fn charge) noexcept {
 [[nodiscard]] bool validation_holds(
   const codec::limits& validated, const codec::limits& policy) noexcept;
 
-// Assigns a verified submission at `base` in place and makes the batch the
-// WAL and the segment writer take, with no decode and no copy of its
-// records: what the batch states comes from its verification, which counts
-// as its validation under the limits it was verified under. Refused
-// invalid_argument when those limits do not hold under `policy`, so the
-// batch never needs a decode there; wrong_context for a binding other than
-// `expected`; out_of_range for a span past the largest logical end. Each
-// refusal is decided before anything is written and leaves the envelope as
-// it was, as does an allocation failure, which throws.
+// Assigns a verified submission at `base` in place, with no decode and no copy
+// of its records. Refused invalid_argument when its limits do not hold under
+// `policy`, wrong_context for another binding, out_of_range past the largest
+// logical end; a refusal or an allocation failure leaves the envelope as it
+// was.
 [[nodiscard]] codec::result<encoded_assigned_batch>
 assign_encoded_batch_in_place(
   model::verified_submitted_envelope&& envelope,
@@ -132,11 +122,8 @@ assign_encoded_batch_in_place(
   const codec::limits& policy,
   codec::field_context context = {});
 
-// Consumes before the first await, including failure/abort. Outer coroutine
-// allocation failure precedes transfer. Input is already reserved exactly once;
-// memory excludes that reservation and verified native/frame/other live costs.
-// The reservation follows the returned exact bytes; temporary expansion dies
-// before the final abort poll/publication. No input-budget refund is implied.
+// Consumes before the first await, including failure/abort. The reservation
+// follows the returned exact bytes.
 [[nodiscard]] seastar::future<codec::result<encoded_assigned_batch>>
 validate_encoded_assigned_batch(
   kwaque::bytes::fragmented_buffer&& input,
@@ -146,11 +133,8 @@ validate_encoded_assigned_batch(
   codec::field_context context = {});
 
 // Encode a checked raw owner without a redundant default-policy decode. A
-// narrower record/header policy requires validation of the resulting bytes.
-// parent_remaining includes the consumed raw owner and all new staging; other
-// live/native/frame reservations are excluded. Work/abort/charge retain the
-// model writer's stable, exclusive lifetime contract. No recompression
-// fallback.
+// narrower record/header policy requires validation of the resulting bytes. No
+// recompression fallback.
 [[nodiscard]] seastar::future<codec::result<encoded_assigned_batch>>
 make_encoded_assigned_batch(
   model::assigned_batch&& input,

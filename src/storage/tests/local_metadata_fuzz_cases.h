@@ -9,17 +9,13 @@ namespace kwaque::storage::testing {
 inline constexpr std::size_t local_metadata_fuzz_max_input = 16384;
 
 // What is done to one checked-in local metadata record before it is decoded.
-// Whatever is sealed has its two checksums made again and is decoded under
-// a pin of the bytes it then has, so that what answers is the decoder and
-// not a checksum.
+// Whatever is sealed has its two checksums made again.
 enum class local_metadata_mutation : std::uint8_t {
     // Nothing: the record answers as its table row says.
     none,
-    // Cut short.
     truncated,
     // One bit flipped and nothing made again.
     flipped,
-    // One bit flipped, sealed.
     flipped_sealed,
     // The owner's device changed, sealed: another device's record.
     misdirected,
@@ -42,9 +38,8 @@ struct local_metadata_control final {
     std::uint8_t low{0}, high{0}, bit{0}, spare{0};
 };
 
-// Decodes one mutation of one record under two layouts and holds it to what
-// is declared of it. Nothing, when it holds; else one word for the rule that
-// broke. Runs on a reactor thread.
+// Nothing, when it holds; else one word for the rule that broke. Runs on a
+// reactor thread.
 [[nodiscard]] std::string_view check_local_metadata_case(
   local_metadata_control control, std::span<const std::uint8_t> script);
 

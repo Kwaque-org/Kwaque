@@ -49,10 +49,8 @@ inline constexpr std::uint32_t maximum_local_append_segments = 4096;
 inline constexpr std::uint32_t maximum_local_append_requests = 4096;
 
 struct local_append_config final {
-    // Attached writable segments; each keeps at most one forming group.
-    // Every one of them holds handle credits for as long as it is open, so a
-    // shard checks this count against the budget that funds its segment
-    // writers with validate_segment_handles() before it starts.
+    // Attached writable segments; each keeps at most one forming group and
+    // holds handle credits while open (see validate_segment_handles()).
     std::uint32_t maximum_segments{1024};
     // Accepted requests whose outcome is not yet published: one in flight
     // for each segment. Bytes, not this count, bound what waits.
@@ -80,11 +78,8 @@ struct local_append_config final {
     // is never held back by them.
     std::uint32_t concurrent_syncs{16};
     // The bytes requests holding admission units may charge at once (see
-    // admit() and request_charge()), beside one unit of maximum_requests
-    // each. Zero keeps no admission family: admit() is refused and requests
-    // carry no units. Otherwise make() refuses a family the budgets the
-    // append path draws on cannot hold beside their own reservations for
-    // as many groups as requests.
+    // admit() and request_charge()). Zero keeps no admission family: admit()
+    // is refused and requests carry no units.
     byte_count admission_bytes{};
     // The admission limits of the segment writers this owner attaches, whose
     // group reservations the family's check counts.
@@ -92,18 +87,15 @@ struct local_append_config final {
     // How long after a rotation, or the checkpoint run a rotation waits for,
     // is refused for want of space before it is tried again: by default one
     // period of the space sampler, so the next try meets a fresh sample's
-    // room, never the formation retry's millisecond, which would ask a full
-    // device again and again. Not zero.
+    // room. Not zero.
     std::uint64_t space_retry_nanoseconds{space_sample_period_nanoseconds};
     [[nodiscard]] runtime::result<void> validate() const noexcept;
 };
 
 namespace detail {
 // An admission family's two queues: one unit of the owner's
-// maximum_requests a request, and the bytes it charges. Shared by the owner
-// and by every holder of their units or waiter on them, so units returned
-// after the owner is gone (a segment writer's digest or the WAL writer may
-// drop a request's backing later) still find them.
+// maximum_requests a request, and the bytes it charges. Shared, so units
+// returned after the owner is gone still find them.
 struct admission_family final : runtime::shard_affine {
     admission_family(std::size_t requests, std::size_t bytes) noexcept
       : requests(requests)
@@ -113,10 +105,8 @@ struct admission_family final : runtime::shard_affine {
 } // namespace detail
 
 // The admission units a request holds: one of its owner's requests and its
-// charge in bytes, each taken in arrival order. A request carries them into
-// append(), which hands them to its backing reservation: they are returned
-// when its last share is dropped, after the draws they fund, or at once
-// when the request is refused. Dropped before, they are returned then.
+// charge in bytes, each taken in arrival order. They are returned when its
+// backing's last share is dropped, or at once when the request is refused.
 class append_units final {
 public:
     append_units() noexcept = default;
@@ -210,13 +200,9 @@ enum class local_append_status : std::uint8_t {
 };
 
 // block is the exact extent a later index needs, and boundary its group's
-// cut, its blocks and footer: once the request is published the segment's
-// reported prefix reaches it. wal and segment are the barriers that had
-// covered it when it was published, whichever came first, or both: a
-// WAL-placed request may be published by either, a segment-placed one only
-// by its segment's. One barrier can cover several groups, so a cut may end
-// past this group. This is local durability, not a producer
-// acknowledgement.
+// cut, its blocks and footer. wal and segment are the barriers that had
+// covered it when it was published, whichever came first, or both. This is
+// local durability, not a producer acknowledgement.
 struct local_append_receipt final {
     assigned_batch_info batch;
     segment_block_layout block;
@@ -235,33 +221,23 @@ struct local_append_outcome final {
 };
 
 // accepted is ready once the request holds its admission and its order in
-// its segment is fixed; it will not be reordered. The requests of one
-// attachment take that order in call order, so within a segment WAL order
-// follows call order; requests of different segments are accepted
-// independently, and one segment's wait holds back no other. A submission
-// is assigned where its segment's records end, in the step that joins it,
-// and its span is in its receipt. An accepted request holding admission
-// units is never failed for pressure: its set waits for the pressure's
-// release; any other failure of its set before its group freezes closes
-// the attachment to every later request. result is its outcome.
-// Join result also after a rejection. Dropping it detaches only the caller:
-// accepted work and its buffers stay owned until its result is decided.
+// its segment is fixed; it will not be reordered. Within a segment WAL order
+// follows call order; one segment's wait holds back no other. An accepted
+// request holding admission units is never failed for pressure. result is its
+// outcome. Join result also after a rejection. Dropping it detaches only the
+// caller: accepted work and its buffers stay owned until its result is decided.
 struct local_append_stages final {
     seastar::future<local_append_acceptance> accepted;
     seastar::future<local_append_outcome> result;
 };
 
 // What an append under its caller's abort source returns. The source is the
-// caller's interest in this one result, separate from the append: a
-// runtime::deadline_abort_source armed on the shard's deadline wheel ends it
-// at its deadline, reported timed_out, and a plain abort reports aborted
-// (runtime::ended_by). Before the request joins its segment's forming group
-// it is then refused with no effect, also while it waits for its segment's
-// order, for a forming place, for its segment's freeze or for room in its
-// forming set. After
-// acceptance, result fails with that code, and the append still runs and
-// settles unobserved. A published outcome is not replaced by a later end.
-// The source outlives the result future.
+// caller's interest in this one result, separate from the append (timed_out
+// or aborted, runtime::ended_by). Before the request joins its segment's
+// forming group it is then refused with no effect. After acceptance, result
+// fails with that code, and the append still runs and settles unobserved. A
+// published outcome is not replaced by a later end. The source outlives the
+// result future.
 struct local_append_interest_stages final {
     seastar::future<local_append_acceptance> accepted;
     seastar::future<runtime::result<local_append_outcome>> result;
@@ -287,16 +263,10 @@ struct local_pinned_obligation final {
     local_wal_cursor first;
 };
 struct local_obligation_snapshot final {
-    // The WAL's durable end.
     local_wal_cursor wal_durable;
-    // Every group that begins before this cursor is segment-durable. It is
-    // where the oldest open or pinned obligation begins, a group the WAL is
-    // still accepting included, or the reserved WAL end when there is none;
-    // an open row counts from where it last opened, which can be earlier.
-    // It can lie past wal_durable: a group's segment barrier may settle
-    // first.
+    // Every group that begins before this cursor is segment-durable. It can
+    // lie past wal_durable: a group's segment barrier may settle first.
     local_wal_cursor discharged;
-    // Obligations visited.
     std::uint32_t obligations{0};
 };
 
@@ -304,7 +274,6 @@ struct local_obligation_snapshot final {
 // barrier covered ends at or before it. Plain facts; holding one keeps nothing
 // of the segment alive.
 struct local_durable_boundary final {
-    // The data device the segment was opened on.
     device_store_id device;
     segment_history_context history;
     // What the footer covers, and where its own bytes lie.
@@ -314,8 +283,7 @@ struct local_durable_boundary final {
 };
 // Where an attachment's reported prefix ends: the end of the last group
 // whose requests were published durable, its footer included when it has
-// one. A held group has none: its footer comes with a later group's. Plain
-// facts, as above.
+// one. A held group has none: its footer comes with a later group's.
 struct local_reported_boundary final {
     device_store_id device;
     segment_history_context history;
@@ -326,12 +294,10 @@ struct local_reported_boundary final {
     std::optional<model::file_byte_span> footer;
     bool operator==(const local_reported_boundary&) const noexcept = default;
 };
-// What a detached attachment leaves behind.
 struct local_detached final {
     // The facts of every batch it published durable, the last R of each
     // stream: what a seal of the segment summarizes.
     retry_summary_builder retry;
-    // The content leaf of those batches, all of them, in file order.
     segment_content_leaf leaf;
     // Its newest durable footer, final for this attachment. A bound
     // checkpoint owner already keeps it until the segment's own publication
@@ -375,13 +341,10 @@ using local_failure_sink
   = seastar::noncopyable_function<void(const local_storage_failure&) noexcept>;
 
 // A rotation the retained-WAL limit refused, after a checkpoint had its
-// chance to remove a file. The requests then forming were rejected unwritten;
-// accepted work, which holds its WAL extent, completes. Storage never
-// resolves what holds the WAL itself: it drops no candidate, invalidates no
-// pin and expires nothing. So whoever can resolve it is told at every
-// refusal, for as long as the limit holds.
+// chance to remove a file. Storage never resolves what holds the WAL itself,
+// so whoever can resolve it is told at every refusal, for as long as the
+// limit holds.
 struct local_retention_pressure final {
-    // WAL files the shard holds, and the most it may.
     std::uint32_t retained{0}, limit{0};
     // The oldest PREPARE that someone must still resolve and that keeps a
     // closed WAL file: its segment, and where it begins. Absent when nothing
@@ -426,8 +389,7 @@ struct local_checkpointer final {
     // go. Not awaited: a run it starts must not need the caller to return.
     seastar::noncopyable_function<void() noexcept> reclaimable;
     // A rotation met the retained limit: runs a checkpoint that starts after
-    // this call and resolves once it has removed what it could, each file
-    // reported through wal_released() as it goes.
+    // this call and resolves once it has removed what it could.
     seastar::noncopyable_function<
       seastar::future<runtime::result<void>>() noexcept>
       relieve;
@@ -505,23 +467,16 @@ void merge_failure(
 } // namespace detail
 
 // Composes the WAL group commit and the segment writers into the local append
-// path. A request joins its segment's forming group; a group forms when the
-// WAL can take it, with no batching timer, so it grows while earlier groups
-// are in flight. Each segment's portion of a group is placed whole, by the
-// bytes its freeze takes there: a small one in the WAL, whose submission is
-// admitted before any segment position freezes and whose segment group,
-// once the WAL has accepted it, is held unwritten in its segment's run
-// until the run reaches held_run_bytes or is needed; a large one in its
-// segment alone, written as soon as it is encoded with nothing in the WAL.
-// A request is durable once one place holds it and every earlier request of
-// its segment is durable, so results publish per segment in file order: a
-// WAL barrier publishes its WAL-placed members, and a segment barrier
-// everything before its footer. A WAL-placed group is an obligation of its
-// WAL file until a barrier of its segment covers it. One barrier loop per
-// segment runs the barriers wanted of it: at once for a segment-placed
-// group, and for WAL-placed ones only when a sync is asked: when the WAL
-// moves to a new file, at its retained limit, when the WAL fails, and when
-// the attachment quiesces or the owner closes. No timer syncs anything.
+// path. A group forms when the WAL can take it, with no batching timer. Each
+// segment's portion of a group is placed whole: a small one in the WAL, held
+// unwritten in its segment's run once the WAL has accepted it; a large one in
+// its segment alone. A request is durable once one place holds it and every
+// earlier request of its segment is durable, so results publish per segment in
+// file order. A WAL-placed group is an obligation of its WAL file until a
+// barrier of its segment covers it, which runs at once for a segment-placed
+// group and for WAL-placed ones only when a sync is asked: when the WAL moves
+// to a new file, at its retained limit, when the WAL fails, and when the
+// attachment quiesces or the owner closes. No timer syncs anything.
 // Providers outlive close(), which precedes closing them.
 template<
   runtime::file_system_backend Backend,
@@ -579,13 +534,9 @@ public:
         if (!forming) return runtime::failure(forming.error());
         if (!table) return runtime::failure(table.error());
         if (!waiters) return runtime::failure(waiters.error());
-        // Each attachment's barrier loop runs in one execution allowance.
-        // The admission family's queues, one allocation.
         auto admission = budget.allocation_charge(
           byte_count{sizeof(detail::admission_family) + 64});
         if (!admission) return runtime::failure(admission.error());
-        // One latch for each device it may write on (device_latch), each an
-        // allocation of its own.
         auto latch = budget.allocation_charge(
           byte_count{sizeof(device_latch) + 64});
         if (!latch) return runtime::failure(latch.error());
@@ -622,8 +573,7 @@ public:
     local_append(const local_append&) = delete;
     local_append& operator=(const local_append&) = delete;
     // What each segment this owner may attach costs it, reserved when it is
-    // made: its slot, its row of obligations in two files, and its barrier
-    // loop's execution.
+    // made.
     [[nodiscard]] static runtime::result<byte_count> segment_charge(
       const workload_budget& budget, const local_append_config& config) {
         const auto slot = budget.allocation_charge(
@@ -636,22 +586,15 @@ public:
         return byte_count{
           slot->value() + rows->value() + config.execution_bytes.value()};
     }
-    // What admission needs of one budget the append path draws on: what
-    // is there already, this owner's own reservation when it is the
-    // owner's, the family's bytes, and the reservations of every role that
-    // draws on it for as many groups as requests; in bytes and in task
-    // units, each reservation taking one.
+    // What admission needs of one budget the append path draws on, in bytes
+    // and in task units, each reservation taking one.
     struct admission_need final {
         const workload_budget* budget{nullptr};
         std::uint64_t bytes{0}, tasks{0};
     };
     // The needs of the distinct budgets among the owner's, its WAL writer's
-    // and its group commit's: roles that share a budget are summed on it,
-    // and the segment writers draw on the owner's. A request draws on the
-    // owner's budget its backing, item, child preparation and alias, the
-    // four reservations it takes, and its share of its segment group; on
-    // the WAL writer's its share of its WAL group. Each budget the family
-    // draws on holds all of it.
+    // and its group commit's: roles that share a budget are summed on it.
+    // Each budget the family draws on holds all of it.
     [[nodiscard]] static runtime::result<std::array<admission_need, 3>>
     admission_needs(
       const workload_budget& budget,
@@ -711,10 +654,9 @@ public:
 
     // Takes a request's admission units in arrival order: one of the
     // owner's maximum_requests, then `charge` bytes of its family. Refused
-    // at once with resource_exhausted for a charge above the family's
-    // bytes, invalid_argument without a family or for no bytes, and closed
-    // once the owner stops or closes; an abort of `abort` ends the wait
-    // with nothing taken. It waits on no budget.
+    // with resource_exhausted for a charge above the family's bytes,
+    // invalid_argument without a family or for no bytes, and closed once the
+    // owner stops or closes.
     [[nodiscard]] seastar::future<runtime::result<append_units>>
     admit(byte_count charge, seastar::abort_source& abort) {
         assert_current();
@@ -752,14 +694,9 @@ public:
     }
 
     // What `request` charges the admission family when appended to
-    // `target`: on the owner's budget its backing as its caller reserved
-    // it, its item and execution, its child preparation's execution
-    // allowance and decode allowance when its batch decodes under the
-    // policy, its alias's descriptors and state, and its entries in its
-    // group's state; its share of its segment group's preparation and of
-    // its WAL group's admission (member_charge()). A request holding units
-    // holds at least this. A submission is priced by its assigned form, so
-    // only once acceptance has assigned it: refused invalid_argument here.
+    // `target`. A request holding units holds at least this. A submission is
+    // priced by its assigned form, so only once acceptance has assigned it:
+    // refused invalid_argument here.
     [[nodiscard]] runtime::result<byte_count> request_charge(
       local_append_target target, const local_append_request& request) {
         assert_current();
@@ -780,9 +717,8 @@ public:
     }
 
     // The latch of `device` that this owner's WAL writer and attachments
-    // share (device_latch), for a segment writer made to be attached here:
-    // given it before its first write, it counts its device's failures
-    // from there. Refused (resource_exhausted) when it cannot be made.
+    // share (device_latch), for a segment writer made to be attached here.
+    // Refused (resource_exhausted) when it cannot be made.
     [[nodiscard]] runtime::result<device_latch_ptr>
     device_latch_of(device_store_id device) {
         assert_current();
@@ -790,10 +726,8 @@ public:
     }
 
     // A writable owner of the WAL's cluster; attached until detach()/close().
-    // It was made with its device's latch here (device_latch_of()), which it
-    // shares with every owner there from its first write; one made with no
-    // latch, or another, is refused (wrong_context). Starts the segment's
-    // barrier loop.
+    // It was made with its device's latch here (device_latch_of()); one made
+    // with no latch, or another, is refused (wrong_context).
     [[nodiscard]] runtime::result<local_append_target>
     attach(segment_type& segment) {
         assert_current();
@@ -888,20 +822,11 @@ public:
 
     // Closes one attachment's admission and resolves once it is idle, which
     // is what detach() asks for. A request for it that has not joined its
-    // forming group is rejected as closed, with no effect. What was forming
-    // forms now, or, where pressure would reject it, is rejected unwritten,
-    // unless it holds admission units, when it forms once the pressure is
-    // released,
-    // every group of the attachment in flight is published, and a barrier
-    // of its segment has settled over everything submitted to it, a run it
-    // held closed and written first: nothing accepted is failed or
-    // abandoned, and what only the WAL held is durable in the segment, or
-    // its failure is reported and its obligations pinned. No other attachment
-    // waits or is refused anything. The attachment stays attached and takes
-    // no request again; detach() follows. Calls made while one waits wait
-    // with it. Refused with wrong_context for a target that is stale, also
-    // when it becomes so while this waits, and with closed when the owner's
-    // close ends the wait before the attachment is idle.
+    // forming group is rejected as closed, with no effect. Nothing accepted
+    // is failed or abandoned: what only the WAL held is durable in the
+    // segment, or its failure is reported and its obligations pinned.
+    // Refused with wrong_context for a target that is stale, and with closed
+    // when the owner's close ends the wait before the attachment is idle.
     [[nodiscard]] seastar::future<runtime::result<void>>
     quiesce(local_append_target target) {
         assert_current();
@@ -910,8 +835,7 @@ public:
         if (auto slot = find(target); !slot)
             co_return runtime::failure(slot.error());
         else {
-            // Everything passed is now wanted durable in its segment, and
-            // the requests waiting for their order are refused.
+            // Everything passed is now wanted durable in its segment.
             (*slot)->quiet = true;
             (*slot)->order->broken(errc::closed);
             (*slot)->wake.signal();
@@ -933,16 +857,10 @@ public:
     }
 
     // Asks every attachment whose WAL-placed groups the WAL still holds for a
-    // sync through its newest frozen group, as a rotation does for a closed
-    // file, so that a checkpoint can move the cutoff past them. The round
-    // waits for those attachments alone, each through the end it was asked:
-    // once each has had a barrier through it, or failed, or left, the
-    // checkpointer is told (holders_synced). A failed writer is not asked:
-    // nothing more becomes durable in it, and what it holds is pinned. A
-    // round in flight is extended, never restarted, and an end already asked
-    // for is not asked again; with nothing left to wait for there is no
-    // round, and nothing is told. A failed sync fails its segment, as any
-    // barrier's does. Whether a round runs; nothing is allocated.
+    // sync through its newest frozen group, so that a checkpoint can move the
+    // cutoff past them; once each has had a barrier through it, or failed, or
+    // left, the checkpointer is told (holders_synced). Whether a round runs;
+    // nothing is allocated.
     bool sync_holders() noexcept {
         assert_current();
         if (closing_ || closed_ || !checkpointer_) return false;
@@ -965,11 +883,9 @@ public:
     }
 
     // Has one attachment's segment cover everything frozen to it so far with
-    // a barrier, closing and writing a run it holds first, and resolves once
-    // one settled through it: ok when it made that durable, else with the
-    // segment's failure. Admission stays open; groups frozen later wait for
-    // a later sync. Refused with wrong_context for a target that is stale,
-    // also when it becomes so while this waits, and with closed once the
+    // a barrier, and resolves once one settled through it: ok when it made
+    // that durable, else with the segment's failure. Refused with
+    // wrong_context for a target that is stale, and with closed once the
     // owner has closed.
     [[nodiscard]] seastar::future<runtime::result<void>>
     sync(local_append_target target) {
@@ -1001,15 +917,10 @@ public:
         }
     }
 
-    // Only an idle attachment detaches: no forming request, no group in
-    // flight or unpublished, and no barrier owed or running; after quiesce()
-    // its newest durable footer covers every request reported. Its barrier
-    // loop then returns. The facts of the batches it published move to the
-    // returned builder, which a seal of the segment summarizes, and its
-    // newest durable footer is returned with them. A bound checkpoint owner
-    // is handed that footer here, and a detach it cannot take is refused
-    // with the segment still attached. Open obligations stay in the table.
-    // The segment owner itself is unchanged.
+    // Only an idle attachment detaches; after quiesce() its newest durable
+    // footer covers every request reported. A bound checkpoint owner is
+    // handed that footer here, and a detach it cannot take is refused with
+    // the segment still attached. Open obligations stay in the table.
     [[nodiscard]] runtime::result<local_detached>
     detach(local_append_target target) {
         assert_current();
@@ -1038,9 +949,8 @@ public:
     }
 
     // The facts of the batches an attachment published durable, the last R
-    // of each stream, derived as each was published: a footer, a PREPARE or
-    // an acceptance alone records none, and nobody supplies one. Borrowed
-    // until the next call into the owner.
+    // of each stream, derived as each was published. Borrowed until the next
+    // call into the owner.
     [[nodiscard]] runtime::result<const retry_summary_builder*>
     completed_retries(local_append_target target) {
         assert_current();
@@ -1049,9 +959,8 @@ public:
         return &*(**slot).retry;
     }
     // Where an attachment's reported prefix ends: the cut of the last group
-    // whose requests were published durable. It never moves back, and lies
-    // past the newest durable footer while WAL barriers alone hold the
-    // groups after it. None before the first.
+    // whose requests were published durable. It never moves back. None before
+    // the first.
     [[nodiscard]] runtime::result<std::optional<local_reported_boundary>>
     reported(local_append_target target) {
         assert_current();
@@ -1061,8 +970,7 @@ public:
     }
 
     // The WAL-durable end and the discharged prefix; visit sees every open or
-    // pinned obligation. All of it comes from bounded owner state: no request
-    // log is kept. visit must not call into this owner.
+    // pinned obligation. visit must not call into this owner.
     template<std::invocable<const local_obligation&> Visit>
     [[nodiscard]] runtime::result<local_obligation_snapshot>
     obligations(Visit&& visit) const {
@@ -1078,9 +986,7 @@ public:
             ++written;
         }
         // The oldest of every open row, a group whose WAL answer is not
-        // installed yet, and every pinned row. Cursor order is WAL order. An
-        // open row begins where it last opened, at or before its oldest
-        // group still open.
+        // installed yet, and every pinned row. Cursor order is WAL order.
         std::optional<local_wal_cursor> oldest;
         for (const auto& row : rows_) {
             if (row.pending == 0) continue;
@@ -1102,20 +1008,16 @@ public:
     // Whether any PREPARE is pinned: a group whose barrier failed or that was
     // dropped unwritten, or one a restart left unresolved. Each keeps the
     // checkpoint cutoff at or below it until its segment's sealed or
-    // deleting publication, or a discard decision, releases it, so no
-    // checkpoint passes a restart mark above it meanwhile. Nothing here
-    // allocates.
+    // deleting publication, or a discard decision, releases it.
     [[nodiscard]] bool holds_pinned() const noexcept {
         assert_current();
         return std::ranges::any_of(
           rows_, [](const auto& row) { return row.pinned != 0; });
     }
     // Before any request: installs the obligations recovery rebuilt after a
-    // restart. Each pins its WAL file exactly as a failed group's does, older
-    // than every later group and in WAL order among themselves, until a
-    // supplied resolution discharges it; nothing expires it. They take table
-    // rows, so later groups meet that pressure rather than displace them. A
-    // table without room for all of them rejects with no effect.
+    // restart. Each pins its WAL file exactly as a failed group's does until
+    // a supplied resolution discharges it; nothing expires it. A table
+    // without room for all of them rejects with no effect.
     [[nodiscard]] runtime::result<void>
     restore_pinned(table_view<local_pinned_obligation> restored) {
         assert_current();
@@ -1176,20 +1078,13 @@ public:
     }
     // Releases pinned PREPAREs of one segment that a durable discard decision
     // resolves. The caller holds the decision's durable record and supplies
-    // the segment's unresolved PREPAREs once it applies, from the pass that
-    // validated it: `remaining` of them, the oldest beginning at `first`.
-    // They replace the segment's pinned rows with one. The decision must
-    // discard a PREPARE at or after the segment's oldest pinned one, and it
-    // releases exactly that PREPARE: a decision names one, so every other
-    // pinned PREPARE of the segment is still unresolved. A discharge that
-    // would release none or more than one, a repeated one, or one for a
-    // segment with nothing pinned, is rejected with no effect. So is one
-    // that would move the segment's oldest pinned PREPARE while discarding a
-    // later one, one for a segment with a group pinned in this process
-    // (such a group counts once whatever PREPAREs it holds, so a decision
-    // cannot account for it: the segment's publication or a restart resolves
-    // it), and, with a checkpoint owner bound, one whose decision that owner
-    // does not hold or has already seen released.
+    // the segment's unresolved PREPAREs once it applies: `remaining` of them,
+    // the oldest beginning at `first`. A decision releases exactly one
+    // PREPARE. A discharge that would release none or more than one, a
+    // repeated one, or one for a segment with nothing pinned, is rejected
+    // with no effect. So is one for a segment with a group pinned in this
+    // process, and, with a checkpoint owner bound, one whose decision that
+    // owner does not hold or has already seen released.
     [[nodiscard]] runtime::result<void> discharge_pinned(
       const local_recovery_decision& decision,
       std::uint32_t remaining,
@@ -1241,10 +1136,9 @@ public:
         return released;
     }
     // Releases every pinned PREPARE of one segment: its durable sealed or
-    // deleting publication resolves all of them. The caller holds that
-    // publication. A segment still attached or with a group in flight has no
-    // such publication, and one with nothing pinned has nothing to release;
-    // both are rejected with no effect.
+    // deleting publication, which the caller holds, resolves all of them. A
+    // segment still attached, with a group in flight or with nothing pinned
+    // is rejected with no effect.
     [[nodiscard]] runtime::result<void>
     discharge_pinned(const local_object_publication& publication) {
         assert_current();
@@ -1275,8 +1169,7 @@ public:
         return released;
     }
     // Where the WAL ends as reserved: every PREPARE accepted so far begins
-    // below it. A segment that is detached gets no further PREPARE, so each
-    // of its own lies below what this says from then on.
+    // below it.
     [[nodiscard]] runtime::result<local_wal_cursor> wal_end() const {
         assert_current();
         const auto wal = writer_.progress();
@@ -1285,9 +1178,7 @@ public:
     }
     // Whether a WAL file is no longer being written, which a rotation flushes
     // before leaving, and no obligation row names it. A diagnostic, not a
-    // deletion rule: WAL files are deleted only as a prefix below a durable
-    // checkpoint cutoff, and a segment's pinned PREPAREs in later files can be
-    // counted on the row of its oldest one.
+    // deletion rule.
     [[nodiscard]] bool reclaimable(model::wal_incarnation_id file) const {
         assert_current();
         const auto wal = writer_.progress();
@@ -1316,7 +1207,6 @@ public:
     const std::optional<local_storage_failure>&
     storage_failure() const&& = delete;
 
-    // The WAL files the shard holds, and the most it may.
     [[nodiscard]] wal_retention retention() const noexcept {
         assert_current();
         return writer_.retention();
@@ -1365,12 +1255,9 @@ public:
         reclaiming_ = false;
     }
     // Lets the bound checkpoint owner reclaim on its own: it is told when a
-    // closed WAL file may go, and a rotation that meets the retained limit
-    // waits for the one checkpoint it asks of it before it is refused.
-    // Checkpoints then start unasked. Refused when anything the append path
-    // draws on shares admission with a budget those runs draw on: the one
-    // thing that frees the WAL would then wait on the appends it relieves.
-    // A segment attached later is held to the same.
+    // closed WAL file may go. Refused when anything the append path draws on
+    // shares admission with a budget those runs draw on: the one thing that
+    // frees the WAL would then wait on the appends it relieves.
     [[nodiscard]] runtime::result<void> start_reclaiming() {
         assert_current();
         if (closing_ || closed_) return runtime::failure(error(errc::closed));
@@ -1393,9 +1280,7 @@ public:
         return writer_.retained();
     }
     const storage::retained_wal& retained_wal() const&& = delete;
-    // The reclaimer removed the oldest of those files. A rotation waiting
-    // for the reclaimer goes on when its run resolves; requests holding
-    // units that a refused one left forming form again.
+    // The reclaimer removed the oldest of those files.
     void wal_released() noexcept {
         assert_current();
         writer_.release_oldest();
@@ -1454,10 +1339,8 @@ public:
         }
     }
 
-    // The same, under the caller's abort source, which every wait before the
-    // request joins follows, and which can end the caller's interest before
-    // the result (local_append_interest_stages). Nothing is armed per append:
-    // a deadline is the source's own.
+    // The same, under the caller's abort source (local_append_interest_stages).
+    // Nothing is armed per append: a deadline is the source's own.
     [[nodiscard]] local_append_interest_stages append(
       local_append_target target,
       local_append_request&& offered,
@@ -1488,19 +1371,15 @@ public:
     // How long a set of requests holding units that pressure keeps forming
     // waits before formation runs again, when nothing this owner sees tells
     // it of the pressure's release: one millisecond, as a writer stalled on
-    // a condition it is not signalled about polls it, so a request kept so
-    // waits at most that long after the release. It is independent of the
-    // group commit's own wait, which a shard sets to none.
+    // a condition it is not signalled about polls it.
     static constexpr runtime::monotonic_duration formation_retry_period{
       1'000'000};
 
     // Runs formation again from the shard's `deadlines`, every
     // formation_retry_period, while a set of requests holding units is kept
-    // forming by pressure whose release this owner does not see: a rotation
-    // refused while the control owner's turn is taken, or room held by
-    // another owner's draws on a budget the formation shares. Bound once,
+    // forming by pressure whose release this owner does not see. Bound once,
     // before requests holding units arrive; the deadlines outlive joined
-    // close(). Unbound, such a set forms at the next event this owner sees.
+    // close().
     void retry_pressure(runtime::deadlines_handle deadlines) noexcept {
         assert_current();
         retry_deadlines_.emplace(deadlines);
@@ -1508,8 +1387,7 @@ public:
 
     // Stops acceptance, forms and publishes every accepted request, reports
     // those pressure leaves unformed as not_written, has every attachment's
-    // segment cover all of it with a barrier, then stops the barrier loops,
-    // each once it has run the barrier it owes, and joins all work. Repeated
+    // segment cover all of it with a barrier, and joins all work. Repeated
     // calls return the first outcome.
     [[nodiscard]] seastar::future<runtime::result<void>> close() {
         assert_current();
@@ -1521,7 +1399,6 @@ public:
         closing_ = true;
         // No formation is retried from here on: close forms what it can.
         static_cast<void>(retry_.cancel());
-        // Requests waiting for their order or their units are refused now.
         break_orders();
         try {
             // Acceptances in progress finish: rejected, or forming.
@@ -1578,10 +1455,7 @@ public:
         return groups_;
     }
     // What this owner placed, held and synced since it was made, and what
-    // stands now: the runs its segments hold open, the bytes their reported
-    // prefixes cover past their newest durable footers, and the WAL files a
-    // group not yet durable in its segment keeps. From bounded owner state,
-    // so nothing is counted per request.
+    // stands now. From bounded owner state, so nothing is counted per request.
     [[nodiscard]] local_append_statistics statistics() const noexcept {
         assert_current();
         auto counted = counted_;
@@ -1630,8 +1504,7 @@ private:
 
     // A branch's segment side, which only moves on: it never froze; it froze
     // in its segment's file order; then it is ready, its frozen group
-    // submitted to the segment or dropped unwritten. What a barrier says of
-    // a submitted one is its segment's.
+    // submitted to the segment or dropped unwritten.
     enum class segment_progress : std::uint8_t {
         unfrozen,
         frozen,
@@ -1657,7 +1530,6 @@ private:
         std::optional<segment_prepared_group> prepared;
         std::vector<detail::local_append_item_ptr> items;
         std::optional<segment_frozen_group> frozen;
-        // The frozen group's cut: its blocks and footer.
         std::optional<segment_captured_boundary> boundary;
         // Where the segment's durable bytes ended when the group froze.
         runtime::file_position certified_end{};
@@ -1709,7 +1581,6 @@ private:
         std::optional<segment_context> segment;
         device_store_id device;
         std::uint64_t attachment{0};
-        // The footer of the newest group a barrier of this attachment covered.
         std::optional<local_durable_boundary> durable;
         // The cut of the newest group published durable: the end of the
         // reported prefix.
@@ -1717,21 +1588,16 @@ private:
         // The facts of the batches it published, fed in file order, the last
         // R of each stream; their streams' rings are admitted at acceptance.
         std::optional<retry_summary_builder> retry;
-        // The content leaf of every batch it published, folded beside them.
         segment_content_leaf leaf;
         // Admission of the forming group, from the current reserved end.
         std::optional<segment_prepared_group> prepared;
         // The forming set's WAL measure, kept member by member while its
         // portion is WAL-placed (join()).
         typename wal_type::set_measure measured;
-        // Forming requests, and groups with unpublished members here.
         std::uint32_t forming{0}, groups{0};
         // A freeze moves the reserved end; preparations wait for it. A
         // request waits here too while its forming set has no room for it:
-        // until a formation takes or fails the set. Only the holder of the
-        // slot's order waits, a node in its frame that its caller's abort
-        // ends; it is told when a freeze settles and when a formation fails
-        // the set (one that takes it freezes, so a freeze follows).
+        // until a formation takes or fails the set.
         bool freezing{false};
         waiter_list frozen;
         // Frozen groups in file order, from the oldest not yet both
@@ -1790,7 +1656,6 @@ private:
         // quiesce() or close() closed this attachment's admission: everything
         // passed is wanted durable in its segment.
         bool quiet{false};
-        // Its writer's failure was reported.
         bool failure_reported{false};
         // Its obligation row in the newest WAL file it formed in, which its
         // next group reserves again while that file is the head.
@@ -1815,10 +1680,8 @@ private:
         std::optional<seastar::future<wal_commit_result>> observed;
         // The WAL side, which only moves on: deciding until the WAL answers
         // the group's submission; then refused, unknown (an exception left
-        // acceptance unproven) or pending; then a pending one durable or
-        // failed once its barrier settles. Never none, which is a branch's
-        // alone. Its failure once refused, unknown or failed, and its
-        // receipt once durable.
+        // acceptance unproven) or pending; then durable or failed once its
+        // barrier settles.
         local_wal_state wal{local_wal_state::deciding};
         runtime::first_failure wal_failure;
         std::optional<wal_durable_receipt> wal_receipt;
@@ -1859,7 +1722,6 @@ private:
     // now covers. A row is free when it counts nothing. It is keyed by
     // segment context, so a pinned row outlives its attachment.
     struct obligation_row final {
-        // Its place in the table, fixed when the table is made.
         std::uint32_t index{0};
         std::optional<model::wal_incarnation_id> wal;
         std::optional<segment_context> segment;
@@ -1926,8 +1788,6 @@ private:
                   local_storage_path::internal, std::nullopt, ended});
           }
       }) {
-        // The WAL writer's device's latch, which every attachment there
-        // shares with it.
         latches_.adopt(writer_.device(), wal_latch);
         writer_.share_device_latch(std::move(wal_latch));
     }
@@ -1936,8 +1796,7 @@ private:
     // item, child preparation and alias.
     static constexpr std::uint32_t requests_reservations = 4;
     // Whether every budget the append path draws on holds what admission
-    // needs of it (admission_needs()); refused with resource_exhausted,
-    // naming the budget's limit and what it would need, when one does not.
+    // needs of it (admission_needs()); refused with resource_exhausted.
     static runtime::result<void> admission_holds(
       const workload_budget& budget,
       const wal_group_commit& commit,
@@ -2008,10 +1867,8 @@ private:
     }
 
     // Hands a request's admission units to its backing reservation, which
-    // returns them when its last share is dropped: the deferred digest of
-    // its segment group keeps its backing and alias until it hashes them,
-    // after its item is gone. Refused, with the units returned, when they
-    // are not this owner's or hold less than its charge.
+    // returns them when its last share is dropped. Refused, with the units
+    // returned, when they are not this owner's or hold less than its charge.
     runtime::result<void>
     bind_units(local_append_target target, local_append_request& request) {
         auto units = std::move(*request.units);
@@ -2022,8 +1879,6 @@ private:
         if (!charge) return runtime::failure(charge.error());
         return bind_charged(std::move(units), *charge, request.backing);
     }
-    // Hands units that hold at least `charge` to `backing`; refused, with
-    // the units returned, when they hold less.
     static runtime::result<void> bind_charged(
       append_units units, byte_count charge, workload_reservation& backing) {
         if (units.bytes() < charge) {
@@ -2046,7 +1901,6 @@ private:
         return backing.on_release(returned{std::move(units)});
     }
 
-    // The admission family of `config`, or none.
     static seastar::lw_shared_ptr<detail::admission_family>
     family(const local_append_config& config) {
         if (config.admission_bytes.value() == 0) return {};
@@ -2054,8 +1908,7 @@ private:
           config.maximum_requests, config.admission_bytes.value());
     }
 
-    // The obligation table, every row free and knowing its place, and the
-    // stack of free rows, lowest on top.
+    // The obligation table, and the stack of free rows, lowest on top.
     static seastar::chunked_vector<obligation_row>
     made_rows(std::size_t count) {
         seastar::chunked_vector<obligation_row> output;
@@ -2098,8 +1951,6 @@ private:
     static local_append_outcome not_written(runtime::first_failure failure) {
         return {local_append_status::not_written, std::move(failure), {}};
     }
-    // Refused because the budget was short: what a release of held runs
-    // clears.
     static bool refused_for_memory(const local_append_acceptance& decision) {
         const auto& refused = decision.failure.error();
         return refused && refused->code() == errc::queue_full
@@ -2126,7 +1977,6 @@ private:
         if (slot.quiet && slot.submitted) take(slot.submitted->end().bytes);
         return end;
     }
-    // A barrier is wanted through a point no barrier was asked to cover.
     static bool owed(const segment_slot& slot) noexcept {
         const auto end = wanted_end(slot);
         return end && (!slot.attempted || *end > *slot.attempted);
@@ -2152,8 +2002,6 @@ private:
                       return slot->barrier_running || owed(*slot);
                   });
     }
-    // An attachment may have become idle or synced: whoever waits for one
-    // looks again.
     void settled() noexcept {
         if (quiescing_ != 0 || syncing_ != 0) quiet_.broadcast();
     }
@@ -2174,10 +2022,8 @@ private:
     }
 
     // Reports the WAL's first storage failure, and each attachment's, once
-    // each, after the caller's state changes are complete: a segment's
-    // failure sets its device aside and the WAL's ends what the shard can
-    // make durable, so neither may hide the other. The first of them all is
-    // kept.
+    // each, after the caller's state changes are complete. The first of them
+    // all is kept.
     void observe_storage(
       bool& reported,
       local_storage_path path,
@@ -2192,26 +2038,13 @@ private:
         if (!storage_failure_) storage_failure_.emplace(observed);
         if (sink_) sink_(observed);
     }
-    // The WAL owners latch their own storage failures; this owner reports
-    // the WAL's. Every later group needs the same WAL, so this owner latches
-    // it too and refuses later requests on entry.
-    // Before it is reported, every attachment is asked for a sync: a group
-    // the WAL accepted can still be made durable by its segment's barrier,
-    // which then stands in for the WAL's. A failure that fails the WAL's
-    // device (fails_device()) ends what any barrier on that device proves:
-    // the flush that failed may have lost every write the device had not
-    // made durable, of every file on it. On a stack that keeps the flush
-    // contract, a later flush there that succeeds proves what completed
-    // before it; but a stack that reports a failed write-back only once
-    // proves nothing by it, and a device that failed an I/O is trusted for
-    // no later proof. So an attachment on that device fails with the WAL's
-    // failure first, and the barrier asked of it settles what it accepted
-    // as failed, instead of standing in; it reports the failure as its own
-    // then, and no live seal of it follows. A barrier there whose receipt
-    // would come before this runs, after the WAL met the failure, gives
-    // none either: the WAL kept the failure in its device's latch
-    // (device_latch) in the step that met it. One device is one failure
-    // domain.
+    // Every later group needs the same WAL, so this owner latches the WAL's
+    // failure too and refuses later requests on entry. Before it is reported,
+    // every attachment is asked for a sync: a group the WAL accepted can still
+    // be made durable by its segment's barrier. A failure that fails the WAL's
+    // device ends what any barrier on that device proves: one device is one
+    // failure domain. So an attachment on that device fails with the WAL's
+    // failure first.
     void observe_wal() noexcept {
         const auto& failed = commit_.storage_failure().failed()
                                ? commit_.storage_failure()
@@ -2250,9 +2083,6 @@ private:
 
     // Reserves the obligation row of a WAL file and segment for a forming
     // group: before anything freezes, so a full table is only pressure.
-    // An attached segment's row in a file is the one its slot made there:
-    // only its own groups make one, so the slot's current row is the only
-    // place to look, and a file it has not formed in yet takes a free row.
     std::optional<std::uint32_t> reserve_row(
       model::wal_incarnation_id wal,
       const segment_context& segment,
@@ -2301,8 +2131,6 @@ private:
                 free_rows_.push_back(row.index);
         }
     }
-    // A WAL-placed group the WAL accepted: open until a barrier of its
-    // segment covers it.
     void open(obligation_row& row, const group_state& group) noexcept {
         --row.reserved;
         if (row.pending++ == 0) {
@@ -2310,7 +2138,6 @@ private:
             row.pending_begin = group.wal_begin;
         }
     }
-    // Keeps the older of two WAL positions under their checked order.
     static runtime::result<void> keep_older(
       std::optional<local_wal_cursor>& oldest,
       const local_wal_cursor& begin,
@@ -2323,8 +2150,6 @@ private:
         oldest.emplace(begin);
         return {};
     }
-    // One segment's pinned PREPAREs across its rows, and where the oldest
-    // begins.
     struct pinned_total final {
         std::uint64_t count{0}, live{0};
         std::optional<local_wal_cursor> oldest;
@@ -2347,9 +2172,7 @@ private:
     }
     // Replaces a segment's pinned rows by one holding `remaining` PREPAREs,
     // the oldest beginning at `first`, or by none. What remains is older than
-    // every group, so no later pin moves its beginning. The row is the
-    // segment's in that WAL file, else one this releases, else a free one;
-    // without any, nothing changes.
+    // every group, so no later pin moves its beginning.
     runtime::result<void> replace_pinned(
       const segment_context& segment,
       std::uint32_t remaining,
@@ -2404,7 +2227,6 @@ private:
         part.row.reset();
     }
 
-    // Registers the waiter, or is ready when the outcome is already installed.
     static seastar::future<> wait_for(
       detail::local_append_item& item, detail::local_append_waiter& waiter) {
         if (item.outcome) return seastar::make_ready_future<>();
@@ -2412,8 +2234,8 @@ private:
         return waiter.settled.get_future();
     }
 
-    // Accepts, then waits for the outcome. The gate is held only while
-    // accepting; group work settles every accepted outcome.
+    // The gate is held only while accepting; group work settles every
+    // accepted outcome.
     seastar::future<local_append_outcome> accept_and_wait(
       local_append_target target,
       local_append_request request,
@@ -2545,9 +2367,7 @@ private:
             co_return reject(error(errc::invalid_argument));
         // Storage assigns a submission only for a request holding units, at
         // the place it joins, and only one whose verification holds under
-        // the policy, so nothing of it decodes; nor does an assigned batch
-        // of a request holding units. Their units are bound once the charge
-        // is known: a submission's when it is assigned.
+        // the policy, so nothing of it decodes.
         if (
           const auto* submitted = std::get_if<local_append_submission>(
             &request.batch)) {
@@ -2583,9 +2403,7 @@ private:
         auto counted = seastar::defer([this] noexcept { --requests_; });
         // An attachment's requests are accepted in call order: this FIFO
         // wait on its order is entered before append() returns and held
-        // until the request has joined or been rejected. A waiting request
-        // already counts and holds its charge. Its units are returned
-        // before the slot stops counting it.
+        // until the request has joined or been rejected.
         auto& ordering = *slots_[target.slot_];
         ++ordering.ordered;
         const auto left = seastar::defer(
@@ -2603,8 +2421,7 @@ private:
         auto opened = seastar::defer([this, target] noexcept {
             if (auto attached = find(target)) (**attached).retry->drop();
         });
-        // The attachment as it is now, after a wait: the owner's state, the
-        // attachment, its admission and its latch, all found again.
+        // The attachment as it is now, after a wait.
         const auto current = [&]() -> runtime::result<segment_slot*> {
             if (closing_ || closed_ || stopped_ || first_.failed())
                 return runtime::failure(error(errc::closed));
@@ -2621,7 +2438,6 @@ private:
                   place.error().code() == errc::closed ? error(errc::closed)
                                                        : place.error());
             runtime::unit_queue::units place{places_, 1};
-            // Assigned and prepared, waiting for room in the next set.
             output item;
             for (;;) {
                 // While its segment freezes, the end its set begins at is not
@@ -2657,9 +2473,8 @@ private:
                     counted.cancel();
                     co_return item;
                 }
-                // Its set has no room: it begins the next one, at the end
-                // this set's freeze moves its segment to, which is where it
-                // was assigned. A failed set closes the attachment instead.
+                // Its set has no room: it begins the next one. A failed set
+                // closes the attachment instead.
                 maybe_form();
                 for (;;) {
                     auto waiting = current();
@@ -2747,8 +2562,7 @@ private:
                 break;
             }
             // The segment's forming members fill one WAL group: this request
-            // starts the next, once a formation takes them. Later requests
-            // wait behind it, so call order holds.
+            // starts the next; later requests wait behind it.
             place.reset();
             maybe_form();
             for (;;) {
@@ -2777,15 +2591,9 @@ private:
     // prepared, waiting for room in the next set.
     enum class step_outcome : std::uint8_t { refused, joined, waiting };
 
-    // The step a request holding units takes once every wait is behind
-    // it, in its segment's order with a forming place: its prefix admitted
-    // and its age judged, then where its set's records end read, its
-    // submission assigned there, its child prepared and the request joined.
     // It is a plain function that returns a value and calls only plain
     // functions, so it cannot suspend: the end it reads is the end it joins
-    // at. Every refusal here leaves no trace: nothing else was assigned, the
-    // kept preparation is as it was, and its caller drops the prefix it
-    // opened. `item` receives the request once it joined or waits.
+    // at. Every refusal here leaves no trace.
     step_outcome assign_and_join(
       local_append_target target,
       segment_slot& slot,
@@ -2806,9 +2614,6 @@ private:
                               .info()
                               .context.submitted()
                               .id();
-        // Its stream, admitted in its segment, and its segment's age as of
-        // its order, before anything is assigned: either rolls with nothing
-        // of the request written.
         auto ring = slot.retry->admit(id, request.routing_epoch);
         if (!ring) return refused(ring.error());
         if (!*ring) {
@@ -2842,7 +2647,6 @@ private:
               config_.policy);
             if (!made) return refused(error(made.error().code()));
             assigned.emplace(std::move(*made));
-            // Its units hold its assigned form's charge.
             auto charge = charge_of(slot, *assigned, request.backing);
             if (!charge) return refused(charge.error());
             auto units = std::move(*request.units);
@@ -2855,7 +2659,6 @@ private:
         } else {
             assigned.emplace(
               std::move(std::get<encoded_assigned_batch>(request.batch)));
-            // An assigned batch must begin where its set's records end.
             if (assigned->info().context.logical_span().begin() != *end)
                 return refused(error(errc::wrong_context));
         }
@@ -2887,8 +2690,7 @@ private:
         return join_held(slot, *item, request.physical_begin, decision);
     }
     // A request that waited for room in the next set joins it, once its
-    // set froze: it was assigned where that set's records end, which is
-    // where the freeze moved its segment.
+    // set froze.
     step_outcome join_waiting(
       segment_slot& slot,
       const detail::local_append_item_ptr& item,
@@ -2909,8 +2711,6 @@ private:
         }
         return join_held(slot, item, std::nullopt, decision);
     }
-    // Joins a prepared request holding units to its set; the set takes it,
-    // or has no room for it, or it is refused.
     step_outcome join_held(
       segment_slot& slot,
       const detail::local_append_item_ptr& item,
@@ -2931,9 +2731,8 @@ private:
     }
 
     // Why an attachment refuses a request: a forming set of requests holding
-    // units failed before its group froze, which refuses every later
-    // request; for a request holding units also a group published as a
-    // failure, since nothing after it can be durable.
+    // units failed before its group froze, or, for a request holding units,
+    // a group was published as a failure.
     static const runtime::first_failure*
     latch_of(const segment_slot& slot, bool holding) noexcept {
         if (slot.latched) return &slot.latch_failure;
@@ -2963,19 +2762,10 @@ private:
           history.profile};
     }
 
-    // Adds item to its segment's forming set in one synchronous step. The
-    // set keeps one preparation, and its plan: the first member prepares
-    // it, and each later one is planned where the set's blocks end, as a
-    // plan of the whole set would place it, reserving only what the larger
-    // group needs beyond what the preparation holds. While the portion is
-    // WAL-placed its members must fit one WAL group: the set's WAL measure is
-    // kept, and a join measures its own member alone while the WAL's
-    // reserved end stands (wal_writer::measure_joined()). A refusal leaves the
-    // kept preparation, its reservations and its blocks' admission as they
-    // were. False, with nothing decided, when the members already forming
-    // leave no room for it in their group: it starts the next. Alone, a
-    // request no group holds is impossible. The item learns whether it
-    // takes a seal entry. The segment's age is judged at the item's order.
+    // Adds item to its segment's forming set in one synchronous step. A
+    // refusal leaves the kept preparation, its reservations and its blocks'
+    // admission as they were. False, with nothing decided, when the members
+    // already forming leave no room for it in their group: it starts the next.
     runtime::result<bool> join(
       segment_slot& slot,
       detail::local_append_item& item,
@@ -3025,8 +2815,7 @@ private:
         auto decided = stepped->decision;
         if (decided == segment_capacity_decision::fits) {
             // A portion the WAL would carry must fit one WAL group. One
-            // placed in its segment never takes the WAL, and stays placed
-            // there as members join: its extent only grows.
+            // placed in its segment never takes the WAL: its extent only grows.
             bool fits = !wal_placed(stepped->step->extent());
             // The set's WAL measure, kept member by member: a join measures
             // only its own member while the WAL's reserved end stands.
@@ -3062,8 +2851,6 @@ private:
         decision.capacity = decided;
         return true;
     }
-    // A portion is WAL-placed while its freeze would take fewer bytes than
-    // the threshold.
     [[nodiscard]] bool
     wal_placed(const segment_prepared_group& prepared) const noexcept {
         return wal_placed(prepared.extent());
@@ -3104,9 +2891,8 @@ private:
             --formations_;
             drained_.broadcast();
         });
-        // One formation at a time: the next waits in its own frame. Nothing
-        // breaks the entrance and the wait has no source, so only a turn
-        // ends it.
+        // One formation at a time: the next waits in its own frame, and only a
+        // turn ends it.
         const auto turned = co_await form_lock_.wait(1);
         KWAQUE_INVARIANT(
           invariant_id{"KQ-LOCAL-APPEND-FORM-TURN"},
@@ -3125,15 +2911,12 @@ private:
                 } while (step == formation::formed || step == formation::retry);
                 if (step != formation::blocked || in_flight() || waited) break;
                 // With nothing in flight, pressure clears only as memory is
-                // let go: held runs are written and the deferred digest
-                // releases earlier groups. Wait for that once; the requests
-                // stay forming meanwhile.
+                // let go; the requests stay forming meanwhile.
                 co_await release_holds();
             }
         } catch (...) {
             // Formation fails before anything freezes: the forming requests
-            // have no effect and the owner continues. A failed WAL owner is
-            // latched by its own check.
+            // have no effect and the owner continues.
             runtime::first_failure failed;
             failed.observe(std::current_exception());
             fail_forming(failed);
@@ -3148,11 +2931,8 @@ private:
         }
     }
 
-    // A set of requests holding units stays forming under pressure no
-    // release of which this owner sees: formation runs again once
-    // formation_retry_period has passed, from the shard's deadlines, and
-    // again after that until the set forms or the owner closes. Nothing is
-    // allocated to wait.
+    // Formation runs again once formation_retry_period has passed, from the
+    // shard's deadlines. Nothing is allocated to wait.
     void retry_formation() noexcept {
         if (!retry_deadlines_ || closing_ || closed_ || retry_.linked()) return;
         if (std::ranges::none_of(slots_, [](const auto& slot) {
@@ -3180,8 +2960,7 @@ private:
     }
 
     // Writes every run a segment holds, largest first, and waits until the
-    // memory of what was written is let go: memory a hold takes is given
-    // back by writing, never by refusing appends for good.
+    // memory of what was written is let go.
     seastar::future<> release_holds() {
         for (;;) {
             segment_slot* largest = nullptr;
@@ -3192,8 +2971,6 @@ private:
                   && (!largest || slot->writer->held() > largest->writer->held()))
                     largest = slot.get();
             if (!largest) break;
-            // The footer that closes it covers the groups held for it, as
-            // one asked for a barrier does, and a barrier may then take it.
             auto closed = largest->writer->close_run(false);
             if (!closed) {
                 // A run that could not be closed failed its writer, whose
@@ -3215,8 +2992,7 @@ private:
                 static_cast<void>(co_await slot->writer->digest_caught_up());
     }
     // A request was refused for memory while segments hold runs: they are
-    // written in the background, so the next request finds the memory. One
-    // release runs at a time.
+    // written in the background. One release runs at a time.
     void relieve_holds() noexcept {
         if (relieving_ || closing_ || closed_) return;
         if (std::ranges::none_of(slots_, [](const auto& slot) {
@@ -3237,8 +3013,7 @@ private:
         maybe_form();
     }
 
-    // Installs one member's outcome and releases its request bound. Its
-    // waiter is woken separately, after every related state change.
+    // Its waiter is woken separately, after every related state change.
     void install(
       detail::local_append_item& item, local_append_outcome value) noexcept {
         KWAQUE_INVARIANT(
@@ -3252,7 +3027,6 @@ private:
         if (auto* waiter = std::exchange(item.waiter, nullptr))
             waiter->settled.set_value();
     }
-    // Tells the request waiting on the slot's freeze or room to look again.
     static void tell_frozen(segment_slot& slot) noexcept {
         while (!slot.frozen.empty())
             static_cast<void>(slot.frozen.front().tell({}));
@@ -3292,9 +3066,7 @@ private:
         std::erase_if(
           forming_, [index](const auto& item) { return item->slot == index; });
     }
-    // An attachment's forming set fails before its group froze: when it
-    // held a request with admission units, whose caller has taken its
-    // offsets, the attachment refuses every later request.
+    // An attachment's forming set fails before its group froze.
     static void
     unform(segment_slot& slot, const runtime::first_failure& failure) noexcept {
         if (slot.holders != 0) latch(slot, failure);
@@ -3313,18 +3085,14 @@ private:
             slot.latch_failure.observe(error(errc::invariant_violation));
     }
     // Pressure with nothing in flight to retry on: the forming sets of
-    // requests without admission units fail as they always did; a set with
-    // a request holding units stays forming, and formation tries again at
-    // each release this owner sees: a group's completion, a barrier, a
-    // reclaim of a WAL file or a discharge of what pins one.
+    // requests without admission units fail; a set with a request holding
+    // units stays forming.
     void fail_pressured(const runtime::first_failure& failure) noexcept {
         for (std::uint32_t index = 0; index != slots_.size(); ++index)
             if (slots_[index]->forming != 0 && slots_[index]->holders == 0)
                 fail_segment(index, failure);
     }
 
-    // Whether `budget` shares admission with one the checkpoint owner's runs
-    // draw on.
     [[nodiscard]] bool
     reserved_from(const workload_budget& budget) const noexcept {
         return std::ranges::any_of(
@@ -3332,10 +3100,9 @@ private:
               return budget.shares_admission_with(*reserve);
           });
     }
-    // Tells whoever reclaims the WAL that a closed file may go: the oldest
-    // obligation lies in a later file than when it was last told, or nothing
-    // is open below the head. It is asked only while the shard holds a file
-    // besides the head, and once per file the obligation moves to.
+    // Tells whoever reclaims the WAL that a closed file may go. It is asked
+    // only while the shard holds a file besides the head, and once per file
+    // the obligation moves to.
     void offer_reclaim() noexcept {
         if (!reclaiming_ || writer_.retention().files < 2) return;
         const auto held = obligations([](const local_obligation&) {});
@@ -3346,8 +3113,7 @@ private:
         checkpointer_->reclaimable();
     }
     // Has whoever reclaims the WAL run one checkpoint, and waits for it. The
-    // error is why that run removed nothing more; with nobody to reclaim,
-    // nothing can remove a file and there is nothing to wait for.
+    // error is why that run removed nothing more.
     seastar::future<std::optional<runtime::operation_error>>
     relieve_retention() {
         using output = std::optional<runtime::operation_error>;
@@ -3395,12 +3161,7 @@ private:
         return held;
     }
     // The rotation stays refused: the forming requests without admission
-    // units are rejected unwritten with the retained count and limit, those
-    // with them stay forming until a reclaim or a discharge lets formation
-    // try again (or, when the relief was refused for want of space, until
-    // the space retry: see rotate()), and whoever can resolve what holds the
-    // WAL is told which segment that is and where its oldest unresolved
-    // PREPARE begins. Nothing is latched; the next request tries again.
+    // units are rejected unwritten. Nothing is latched.
     void refuse_retention(
       const closed_file_holder& holder,
       std::optional<runtime::operation_error> reclaim) {
@@ -3422,22 +3183,11 @@ private:
         if (pressure_sink_) pressure_sink_(*pressure_);
     }
 
-    // One group: segments in the order of their oldest forming member, and
-    // as many whole forming sets as the current WAL file and group bounds
-    // admit; a set placed in its segment takes nothing of either. A set
-    // never splits: its one preparation reserves one footer.
     // Moves the WAL to its next file. retry: it moved. blocked: the rotation
-    // was refused while both WAL owners stayed healthy, as when the
-    // control's turns are taken, or the retained limit holds only until a
-    // barrier still to come settles; that is pressure, and the attempt is
-    // made again. idle: it failed, and so has this owner; or the retained
-    // limit held it, the forming requests were rejected and nothing failed.
+    // was refused while both WAL owners stayed healthy; that is pressure, and
+    // the attempt is made again. idle: it failed, and so has this owner; or
+    // the retained limit held it and the forming requests were rejected.
     seastar::future<formation> rotate(byte_count required) {
-        // A rotation, or the checkpoint run it waited for, that was refused
-        // for want of space is tried again no sooner than
-        // space_retry_nanoseconds later, which retry_formation() waits for:
-        // the forming requests wait meanwhile as for any pressure, and the
-        // full device is not asked again at every formation.
         if (room_at_) {
             if (Clock::now() < *room_at_) co_return formation::blocked;
             room_at_.reset();
@@ -3445,9 +3195,7 @@ private:
         // A new file at the retained limit. Only a checkpoint can remove
         // one, so whoever reclaims the WAL runs one first; the rotation is
         // refused only when the limit still holds after it. What a closed
-        // file holds for a segment goes only once that segment is synced,
-        // so those syncs come first and the rotation waits for them. A
-        // rotation the WAL writer keeps pending owns its successor already.
+        // file holds for a segment goes only once that segment is synced.
         if (!writer_.rotation_pending() && writer_.retention().full()) {
             if (request_closed_syncs()) co_return formation::blocked;
             auto reclaim = co_await relieve_retention();
@@ -3456,17 +3204,12 @@ private:
             if (writer_.retention().full()) {
                 const auto holder = closed_files_held();
                 // Only groups whose barrier is still to come keep the oldest
-                // closed file. That barrier settles without anyone's
-                // decision, so the forming requests wait for it as they wait
-                // for any pressure a completion clears.
+                // closed file. That barrier settles without anyone's decision.
                 if (holder.settling) co_return formation::blocked;
                 const bool room = reclaim && refuses_space(*reclaim);
                 refuse_retention(holder, std::move(reclaim));
                 // A relief refused for want of space is released by nothing
-                // this owner sees: room coming back is told to nobody. The
-                // requests holding units it left forming are formed again
-                // once space_retry_nanoseconds have passed, when the relief
-                // is asked again (retry_formation()).
+                // this owner sees: room coming back is told to nobody.
                 if (room) retry_formation();
                 co_return formation::idle;
             }
@@ -3491,8 +3234,6 @@ private:
         observe_wal();
         co_return formation::idle;
     }
-    // No rotation, and no checkpoint run for one, is tried again before
-    // space_retry_nanoseconds have passed.
     void wait_for_room() noexcept {
         room_at_ = Clock::now().checked_add(
           runtime::monotonic_duration{
@@ -3501,11 +3242,12 @@ private:
         if (!room_at_) room_at_ = runtime::monotonic_time::maximum();
     }
 
+    // One group: segments in the order of their oldest forming member. A set
+    // never splits: its one preparation reserves one footer.
     seastar::future<formation> form_once() {
         if (forming_.empty()) co_return formation::idle;
         // A rotation the WAL writer keeps pending is finished first, with
-        // the size it was first asked with: the file it is leaving takes
-        // nothing more, whatever would still fit there.
+        // the size it was first asked with.
         if (!writer_.rotation_pending()) {
             rotation_bytes_.reset();
         } else if (rotation_bytes_) {
@@ -3514,9 +3256,8 @@ private:
             if (forming_.empty()) co_return formation::idle;
         }
         std::array<wal_admission_member, maximum_wal_group_members> members{};
-        // The chosen sets, one per segment, each at most one forming place,
-        // and each one's placement, fixed here: nothing moves its
-        // preparation before the group takes it.
+        // The chosen sets, one per segment, and each one's placement, fixed
+        // here: nothing moves its preparation before the group takes it.
         std::array<std::uint32_t, maximum_wal_group_members> chosen{};
         std::array<local_append_placement, maximum_wal_group_members>
           placements{};
@@ -3544,7 +3285,6 @@ private:
                 fail_segment(index, reason(ready.error()));
                 co_return formation::retry;
             }
-            // A set placed in its segment takes nothing of the WAL group.
             if (!wal_placed(*slot.prepared)) {
                 chosen[sets] = index;
                 placements[sets++] = local_append_placement::segment;
@@ -3604,7 +3344,6 @@ private:
               &item->children.wal.batch(), &item->children.expected};
             origin = std::min(origin, item->accepted);
         }
-        // A group with nothing in the WAL takes no WAL admission or offer.
         std::optional<wal_commit_admission> admission;
         std::optional<wal_group> offer;
         if (count != 0) {
@@ -3655,8 +3394,6 @@ private:
             unwind_group(**group, failed);
             co_return formation::idle;
         }
-        // A refused spawn hands the task its reason: a typed refusal or a
-        // native allocation failure, which the group unwinds with.
         runtime::first_failure refused;
         try {
             if (
@@ -3676,8 +3413,7 @@ private:
         co_return spawned ? formation::formed : formation::idle;
     }
 
-    // Moves the chosen forming sets and their preparations into a group. The
-    // chosen segments count as freezing until their freeze settles.
+    // The chosen segments count as freezing until their freeze settles.
     runtime::result<group_ptr> make_group(
       std::span<const std::uint32_t> chosen,
       std::span<const local_append_placement> placements,
@@ -3688,7 +3424,6 @@ private:
             + items.size() * 2 * sizeof(detail::local_append_item_ptr)
             + chosen.size() * (sizeof(branch) + 64 + sizeof(branch_ptr))});
         if (!state) return runtime::failure(state.error());
-        // The group's task runs in one execution allowance.
         auto held = budget_.try_reserve(
           byte_count{state->value() + config_.execution_bytes.value()});
         if (!held) return runtime::failure(held.error());
@@ -3708,9 +3443,6 @@ private:
                 [index](const auto& item) { return item->slot == index; })));
             group->branches.push_back(std::move(part));
         }
-        // One obligation row per WAL-placed segment in the current WAL
-        // file, reserved before anything changes; a full table is only
-        // pressure.
         std::array<std::optional<std::uint32_t>, maximum_wal_group_members>
           rows{};
         for (std::size_t b = 0; b < chosen.size(); ++b) {
@@ -3772,13 +3504,8 @@ private:
         release(group);
     }
 
-    // The one task of a formed group. Under the formation lock it freezes the
-    // segments, starts each segment-placed group's submission, offers the
-    // WAL-placed members at their final positions and has the WAL accept
-    // them. Then it submits each WAL-placed group once encoded, without
-    // waiting for the WAL barrier, or drops it if the WAL took none, settles
-    // the WAL result and waits until every branch is published and passed.
-    // Its segments' barrier loops settle the rest.
+    // The one task of a formed group: it submits each WAL-placed group once
+    // encoded, without waiting for the WAL barrier.
     seastar::future<> run_group(
       group_ptr group,
       seastar::future<runtime::first_failure> start,
@@ -3803,7 +3530,6 @@ private:
                 continue;
             }
             if (part->progress != segment_progress::frozen) continue;
-            // A segment-placed group needs nothing of the WAL.
             if (
               part->placement == local_append_placement::segment
               || group->accepted())
@@ -3819,10 +3545,8 @@ private:
         maybe_form();
     }
 
-    // Freezes each segment, starts each segment-placed group's submission,
-    // offers the WAL-placed members at their final positions and has the WAL
-    // accept them. Encoding starts at freeze. Branches that did not freeze
-    // are published here; the rest publish in their segment's file order.
+    // Encoding starts at freeze. Branches that did not freeze are published
+    // here; the rest publish in their segment's file order.
     seastar::future<> submit_group(
       group_state& group,
       std::optional<wal_group> offer,
@@ -3838,8 +3562,6 @@ private:
                 tell_frozen(slot);
                 slot.wake.signal();
             }
-            // A segment-placed group goes to its segment once encoded: its
-            // durability waits for nothing else.
             for (auto& part : group.branches)
                 if (
                   part->queued()
@@ -3869,8 +3591,7 @@ private:
                 else if (!refused.failed()) {
                     group.wal_begin.emplace(wal->reserved);
                     // The WAL may hold these PREPAREs before its answer is
-                    // installed below; until then the snapshot counts them
-                    // open.
+                    // installed; until then the snapshot counts them open.
                     submitting_.emplace(wal->reserved);
                     try {
                         auto accepted = co_await commit_.template submit<Clock>(
@@ -3906,9 +3627,6 @@ private:
             if (observed) group.observed.emplace(std::move(*observed));
             group.ticket.emplace(std::move(*ticket));
             group.sequence = ++sequences_;
-            // The WAL file now holds every frozen WAL-placed group's
-            // PREPAREs: each is an obligation until a barrier of its segment
-            // covers it.
             for (auto& part : group.branches) {
                 if (!part->row) continue;
                 if (!part->queued()) {
@@ -3967,9 +3685,6 @@ private:
         }
     }
 
-    // Freezes one segment's forming set at the positions its preparation
-    // measured, gives each member's WAL expectation its final block target,
-    // queues the group in its segment's file order and starts encoding.
     seastar::future<> freeze(branch& part) {
         auto& slot = *slots_[part.slot];
         std::optional<runtime::result<segment_frozen_group>> frozen;
@@ -3977,7 +3692,6 @@ private:
             part.failure.observe(error(errc::closed));
             co_return;
         }
-        // What the portion takes there, counted once it froze.
         const auto bytes = part.prepared->extent().size().value();
         try {
             std::vector<admitted_wal_batch> children;
@@ -4029,8 +3743,6 @@ private:
         }
         part.boundary.emplace(layout.boundary());
         part.certified_end = layout.certified_end();
-        // Its batches are in the segment's order now, and the group reserved
-        // a seal entry for each that opens one.
         for (const auto& item : part.items)
             slot.retry->froze(
               *item->ring,
@@ -4048,9 +3760,7 @@ private:
           slot.writer->encode_group(*part.frozen, part.work));
     }
 
-    // Submits once encoded, without waiting for any barrier: a
-    // segment-placed group at once, a WAL-placed one once the WAL accepted
-    // it. Its segment's barrier loop covers it once it is passed.
+    // Submits once encoded, without waiting for any barrier.
     seastar::future<> submit_branch(branch& part) {
         auto& slot = *slots_[part.slot];
         auto ready = segment_progress::dropped;
@@ -4079,8 +3789,6 @@ private:
         if (part.failure.failed()) observe_segment(slot);
     }
 
-    // The WAL did not accept the group: join its encoding, then drop the
-    // frozen group unwritten.
     seastar::future<> drop_branch(branch& part) {
         if (part.encoded) {
             try {
@@ -4093,11 +3801,9 @@ private:
         mark_ready(part, segment_progress::dropped);
     }
 
-    // Makes a frozen branch ready, submitted or dropped, then passes every
-    // ready group at the front of its segment's frontier: a barrier may now
-    // cut past the submitted ones that end with a footer, and an accepted
-    // one dropped unwritten can never be covered, so its obligation is
-    // pinned. A segment-placed one wants its barrier now.
+    // Makes a frozen branch ready, then passes every ready group at the front
+    // of its segment's frontier: an accepted one dropped unwritten can never
+    // be covered, so its obligation is pinned.
     void mark_ready(branch& part, segment_progress ready) noexcept {
         part.advance(ready);
         auto& slot = *slots_[part.slot];
@@ -4131,8 +3837,7 @@ private:
         slot.wake.signal();
         publish_ready(slot);
     }
-    // A passed footer covers every group passed before it: those held for a
-    // footer to close their run are now what a barrier through it covers.
+    // A passed footer covers every group passed before it.
     void
     cover(segment_slot& slot, const segment_captured_boundary& cut) noexcept {
         if (slot.footed && slot.footed->end().bytes >= cut.end().bytes) return;
@@ -4146,8 +3851,7 @@ private:
         }
     }
     // A footer asked of the writer to close its held run is a cut a barrier
-    // may take once every group frozen before it is passed: the oldest
-    // group not passed lies after it.
+    // may take once every group frozen before it is passed.
     void promote_closing(segment_slot& slot) noexcept {
         if (!slot.closing) return;
         if (
@@ -4160,9 +3864,8 @@ private:
         cover(slot, closing);
     }
 
-    // Copies the WAL result, then releases the group's WAL admission: WAL
-    // reclamation is tracked by obligations, not by holding a group commit
-    // slot. Each segment publishes what the result decides.
+    // WAL reclamation is tracked by obligations, not by holding a group commit
+    // slot.
     seastar::future<> settle_wal(group_state& group) {
         runtime::first_failure logged;
         std::optional<wal_commit_result> wal;
@@ -4179,8 +3882,6 @@ private:
         if (wal) {
             detail::merge_failure(logged, wal->failure());
             if (!logged.failed()) {
-                // A WAL result answers a receipt or a failure: one with
-                // neither is no fact of a device.
                 if (wal->receipt())
                     group.wal_receipt.emplace(*wal->receipt());
                 else
@@ -4200,8 +3901,6 @@ private:
         maybe_form();
     }
 
-    // Joins a submitted write's completion; its outcome already reached the
-    // barrier that covered the branch.
     seastar::future<> join_write(branch& part) {
         if (!part.written) co_return;
         try {
@@ -4211,16 +3910,8 @@ private:
         part.written.reset();
     }
 
-    // One per attachment. It runs a barrier when one is wanted through a
-    // point no barrier was asked to cover: by a segment-placed group, whose
-    // acknowledgement waits for it, by a sync asked of the attachment, or,
-    // once the attachment is quiet, by everything passed. A barrier cuts at
-    // the newest passed footer, never at the reserved end, which can include
-    // frozen groups not yet submitted; through a held run it first has the
-    // writer close the run with a footer of its own, and waits for the
-    // groups before that footer to pass. A barrier no acknowledgement waits
-    // for takes one of the owner's concurrent syncs. Stopped, it returns
-    // once nothing of the attachment is queued and no barrier is owed.
+    // One per attachment. A barrier cuts at the newest passed footer, never at
+    // the reserved end, which can include frozen groups not yet submitted.
     seastar::future<> barrier_loop(std::uint32_t index) {
         auto& slot = *slots_[index];
         for (;;) {
@@ -4244,8 +3935,6 @@ private:
             }
             if (!cut) {
                 if (slot.stop && !slot.head && !owed(slot)) break;
-                // A part of a holders' round that needs no barrier, its
-                // writer failed, settles here.
                 holders_settled();
                 try {
                     co_await slot.wake.when();
@@ -4294,10 +3983,7 @@ private:
         slot.looping = false;
         holders_settled();
     }
-    // An attachment's part of the round sync_holders() started is over: it
-    // was not asked, it left or its writer failed, or a barrier through the
-    // end asked of it has settled. Attachments the round did not ask, and
-    // barriers others want, are not waited for.
+    // An attachment's part of the round sync_holders() started is over.
     static bool holding_settled(const segment_slot& slot) noexcept {
         return !slot.holding || !slot.writer
                || slot.writer->failure().failed()
@@ -4319,22 +4005,18 @@ private:
             checkpointer_->holders_synced();
     }
 
-    // An acknowledgement waits for the barrier the attachment owes.
     static bool acknowledging(const segment_slot& slot) noexcept {
         return slot.wanted
                && (!slot.attempted || *slot.wanted > *slot.attempted);
     }
     // The cut the owed barrier takes once it can: the newest passed footer
     // through where it is wanted, or, once the writer failed, the newest
-    // passed group, which the barrier refuses. Through a held run the writer
-    // is first asked to close it.
+    // passed group, which the barrier refuses.
     std::optional<segment_captured_boundary> next_cut(segment_slot& slot) {
         if (!owed(slot)) return std::nullopt;
         const auto target = *wanted_end(slot);
         if (slot.writer->failure().failed()) {
-            // Nothing more becomes durable here: once every frozen group is
-            // passed, a barrier through the newest submitted one fails and
-            // settles them; with none, nothing is left to settle.
+            // Nothing more becomes durable here.
             if (slot.frontier) return std::nullopt;
             if (
               !slot.submitted
@@ -4355,8 +4037,6 @@ private:
           !slot.closing && !slot.freezing && held.value() != 0
           && target.value() > reserved.value() - held.value()) {
             auto closed = slot.writer->close_run(true);
-            // A run that could not be closed failed its writer: what it
-            // accepted settles as a failed writer's does.
             if (!closed && slot.writer->failure().failed())
                 return next_cut(slot);
             if (closed && closed->footer()) {
@@ -4370,7 +4050,6 @@ private:
         }
         return std::nullopt;
     }
-    // A sync was let go: the attachment waiting longest for one tries again.
     void wake_sync_waiter() noexcept {
         while (!sync_waiters_.empty()) {
             const auto index = sync_waiters_.front();
@@ -4397,8 +4076,7 @@ private:
         return more;
     }
     // Asks every attachment whose WAL-placed groups a file behind the head
-    // still holds for a sync: once synced they no longer keep that file.
-    // Whether any such group is still open.
+    // still holds for a sync. Whether any such group is still open.
     bool request_closed_syncs() noexcept {
         const auto wal = writer_.progress();
         if (!wal) return false;
@@ -4420,9 +4098,6 @@ private:
         return open;
     }
 
-    // Installs a barrier's outcome: the newest durable footer, or how far
-    // failure reached; the groups it covered in each row, discharged or
-    // pinned; then what that decides for publication.
     void settle_barrier(
       segment_slot& slot,
       const segment_captured_boundary& cut,
@@ -4436,8 +4111,6 @@ private:
         } else {
             slot.failed_through = cut.end().bytes;
             detail::merge_failure(slot.barrier_failure, outcome.failure);
-            // A barrier answers a receipt or a failure: one with neither is
-            // no fact of a device.
             if (!slot.barrier_failure.failed())
                 slot.barrier_failure.observe(error(errc::invariant_violation));
         }
@@ -4479,14 +4152,11 @@ private:
           cut.footer()};
     }
 
-    // The WAL side of a branch when its result is decided.
     static local_wal_state wal_state(const branch& part) noexcept {
         if (part.placement == local_append_placement::segment || !part.queued())
             return local_wal_state::none;
         return part.group->wal;
     }
-    // Its segment side: what the newest successful barrier and the failed
-    // ones say of its footer.
     static local_segment_state
     segment_state(const segment_slot& slot, const branch& part) noexcept {
         switch (part.progress) {
@@ -4518,8 +4188,7 @@ private:
     }
 
     // Publishes the front of a segment's file order while its results are
-    // decided, never past one that is not; then lets go of the groups both
-    // published and passed.
+    // decided, never past one that is not.
     void publish_ready(segment_slot& slot) noexcept {
         while (slot.cursor) {
             auto& part = *slot.cursor;
@@ -4541,8 +4210,7 @@ private:
         finish(*part.group);
     }
 
-    // Installs a branch's result in each of its members, then wakes them:
-    // every outcome and bound is installed before any waiter is woken.
+    // Every outcome and bound is installed before any waiter is woken.
     void publish_branch(branch& part, local_append_verdict verdict) noexcept {
         auto& slot = *slots_[part.slot];
         part.published = true;
@@ -4551,9 +4219,6 @@ private:
             install(*item, outcome(*item, slot, part, verdict, why));
         if (part.queued()) {
             if (verdict == local_append_verdict::durable) {
-                // Its batches' facts, in file order, as each is published,
-                // and their leaf: each folds its logical span and semantic
-                // digest, see segment_content_leaf.
                 for (const auto& item : part.items) {
                     slot.retry->add(
                       *item->ring,
@@ -4600,9 +4265,6 @@ private:
         if (segment_state(slot, part) == local_segment_state::failed)
             detail::merge_failure(why, slot.barrier_failure);
         if (slot.broken) detail::merge_failure(why, slot.broken_failure);
-        // Each state that is not durable kept why (the fallbacks above
-        // see to it): a branch never written was closed, and any other with
-        // nothing kept is no fact of a device.
         if (!why.failed())
             why.observe(error(
               verdict == local_append_verdict::not_written
@@ -4644,7 +4306,6 @@ private:
         return output;
     }
 
-    // A branch of the group is published and, if frozen, passed.
     static void finish(group_state& group) noexcept {
         if (--group.remaining == 0) group.done.set_value();
     }
@@ -4660,7 +4321,6 @@ private:
     wal_group_commit& commit_;
     wal_type& writer_;
     local_append_config config_;
-    // One latch for each device its WAL writer and attachments write on.
     device_latches latches_;
     workload_reservation held_;
     std::vector<std::unique_ptr<segment_slot>> slots_;
@@ -4674,18 +4334,14 @@ private:
     // writer keeps that rotation pending.
     std::optional<byte_count> rotation_bytes_;
     std::uint64_t sequences_{0};
-    // Accepted requests not yet in a group, in acceptance order, each
-    // holding one of the shard's forming places: a formation builds one
-    // group of at most that many members.
+    // Accepted requests not yet in a group, in acceptance order.
     std::vector<detail::local_append_item_ptr> forming_;
     runtime::unit_queue places_{maximum_wal_group_members};
     // Attachments waiting for one of the concurrent syncs, oldest first.
     std::vector<std::uint32_t> sync_waiters_;
     seastar::semaphore syncs_;
-    // One formation at a time.
     runtime::unit_queue form_lock_{1};
     seastar::gate operations_;
-    // Close waits here for formations and groups to drain.
     seastar::condition_variable drained_;
     // quiesce() waits here for its attachment to be idle, and sync() for its
     // barrier, while any does.
@@ -4700,14 +4356,12 @@ private:
     std::optional<local_storage_failure> storage_failure_;
     bool wal_reported_{false}, internal_reported_{false};
     local_retention_sink pressure_sink_;
-    // The newest rotation the retained limit refused, while the limit holds.
     std::optional<local_retention_pressure> pressure_;
     // The shard's checkpoint owner, while bound; whether it reclaims the WAL
     // on its own; and the WAL file the oldest obligation lay in when it was
     // last told a closed file may go.
     std::optional<local_checkpointer> checkpointer_;
     bool reclaiming_{false};
-    // A round of syncs sync_holders() asked for has not settled.
     bool holders_syncing_{false};
     std::optional<model::wal_incarnation_id> reclaim_floor_;
     seastar::optimized_optional<seastar::abort_source::subscription>
@@ -4715,20 +4369,14 @@ private:
     runtime::first_failure first_, close_outcome_;
     seastar::shared_promise<> closed_event_;
     std::uint64_t attachments_{0};
-    // What was placed, held and synced: the counts statistics() returns.
     local_append_statistics counted_{};
     std::uint32_t requests_{0}, groups_{0}, formations_{0};
-    // The admission family: maximum_requests units and admission_bytes.
     seastar::lw_shared_ptr<detail::admission_family> admitted_;
     bool form_pending_{false}, closing_{false}, closed_{false};
-    // A release of held runs runs in the background.
     bool relieving_{false};
     bool shutdown_bound_{false}, stopped_{false};
-    // The shard's deadlines a formation kept by pressure is retried on, and
-    // its entry there while one is due.
     std::optional<runtime::deadlines_handle> retry_deadlines_;
-    // When a rotation refused for want of space may be tried again (see
-    // rotate()).
+    // When a rotation refused for want of space may be tried again.
     std::optional<runtime::monotonic_time> room_at_;
     formation_retry retry_;
     // Formations, group tasks and barrier loops; joined last by close().

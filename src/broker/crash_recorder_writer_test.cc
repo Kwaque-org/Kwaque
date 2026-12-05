@@ -340,8 +340,7 @@ TEST(CrashReportFormatTest, KnownRecordAndEverySingleByteCorruption) {
             corrupt, corrupt.size(), timestamp))
           << index;
     }
-    // Persisted milliseconds need not fit a nanosecond clock duration. Keeping
-    // retention keys in milliseconds avoids overflowing that conversion.
+    // Retention keys stay in milliseconds, so the conversion cannot overflow.
     std::copy(bytes.begin(), bytes.end(), corrupt.begin());
     std::fill(
       corrupt.begin() + 8, corrupt.begin() + 15, static_cast<char>(0xff));

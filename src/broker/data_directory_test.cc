@@ -68,8 +68,7 @@ SEASTAR_TEST_CASE(data_directory_accepts_writable_existing_path) {
 
 SEASTAR_TEST_CASE(data_directory_rejects_read_only_path) {
     if (::geteuid() == 0) {
-        // A privileged process can write a 0555 directory; the probe, not the
-        // mode bits, decides writability.
+        // A privileged process can write a 0555 directory.
         co_return;
     }
     temporary_directory directory;
@@ -118,8 +117,7 @@ SEASTAR_TEST_CASE(data_directory_abort_during_io_precedes_probe_validation) {
     seastar::abort_source abort;
     auto preparing = kwaque::broker::prepare_data_directory(
       directory.path(), &abort);
-    // Native filesystem work is pending before the owner can process its
-    // completion. The next validation/probe step must observe the stop.
+    // Native work is pending: the next step must observe the stop.
     BOOST_REQUIRE(!preparing.available());
     abort.request_abort();
     bool canceled = false;

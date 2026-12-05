@@ -96,8 +96,7 @@ seastar::future<int> exercise(std::string_view scenario) {
         require(
           seastar::memory::stats().total_memory() <= 64_MiB,
           "OOM probe requires a heap no larger than 64 MiB");
-        // Retain bounded blocks until the fixed native heap cannot satisfy one.
-        // This branch never runs with the unbounded system allocator.
+        // Native heap only: the system allocator is unbounded.
         std::array<void*, 2048> blocks{};
         for (auto& block : blocks) {
             block = allocate_block();

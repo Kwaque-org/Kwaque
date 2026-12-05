@@ -633,7 +633,6 @@ SEASTAR_TEST_CASE(
     const auto write_result = co_await std::move(rejected_write);
     BOOST_REQUIRE(!write_result.has_value());
     BOOST_CHECK(write_result.error().code() == kwaque::errc::permission_denied);
-    // The refused write is the handle's first failure; close answers it.
     auto close_read_only = read_only->close();
     co_await pump_until(environment.events, close_read_only);
     const auto read_only_closed = co_await std::move(close_read_only);
@@ -1849,7 +1848,6 @@ SEASTAR_TEST_CASE(fake_crash_restores_only_completed_durable_boundaries) {
     const auto aborted = co_await std::move(crash_write);
     BOOST_REQUIRE(!aborted.has_value());
     BOOST_CHECK(aborted.error().code() == kwaque::errc::aborted);
-    // The crash released the handle; the aborted write is its first failure.
     const auto crash_closed = co_await current.close();
     BOOST_REQUIRE(!crash_closed.has_value());
     BOOST_CHECK(crash_closed.error() == aborted.error());
@@ -1874,9 +1872,8 @@ SEASTAR_TEST_CASE(fake_crash_restores_only_completed_durable_boundaries) {
     co_return;
 }
 
-// A synchronized handle's completed write is durable with the size needed to
-// read it back, without a flush. Ordinary writes to the same inode stay
-// volatile until their own flush, whichever handle made the other durable.
+// A synchronized handle's completed write is durable without a flush; ordinary
+// writes to the same inode stay volatile until their own flush.
 SEASTAR_TEST_CASE(fake_synchronous_writes_are_durable_at_completion) {
     fixture environment;
     auto rejected = environment.files->open(
@@ -2316,8 +2313,6 @@ SEASTAR_TEST_CASE(
             script.push_back(command);
             const auto observed = co_await execute_model_command(
               environment, command);
-            // A crash, asked for or injected, leaves the device down; the
-            // next command is the next life's.
             environment.files->power_on();
             BOOST_TEST_CONTEXT(
               kwaque::simulation::testing::describe(
@@ -2521,7 +2516,6 @@ SEASTAR_TEST_CASE(
       storage_outcome::success));
     compare_model_state(*environment.files, model);
 
-    // The write the crash aborted is the first handle's first failure.
     auto close_first = first_handle.close();
     auto close_second = second_handle.close();
     const auto first_closed = co_await std::move(close_first);
@@ -2925,10 +2919,8 @@ SEASTAR_TEST_CASE(fake_partial_resize_apply_uses_only_prepared_storage) {
     co_await require_ready_success(stopping);
 }
 
-// The fake's objects are its inodes: a sample reports its object bound as
-// the count and what is left of it as free, every file and directory takes
-// one, and a creation once none is left is refused for space, with bytes
-// still free.
+// The fake's objects are its inodes: a creation once none is left is refused
+// for space, with bytes still free.
 SEASTAR_TEST_CASE(fake_space_counts_its_objects_as_inodes) {
     fake_file_system_config config;
     config.maximum_objects = 3;
@@ -3161,8 +3153,7 @@ SEASTAR_TEST_CASE(fake_file_system_runs_shared_write_zeroes_contract) {
     }
 }
 
-// A write_zeroes that fails is a mutation failure, as a failed truncate is:
-// later mutations are refused and close answers it.
+// Later mutations are refused and close answers the failure.
 SEASTAR_TEST_CASE(fake_failed_write_zeroes_fences_later_mutations) {
     seastar::chunked_vector<fault_rule> rules;
     rules.push_back(rule(

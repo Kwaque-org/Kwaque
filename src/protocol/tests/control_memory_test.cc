@@ -84,9 +84,8 @@ void build(common::BuildInfo& value) {
     ASSERT_LE(value.ByteSizeLong(), 4096U);
 }
 
-// These are constructed, bounded test fixtures, not a new ingress parser.
-// Native size observations supplement the source-derived migration bound;
-// SpaceUsedLong alone is not an admission or served-allocation proof.
+// Constructed, bounded test fixtures, not an ingress parser. SpaceUsedLong
+// alone is not an admission or served-allocation proof.
 template<typename T>
 void qualify(message id, const std::string& wire, bool accepted = true) {
     ASSERT_LE(wire.size(), 65536U);
@@ -222,11 +221,8 @@ TEST(ControlMemoryTest, LegacyOverwritesAndNativeFailurePrefixesAreBounded) {
     wire.assign("\x08\x01", 2);
     for (std::uint32_t i = 0; i < 15; ++i)
         append_field(wire, 100 + i, std::string(4096, 'x'));
-    // Structurally bounded, with the invalid known UTF-8 field last: the native
-    // parser retains the preceding unknown allocations before reporting
-    // failure. Observe generated storage only; production preflight rejects
-    // this input before native diagnostic logging, whose cost is not sampled
-    // here.
+    // The invalid UTF-8 field is last, so the native parser retains the
+    // preceding unknown allocations before failing.
     append_field(wire, 2, std::string(1, static_cast<char>(0xff)));
     qualify<common::Error>(message::error, wire, false);
 }

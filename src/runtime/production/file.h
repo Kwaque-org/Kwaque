@@ -18,11 +18,8 @@
 
 namespace kwaque::runtime::production {
 
-// close() must be awaited before destruction. A move transfers stable state,
-// including a pending next; it does not move the generator's borrowed frame.
-// Close answers the first failure, the native close's included. Concurrent
-// close returns queue_full; the first caller owns the drain. After it
-// settles, repeated close returns the cached outcome without another I/O.
+// close() must be awaited before destruction. Concurrent close returns
+// queue_full; after it settles, repeated close returns the cached outcome.
 class directory_cursor final {
 public:
     directory_cursor(directory_cursor&&) noexcept;
@@ -44,9 +41,8 @@ private:
     std::unique_ptr<state> state_;
 };
 
-// The directories a file system found to be real directories and has not
-// removed or renamed since: exact paths, set-associative and bounded, so a
-// miss only costs another check. Allocated once, never on lookup or insert.
+// Directories found real and not removed or renamed since: exact paths,
+// bounded, so a miss only costs another check. Allocated once.
 class verified_directories final {
 public:
     verified_directories();
@@ -123,10 +119,8 @@ public:
         return statistics_->snapshot();
     }
 
-    // Keeps the operations under `root` in the order they started, apart
-    // from every other device's: files opened under it from here on, and
-    // this file system's own calls on paths under it. Called for each
-    // device before anything on it is opened. See file_flight_watch.
+    // Keeps the operations under `root` in start order, apart from every other
+    // device's. Called for each device before anything on it is opened.
     [[nodiscard]] result<void>
     watch_device(const file_path& root, file_flight_watch watching) {
         assert_current();
@@ -140,9 +134,8 @@ public:
         return flights_.oldest(root.value());
     }
 
-    // Whether the runtime schedules the device with this number on an I/O
-    // queue of its own. A device it has no queue for shares one that has
-    // no limits, where no scheduling share holds.
+    // Whether the runtime schedules the device with this number on an I/O queue
+    // of its own.
     [[nodiscard]] bool device_queue(std::uint64_t device) const noexcept;
 
 private:

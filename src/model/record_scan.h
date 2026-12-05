@@ -53,28 +53,12 @@ struct record_region_context final {
     record_region_kind kind{record_region_kind::dense_original};
 };
 
-// Owns the immutable bytes and an admitted parser alias. next() fully validates
-// each record, skipping payloads without field shares or a materialized tree.
-// complete() becomes true only after exact count/header/order/byte exhaustion;
-// an early stop proves nothing about the unseen suffix. Any next() failure or
-// exception makes the scanner terminal and clears current().
-//
-// The only record metadata storage is the inline current layout. Account
-// sizeof(record_region_scanner) (including its 64 header slots) in the caller's
-// frame/object reservation. No allocation scales with the number of records.
-// make() charges input backing, descriptor capacity, possible promotion and the
-// parser alias against memory. This reservation lives until the scanner and
-// any explicitly created aliases are destroyed; remaining() excludes it.
-// The region transfers before the first await, including rejection/exception;
-// failure to allocate the outer coroutine frame precedes transfer.
-//
-// current()/bytes() borrow this owner. Layout coordinates can be copied but do
-// not retain bytes. materialize_current() explicitly admits independent field
-// owners through decode_record(); it does not advance or invalidate the scan.
-// No method permits mutation of encoded contents. Moves/destruction invalidate
-// borrows; do not move/destroy/access the scanner while an operation is
-// pending. The caller bounds native/opaque destructor work; close() joins byte
-// cleanup.
+// Owns the immutable bytes and an admitted parser alias. complete() becomes
+// true only after exact count/header/order/byte exhaustion; an early stop
+// proves nothing about the unseen suffix. Any next() failure or exception
+// makes the scanner terminal and clears current(). No allocation scales with
+// the number of records. current()/bytes() borrow this owner; do not
+// move/destroy/access the scanner while an operation is pending.
 class record_region_scanner final {
 public:
     record_region_scanner(const record_region_scanner&) = delete;
@@ -91,16 +75,13 @@ public:
       codec::cooperative_work& work,
       codec::field_context context = {});
 
-    // Same immutable policy and live, exclusive work/abort owner as make().
     // Fixed layout initialization/transfer needs 4*sizeof(record_layout) work
-    // bytes and 64 items. Growing payload/header walks share residual work.
+    // bytes and 64 items.
     [[nodiscard]] seastar::future<codec::result<bool>>
     next(codec::cooperative_work& work) &;
-    // memory narrows remaining(), excludes other live materializations and
-    // native/frame costs, and uses the same charge function. The returned
-    // residual reserves field/header metadata; use it for subsequent owners.
-    // Temporary parser metadata is refunded only after joined cleanup. The
-    // scanner's original backing reservation follows all returned aliases.
+    // The returned residual reserves field/header metadata; use it for
+    // subsequent owners. The scanner's original backing reservation follows
+    // all returned aliases.
     [[nodiscard]] seastar::future<codec::result<decoded_record>>
     materialize_current(
       codec::decode_budget memory, codec::cooperative_work& work) &;
@@ -145,7 +126,6 @@ private:
 
 namespace detail {
 // The caller has already admitted layout storage/work and parent backing.
-// Shares the exact-record transaction and grammar with materializing decode.
 [[nodiscard]] seastar::future<codec::result<record_layout>> scan_record(
   bytes::fragmented_buffer_parser& input,
   record_decode_context expected,

@@ -28,11 +28,9 @@ struct local_discovered_record final {
   const local_namespace_entry&,
   const local_record_expectation&);
 
-// The resolver receives only the deterministic namespace key. Expectations
-// must come from owned configuration/catalog/control/checkpoint state, not
-// from the bytes being authenticated. Nullopt requests claims-only observation.
-// Each output is borrowed through a joined callback; keep/copy nothing past it
-// without an independent owning reservation. No whole-store inventory remains.
+// Expectations must come from owned configuration/catalog/control/checkpoint
+// state, not from the bytes being authenticated. Each output is borrowed
+// through a joined callback; keep/copy nothing past it.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
@@ -133,9 +131,8 @@ discover_local_records(
                     observation.decoded.emplace(std::move(*loaded));
             }
         } else if (kind != local_entry_kind::object) {
-            // Objects may be a family-8 root or a family-7 page-only file,
-            // including zero bytes. Without an independent reference do not
-            // guess which encoding gives those bytes authority.
+            // Without an independent reference do not guess which encoding
+            // gives those bytes authority.
             auto raw = co_await read_local_metadata_file(
               files,
               spec.root,
@@ -172,8 +169,6 @@ discover_local_records(
                     observation.damage = detail::path_error(
                       claims.error().code());
                 } else {
-                    // Independently enforce deterministic owner/path bindings
-                    // without turning these claims into a verified catalog.
                     local_record_expectation context{
                       {claims->header, claims->alignment}};
                     context.record.segment = claims->segment;
@@ -194,15 +189,12 @@ discover_local_records(
 struct local_wal_chain_entry final {
     const local_loaded_metadata& record;
     // Only the first header has an exact external digest in shard_control.
-    // Earlier links are contextual CRC-checked headers selected by predecessor
-    // identity.
     bool head_digest_pinned;
     std::optional<runtime::file_position> sealed_end;
 };
 
 // Only the pinned head chooses the chain. A supplied cutoff is independently
-// checkpoint-covered; this function checks membership/bounds, not proof. No
-// PREPARE replay, valid-tail repair or adjacent-ID requirement is performed.
+// checkpoint-covered; this function checks membership/bounds, not proof.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
@@ -330,9 +322,8 @@ struct local_located_segment final {
     local_loaded_segment loaded;
     device_store_id device;
 };
-// Search the bounded configured set, not a process-wide object map. Missing
-// parent namespaces mean not placed here; an existing segment directory with
-// missing/corrupt required files is an error. A second writable copy conflicts.
+// Missing parent namespaces mean not placed here; an existing segment
+// directory with missing/corrupt required files is an error.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<local_located_segment>> resolve_local_segment(
   Backend& files,
@@ -393,13 +384,9 @@ seastar::future<runtime::result<local_located_segment>> resolve_local_segment(
     if (!found) co_return runtime::failure(detail::path_error(errc::not_found));
     co_return std::move(*found);
 }
-// Where a segment's directory is: the data device that holds it, and whether
-// under its deleting name. The name alone says so: nothing inside the
-// directory is read. None when no data device holds it under either name. A
-// device whose root is not there says nothing of what it holds, so it fails
-// the answer, but for a data device named in `set_aside`, one a start could
-// not read, which is not looked at; a segment found under more than one name
-// is wrong_context.
+// The name alone says where a segment is: nothing inside the directory is
+// read. A device whose root is not there fails the answer, but for one named
+// in `set_aside`; a segment found under more than one name is wrong_context.
 struct segment_directory final {
     device_store_id device;
     bool marked{false};

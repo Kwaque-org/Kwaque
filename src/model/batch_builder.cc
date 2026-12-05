@@ -225,8 +225,6 @@ seastar::future<codec::result<submitted_batch>> batch_builder::finalize(
                 break;
             }
             records = std::move(*published);
-            // finish transferred private descriptor storage to records. Hash
-            // the original bytes before constructing the validated batch owner.
             if (auto ready = co_await work.checkpoint(anchor); !ready) {
                 failed = ready.error();
                 break;

@@ -13,18 +13,15 @@
 
 namespace kwaque::runtime {
 
-// The owning backend enforces shard affinity when it exposes a source. Keeping
-// the draw contract static avoids an indirect call and an affinity check on
-// every generated word.
+// Keeping the draw contract static avoids an indirect call and an affinity
+// check on every generated word.
 template<typename Source>
 concept random_source = requires(Source& source) {
     { source.next_u64() } noexcept -> std::same_as<std::uint64_t>;
 };
 
 // Fresh octets for one 16-byte object identity. Identities are never drawn
-// from a random_source: production fills them from the kernel's random
-// source, so no seed width bounds how many distinct identities exist, and the
-// simulation from a stream of their own, so other draws never move them.
+// from a random_source.
 inline constexpr std::size_t identity_entropy_bytes{16};
 
 template<typename Source>
@@ -113,8 +110,7 @@ chance(Source& source, probability_ratio probability) noexcept {
            < probability.numerator();
 }
 
-// Emits a canonical little-endian word stream and never allocates. The caller
-// owns the span and therefore owns the work/size bound.
+// Emits a canonical little-endian word stream and never allocates.
 template<random_source Source>
 void fill_bytes(Source& source, std::span<std::byte> destination) noexcept {
     std::size_t offset = 0;

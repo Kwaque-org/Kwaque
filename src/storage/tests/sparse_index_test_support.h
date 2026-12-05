@@ -14,8 +14,7 @@ inline codec::content_digest digest_of(std::string_view wire) {
 }
 inline sparse_index_context
 target(std::uint32_t records = 3, std::uint64_t a = 512) {
-    // This is a metadata fixture. Actual data evidence is supplied separately
-    // in the tests that check the reference against stored block bytes.
+    // A metadata fixture; data evidence is supplied separately.
     return sparse_index_context::make(
              sc(),
              scope(
@@ -97,9 +96,7 @@ anchors(std::initializer_list<std::uint64_t> values) {
         output.push_back(model::range_logical_offset::make(value).value());
     return output;
 }
-// Where each page of an index without gaps begins: entry i is the coverage's
-// base plus i, so a page begins at the base plus the entries before it. A
-// test whose pages hold other anchors names each page's first one itself.
+// Where each page of a gapless index begins: the base plus entries before it.
 inline std::vector<model::range_logical_offset> first_anchors(
   std::span<const page_ref> refs, sparse_index_context context = target()) {
     std::vector<model::range_logical_offset> output;

@@ -44,13 +44,11 @@ struct recovered_seal_outcome final {
     recovered_seal_gap unresolved{recovered_seal_gap::none};
     // Where proof failed.
     std::optional<runtime::file_position> at;
-    // Candidate blocks and footers reconstructed below the end, and objects
-    // found intact that the WAL holds, written again: blocks a PREPARE names
-    // and the footers closing runs of them.
+    // Blocks and footers reconstructed below the end, and intact objects the
+    // WAL holds written again.
     std::uint32_t blocks{0}, footers{0}, rewritten{0};
-    // Once sealed now: the sealed publication, its generation and each
-    // root's context in its order, what the sealed segment is opened
-    // against from here on.
+    // Once sealed now: the sealed publication the segment is opened against
+    // from here on.
     std::optional<local_publication_generation> generation;
     std::optional<local_object_publication> publication;
     std::vector<local_bundle_context> roots;
@@ -95,46 +93,14 @@ struct recovered_reconstruction_result final {
     std::optional<recovered_seal_proof> proof;
 };
 
-// One pass of a recovered seal's reconstruction, one decode loop over the
-// WAL: the segment's PREPAREs arrive in WAL order, which is file order within
-// a segment, and each slot from the certified end to the decided end is
-// filled in turn. A slot holds its verified surviving object;
-// where the walk finds damage, the PREPARE that names the slot fills it with
-// the block encoded from its exact child. A gap before the next candidate is
-// filled only when it is exactly the footer the verified prefix encodes, the
-// previous object is a block and the candidate continues the prefix with no
-// record missing: the end of a group. A surviving later footer must name the
-// prefix with the reconstruction in it. Nothing below the certified end is
-// replaced, and an intact object is never replaced by other bytes. The extent
-// ends with a footer: when its content stops after a block, the footer the
-// prefix encodes there must end exactly at the decided end. Without a writer
-// the pass only proves the layout (Writer is void); with one, each
-// reconstructed object is written in place once the walk has verified it, in
-// writes of whole units: blocks pack, so an object's unit holds bytes around
-// it, which are copied from the file as they survive. A unit never holds two
-// of the segment's writes, and every write past the certified end is
-// uncertified, so those bytes are rewritten unchanged and come again from
-// their own copies if the rewrite tears. Every PREPARE of the segment feeds
-// the plan identity whether or not it is kept.
-//
-// A writer also writes again, from its own verified bytes, every intact
-// block found identical to the PREPARE that names its slot, and the footer
-// found intact that closes a run of such blocks, whose units hold nothing but
-// the run: what a restart writes again (recovery_tail_walk). A failed flush
-// can leave found bytes readable and never durable, and on a stack that
-// reports a failed write-back once, the seal's own flush proves nothing of
-// bytes it did not write; the sealed publication then lets their PREPAREs
-// go. A block no PREPARE names has its one copy and is never written, nor a
-// run it begins or interrupts: found bytes of a run that nothing closes are
-// let go. Both passes count those objects alike (`rewritten`).
-//
-// A writer's pass holds one write of at most `write_bytes`
-// (recovery_run_writer), reserved when it opens with the staging the
-// segment writer's writable handle may take for such a write, and places
-// every object through it (recovery_run_writer::place), as the tail walk
-// does: objects back to back join one write, runs among them, which goes
-// out once it holds that many bytes, so the pass holds no more of a run than
-// one write.
+// One pass of a recovered seal's reconstruction over the WAL: each slot from
+// the certified end to the decided end holds its verified surviving object or
+// the block its PREPARE names. Nothing below the certified end is replaced, and
+// an intact object is never replaced by other bytes. Without a writer the pass
+// only proves the layout. With one it writes whole units, holding one write of
+// at most `write_bytes`; every byte past the certified end is uncertified, so
+// bytes around an object are rewritten unchanged and come again from their own
+// copies if the rewrite tears.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
@@ -181,8 +147,6 @@ public:
         return certified_ >= end_;
     }
 
-    // Opens the walk at the certified end, unless the certified prefix
-    // already covers the decided end.
     seastar::future<runtime::result<void>> open() {
         if (certified_ >= end_) co_return runtime::result<void>{};
         auto handle = budget_.try_reserve(limits_.metadata.execution_bytes);
@@ -192,8 +156,6 @@ public:
           files_, ownership_, data_, shard_, history_, *handle_, work_);
         if (!opened) co_return runtime::failure(opened.error());
         file_.emplace(std::move(*opened));
-        // The one write a writer's pass holds, with what the segment
-        // writer's writable handle may stage for it.
         if constexpr (!std::is_void_v<Writer>) {
             if (writer_) {
                 // It writes nothing below the certified end nor past the
@@ -376,23 +338,16 @@ public:
     }
 
 private:
-    // The walk stopped at bytes this segment wrote, not at damage: an intact
-    // object of this segment the prefix rejects, or one whose verified
-    // header runs past the decided end while the file goes on, unless
-    // classify_stop() found it another segment's. Another segment's intact
-    // object is a recycled file's earlier bytes: unwritten space, filled
-    // like zeros.
+    // The walk stopped at bytes this segment wrote, not at damage. Another
+    // segment's intact object is a recycled file's earlier bytes: unwritten
+    // space.
     bool rejected(const segment_scan_report& report) const noexcept {
         return rejected_own_object(report)
                || (report.stop == segment_scan_stop::torn
                    && report.file_bytes > end_.value() && !stale_past_end_);
     }
-    // Once the bounded walk stopped at an object whose verified header runs
-    // past the decided end while the file goes on: whose object it is lies
-    // in a body the bounded walk does not read. One walk without the bound,
-    // from the same pin, reads on to it, and places nothing: an object of
-    // another segment there is a recycled file's earlier bytes. Read only
-    // past an end a recycled file can put such an object across.
+    // One walk without the bound, from the same pin, decides whose object runs
+    // past the decided end; it places nothing.
     seastar::future<runtime::result<void>> classify_stop() {
         const auto& report = scanner_->report();
         if (
@@ -522,10 +477,8 @@ private:
         co_return runtime::result<void>{};
     }
 
-    // An intact object no PREPARE names, between slots or after the last:
-    // a block begins or interrupts a run with one copy, whose found bytes
-    // are let go; a footer closes the run, written again with it when a
-    // PREPARE names every block of it.
+    // An intact object no PREPARE names: a run it begins has one copy and is
+    // let go; a footer closing a run a PREPARE names whole is written again.
     seastar::future<runtime::result<void>>
     pass(const segment_scanned_object& object) {
         if (object.block) {
@@ -547,8 +500,6 @@ private:
           true);
     }
 
-    // Places a reconstructed object at `at` in the pass's write, owed at
-    // once (recovery_run_writer::place).
     seastar::future<runtime::result<void>>
     place(runtime::file_position at, const bytes::fragmented_buffer& object) {
         if constexpr (std::is_void_v<Writer>) {
@@ -560,9 +511,8 @@ private:
             co_return co_await run_->place(write, read, at, object, true);
         }
     }
-    // Places an object found intact at `at`, of `length` bytes, owed when
-    // `owed`: a footer closing its run. The copy is made at once, so that
-    // nothing of the scanner's read windows outlives its next call.
+    // The copy is made at once, so nothing of the scanner's read windows
+    // outlives its next call.
     seastar::future<runtime::result<void>> place_found(
       runtime::file_position at,
       const bytes::fragmented_buffer& found,
@@ -580,9 +530,8 @@ private:
             co_return co_await run_->place(write, read, at, found, owed);
         }
     }
-    // Ends the write being assembled: through the unit that ends the last
-    // object it owes, and no further. What follows is found bytes of a run
-    // nothing closed, let go; a write that owes nothing is let go whole.
+    // Ends the write through the unit that ends the last object it owes; found
+    // bytes after that are let go.
     seastar::future<runtime::result<void>> settle_write() {
         if constexpr (std::is_void_v<Writer>) {
             co_return runtime::result<void>{};
@@ -593,11 +542,8 @@ private:
             co_return co_await run_->settle(write, read);
         }
     }
-    // Writes through the segment writer, with the pass's reservation and
-    // the staging it was priced with, which that holds;
-    // reads what survives from the walk's own file, all of it: every byte
-    // this pass places lies before the decided end, inside the file or
-    // placed there by this pass.
+    // Every byte this pass places lies before the decided end, inside the file
+    // or placed there by this pass.
     auto writes_to() {
         return
           [this](runtime::file_position at, bytes::fragmented_buffer data) {
@@ -640,7 +586,6 @@ private:
     std::optional<workload_reservation> handle_;
     std::optional<runtime::file> file_;
     std::unique_ptr<segment_scanner> scanner_;
-    // The one write a writer's pass holds.
     std::optional<recovery_run_writer> run_;
     std::optional<runtime::file_position> at_;
     std::uint32_t blocks_{0}, footers_{0}, rewritten_{0};
@@ -653,9 +598,8 @@ private:
     bool stale_past_end_{false};
 };
 
-// What a recovered seal starts from, as the segment's descriptor, header and
-// current publication name it: its data start and that publication. Only
-// their values are kept, not the reservations that read them.
+// What a recovered seal starts from: values only, not the reservations that
+// read them.
 struct recovered_seal_state final {
     runtime::file_position data_start;
     local_object_publication publication;
@@ -730,11 +674,8 @@ load_recovered_seal_state(
     co_return recovered_seal_state{data_start, std::move(*publication)};
 }
 
-// Runs one reconstruction pass over the segment and the WAL. A decided end
-// that the pinned footer's certified prefix already covers places nothing
-// from the WAL, so its plan is the empty plan whatever the cutoff: no
-// PREPARE feeds its identity, and the WAL is not read, but for the content
-// end of a source that names neither where it ends nor a cutoff.
+// Runs one reconstruction pass. A decided end the certified prefix already
+// covers places nothing from the WAL.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
@@ -833,14 +774,9 @@ struct recovered_seal_decision final {
     std::optional<runtime::file_position> at;
 };
 
-// Resolves a supplied segment-scope seal before anything it authorizes runs.
-// What the durable decisions already settle answers first, so a repeated or
-// contradicting seal is answered without reading. Otherwise the recovered
-// seal's own pass proves the layout below the end against the WAL, writing
-// nothing, and only a proved end becomes a durable decision naming the
-// suffix plan it proved. An end inside the certified prefix is walked when
-// the seal executes. `wal.target` is the segment as inventoried and
-// `wal.devices` include `data`.
+// Resolves a supplied segment-scope seal before anything it authorizes runs:
+// only an end whose layout the pass proved against the WAL, writing nothing,
+// becomes a durable decision.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<recovered_seal_decision>>
 resolve_recovered_seal(
@@ -918,46 +854,16 @@ resolve_recovered_seal(
     co_return recovered_seal_decision{std::move(*decided), {}, {}};
 }
 
-// Executes a durable segment-scope seal decision on one recovered segment:
-// removes its tail only inside the recovered seal, after the decision is
-// durable. The decision record is read back first, from its fixed path on the
-// control device, under its pinned identity, and must be a seal_at decision
-// for this segment whose suffix plan is the one the WAL still classifies.
-// Nothing is touched otherwise. A pass that writes nothing then proves the
-// layout below the decided end from surviving objects and the WAL's
-// candidates; a layout it cannot prove is reported unresolved and nothing
-// changes. Only then are the reconstructed objects written, the extent below
-// the end walked from its data start with a digest, every object and footer
-// verifying, and the writer seals it there: retry bundle, sealed root,
-// removal of every later byte, one flush, then the sealed publication. The
-// WAL is never touched. A crash after any step resumes from the same
-// decision: until the sealed publication only bytes the decision places are
-// written, and a publication already sealed at the end is reported as done.
-// config.retry_object is reserved afresh for every attempt; an earlier
-// attempt's bundle is left for reconciliation. `wal.target` is the segment's
-// verified descriptor and header, `wal.devices` include `data`.
-//
-// The walk also derives the seal's completed facts: each verified block's
-// batch feeds a builder at the descriptor's retry depth, admitted from
-// `budget`, so the summary holds the last R batches of every stream the
-// extent keeps, acknowledged or not, as a live seal of the same blocks would,
-// and each folds the extent's content leaf as the append owner folds it.
-// Nothing beyond the decided end is walked, so nothing beyond it has a fact.
-// An extent with more streams than that depth allows is left unresolved.
-//
-// An index source is given every block of the verifying walk and then the
-// seal. An attempt uses it up whatever its outcome: its walk has offered
-// blocks, so another attempt is given a source nothing was offered to. An
-// attempt that finds the segment already sealed offers it nothing, and
-// reports the index root the publication names and the times its sealed
-// root carries, read once. `walks`, when given, counts each verifying walk
-// that begins. `write_bytes` bounds the one write the writing pass holds: a
-// start carrying out a decision passes its merge's
-// (recovery_merge_limits::write_bytes); the failure seal of a running shard,
-// which no merge limit reaches, takes recovery_write_bytes. `pointer`, when
-// given, says whether the attempt began to publish the sealed pointer: one
-// that did may have left the segment sealed on its device whatever it
-// answers.
+// Executes a durable seal decision on one recovered segment, read back first
+// and checked against the suffix plan the WAL still classifies; nothing is
+// touched otherwise. The layout is proved before any byte changes, then the
+// writer seals: retry bundle, sealed root, removal of every later byte, one
+// flush, then the sealed publication. The WAL is never touched, and a crash
+// after any step resumes from the same decision. The verifying walk derives the
+// seal's completed facts at the retry depth; an extent with more streams than
+// that depth allows is left unresolved. Every attempt uses up its index source.
+// `write_bytes` bounds the writing pass's one write; `pointer` says whether the
+// attempt began to publish the sealed pointer.
 template<
   runtime::monotonic_clock Clock,
   runtime::file_system_backend Backend,
@@ -1076,8 +982,6 @@ seastar::future<runtime::result<recovered_seal_outcome>> execute_recovered_seal(
     if (publication.boundary && publication.boundary->position() < *end)
         pin = publication.boundary;
 
-    // The plan the decision names, and proof of the layout below its end,
-    // before any byte changes.
     auto proved
       = co_await detail::reconstruct_recovered_extent<Backend, Owner, void>(
         files,
@@ -1164,12 +1068,8 @@ seastar::future<runtime::result<recovered_seal_outcome>> execute_recovered_seal(
                     break;
                 }
             }
-            // Every byte below the end, from the data start, with its digest.
-            // A pinned footer below the end must be exactly the one found
-            // there.
-            // An index source is given each block as it is verified, so the
-            // extent is not read again to index it. One that has a `block`
-            // the walk cannot call would be left unfed without a word.
+            // Every byte below the end, from the data start, with its digest;
+            // an index source is given each block as it is verified.
             static_assert(
               !requires { &Index::block; }
                 || requires(

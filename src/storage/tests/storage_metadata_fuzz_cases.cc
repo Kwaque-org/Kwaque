@@ -32,9 +32,8 @@ void compare(const storage_observation& a, const storage_observation& b) {
           a.error->code() == b.error->code()
           && a.error->family() == b.error->family()
           && a.error->field() == b.error->field());
-        // Malformed padding reports the start of the checked fragment, so
-        // its location can depend on layout. Each observer bounds that
-        // diagnostic independently; other point diagnostics still agree.
+        // Malformed padding reports the start of the checked fragment, so its
+        // location can depend on layout.
         if (a.error->code() != errc::malformed_data)
             require(a.error->byte_offset() == b.error->byte_offset());
     }
@@ -155,9 +154,8 @@ void object_case(
             repin = true;
             break;
         case 12: {
-            // Append a complete next object at ordinary sizes, or its bounded
-            // prefix at maximum alignment. Reserve explicitly so string growth
-            // and the terminator keep each allocation below 128 KiB.
+            // Reserve explicitly so string growth and the terminator keep each
+            // allocation below 128 KiB.
             const auto tail = original.size() == 65536 ? std::size_t{512}
                                                        : original.size();
             wire.reserve(original.size() + tail);
@@ -321,8 +319,7 @@ void walk_case(const std::array<std::uint8_t, 8>& control, bool is_manifest) {
     if (mode == 5 || mode == 6) {
         const auto fixed = is_manifest ? 92U : 172U;
         const auto width = is_manifest ? 120U : 16U;
-        // Every page remains independently valid. Only the cross-page edge is
-        // bad.
+        // Every page stays valid; only the cross-page edge is bad.
         if (is_manifest) {
             for (const auto at :
                  {std::size_t{60},

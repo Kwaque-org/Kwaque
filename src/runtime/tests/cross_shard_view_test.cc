@@ -69,8 +69,7 @@ static_assert(
     decltype(std::declval<const lendable<fragmented_buffer>&>().value()),
     const fragmented_buffer&>);
 
-// A target reads through the const reference it was given, never through an
-// rvalue it could keep from, and no result can carry a view out.
+// A target reads through the const reference it was given.
 template<typename View>
 concept readable_as_rvalue = requires(View&& lent) { std::move(lent).get(); };
 template<typename View>
@@ -82,7 +81,6 @@ static_assert(!cross_shard_value<kwaque::runtime::result<view>>);
 
 using outcome = kwaque::runtime::result<void>;
 
-// The byte at position i of every test referent.
 char pattern(std::uint64_t at) noexcept {
     return static_cast<char>((at * 131U + 7U) & 0xffU);
 }
@@ -113,8 +111,6 @@ bool holds_pattern(const fragmented_buffer& buffer) {
     return at == buffer.size().value();
 }
 
-// Reads the referent and copies it into the target's memory, as an owner
-// does, then drops the copy there.
 outcome copy_on_target(const view& lent) {
     if (!holds_pattern(lent.get())) {
         return kwaque::runtime::failure(
@@ -158,7 +154,6 @@ seastar::future<outcome> count_read(const view& lent) {
 
 std::atomic<unsigned> delayed_done{0};
 
-// The last shard fails at once; every other shard is still reading.
 seastar::future<> fail_once_others_delayed(const view& lent) {
     if (seastar::this_shard_id() + 1 == seastar::this_smp_shard_count()) {
         throw std::runtime_error("planted fast failure");
@@ -237,7 +232,6 @@ SEASTAR_TEST_CASE(borrow_on_owner_reads_on_another_shard_under_an_open_loan) {
       std::runtime_error);
     BOOST_CHECK_EQUAL(lent.loans(), 0U);
 
-    // The lender's own shard runs the call inline.
     const auto local = co_await kwaque::runtime::borrow_on_owner(
       owner_shard{},
       seastar::default_smp_service_group(),
@@ -268,8 +262,6 @@ SEASTAR_TEST_CASE(borrow_on_all_resolves_only_after_every_call_returns) {
       co_await kwaque::runtime::borrow_on_all(
         seastar::default_smp_service_group(), &fail_once_others_delayed, lent),
       std::runtime_error);
-    // Every delayed shard finished reading before the failure was reported,
-    // so the loan never closed under a reader.
     BOOST_CHECK_EQUAL(delayed_done.load(), seastar::this_smp_shard_count() - 1);
     BOOST_CHECK_EQUAL(lent.loans(), 0U);
 }
@@ -307,8 +299,6 @@ SEASTAR_TEST_CASE(
         BOOST_CHECK(!refused.has_value());
         BOOST_CHECK(frees_before == frees_after);
     }
-    // The payload is never copied on the lender: its allocations do not grow
-    // with the referent's size.
     for (const auto growth : lender_growth)
         BOOST_CHECK_EQUAL(growth, lender_growth.front());
 #endif

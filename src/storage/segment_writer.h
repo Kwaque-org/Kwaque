@@ -39,85 +39,63 @@
 
 namespace kwaque::storage {
 struct segment_writer_config final {
-    // Required for creation; independently reserved by the local ID owner,
-    // never derived from SC. Metadata-only open needs no future object ID.
+    // Required for creation; independently reserved by the local ID owner.
     std::optional<local_object_sequence> retry_object;
     local_store_io_limits metadata;
     segment_admission_limits admission{};
     completion_resource_limits completion{};
     std::uint32_t maximum_groups{64};
     byte_count maximum_pending_bytes{runtime::maximum_file_io_bytes};
-    // Creation writes zeros this far past the header, capped by the data
-    // limit, and makes them durable once, so that the range can be written
-    // with O_DSYNC. Group writes inside that range then overwrite blocks
-    // that are already allocated and inside the file size, so their
-    // durability needs no allocation metadata. Zero disables it. Sealing
-    // truncates the file back to its exact end.
+    // Creation writes zeros this far past the header and makes them durable
+    // once, so group writes there are O_DSYNC overwrites whose durability needs
+    // no allocation metadata. Zero disables it. Sealing truncates the file back
+    // to its exact end.
     byte_count preallocation_bytes{8_MiB};
-    // Keeps the zero-written range ahead of the reservations: whenever less
-    // than this remains past the reserved end, the owner zero-writes this
-    // much more in the background and makes it durable before admitting
-    // synchronized writes there. Groups past its start wait for it. Zero
-    // keeps the creation window fixed; nonzero requires a window.
+    // Zero-writes this much more ahead of the reserved end, durable before
+    // synchronized writes are admitted there. Zero keeps the creation window
+    // fixed; nonzero requires a window.
     byte_count preallocation_extension_bytes{8_MiB};
     // A gathered write no larger than this, wholly inside the zero-written
-    // range, uses a second handle opened for synchronized writes: its
-    // completion is durable, so a barrier covering only such writes needs no
-    // flush. Larger writes use the ordinary handle and the barrier's flush.
-    // A record of 1 MiB, the largest one takes, fits with its framing.
+    // range, uses the synchronized handle and needs no flush. A 1 MiB record
+    // fits with its framing.
     byte_count synchronous_write_bytes{byte_count{1_MiB + 256_KiB}};
-    // Synchronized writes in flight at once. Each group is written as soon
-    // as it is assembled instead of waiting for the previous write; results
-    // still apply in file order. Ordinary writes keep one in flight.
+    // Synchronized writes in flight at once; results still apply in file order.
+    // Ordinary writes keep one in flight.
     std::uint32_t concurrent_writes{4};
-    // One policy for this owner's growing extent. Inputs validated elsewhere
-    // are revalidated under it before freezing; it never changes during growth.
+    // Fixed for this owner's extent; inputs are revalidated under it before
+    // freezing.
     codec::limits policy{codec::limits::defaults()};
-    // The latch of the device its files are on, shared with the WAL writer
-    // and every other owner there (device_latch): every write-side step it
-    // makes there that fails the device is kept there in the step that met
-    // it, and a receipt, a seal or a publication that would come after any
-    // owner kept one fails this owner with it instead. It is given here at
-    // the writer's making, from the append owner it is attached to
-    // (local_append::device_latch_of()), and never changed. None keeps its
-    // failures to itself, and is attached nowhere.
+    // The device's shared latch (device_latch): a device failure any owner
+    // there kept fails this owner's later receipts, seals and publications.
+    // None keeps its failures to itself.
     device_latch_ptr device_latch;
 };
-// The handle credits one writable segment holds while it is open: its data
-// file's, and a second for the synchronized-write handle of a zero-written
-// one, and its completion reserve's. Its seal's publications are a seal
-// slot's (segment_seal_grants). A segment opened instead of created holds
-// fewer.
+// Handle credits one open writable segment holds: its data file's, a second for
+// a zero-written one's synchronized handle, and its completion reserve's.
 [[nodiscard]] constexpr std::uint32_t
 segment_writer_handles(const segment_writer_config& config) noexcept {
     return (config.preallocation_bytes.value() != 0 ? 2U : 1U)
            + completion_handles;
 }
 
-// What one creation holds beyond that while its files are made: the one
-// publication it makes at a time.
+// Held beyond that during creation: the one publication it makes at a time.
 inline constexpr std::uint32_t segment_creation_handles = publication_handles;
 // What one seal slot's grants hold: its two publications'.
 inline constexpr std::uint32_t segment_seal_handles = 2 * publication_handles;
 
 // What a shard asks of the budget that funds its segment writers.
 struct segment_handle_demand final {
-    // Segments open at once.
     std::uint32_t segments{0};
-    // How many of them may be in creation at once.
     std::uint32_t creating{1};
-    // Handle credits for whatever else draws on the budget: the WAL writer,
-    // restart work, readers.
+    // Credits for whatever else draws on the budget: the WAL writer, restart
+    // work, readers.
     std::uint32_t reserved{0};
     // Seals that may run at once, each holding its slot's grants.
     std::uint32_t seals{0};
 };
 
-// Whether the budget can hold that demand. A shard checks its configured
-// counts with this before it creates any owner. A count the budget cannot
-// hold is then a configuration error at start, carrying the limit and what
-// the configuration expects of it, and not a refusal at the first segment
-// that no longer fits.
+// Checked at start, so a count the budget cannot hold is a configuration error,
+// not a refusal at the first segment that no longer fits.
 [[nodiscard]] inline runtime::result<void> validate_segment_handles(
   const workload_budget& budget,
   const segment_writer_config& config,
@@ -138,21 +116,13 @@ struct segment_handle_demand final {
     return runtime::failure(refused);
 }
 
-// What one seal holds while it runs: its own allowance, its retry bundle's,
-// and its two publications' (memory and handle credits), which it prepares
-// on its segment's own directories. A shard keeps one set for each seal
-// that may run at once (segment_table_config::maximum_seals), reserved
-// before any segment is written, so that a seal waits only for a slot and
-// never fails for want of the budget, and a writable segment holds none of
-// it. A seal takes the grants for its run and gives them back; what its
-// bundle used goes with the bundle's publication, and fill() reserves it
-// again. Each grant is what its user would reserve for itself.
+// Reserved per seal slot before any segment is written, so a seal waits only
+// for a slot, never for budget.
 struct segment_seal_grants final {
     std::optional<workload_reservation> seal, bundle;
     std::array<std::optional<workload_reservation>, 2> publications;
 
-    // Reserves, for writers with the metadata limits `limits`, whatever is
-    // missing or smaller than they need.
+    // Reserves whatever is missing or smaller than writers with `limits` need.
     [[nodiscard]] runtime::result<void>
     fill(workload_budget& budget, const local_store_io_limits& limits) {
         const auto top_up = [&budget](
@@ -197,9 +167,8 @@ struct segment_seal_grants final {
         return {};
     }
 };
-// The staging a caller of write_recovered() holds for its writes: its
-// reservation, which must be of the owner's budget, and the staging
-// recovered_write_staging() priced for them, which the reservation must hold.
+// The reservation must be of the owner's budget and hold the staging
+// recovered_write_staging() priced.
 struct recovered_write_staged final {
     const workload_reservation* held{nullptr};
     byte_count priced;
@@ -220,18 +189,14 @@ seals_whole_source(const Source& source, std::uint32_t completed) noexcept {
 }
 } // namespace detail
 
-// How a sealed segment opened again is held to the extent it is expected to
-// be: its whole extent walked from its data start, or, for an owner opened
-// only to name an index in its publication, the sealed root its generation
-// pins checked against it, which reads no data.
+// How a reopened sealed segment is held to its expected extent: a full walk,
+// or, for an owner opened only to name an index, the pinned sealed root alone,
+// which reads no data.
 enum class sealed_extent_proof : std::uint8_t { walk, root };
 
-// Owns one supplied SC/descriptor and its handles. Directory ownership,
-// backend and budget outlive joined close. Creation never resumes an existing
-// name. Recovered active and recovering opens verify metadata; sealed opens
-// also require the independently pinned complete extent. Neither entrance
-// grants append authority. A recovered segment is never appended again: only
-// a durable decision's recovered seal changes it.
+// Directory ownership, backend and budget outlive joined close. Creation never
+// resumes an existing name. A recovered segment is never appended again: only a
+// durable decision's recovered seal changes it.
 template<
   runtime::file_system_backend Backend,
   typename Owner,
@@ -241,12 +206,9 @@ class segment_writer final : public runtime::shard_affine {
     friend class segment_writer_test_access;
 
 public:
-    // The spares a new segment's data file may be made of: see
-    // local_spares.
     using spare_pool = local_spares<Backend, local_segment_name>;
-    // No batch the segment takes may have an append time below
-    // `append_floor`: the newest its range's earlier segments took, as the
-    // range's owner knows it. A range's first segment has none.
+    // No batch may have an append time below `append_floor`, the newest its
+    // range's earlier segments took.
     [[nodiscard]] static runtime::result<std::unique_ptr<segment_writer>>
     make_new(
       Backend& files,
@@ -285,8 +247,7 @@ public:
           "segment owner destroyed before joined close");
     }
 
-    // Makes the segment's files and opens it to be written: prepare_files()
-    // and activate_prepared() in one.
+    // prepare_files() and activate_prepared() in one.
     [[nodiscard]] seastar::future<runtime::result<void>>
     create_new(codec::cooperative_work& work, spare_pool* spares = nullptr) {
         return entered(
@@ -296,11 +257,8 @@ public:
               co_await activate_owned(work);
           });
     }
-    // Makes the segment's files only, ahead of the request that opens it:
-    // its directory, descriptor, data file with its header and the window
-    // of zeros, and its first pointer, all closed again. It takes no append:
-    // its origin is bound when an owner made with it opens it through
-    // activate_prepared(). Answers what its data file then takes on its
+    // Makes the segment's files only, all closed again; it takes no append
+    // until activate_prepared(). Answers what its data file takes on its
     // device. This owner is closed after it, whatever it answers.
     [[nodiscard]] seastar::future<runtime::result<byte_count>>
     prepare_files(codec::cooperative_work& work, spare_pool* spares = nullptr) {
@@ -311,17 +269,15 @@ public:
         if (!made) co_return runtime::failure(made.error());
         co_return byte_count{std::max(prezeroed_end_, data_start_.value())};
     }
-    // What of its data file a spare held when it was made: space its
-    // device had given before. Zero for a new file.
+    // Space a spare's data file already held on its device; zero for a new
+    // file.
     [[nodiscard]] byte_count spare_bytes() const noexcept {
         assert_current();
         return spare_bytes_;
     }
-    // Opens a segment whose files prepare_files() made, to be written from
-    // the origin this owner was made with: the files are read and nothing is
-    // written or synced. Its data file reaches past its header by what is
-    // written there already, zeros or a spare's old bytes, and synchronized
-    // writes are admitted below that.
+    // Opens prepared files to be written from this owner's origin; nothing is
+    // written or synced. Synchronized writes are admitted below what the data
+    // file already holds past its header.
     [[nodiscard]] seastar::future<runtime::result<void>>
     activate_prepared(codec::cooperative_work& work) {
         return entered(work, [this, &work](this auto) -> seastar::future<> {
@@ -433,12 +389,9 @@ public:
     }
 
     // Opens a recovered segment only to execute a durable recovered-seal
-    // decision. The current publication is selected by its fixed path and must
-    // be active or recovering. Its pinned boundary and roots are not opened:
-    // the decision supersedes them, and the seal verifies the whole extent
-    // below its end. A seal interrupted after its root replaced a pinned
-    // footer therefore still resumes. config.retry_object is reserved afresh
-    // for every attempt.
+    // decision; its publication must be active or recovering. Its pins are not
+    // opened: the decision supersedes them, so a seal interrupted after its
+    // root replaced a pinned footer still resumes.
     [[nodiscard]] static seastar::future<
       runtime::result<std::unique_ptr<segment_writer>>>
     open_recovered_seal(
@@ -472,8 +425,6 @@ public:
         output->recovered_ = true;
         output->recovered_seal_ = true;
         try {
-            // The metadata work of opening it, taken where a failure to
-            // allocate it still closes the owner.
             auto metadata = budget.try_reserve(
               byte_count{
                 config.metadata.operation_bytes.value()
@@ -516,8 +467,7 @@ public:
         assert_current();
         return first_acceptance_;
     }
-    // Control observation only; rolling and the next generation belong to the
-    // caller. An untouched empty lifetime has no age, including near overflow.
+    // An untouched empty lifetime has no age, including near overflow.
     [[nodiscard]] runtime::result<bool> roll_required() const {
         assert_current();
         if (
@@ -528,9 +478,8 @@ public:
         if (!first_acceptance_) return false;
         return age_expired(Clock::now());
     }
-    // What is left of it before its next group, for whoever decides when
-    // its successor is made. Nothing is left of a segment a restart found,
-    // which has no age either.
+    // What is left before its next group. Nothing is left of a segment a
+    // restart found.
     [[nodiscard]] runtime::result<segment_left> left() {
         assert_current();
         if (
@@ -547,16 +496,13 @@ public:
         }
         auto fixed = capacity();
         if (!fixed) return runtime::failure(fixed.error());
-        // As its next group's plan counts them: see detail::segment_room().
         auto room = detail::segment_room(
           **fixed, positions_->reserved, run_.has_value());
         room.deadline = output.deadline;
         return room;
     }
-    // The largest encoded batch an empty segment of `descriptor`, written
-    // under `config` on a store of `metadata_alignment`, takes: see
-    // empty_segment_admits(), under the limits a writer plans its groups
-    // with. A fresh writer's left() has room for its block exactly.
+    // The largest encoded batch an empty segment takes; a fresh writer's left()
+    // has room for its block exactly.
     [[nodiscard]] static runtime::result<byte_count> empty_admits(
       const local_segment_descriptor& descriptor,
       const segment_writer_config& config,
@@ -569,11 +515,9 @@ public:
           metadata_alignment,
           config.metadata.operation_bytes);
     }
-    // What an idle writable segment's owner holds of its budget once it is
-    // opened to be written: its own instance, a path and its two queue
-    // chunks, its handles' credits, its lifetime token, and its data file's
-    // completion reserve, each a reservation of its own. A group, a seal and a
-    // metadata operation reserve what they take for themselves.
+    // What an idle writable segment's owner holds of its budget, each a
+    // reservation of its own. Groups, seals and metadata operations reserve for
+    // themselves.
     struct idle_cost final {
         byte_count bytes;
         std::uint32_t reservations{0};
@@ -612,8 +556,7 @@ public:
         }
         return idle_cost{total, 4};
     }
-    // The most a segment made with this descriptor and configuration may
-    // come to hold on its device; see segment_disk_bound.
+    // The most it may come to hold on its device; see segment_disk_bound.
     [[nodiscard]] static runtime::result<byte_count> disk_bound(
       const local_segment_descriptor& descriptor,
       const segment_writer_config& config) {
@@ -627,10 +570,8 @@ public:
           config.metadata.charge,
           config.metadata.operation_bytes);
     }
-    // What this segment may still come to write on its device: its bound
-    // less what its data file already takes there, written or zero-written.
-    // Nothing once it is sealed, closed or failed, since it writes no more,
-    // and nothing for a segment a restart found.
+    // What it may still write on its device: its bound less what its data file
+    // takes. Nothing once sealed, closed, failed, or found by a restart.
     [[nodiscard]] byte_count owed() const noexcept {
         assert_current();
         if (
@@ -674,33 +615,26 @@ public:
         assert_current();
         return publication_;
     }
-    // The data device this segment was opened on.
     [[nodiscard]] device_store_id device() const noexcept {
         assert_current();
         return spec_.owner.device();
     }
-    // Fails this owner with `why`, a failure of its device that another
-    // owner there met: from here it is failed as by a failure of its own.
-    // Nothing more becomes durable here, a barrier that has not completed
-    // gives no receipt, and whoever appends settles what it accepted. An
-    // owner that failed already keeps its own failure.
+    // Fails this owner with another owner's device failure: nothing more
+    // becomes durable and pending barriers give no receipt. An owner already
+    // failed keeps its own failure.
     void fail(const runtime::operation_error& why) noexcept {
         assert_current();
         if (lifetime_->failure.failed()) return;
         lifetime_->failure.observe(why);
         lifetime_->changed.broadcast();
     }
-    // The budget that funds this owner.
     [[nodiscard]] const workload_budget& budget() const noexcept {
         assert_current();
         return budget_;
     }
-    // What one member adds to the group preparations that hold `batch`,
-    // bounded over any group: its entries in the preparation's lists and
-    // its node's, its block's staging and the footer's, the write staging
-    // of its block, each allocation counted twice, since a list of n
-    // entries is charged at most twice their sum, and the decode allowance
-    // when it decodes under this owner's policy.
+    // One member's bounded addition to any group preparation holding `batch`,
+    // each allocation counted twice, with the decode allowance when it decodes
+    // under this owner's policy.
     [[nodiscard]] runtime::result<byte_count>
     member_charge(const encoded_assigned_batch& batch) {
         assert_current();
@@ -732,11 +666,8 @@ public:
                ? config_.admission.working_bytes.value()
                : 0)};
     }
-    // What a group preparation reserves whatever it holds, with its node
-    // and the fresh one a freeze may take: the preparation's own state, its
-    // plan inputs listed for as many blocks as a group holds, and its
-    // execution allowance, and each node's descriptor, queue chunk and
-    // execution allowance, in three reservations.
+    // What a group preparation reserves whatever it holds, with its node and
+    // the fresh one a freeze may take, in three reservations.
     [[nodiscard]] static runtime::result<byte_count> group_charge(
       const workload_budget& budget, const segment_admission_limits& limits) {
         const auto prepared = budget.allocation_charge(
@@ -771,8 +702,6 @@ public:
         assert_current();
         return descriptor_.retry_depth;
     }
-    // What it was made with: its descriptor, header, origin and
-    // configuration.
     [[nodiscard]] const local_segment_descriptor& descriptor() const& noexcept {
         assert_current();
         return descriptor_;
@@ -792,16 +721,14 @@ public:
         return config_;
     }
     const segment_writer_config& config() const&& = delete;
-    // Refuses a request because the segment holds as many streams as its
-    // retry depth allows, which its writer cannot see: whoever keeps their
-    // facts can. Its owner is told, as for a group its plan refuses.
+    // Refuses a request because the segment holds as many streams as its retry
+    // depth allows; its owner is told.
     [[nodiscard]] segment_group_preparation refuse_streams() {
         assert_current();
         return rolls(segment_roll_reasons{segment_roll_reason::retry_state});
     }
-    // Refuses a request ordered at `at` as roll-required when the segment's
-    // lifetime had ended by then, its owner told as for a group its plan
-    // refuses; none when it had not.
+    // Refuses as roll-required a request ordered at `at` after the lifetime
+    // ended; none when it had not.
     [[nodiscard]] runtime::result<std::optional<segment_group_preparation>>
     refuse_aged(runtime::monotonic_time at) {
         assert_current();
@@ -811,16 +738,13 @@ public:
         return std::optional<segment_group_preparation>{
           rolls(segment_roll_reasons{segment_roll_reason::age})};
     }
-    // Reports this segment's blocks to `observer` from now on. It is bound
-    // once and before the first group freezes, so that no block is missed; a
-    // recovered segment is never written and has none to report. Whatever
-    // the observer refers to outlives this owner's joined close.
+    // Bound once, before the first group freezes; the observer outlives joined
+    // close.
     [[nodiscard]] runtime::result<void>
     observe_blocks(segment_block_observer observer) {
         assert_current();
         if (closing_ || closed_)
             return runtime::failure(detail::path_error(errc::closed));
-        // Whoever takes the bytes says when it wants them.
         if (
           !observer.blocks || !observer.durable
           || (observer.wanted != nullptr) != static_cast<bool>(observer.fed))
@@ -830,11 +754,9 @@ public:
         observer_.emplace(std::move(observer));
         return {};
     }
-    // Tells `observer` when this segment's lifetime begins to run, and each
-    // time a request is refused as roll-required, with why. It is bound
-    // once and before the first group freezes, so that the lifetime's
-    // beginning is not missed. Whatever the observer refers to outlives
-    // this owner's joined close.
+    // Tells `observer` when the lifetime begins and of each roll-required
+    // refusal. Bound once, before the first group freezes; it outlives joined
+    // close.
     [[nodiscard]] runtime::result<void>
     observe_roll(segment_roll_observer observer) {
         assert_current();
@@ -870,15 +792,10 @@ public:
         return {};
     }
 
-    // No coordinate/byte mutation and no I/O. A successful preparation holds
-    // future working metadata; ordinary queue pressure stays a typed
-    // resource error, distinct from impossible or roll-required geometry.
-    // Input ownership stays with the caller. Freezing must consume and validate
-    // those children; this preparation alone does not authorize execution.
-    // `retry_entries` is how many completed-retry entries the group adds to
-    // the seal, which whoever keeps its streams' facts knows: a batch adds
-    // one while its stream holds fewer than the retry depth. Absent, each
-    // batch adds one.
+    // No mutation and no I/O; queue pressure is a typed resource error,
+    // distinct from roll-required geometry. Input ownership stays with the
+    // caller. `retry_entries` is how many completed-retry entries the group
+    // adds to the seal; absent, each batch adds one.
     [[nodiscard]] runtime::result<segment_group_preparation> prepare_group(
       std::span<const encoded_assigned_batch> batches,
       codec::cooperative_work& work,
@@ -893,8 +810,8 @@ public:
         return prepare_group(
           std::span{input}.first(batches.size()), work, retry_entries);
     }
-    // The same preparation for children owned elsewhere, e.g. by separate
-    // requests. Each pointer is borrowed for this call only.
+    // For children owned elsewhere; each pointer is borrowed for this call
+    // only.
     [[nodiscard]] runtime::result<segment_group_preparation> prepare_group(
       std::span<const encoded_assigned_batch* const> batches,
       codec::cooperative_work& work,
@@ -903,16 +820,9 @@ public:
           batches, work, retry_entries, Clock::now(), batches.size(), true);
     }
 
-    // Plans `batch` as the next member of a forming set, judging the
-    // segment's age at `at`. Without `kept` it is the set's first batch,
-    // prepared as prepare_group() prepares a group of one, with its plan
-    // inputs listed for as many blocks as a group holds. Otherwise it joins
-    // the kept preparation's set after its blocks: planned from where they
-    // end in constant work, exactly as a plan of the whole set, and
-    // reserving only what the larger group needs beyond what `kept` holds.
-    // `retry_entries` counts the whole set's. Nothing is admitted to
-    // whoever keeps the blocks and nothing of `kept` changes: a refusal, or
-    // a step dropped, leaves it as it was.
+    // Plans `batch` as the next member of a forming set, in constant work,
+    // exactly as a plan of the whole set. Nothing of `kept` changes: a refusal,
+    // or a step dropped, leaves it as it was.
     [[nodiscard]] runtime::result<segment_group_stepped> plan_group_step(
       const segment_prepared_group* kept,
       const encoded_assigned_batch& batch,
@@ -999,8 +909,8 @@ public:
         if (*aged)
             return stepped(
               rolls(segment_roll_reasons{segment_roll_reason::age}));
-        // Only what the larger group needs beyond what the kept preparation
-        // holds; a need that shrank keeps what is held.
+        // Only the need beyond what `kept` holds; a need that shrank keeps what
+        // is held.
         const auto more = [this](byte_count need, byte_count held)
           -> runtime::result<std::optional<workload_reservation>> {
             if (need <= held) return std::optional<workload_reservation>{};
@@ -1038,13 +948,9 @@ public:
             decodes},
           {}};
     }
-    // Takes a planned step into `kept`, its forming set's preparation:
-    // whoever keeps the blocks admits the step's one block, then the step's
-    // preparation is installed, or the larger group's plan and reservations
-    // are merged into the kept one, which allocates nothing. Refused, with
-    // `kept` as it was and the step's reservations returned, when the
-    // blocks' keeper refuses, or when the step was not planned from `kept`
-    // as it stands: from where its group begins, one batch past its blocks.
+    // Takes a planned step into `kept` without allocating. Refused, with `kept`
+    // as it was and the step's reservations returned, when the blocks' keeper
+    // refuses or the step was not planned from `kept` as it stands.
     [[nodiscard]] runtime::result<void> take_group_step(
       std::optional<segment_prepared_group>& kept,
       segment_group_step&& offered) {
@@ -1092,12 +998,8 @@ public:
         return {};
     }
 
-    // Whether freeze_group of this current preparation would now pass its
-    // queue and pending-byte admission, without effect. Pressure is
-    // queue_full. Age is not judged here: a preparation judged it when its
-    // request was ordered, and one made in time freezes after the lifetime
-    // ends. Child validation, native allocation and a later state change can
-    // still reject the freeze.
+    // Whether freeze_group would now pass queue and pending-byte admission,
+    // without effect; pressure is queue_full. Age is not judged here.
     [[nodiscard]] runtime::result<void>
     freeze_admission(const segment_prepared_group& prepared) const {
         assert_current();
@@ -1121,20 +1023,14 @@ public:
         return {};
     }
 
-    // Consumes admitted exact children. All validation and fallible allocation
-    // precede one synchronous installation of the complete block/footer cut.
-    // No payload encoding, WAL operation or file write occurs here.
+    // Consumes admitted exact children; all validation and fallible allocation
+    // precede one synchronous installation. No WAL operation or file write
+    // occurs here.
     //
-    // `hold` is how far the group may be held: zero writes it as soon as it
-    // is assembled, closed by its own footer, and its durability is wanted
-    // now. Otherwise it joins the run held open at the reserved end, the
-    // blocks frozen since the last footer, and is frozen with a footer of
-    // its own only once that run reaches `hold` bytes with it. A held group
-    // is never written alone: at assembly its bytes are copied into its run,
-    // everything else of it is let go and it completes with nothing written,
-    // and the footer that closes the run writes the run with it. A run is
-    // closed by its own footer before a group that wants durability now, or
-    // that would take it past one write, and by close_run().
+    // `hold` zero writes the group as soon as it is assembled. Otherwise it
+    // joins the run held open at the reserved end, which is written, closed by
+    // its own footer, once it reaches `hold` bytes, before a group that wants
+    // durability now, or at close_run().
     [[nodiscard]] seastar::future<runtime::result<segment_frozen_group>>
     freeze_group(
       segment_prepared_group&& offered,
@@ -1174,8 +1070,7 @@ public:
         co_return std::move(*result);
     }
 
-    // Bytes of the run held open at the reserved end: frozen blocks that no
-    // footer closes yet, none of them written.
+    // Bytes of the run held open: frozen, not closed by a footer, not written.
     [[nodiscard]] byte_count held() const noexcept {
         assert_current();
         return run_
@@ -1183,15 +1078,10 @@ public:
                  : byte_count{};
     }
 
-    // Closes the run held open at the reserved end with a footer of its own:
-    // a group of no blocks, frozen and authorized at once and paid from the
-    // allowance the run reserved when it opened, so no admission is needed.
-    // `wanted`: the run is closed for a barrier, so its write may go through
-    // the synchronized handle. Returns its cut, which a barrier may take
-    // once the groups before it are submitted. With no run open, nothing
-    // changes and the reserved end's cut is returned. Refused while a group
-    // is freezing. A run whose closing group cannot be made is never
-    // written here, and the owner fails with it.
+    // Closes the held run with a footer of its own, paid from the run's
+    // allowance; `wanted` lets its write use the synchronized handle. Returns
+    // its cut, or with no run open the reserved end's. A run whose closing
+    // group cannot be made fails the owner.
     [[nodiscard]] runtime::result<segment_captured_boundary>
     close_run(bool wanted = true) {
         assert_current();
@@ -1212,9 +1102,8 @@ public:
         }
     }
 
-    // Closes the run held open, if there is one, and resolves once its write
-    // completed, or the owner failed. A barrier on the cut it closed then
-    // makes the run durable; this only writes it.
+    // Closes the held run and resolves once its write completed or the owner
+    // failed; only a barrier on its cut makes it durable.
     [[nodiscard]] seastar::future<runtime::result<void>> materialize() {
         assert_current();
         auto cut = close_run(false);
@@ -1229,9 +1118,6 @@ public:
     }
 
 private:
-    // prepare_group() judging the segment's age at `at`, with its plan
-    // inputs listed for `room` blocks, and admitting its blocks to whoever
-    // keeps them only when `admit_blocks`.
     runtime::result<segment_group_preparation> prepare_group_at(
       std::span<const encoded_assigned_batch* const> batches,
       codec::cooperative_work& work,
@@ -1273,9 +1159,7 @@ private:
             return rolls(plan->reasons);
         if (plan->decision != segment_capacity_decision::fits)
             return segment_group_preparation{plan->decision, {}, {}};
-        // A decode allowance only when a child decodes under the policy:
-        // children validated under limits no looser reuse that validation,
-        // at the freeze, in each block's encoding and in the extent walk.
+        // A decode allowance only when a child decodes under the policy.
         const bool decodes = std::ranges::any_of(
           batches, [&work](const encoded_assigned_batch* batch) {
               return batch->needs_decode(work.policy());
@@ -1316,8 +1200,6 @@ private:
         }
         auto node = budget_.try_reserve((*needs)->control);
         if (!node) return runtime::failure(node.error());
-        // Whoever keeps its blocks admits what they will take: an index
-        // refuses the group, never an anchor, when the budget has no room.
         if (admit_blocks && observer_ && observer_->admit)
             if (
               auto admitted = observer_->admit(
@@ -1331,9 +1213,7 @@ private:
         for (const auto* batch : batches)
             inputs.push_back(detail::plan_input(*batch));
         auto base = capture().value();
-        // Over a run held open, the plan counts the footer that closes it;
-        // whether this group or close_run() freezes that footer, the group
-        // then freezes from where it ends.
+        // Over a run held open, the plan counts the footer that closes it.
         std::optional<segment_captured_boundary> closed;
         if (run_) {
             auto end = base.end();
@@ -1362,12 +1242,8 @@ private:
             fragments},
           {}};
     }
-    // What a preparation of `batches` blocks over `plan`, measured from
-    // `base`, reserves: its metadata, with its plan inputs listed for
-    // `listed` blocks, the write staging of its extent, the plan's staging,
-    // a decode allowance when `decodes` and its execution allowance; and
-    // its node, which lists `fragments` fragments. None when the budget
-    // could never fund the group.
+    // What a preparation of `batches` blocks over `plan` reserves; none when
+    // the budget could never fund the group.
     struct group_need final {
         byte_count held, control;
     };
@@ -1393,7 +1269,6 @@ private:
             if (!cost) return std::optional<group_need>{};
             metadata = metadata.checked_add(*cost).value();
         }
-        // What the runtime may stage to write the group, and its footer.
         const auto staging = write_staging(
           plan.end->bytes.value() - base.value());
         if (!staging) return std::optional<group_need>{};
@@ -1410,8 +1285,7 @@ private:
             return std::optional<group_need>{};
         return std::optional<group_need>{group_need{*required, *control}};
     }
-    // Whether the lifetime ended by `at`; a time before the first accepted
-    // group counts as that group's.
+    // A time before the first accepted group counts as that group's.
     runtime::result<bool> aged_at(runtime::monotonic_time at) const {
         if (first_acceptance_ && at < *first_acceptance_)
             at = *first_acceptance_;
@@ -1421,10 +1295,8 @@ private:
         return {refused.decision, {}, refused.reasons};
     }
 
-    // A run that cannot be closed is never written here: what it holds is
-    // durable in the WAL alone. The owner fails with it, so that whoever
-    // appends settles what it accepted, and a seal writes the run from the
-    // WAL.
+    // A run that cannot be closed is never written here: it is durable in the
+    // WAL alone. The owner fails, and a seal writes the run from the WAL.
     runtime::result<segment_captured_boundary>
     unclosed(runtime::operation_error why) noexcept {
         lifetime_->failure.observe(why);
@@ -1444,9 +1316,8 @@ private:
           positions_->reserved,
           reserved_footer_};
     }
-    // A group of no blocks whose footer closes the run held open at
-    // `before`, made but not linked, and the cut it ends at. Its allowance
-    // is the run's.
+    // A footer-only group closing the run held open at `before`, made but not
+    // linked; its allowance is the run's.
     struct closing_group final {
         detail::segment_write_descriptor::pointer node;
         segment_captured_boundary cut;
@@ -1495,8 +1366,7 @@ private:
         node->wanted = wanted;
         return closing_group{std::move(node), cut};
     }
-    // Links a closing group made at the reserved end, whose queue room is
-    // reserved: nothing here allocates or fails.
+    // Its queue room is reserved: nothing here allocates or fails.
     void link_closing(closing_group& closing) noexcept {
         inflight_.push_back(closing.node);
         closing.node->linked = true;
@@ -1539,7 +1409,7 @@ private:
         for (auto& child : children)
             owned.push_back(std::move(child).release());
         // Append times never go back along the segment: none is below its
-        // floor, the newest of its accepted groups' or an earlier member's.
+        // floor.
         auto newest = append_floor_;
         for (const auto& member : owned) {
             if (member.append_time < newest)
@@ -1547,9 +1417,8 @@ private:
                   detail::path_error(errc::invalid_argument));
             newest = member.append_time;
         }
-        // The preparation holds a decode allowance only when its children
-        // needed one; only children other than the prepared ones can need a
-        // fresh one.
+        // Only children other than the prepared ones can need a fresh decode
+        // allowance.
         const bool decodes = std::ranges::any_of(
           owned, [&work](const admitted_wal_batch::contents& member) {
               return member.batch.needs_decode(work.policy());
@@ -1588,9 +1457,8 @@ private:
                   detail::path_error(errc::resource_exhausted));
             inputs[i] = &member.batch;
         }
-        // The base is unchanged, or a run held open there was closed since
-        // (checked above). Children equal to the prepared inputs plan
-        // exactly as prepared from that base; only others plan again.
+        // Children equal to the prepared inputs plan exactly as prepared from
+        // an unchanged base; only others plan again.
         bool same = prepared.inputs_.size() == owned.size();
         for (std::size_t i = 0; same && i < owned.size(); ++i)
             same = prepared.inputs_[i] == detail::plan_input(owned[i].batch);
@@ -1615,9 +1483,8 @@ private:
           || plan->staging_bytes > prepared.plan_.staging_bytes)
             co_return runtime::failure(detail::path_error(errc::wrong_context));
         const auto policy = work.policy().config();
-        // A block placed at `at`. Blocks never pad, so their sizes do not
-        // depend on where they lie: each is sized at the base, then placed
-        // where it lands.
+        // Blocks never pad: each is sized at the base, then placed where it
+        // lands.
         const auto block_at = [&](std::size_t i, runtime::file_position at) {
             return aligned_envelope_layout::make(
               {byte_count{codec::envelope_prefix_bytes},
@@ -1637,7 +1504,6 @@ private:
           maximum_segment_group_blocks>
           geometry{};
         std::uint64_t own_bytes = 0;
-        // The footer's own, and each block's beside its batch's.
         std::size_t fragments = detail::envelope_added_fragments;
         byte_count retained = plan->staging_bytes;
         for (std::size_t i = 0; i < owned.size(); ++i) {
@@ -1655,9 +1521,8 @@ private:
           || retained > runtime::maximum_file_io_bytes)
             co_return runtime::failure(
               detail::path_error(errc::resource_exhausted));
-        // Whether the run held open here is closed first, and whether this
-        // group ends with a footer. The run's copies lie in chunks, which
-        // its write carries before this group's bytes.
+        // The run's copies lie in chunks, which its write carries before this
+        // group's bytes.
         auto fixed = capacity();
         if (!fixed) co_return runtime::failure(fixed.error());
         const auto unit = descriptor_.alignment.bytes().value();
@@ -1679,9 +1544,8 @@ private:
                                        - run_->begin.value()
                                    : std::uint64_t{0};
         if (!footed) footed = held_before + own_bytes >= hold.value();
-        // A run that opens here reserves at once what it will hold and the
-        // footer that closes it, so neither waits for admission later;
-        // without that room the group is not held.
+        // A run that opens here reserves at once what it will hold and its
+        // closing footer, so neither waits for admission later.
         std::optional<workload_reservation> opened;
         if (!footed && (!run_ || close_first)) {
             const auto charge = run_charge(hold);
@@ -1766,8 +1630,6 @@ private:
             co_return runtime::failure(detail::path_error(errc::queue_full));
         auto control = node_charge(fragments);
         if (!control) co_return runtime::failure(control.error());
-        // The preparation holds this node's allowance; only children other
-        // than the prepared ones can need a fresh one.
         std::optional<workload_reservation> held;
         if (*control <= prepared.control_.retained_bytes())
             held.emplace(std::move(prepared.control_));
@@ -1903,9 +1765,6 @@ private:
                                         .allocation_cost(
                                           config_.metadata.charge)
                                         .value();
-                    // Beyond the child's own bytes: the decode allowance
-                    // when one was reserved, else the staging its block
-                    // may take, and nothing to decode with.
                     KWAQUE_DEBUG_ASSERT(
                       invariant_id{"KQ-SEGMENT-UNFUNDED-DECODE"},
                       node->decodes || !child.batch.needs_decode(work.policy()),
@@ -1943,17 +1802,15 @@ private:
         } catch (...) {
             node->fail(std::current_exception());
         }
-        // Only the caller awaits encoding; failure has already woken the
-        // owner through the node.
+        // Failure has already woken the owner through the node.
         if (!node->failure.failed())
             node->state = detail::segment_write_state::encoded;
         co_return node->failure.outcome();
     }
 
 public:
-    // Transfers execution authority after the caller's required ordering
-    // barrier. Acceptance is synchronous; the owner subsequently hashes and
-    // assembles the footer in file order using its own work/abort lifetime.
+    // Transfers execution authority after the caller's ordering barrier; the
+    // owner then hashes and assembles the footer in file order.
     [[nodiscard]] runtime::result<segment_submission>
     submit(segment_frozen_group&& offered, codec::cooperative_work& admission) {
         auto group = std::move(offered);
@@ -1980,10 +1837,8 @@ public:
         return result;
     }
 
-    // The append owner published everything before `cut` as durable in at
-    // least one place, its WAL included: readers may be given that much
-    // while it is held. It never moves back; a cut not of this owner, or
-    // past what was reserved, is refused.
+    // Everything before `cut` is durable in at least one place, the WAL
+    // included; readers may be given that much. It never moves back.
     [[nodiscard]] runtime::result<void>
     report(const segment_captured_boundary& cut) {
         assert_current();
@@ -1994,13 +1849,9 @@ public:
         return {};
     }
 
-    // The bytes from `position` to `end` while they are only in this
-    // owner's memory: of groups made and not written yet, held ones
-    // included. As shares, which keep them where they are for as long as
-    // whoever takes them lives, however this owner moves on. Refused with
-    // out_of_range when any of them is not held here, because it is in the
-    // file by now or was not made yet, and with closed once this owner
-    // failed or is closing.
+    // Shares of the bytes from `position` to `end` while they are only in this
+    // owner's memory. out_of_range when any is not held here; closed once this
+    // owner failed or is closing.
     [[nodiscard]] runtime::result<bytes::fragmented_buffer>
     held_bytes(runtime::file_position position, runtime::file_position end) {
         assert_current();
@@ -2016,9 +1867,6 @@ public:
                .max_fragment_bytes = byte_count{1},
                .max_total_bytes = byte_count{end.value() - position.value()},
                .max_retained_bytes = bytes::max_builder_total_bytes}};
-            // Groups lie in file order from where the file's bytes end: a
-            // queued one holds its bytes, one in flight a share for its
-            // digest, and a held one's are with its run.
             auto at = position;
             const auto take = [&](
                                 model::file_byte_span span,
@@ -2103,27 +1951,13 @@ public:
         return barrier_owned(std::move(cut), operations_.hold());
     }
 
-    // Names an index in a sealed segment's publication after its seal: for a
-    // segment sealed without one, or one whose index was built again. The
-    // source publishes its bundle as it does for a seal, under the sealed
-    // coverage and digest, and only a durable bundle is named; the pointer
-    // is then replaced once, an earlier index root giving way to this one.
+    // Names an index in a sealed segment's publication: only a durable bundle
+    // is named, then the pointer is replaced once. Reads go on meanwhile; only
+    // a read that would reopen waits. A refusal or a failed bundle changes
+    // nothing; an uncertain pointer effect fails this owner.
     //
-    // Reads go on meanwhile and keep the handles they use: the new
-    // publication adds a root or replaces the index root, the data and every
-    // other root stay as they are, and a later reopen finds the new
-    // publication. Only a read that would have to reopen is asked to come
-    // back. A refusal or a failed bundle changes nothing; after an uncertain
-    // pointer effect this owner fails, as it does for its other publications.
-    //
-    // The bundle an earlier publication named is removed once this one is
-    // durable, and this one when the pointer was not touched; a reader that
-    // still has either open reads on to its end. A bundle whose removal
-    // fails, or that was written and could not be named for another reason,
-    // is named by nothing and is left for the next open's reconciliation.
-    // The source's sequence is one nothing was given: under the sequence of
-    // the root being replaced the bundle just named would be the one
-    // removed, so that one is kept.
+    // The replaced bundle is removed once this publication is durable. A bundle
+    // named by nothing is left for the next open's reconciliation.
     template<typename Index>
     [[nodiscard]] seastar::future<runtime::result<local_root_reference>>
     publish_index(Index index, codec::cooperative_work& work) {
@@ -2163,9 +1997,8 @@ public:
         auto holder = read_operations_.hold();
         publishing_ = true;
         auto idle = seastar::defer([this] noexcept { publishing_ = false; });
-        // The pointer's publisher is prepared before the bundle is written,
-        // as a seal's is: a pointer that cannot be admitted then costs no
-        // bundle.
+        // Prepared before the bundle is written: a pointer that cannot be
+        // admitted then costs no bundle.
         pointer_publisher_.emplace(
           files_,
           budget_,
@@ -2201,8 +2034,6 @@ public:
         if (!root) {
             co_await close_publishers();
             if (lifetime_->failure.failed()) lifetime_->changed.broadcast();
-            // Why the root could not be had: what was refused, an
-            // exception's code, or, with nothing kept, no fact of the device.
             const auto why = detail::settled(refused);
             co_return runtime::failure(
               why ? detail::path_error(errc::invariant_violation)
@@ -2218,8 +2049,8 @@ public:
         try {
             published = co_await publish_indexed(*root, *context, *next, work);
         } catch (...) {
-            // Kept as the owner's failure; this entrance returns a result:
-            // its code when its family is expected (detail::recognized()).
+            // Kept as the owner's failure; returned as its code when its family
+            // is expected.
             const auto thrown = std::current_exception();
             lifetime_->failure.observe(thrown);
             published = runtime::failure(
@@ -2228,8 +2059,8 @@ public:
         }
         co_await close_publishers();
         if (published) {
-            // Only now that the publication replacing it is durable, and
-            // never the bundle that publication names.
+            // Only now that the replacing publication is durable, and never the
+            // bundle it names.
             if (replaced && replaced->sequence() != root->sequence())
                 co_await remove_unnamed(*replaced);
         } else if (!lifetime_->failure.failed()) {
@@ -2242,9 +2073,8 @@ public:
         co_return *root;
     }
 
-    // Observation only: waits until every written group is included in the
-    // extent digest, or the owner failed. Receipts never wait for this;
-    // sealing joins the digest itself.
+    // Observation only: receipts never wait for this; sealing joins the digest
+    // itself.
     [[nodiscard]] seastar::future<runtime::result<void>> digest_caught_up() {
         assert_current();
         if (closing_ || closed_)
@@ -2268,14 +2098,9 @@ public:
     }
     const segment_seal_progress& seal_progress() const&& = delete;
 
-    // The segment's durable publication as this owner last made or found it:
-    // its generation, the publication, the descriptor and each root's context
-    // in the publication's order. A generation of the segment is opened
-    // against it, and once the segment is sealed it is what covers the
-    // segment's checkpoint entries and its pinned PREPAREs. Nothing for a
-    // segment this owner created and has not sealed. The contexts are
-    // borrowed until the next publication through this owner. A native
-    // allocation failure throws.
+    // The segment's durable publication as this owner last made or found it;
+    // nothing for a segment it created and has not sealed. The contexts are
+    // borrowed until the next publication. A native allocation failure throws.
     [[nodiscard]] std::optional<local_generation_expectation>
     published() const {
         assert_current();
@@ -2291,12 +2116,9 @@ public:
           read_roots_};
     }
 
-    // The directory of the retry summary its seal published: each page's
-    // first and last identity and its entries, as the seal wrote them, so
-    // that no page is read to learn them. Nothing when the seal published
-    // none, had no room for the directory or failed, or once the owner
-    // closed. Taken once; it holds a share of the seal's allowance until
-    // whoever takes it lets go of that.
+    // The directory of the seal's retry summary, so that no page is read to
+    // learn its bounds. Taken once; it holds a share of the seal's allowance
+    // until released.
     [[nodiscard]] std::optional<retry_page_directory>
     take_retry_directory() noexcept {
         assert_current();
@@ -2304,16 +2126,11 @@ public:
         return std::exchange(retry_directory_, std::nullopt);
     }
 
-    // Source is moved into the joined attempt and reads an immutable summary,
-    // its own or one lent to it for as long as this call runs:
-    // read(first,count,work) returns exactly that slice as
-    // result<vector<completed_retry>>, in batch identity order, without fresh
-    // workload admission, and can replay it. Its retained facts are already
-    // charged. `completed` is every fact it holds, the facts of the batches
-    // its appends published: at most the entries their groups reserved.
-    // `grants` are the seal slot's this seal runs in: see
-    // segment_seal_grants. Without them the seal reserves its own when it
-    // starts, and may be refused for want of the budget.
+    // Source reads an immutable summary for this call: read(first,count,work)
+    // returns that slice in batch identity order, without fresh admission, and
+    // can replay it. `completed` is every fact it holds. Without `grants` the
+    // seal reserves its own when it starts, and may be refused for want of the
+    // budget.
     template<typename Source, typename Index = segment_no_index>
     [[nodiscard]] seastar::future<segment_seal_outcome> seal(
       Source source,
@@ -2392,10 +2209,8 @@ public:
         co_return seal_result_;
     }
 
-    // What one write of at most `most` bytes through write_recovered() may
-    // stage, on an owner opened by open_recovered_seal: the writable handle,
-    // which bounds its staging when it opens, is opened now if it is not, so
-    // that a seal's walk reserves its writes' staging before it writes.
+    // Staging of one write of at most `most` bytes through write_recovered();
+    // opens the writable handle first if it is not open.
     [[nodiscard]] seastar::future<runtime::result<byte_count>>
     recovered_write_staging(byte_count most, codec::cooperative_work& work) {
         assert_current();
@@ -2430,16 +2245,10 @@ public:
         co_return *staging;
     }
 
-    // Writes one object a recovered seal reconstructed below its decided end,
-    // before seal_recovered(): only on an owner opened by
-    // open_recovered_seal, once its decision is durable and the caller's walk
-    // verified the object in place. The writable handle replaces every read
-    // handle; the bytes stay unflushed until the seal's one flush. What the
-    // runtime may stage for the write is what the caller holds, `staged`: a
-    // reservation of another budget proves nothing about this one's
-    // admission and is refused (wrong_context), as is one holding less than
-    // the staging it was priced for, or a write whose staging exceeds that
-    // price (invalid_argument). A refusal fails the owner.
+    // Writes one object a recovered seal verified in place below its decided
+    // end, before seal_recovered(); unflushed until the seal's one flush. A
+    // reservation of another budget is wrong_context; staging past its price is
+    // invalid_argument. A refusal fails the owner.
     [[nodiscard]] seastar::future<runtime::result<void>> write_recovered(
       runtime::file_position at,
       bytes::fragmented_buffer object,
@@ -2475,7 +2284,6 @@ public:
                     lifetime_->failure.observe(
                       co_await open_data(true, work, true));
             }
-            // What the runtime may stage for this write: the caller's.
             if (!lifetime_->failure.failed()) {
                 const auto staging = write_staging(length.value());
                 if (!staging)
@@ -2506,17 +2314,11 @@ public:
         co_return lifetime_->failure.outcome();
     }
 
-    // Seals a recovered segment at the end of `extent`, the complete surviving
-    // prefix a durable recovered-seal decision fixed. The caller made that
-    // decision durable and walked the extent from its data start with a
-    // digest; this owner never appends to it. In order: the retry bundle, the
-    // sealed root at the end, removal of every byte after the root, one flush
-    // covering the surviving extent and the root, then the sealed
-    // publication. Nothing else is published until that last step, so a
-    // failure or crash anywhere leaves the earlier publication and every byte
-    // below the end, and the same decision resumes the seal. No reader may
-    // overlap it. Source and its count are as for seal(): the facts of every
-    // batch the extent holds.
+    // Seals a recovered segment at the end of `extent`, which a durable
+    // decision fixed. Nothing is published before the sealed publication, after
+    // one flush covering the extent and the root, so a failure or crash leaves
+    // the earlier publication and the same decision resumes the seal. No reader
+    // may overlap it.
     template<typename Source, typename Index = segment_no_index>
     [[nodiscard]] seastar::future<segment_seal_outcome> seal_recovered(
       verified_extent extent,
@@ -2560,7 +2362,6 @@ public:
               detail::path_error(errc::invalid_argument));
             co_return rejected;
         }
-        // The seal writes exactly `completed` facts: all the source holds.
         if (!detail::seals_whole_source(source, completed)) {
             rejected.failure.observe(
               detail::path_error(errc::invalid_argument));
@@ -2595,23 +2396,16 @@ public:
             lifetime_->failure.observe(std::current_exception());
         }
         seal_result_.failure = lifetime_->failure;
-        // Nothing of a failed seal outlives it: its retry directory holds a
-        // share of the slot's allowance, which the slot's next seal takes.
         if (seal_result_.failure.failed()) retry_directory_.reset();
         seal_done_ = true;
         lifetime_->changed.broadcast();
         co_return seal_result_;
     }
 
-    // After a restart classified this recovered segment: one new flush of its
-    // data file, then a recovering publication pinning `boundary`, the last
-    // footer the restart verified, or nothing for a segment without one.
-    // Surviving bytes prove no earlier flush, so the flush comes first and the
-    // publication only after it succeeded. The boundary never lowers the
-    // current pin, and an unchanged recovering publication is not published
-    // again. Any failure fails this owner, which no later flush makes healthy;
-    // the segment then stays as published before. It stays roll-required
-    // either way and nothing is appended. No reader may overlap it.
+    // One new flush of the data file, then a recovering publication pinning
+    // `boundary`: surviving bytes prove no earlier flush. Any failure fails
+    // this owner and leaves the segment as published before. No reader may
+    // overlap it.
     [[nodiscard]] seastar::future<runtime::result<void>> publish_recovering(
       std::optional<local_footer_reference> boundary,
       codec::cooperative_work& work) {
@@ -2660,8 +2454,7 @@ public:
         co_return lifetime_->failure.outcome();
     }
 
-    // Only fully verified immutable owners expose data reads. Returned bytes
-    // own their reservation; no borrowed descriptor escapes this operation.
+    // Only fully verified immutable owners expose data reads.
     [[nodiscard]] seastar::future<runtime::result<local_metadata_file>>
     read_immutable(
       runtime::file_position position,
@@ -2728,22 +2521,11 @@ public:
         co_return runtime::failure(failed.error());
     }
 
-    // A reader's right to read this segment's data while it is appended to,
-    // and how far it may read: everything below the durable position, as it
-    // stands now. Readers share one read-only handle, apart from the handle
-    // the writer writes through; it is opened when the first of them asks,
-    // and takes one handle credit while it is open. A pin outlives a seal:
-    // what lies below its reader's bound does not change. Close waits for
-    // every pin.
-    //
-    // Whatever keeps the handle from opening is this request's outcome: the
-    // segment is not failed by it, and the next request tries again. A
-    // request that arrives while the handle is being opened joins that open,
-    // as every opener does, and is told when it ends; `abort` ends its wait
-    // with nothing changed. Every request, a joiner through its wait too, is
-    // inside the owner's operations, which its close and its seal wait for.
-    // A segment that was recovered, is sealed or is closing is read through
-    // its publication instead, and is refused here.
+    // A reader's pin on the data below the durable position as it stands now.
+    // Readers share one read-only handle, opened when the first asks. A pin
+    // outlives a seal; close waits for every pin. A failure to open the handle
+    // is this request's outcome only. A recovered, sealed or closing segment is
+    // refused here.
     [[nodiscard]] seastar::future<runtime::result<segment_data_view>> pin_data(
       codec::cooperative_work& work, seastar::abort_source* abort = nullptr) {
         using output = runtime::result<segment_data_view>;
@@ -2886,13 +2668,8 @@ public:
         co_return lifetime_->failure.outcome();
     }
 
-    // Lets go of what a failed owner writes with, once whoever submitted to
-    // it has settled: its execution stops, and its writable handles, their
-    // completion reserve, its held run's copies and its zero chunk go.
-    // Readers keep the handle they share and read below the bound each took.
-    // An owner whose own writes have not failed takes `why`, the failure its
-    // table holds, as for a device reported failed under it: it lets go of
-    // them all the same. Nothing again.
+    // Once whoever submitted has settled, a failed owner lets go of what it
+    // writes with; readers keep their shared handle and bounds. Nothing again.
     [[nodiscard]] seastar::future<>
     release_writing(const runtime::first_failure& why) {
         assert_current();
@@ -2967,8 +2744,6 @@ public:
             readable_ = nullptr;
         }
         co_await close_handles();
-        // A retry directory nobody took holds a share of a seal slot's
-        // allowance, which the slot's next seal takes.
         retry_directory_.reset();
         bundle_memory_.reset();
         seal_memory_.reset();
@@ -2980,8 +2755,8 @@ public:
     }
 
 private:
-    // The one entrance of a new owner: `step` runs once, inside the owner's
-    // operations, and its failure is the owner's.
+    // `step` runs once inside the owner's operations; its failure is the
+    // owner's.
     template<typename Step>
     seastar::future<runtime::result<void>>
     entered(codec::cooperative_work& work, Step step) {
@@ -2993,7 +2768,6 @@ private:
               detail::path_error(ready.error().code()));
         entered_ = true;
         auto holder = operations_.hold();
-        // The metadata work of making or opening the files.
         auto metadata = budget_.try_reserve(
           byte_count{
             config_.metadata.operation_bytes.value()
@@ -3072,10 +2846,9 @@ private:
         release_pending(node);
     }
 
-    // Hashes written groups in file order, off the durability path: it runs
-    // while barriers flush, and a group's memory is released only after its
-    // bytes are hashed. Failure fences the owner; receipts already issued
-    // stay valid, but the extent can no longer be sealed.
+    // Hashes written groups in file order, off the durability path. Failure
+    // fences the owner: issued receipts stay valid, but the extent can no
+    // longer be sealed.
     seastar::future<> digest_groups() {
         seastar::abort_source abort;
         codec::cooperative_work work{config_.policy, abort};
@@ -3139,7 +2912,6 @@ private:
         return *published;
     }
 
-    // The encoded pointer of `publication` at generation `next`.
     seastar::future<runtime::result<bytes::fragmented_buffer>> encode_pointer(
       const local_object_publication& publication,
       local_publication_generation next,
@@ -3162,9 +2934,8 @@ private:
               detail::path_error(pointer.error().code()));
         co_return std::move(pointer->bytes);
     }
-    // What a pointer publication did. Anything but an untouched refusal that
-    // is not durable leaves the pointer's durable state unknown: the owner
-    // fails.
+    // Anything but an untouched refusal that is not durable leaves the
+    // pointer's durable state unknown: the owner fails.
     runtime::result<void>
     pointer_outcome(const local_publication_outcome& outcome) {
         runtime::result<void> published{};
@@ -3180,9 +2951,8 @@ private:
             lifetime_->failure.observe(published);
         return published;
     }
-    // The sealed publication again, with `root` as its index root, through
-    // the pointer's prepared publisher. Handles stay as they are: the data
-    // and every other root are unchanged.
+    // The sealed publication again, with `root` as its index root; handles stay
+    // as they are.
     seastar::future<runtime::result<void>> publish_indexed(
       local_root_reference root,
       sparse_index_context context,
@@ -3245,10 +3015,8 @@ private:
         }
     }
 
-    // Takes a seal's grants for its run: its own allowance, its bundle's,
-    // and its two publications, prepared on this segment's directories:
-    // the bundle's under its retry object, the pointer's over the
-    // publication that stands.
+    // Takes a seal's grants for its run, its publications prepared on this
+    // segment's directories.
     seastar::future<runtime::result<void>>
     take_grants(segment_seal_grants& grants, codec::cooperative_work& work) {
         if (auto filled = grants.fill(budget_, config_.metadata); !filled)
@@ -3292,9 +3060,7 @@ private:
         co_return co_await pointer_publisher_->prepare(
           std::move(pointer), config_.metadata.operation_bytes, work);
     }
-    // Gives a seal's grants back once it ended, whatever its outcome: its
-    // publications close and return theirs. What its bundle used left with
-    // the bundle; the slot reserves it again.
+    // Gives a seal's grants back once it ended, whatever its outcome.
     seastar::future<> give_grants(segment_seal_grants& grants) {
         if (seal_memory_) grants.seal = std::move(seal_memory_);
         seal_memory_.reset();
@@ -3501,8 +3267,7 @@ private:
           work);
     }
 
-    // Selects the recovered segment's current publication by its fixed path:
-    // it must name this segment and be active or recovering.
+    // It must name this segment and be active or recovering.
     seastar::future<runtime::result<void>>
     select_recovered(codec::cooperative_work& work) {
         auto selected = co_await load_local_metadata_file(
@@ -3576,10 +3341,9 @@ private:
           local_object_state::recovering,
           boundary,
           read_publication_->roots};
-        // The fresh flush runs while the publication's temporary is written
-        // and flushed; only the rename that makes it current waits for the
-        // flush, so a failed flush still publishes nothing. The flush is
-        // joined, and its reservation returned, before any handle closes.
+        // Only the rename that makes the publication current waits for the
+        // fresh flush, so a failed flush publishes nothing. The flush is joined
+        // before any handle closes.
         runtime::result<void> published{};
         {
             auto unit = data_->try_reserve_metadata();
@@ -3729,12 +3493,9 @@ private:
           work);
     }
 
-    // The retry bundle, then the sealed root at `end`; every byte past the
-    // root is removed in the same durable step, one flush covers the extent
-    // and the root, and only then is the sealed publication the first
-    // published change. `file_bytes` is the file's size before the root,
-    // through any zero-written or recovered tail. With the root durable an
-    // index source publishes its bundle, and the publication names it too.
+    // The retry bundle, then the sealed root at `end`, the tail's removal and
+    // one flush covering the extent and the root; only then the sealed
+    // publication. `file_bytes` is the file's size before the root.
     template<typename Source, typename Dependencies, typename Index>
     seastar::future<runtime::result<void>> seal_root(
       Source& source,
@@ -3779,9 +3540,8 @@ private:
           retry_page_entries_,
           config_.metadata,
           *refs_charge};
-        // Its directory, as the pages are written, under the seal's own
-        // allowance and with no admission of its own: derived, so the seal
-        // goes on without it when there is no room for it.
+        // Derived, with no admission of its own: the seal goes on without it
+        // when there is no room.
         retry_directory_.reset();
         auto directory = seal_memory_
                            ? retry_page_directory::make(
@@ -3850,8 +3610,6 @@ private:
         sealing_.boundary_candidate = *footer;
         sealing_.retry_candidate = *reference;
         // Keep the exact root bytes in the seal grant for the later data write.
-        // The bundle reader decodes an admitted alias and owns the page-only
-        // file.
         auto bundle = co_await local_bundle::make(
           *reference,
           location,
@@ -3949,7 +3707,6 @@ private:
                                        spec_.shard_owner(shard_).value(),
                                        *next)
                                        .value();
-        // Roots stay in kind order, and each keeps its context beside it.
         local_object_publication publication{
           descriptor_.segment, local_object_state::sealed, *footer, {}};
         std::vector<local_bundle_context> contexts;
@@ -3986,7 +3743,6 @@ private:
           });
         if (sealing_.pointer.failure.failed())
             co_return sealing_.pointer.failure.outcome();
-        // Durable or failed, as every publication is.
         if (
           sealing_.pointer.disposition
           != local_publication_disposition::durable)
@@ -4012,17 +3768,13 @@ private:
         co_return runtime::result<void>{};
     }
 
-    // What an owner on the device kept there fails this owner as by a
-    // failure of its own (fail()), before any step that would make
-    // something durable or give a receipt: a flush there since proves
-    // nothing of what the failure may have lost.
+    // Before any step that makes something durable or gives a receipt: a flush
+    // since proves nothing of what the failure may have lost.
     void take_device_failure() noexcept {
         if (lifetime_->failure.failed() || !config_.device_latch) return;
         if (const auto& met = config_.device_latch->failure()) fail(*met);
     }
-    // The same before a step that proves something durable from this
-    // device, a seal's or a publication's: its failure when the device's
-    // latch holds one, which this owner then fails with too.
+    // The same before a seal's or a publication's proof from this device.
     runtime::result<void> latched_proof() noexcept {
         auto proved = latch_proof(config_.device_latch);
         if (!proved) take_device_failure();
@@ -4035,12 +3787,9 @@ private:
             node.fail(*lifetime_->failure.error());
     }
 
-    // Adds a group to the extent walk in file order and builds what is
-    // written for it: its blocks, and the footer after them when it has one.
-    // Its blocks and bytes are final here, and the observer is told of them.
-    // A held group's bytes are then copied into its run and the rest of it
-    // is let go; a group with a footer takes the copies of the run it
-    // closes, which its write carries before its own bytes.
+    // Adds a group to the extent walk in file order; its blocks and bytes are
+    // final here. A held group's bytes go into its run; a group with a footer
+    // carries its run's copies before its own bytes.
     seastar::future<> assemble_group(
       detail::segment_write_descriptor::pointer node,
       codec::cooperative_work& work) {
@@ -4060,9 +3809,6 @@ private:
                     node->fail(detail::path_error(extended.error().code()));
                     break;
                 }
-                // The walk reuses each block's and footer's validation; it
-                // decodes only under another policy, with the group's decode
-                // allowance when one was reserved.
                 KWAQUE_DEBUG_ASSERT(
                   invariant_id{"KQ-SEGMENT-UNFUNDED-WALK"},
                   node->decodes || node->policy == config_.policy,
@@ -4129,9 +3875,8 @@ private:
                         node->fail(detail::path_error(errc::wrong_context));
                         break;
                     }
-                    // The source's staging/promotion is covered by
-                    // preparation. Feed this footer once, retaining its
-                    // exact bytes for I/O.
+                    // Staging is covered by preparation; the footer's exact
+                    // bytes are retained for I/O.
                     auto included = co_await extent_->add_footer(
                       *footer, memory, work, *prefix);
                     if (!included) {
@@ -4143,8 +3888,6 @@ private:
                         break;
                     }
                 }
-                // What its write carries before its own bytes: the copies of
-                // the run its footer closes.
                 const bool carries = cut.footer() && copies_;
                 std::size_t fragments = footer
                                           ? footer->bytes().fragment_count()
@@ -4252,9 +3995,8 @@ private:
         if (node->failure.failed()) extent_->close();
     }
 
-    // Tells the observer how far readers may read now: what the owner
-    // reported, as far as the groups made so far reach, so that every byte
-    // a reader is let read is in the file or in memory.
+    // Readers are told only as far as the groups made so far reach, so every
+    // byte they read is in the file or in memory.
     void tell_reported() noexcept {
         const auto readable = std::min(positions_->reported.bytes, made_);
         if (readable <= told_reported_) return;
@@ -4262,10 +4004,8 @@ private:
         if (observer_ && observer_->reported) observer_->reported(readable);
     }
 
-    // Copies a held group's bytes into the chunks its run reserved when it
-    // opened, then lets go of the group: its blocks, children, payload and
-    // allowance. It is then done, with nothing written of its own; the
-    // group that closes the run writes these bytes.
+    // The group that closes the run writes these bytes; this group is done with
+    // nothing written of its own.
     void keep_held(detail::segment_write_descriptor& node) {
         if (!copies_) {
             copies_.emplace(
@@ -4342,10 +4082,9 @@ private:
         co_return result;
     }
 
-    // Groups are written in file order but not one at a time: a gathered
-    // write starts as soon as its groups are assembled and a slot is free,
-    // and its completion is recorded on its first group. Outcomes, written
-    // positions and notifications still apply strictly in file order.
+    // A write starts as soon as its groups are assembled and a slot is free;
+    // outcomes, written positions and notifications apply strictly in file
+    // order.
     seastar::future<> dispatch() {
         using state = detail::segment_write_state;
         using pointer = detail::segment_write_descriptor::pointer;
@@ -4373,8 +4112,7 @@ private:
                 const auto covered = std::exchange(front->gathered, 0U);
                 std::uint32_t applied = 0;
                 for (const auto& node : inflight_) {
-                    // A held group's bytes went with the group that closed
-                    // its run.
+                    // A held group's bytes went with its run's closing group.
                     if (node->absorbed) continue;
                     if (applied++ == covered) break;
                     KWAQUE_INVARIANT(
@@ -4455,11 +4193,8 @@ private:
                 front->notify();
                 continue;
             }
-            // Past the writes in flight: gather the queued run into one write
-            // when its handle has a free slot, otherwise assemble the next
-            // authorized group so its encoding overlaps the writes. Groups
-            // stay owned by the queue, which only this loop pops, so the run
-            // is borrowed; only the write's first group is shared with it.
+            // Groups stay owned by the queue, which only this loop pops, so the
+            // run is borrowed; only the write's first group is shared with it.
             std::array<
               detail::segment_write_descriptor*,
               runtime::maximum_queued_file_writes>
@@ -4467,8 +4202,6 @@ private:
             pointer lead;
             std::size_t count = 0, fragments = 0;
             byte_count logical{}, retained{}, credit{};
-            // Held groups are done once copied; their bytes are written with
-            // the group that closes their run, so they lie between writes.
             const auto skipped = [](const pointer& node) {
                 return node->state == state::dispatched || node->absorbed;
             };
@@ -4531,13 +4264,9 @@ private:
                   "admitted segment group cannot fit one runtime write");
                 // Small writes inside the zero-written range are pure
                 // overwrites: synchronized completion makes them durable
-                // without a flush. Anything else needs the barrier's. A
-                // write of held runs alone is not wanted durable yet, so it
-                // takes the ordinary handle and the flush of whatever
-                // barrier later covers it, unless an extension holds that
-                // handle for its zeros and their flush: only writes past the
-                // extension's start wait for it, so inside the range such a
-                // write goes through the synchronized handle instead.
+                // without a flush. Anything else, and held runs written alone,
+                // take the ordinary handle and a later barrier's flush, unless
+                // an extension holds that handle.
                 const bool overwrite = sync_
                                        && logical
                                             <= config_.synchronous_write_bytes
@@ -4632,9 +4361,8 @@ private:
         }
     }
 
-    // One gathered write, joined through its first group. It may complete
-    // before earlier writes: slots and flush evidence follow completion,
-    // while the dispatcher applies the outcome in file order.
+    // May complete before earlier writes: slots and flush evidence follow
+    // completion; the dispatcher applies outcomes in file order.
     seastar::future<> write_gathered(
       detail::segment_write_descriptor::pointer lead,
       bytes::fragmented_buffer payload,
@@ -4676,9 +4404,8 @@ private:
           limits.metadata_bytes, config.metadata.metadata_bytes);
         return limits;
     }
-    // The owner's descriptor, data start, limits, policy and alignments never
-    // change once its data start is known, so their part of every group's
-    // plan is computed once.
+    // Fixed once the data start is known, so their part of every group's plan
+    // is computed once.
     runtime::result<detail::segment_capacity_constants*> capacity() {
         if (!capacity_) {
             auto made = detail::segment_capacity_constants::make(
@@ -4702,11 +4429,9 @@ private:
           config_.admission.metadata_bytes,
           config_.metadata.charge};
     }
-    // What a run reserves when it opens: a node of its own for the footer
-    // that closes it, with the staging of a footer that pads the most;
-    // copies of the held groups' bytes, which stay below `hold`: whole
-    // chunks, and room to list them; and the list of the write that carries
-    // them (carried_list).
+    // What a run reserves when it opens: its closing footer's node and
+    // worst-case staging, chunked copies below `hold`, and the carrying write's
+    // list.
     std::optional<byte_count> run_charge(byte_count hold) {
         auto fixed = capacity();
         if (!fixed || !(*fixed)->closing_staging) return std::nullopt;
@@ -4719,7 +4444,6 @@ private:
             chunks * bytes::fragmented_buffer::fragment_descriptor_size()});
         const auto carried = carried_list();
         if (!control || !chunk || !listed || !carried) return std::nullopt;
-        // What the runtime may stage for the write that carries the run.
         const auto staging = write_staging(
           hold.value() + (*fixed)->footer_bytes.value_or(byte_count{}).value()
           + descriptor_.alignment.bytes().value());
@@ -4732,12 +4456,8 @@ private:
             total = total->checked_add(byte_count{chunks * chunk->value()});
         return total;
     }
-    // What the runtime may stage to write `bytes` of groups, through either
-    // handle, which share one geometry: the staging of a write of twice as
-    // many bytes, at a boundary or not, whichever stages more. A gathered
-    // write stages no more than its groups' charges together: none of its
-    // allocations exceeds twice its bytes, and it takes no more of them
-    // than its groups would apart. Nothing for a segment not opened to be
+    // Staging for writing `bytes` of groups through either handle: that of a
+    // write of twice as many bytes. Nothing for a segment not opened to be
     // written.
     std::optional<byte_count> write_staging(std::uint64_t bytes) const {
         if (!data_) return std::nullopt;
@@ -4756,11 +4476,8 @@ private:
         }
         return byte_count{most};
     }
-    // The write that closes a run lists the copies and its group's own
-    // bytes in one allocation, which charges more than the two lists apart
-    // when their sum crosses a size class. A freeze closes the run first
-    // rather than let that list pass the most fragments a buffer holds, so
-    // the run pays for a list of that length.
+    // A freeze closes the run before its carrying write's list passes the most
+    // fragments a buffer holds, so the run pays for a list of that length.
     runtime::result<byte_count> carried_list() const {
         return budget_.allocation_charge(
           byte_count{
@@ -4774,9 +4491,8 @@ private:
     // A node lists its bytes' descriptors three times: the group payload,
     // the gathered write and the digest's shared view of the same bytes.
     static constexpr std::size_t node_descriptor_lists = 3;
-    // A group's node: its descriptor, its queue slot, the descriptor lists
-    // of its bytes and, unless it is a run's closing footer, which encodes
-    // nothing of its own, its execution frames.
+    // A group's node; a run's closing footer encodes nothing and has no
+    // execution frames.
     runtime::result<byte_count>
     node_charge(std::size_t fragments, bool executes = true) const {
         if (fragments > bytes::max_buffer_fragments)
@@ -4905,18 +4621,15 @@ private:
         if (!path) return runtime::failure(path.error());
         if (!token) return runtime::failure(token.error());
         if (!chunk) return runtime::failure(chunk.error());
-        // A zero-written segment also owns a synchronized-write handle. What
-        // either handle stages for a write is the group's that writes it,
-        // and metadata work is the operation's that does it: an idle
-        // segment holds neither.
+        // A zero-written segment also owns a synchronized-write handle; an idle
+        // segment holds no write staging or metadata work.
         const std::uint32_t handles
           = fresh && config.preallocation_bytes.value() != 0 ? 2U : 1U;
         auto held = budget.try_reserve(
           byte_count{instance->value() + path->value() + 2 * chunk->value()});
         if (!held) return runtime::failure(held.error());
-        // The handles' credits are held apart, so that an owner that failed
-        // gives them back when it lets go of its handles: see
-        // release_writing().
+        // Held apart so that a failed owner gives them back when it lets go of
+        // its handles.
         auto credits = budget.try_reserve(byte_count{});
         if (!credits) return runtime::failure(credits.error());
         if (auto acquired = credits->try_acquire_handles(handles); !acquired)
@@ -4926,8 +4639,7 @@ private:
             const local_segment_name identity{
               descriptor.segment.segment(), descriptor.segment.generation()};
             // Qualify every final and longest temporary path before any create
-            // effect. The future retry object is deeper than the data/header
-            // path.
+            // effect.
             for (const auto& selected :
                  {paths.segment_file(
                     shard, identity, local_segment_file::descriptor),
@@ -5152,13 +4864,8 @@ private:
         }
         co_return co_await owner_.validate(spec_);
     }
-    // Makes the segment's files: its directory, its descriptor, its data
-    // file holding its header, the window of zeros after the header when one
-    // is configured, written and made durable once, and its first pointer,
-    // active and naming nothing. Every handle it opens is closed again, and
-    // nothing of the segment's range is bound: its origin comes when it is
-    // opened to be written (activate_owned). Creation never resumes an
-    // existing name.
+    // Creation never resumes an existing name. Every handle it opens is closed
+    // again, and nothing of the range is bound until activate_owned.
     seastar::future<runtime::result<void>>
     make_files(codec::cooperative_work& work, spare_pool* spares = nullptr) {
         if (auto valid = co_await owner_.validate(spec_); !valid)
@@ -5255,12 +4962,8 @@ private:
           .failure.outcome();
     }
 
-    // Opens a segment whose files make_files() made to be written, at the
-    // origin its owner gave: its writable handle, and the synchronized one
-    // when its file reaches past its header, every byte of which is written,
-    // by the window's zeros or by the file's earlier life; then its seal's
-    // grants and publications, its positions and extent from the origin, and
-    // its dispatcher. It writes nothing and syncs nothing.
+    // Opens prepared files to be written at the owner's origin; it writes
+    // nothing and syncs nothing.
     seastar::future<> activate_owned(codec::cooperative_work& work) {
         lifetime_->failure.observe(co_await open_data(true, work, true));
         if (lifetime_->failure.failed()) co_return;
@@ -5345,10 +5048,8 @@ private:
             append_ = model::append_state::active;
     }
 
-    // Zero-writes [data start, window end) through the ordinary handle and
-    // makes it durable once (detail::zero_range()). Each bounded runtime
-    // write repeats one shared zero-filled chunk, which is let go once the
-    // window is written and flushed.
+    // Zero-writes [data start, window end) and makes it durable once; the
+    // shared zero chunk is let go afterwards.
     seastar::future<runtime::result<void>>
     zero_window(codec::cooperative_work& work) {
         const auto alignment = descriptor_.alignment.bytes().value();
@@ -5378,13 +5079,9 @@ private:
         prezeroed_end_ = end;
         co_return runtime::result<void>{};
     }
-    // Makes a spare this segment's data file, where publish_new() would
-    // make a new one: it is moved under a temporary name in the segment's
-    // directory, cut to the data limit when it is longer, its first bytes
-    // overwritten with the header and made durable, then it takes its name
-    // and the directory is synced. None when no spare is kept. Its earlier
-    // bytes after the header stay, never read: another segment's objects,
-    // at which every scan of this segment stops.
+    // Makes a spare this segment's data file, its header durable before it
+    // takes its name and the directory is synced. Its earlier bytes after the
+    // header are never read: every scan stops at another segment's objects.
     seastar::future<runtime::result<std::optional<byte_count>>> take_spare(
       spare_pool& spares,
       bytes::fragmented_buffer& header,
@@ -5497,9 +5194,8 @@ private:
           byte_count{
             zero_charge->value() + list_charge->value() + staging->value()});
     }
-    // Admits synchronized writes to [data start, `written`), every byte of
-    // which is written already: the synchronized handle opens. No write, no
-    // sync.
+    // Admits synchronized writes to [data start, `written`), all written
+    // already. No write, no sync.
     seastar::future<runtime::result<void>> open_window(std::uint64_t written) {
         auto opened = co_await files_.open(
           path(local_segment_file::data),
@@ -5520,10 +5216,8 @@ private:
         co_return runtime::result<void>{};
     }
 
-    // Starts zero-writing the next extension when the zero-written range no
-    // longer reaches far enough past the reservations. It begins after every
-    // write already issued, so it never overwrites group bytes; later groups
-    // wait for it through the ordinary-write slot it occupies.
+    // Starts after every issued write, so it never overwrites group bytes;
+    // later groups wait through the ordinary-write slot it occupies.
     void maybe_extend() noexcept {
         const auto step = config_.preallocation_extension_bytes.value();
         if (
@@ -5550,12 +5244,8 @@ private:
         }
     }
 
-    // Zero-writes [begin, end), makes it durable and only then admits
-    // synchronized writes there. Durability of the zeros is only for speed:
-    // a synchronized write makes its own blocks durable either way. The zero
-    // chunk and what its writes may stage are taken for the extension and
-    // let go after it, so an idle segment holds none of them; an extension
-    // the budget cannot take now is tried again later.
+    // Zeros are durable before synchronized writes are admitted there, only for
+    // speed: a synchronized write makes its own blocks durable either way.
     seastar::future<> extend_window(std::uint64_t begin, std::uint64_t end) {
         seastar::abort_source abort;
         codec::cooperative_work work{config_.policy, abort};
@@ -5612,7 +5302,6 @@ private:
     local_device_spec spec_;
     std::uint32_t shard_;
     local_segment_descriptor descriptor_;
-    // Where the segment starts in its range, as its owner supplied it.
     model::range_logical_end logical_origin_;
     workload_budget& budget_;
     segment_writer_config config_;
@@ -5627,16 +5316,13 @@ private:
       pointer_publisher_;
     std::unique_ptr<local_generation_owner> generation_;
     std::optional<local_publication_generation> publication_;
-    // The startup seal execution allowance covers the native hash state for
-    // this walk's lifetime; per-group workspace covers parser/codec
-    // temporaries.
+    // The startup seal allowance covers the native hash state for this walk's
+    // lifetime.
     std::optional<extent_verifier> extent_;
     std::optional<segment_writer_positions> positions_;
     std::optional<model::file_byte_span> reserved_footer_;
     // The run held open at the reserved end: blocks frozen since the last
-    // footer, none of them written. Where it begins, and what it reserved
-    // when it opened: the footer that will close it and copies of up to the
-    // hold's bytes (see run_charge), which its groups share.
+    // footer, none written.
     struct open_run final {
         runtime::file_position begin;
         workload_reservation memory;
@@ -5644,9 +5330,8 @@ private:
     std::optional<open_run> run_;
     // A held group's bytes are copied into chunks of this size.
     static constexpr std::uint64_t held_chunk_bytes = 16_KiB;
-    // The bytes of held groups assembled so far, in file order, waiting for
-    // the group that closes their run: where they begin, the copies, and how
-    // much of what the run reserved they retain.
+    // Held groups' bytes in file order, waiting for the group that closes their
+    // run.
     struct held_copies final {
         runtime::file_position begin;
         bytes::fragmented_buffer_builder bytes;
@@ -5654,9 +5339,8 @@ private:
         byte_count retained{};
     };
     std::optional<held_copies> copies_;
-    // Where the groups made so far end: from here back to what is written,
-    // their bytes are in memory. And what readers were told they may read:
-    // what the owner reported, as far as that.
+    // Where the groups made so far end, and what readers were told they may
+    // read.
     runtime::file_position made_{}, told_reported_{};
     // Both queues empty at every idle point; each keeps its emptied chunk
     // instead of freeing and reallocating it on the next group.
@@ -5685,7 +5369,6 @@ private:
     bytes::fragmented_buffer zero_;
     // Staging bound installed on writable handles; also the zero chunk size.
     byte_count write_allocation_{};
-    // What a spare held of the data file when it was made.
     byte_count spare_bytes_{};
     // A failed owner let go of its writing resources.
     bool released_{false};
@@ -5702,8 +5385,6 @@ private:
     bool publishing_{false};
     segment_seal_progress sealing_;
     segment_seal_outcome seal_result_;
-    // The directory of the retry summary its seal wrote; see
-    // take_retry_directory().
     std::optional<retry_page_directory> retry_directory_;
     std::optional<segment_immutable_expectation> immutable_;
     std::optional<local_object_publication> read_publication_;

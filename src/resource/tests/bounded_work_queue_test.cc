@@ -236,8 +236,6 @@ SEASTAR_TEST_CASE(
     BOOST_CHECK_EQUAL(queue.waiting_producers(), 1U);
     BOOST_CHECK(!called);
 
-    // The prvalue enters push directly. Its subsequent move into push_wait
-    // aborts after public validation, with no queued-producer slot available.
     armed = true;
     const auto rejected = co_await queue.push(
       move_callback_item{3, armed, callback}, byte_count{1}, newcomer_abort);
@@ -350,7 +348,6 @@ SEASTAR_TEST_CASE(
     const auto oversized_before = seastar::memory::stats().large_allocations();
 #endif
     // An inline item at this boundary makes a sixteen-item block too large.
-    // Fill across many storage chunks, then verify FIFO and empty-chunk reuse.
     for (std::size_t index = 0; index < count; ++index) {
         large_inline_item item;
         item.bytes.front() = static_cast<std::uint8_t>(index);
@@ -406,8 +403,6 @@ SEASTAR_TEST_CASE(
   bounded_work_queue_ready_push_allocation_failure_is_exceptional_future) {
 #if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
     // Keep this queue unwarmed: its first item insertion allocates storage.
-    // The injector targets that push allocation. If item storage becomes
-    // preallocated, this fixture needs another real push allocation site.
     bounded_work_queue<int> queue{queue_config(1, 10, 0)};
     seastar::abort_source abort_source;
     std::optional<seastar::future<queue_result<void>>> pushing;
@@ -488,8 +483,7 @@ SEASTAR_TEST_CASE(
           [](std::exception_ptr) noexcept {});
         BOOST_REQUIRE_EQUAL(queue.configured_workers(), 1U);
 
-        // Manual pop is rejected after workers start. Exercise allocation
-        // failure in that rejection path, before any consumer admission.
+        // Manual pop is rejected after workers start.
         std::optional<seastar::future<queue_result<int>>> popping;
         bool escaped = false;
         auto& injector = seastar::memory::local_failure_injector();
@@ -957,8 +951,7 @@ SEASTAR_TEST_CASE(
 }
 
 SEASTAR_TEST_CASE(bounded_work_queue_bounds_both_producer_populations) {
-    // A queue that permits no suspended producers rejects immediately rather
-    // than suspending the producer that holds the admission turn.
+    // A queue that permits no suspended producers rejects immediately.
     {
         bounded_work_queue<int> queue{queue_config(1, 10, 0)};
         seastar::abort_source abort_source;
@@ -976,8 +969,7 @@ SEASTAR_TEST_CASE(bounded_work_queue_bounds_both_producer_populations) {
     }
 
     // One slot is reserved for the turn holder, so the two populations together
-    // never exceed the configured bound and the producer at the head of the
-    // admission order is never asked to compete for a slot again.
+    // never exceed the configured bound.
     bounded_work_queue<int> queue{queue_config(1, 10, 2)};
     seastar::abort_source abort_source;
     BOOST_REQUIRE(
@@ -1007,9 +999,7 @@ SEASTAR_TEST_CASE(bounded_work_queue_bounds_both_producer_populations) {
     BOOST_REQUIRE(head_result.has_value());
 
     // The queued producer inherits the turn and moves into the reserved slot
-    // rather than taking a second one. Reaching that point takes several
-    // reactor hops: the turn grant, the units continuation, and the resumed
-    // push coroutine.
+    // rather than taking a second one.
     while (queue.admitting_producers() != 1) {
         co_await seastar::yield();
     }

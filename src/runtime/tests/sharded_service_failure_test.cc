@@ -150,7 +150,6 @@ public:
     seastar::future<> start() { return seastar::make_ready_future<>(); }
     void request_abort() {}
     seastar::future<> stop() { return seastar::make_ready_future<>(); }
-    // Resolves once wait() holds its invocation on this shard.
     seastar::future<> entered() { return entered_.get_future(); }
     seastar::future<> wait() {
         if (pending_invocation != nullptr) {

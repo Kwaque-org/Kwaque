@@ -255,8 +255,8 @@ TEST(FooterFormatTest, IsolatedParsingCannotProveCrcOrInteriorBlockCount) {
       (boundary_times{
         runtime::wall_time{1}, runtime::wall_time{3}, runtime::wall_time{0}}));
     const footer_expectation expected{history(), runtime::file_position{end}};
-    // A footer's times, like its count and checksum, are what its evidence
-    // gives; parsing it alone cannot tell.
+    // A footer's times are what its evidence gives; parsing it alone cannot
+    // tell.
     for (int mode = 0; mode < 5; ++mode) {
         auto fields = evidence.boundary();
         if (mode == 0) fields.data_crc32c ^= 1U;
@@ -414,9 +414,7 @@ TEST(
     }
 }
 
-// A write's blocks lie back to back from its start; its footer follows the
-// last of them and pads to the next boundary. A write may also hold a footer
-// alone.
+// A write may also hold a footer alone.
 TEST(FooterFormatTest, FooterEndsAWriteOfPackedBlocks) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};

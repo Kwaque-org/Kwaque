@@ -38,8 +38,7 @@ void segment_operation(std::string_view name) {
         seastar::tmp_dir::do_with(
           runtime::testing::test_directory_template(),
           [&](seastar::tmp_dir& directory) {
-              // The measurement root is invoked from a Seastar thread, outside
-              // its coroutine frame. Runtime/resource startup is not observed.
+              // Runtime/resource startup is not observed.
               return seastar::async([&manager, &directory, pages, name] {
                   const auto root = directory.get_path() / "store";
                   seastar::recursive_touch_directory(root.string()).get();
@@ -59,9 +58,8 @@ void segment_operation(std::string_view name) {
                       resource::workload_class::foreground_protocol),
                     {.tasks = 64, .bytes = byte_count{48_MiB}, .handles = 32},
                     charge};
-                  // Bound the existing path/spec carriers individually under
-                  // this allocation profile; new writer/fixture owners begin
-                  // inside the continuous interval.
+                  // Bound the existing path/spec carriers individually; new
+                  // owners begin inside the interval.
                   const auto paths = charge(
                     byte_count{runtime::maximum_file_path_bytes + 1U});
                   const byte_count retained{16 * paths.value()};

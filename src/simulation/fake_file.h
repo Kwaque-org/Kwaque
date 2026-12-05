@@ -153,27 +153,19 @@ struct fake_directory_entry final {
     bool operator==(const fake_directory_entry&) const = default;
 };
 
-// Optional crash campaign. Ordinary default crashes retain only synced state.
-// Percentages sample candidate granules, EOF, and namespace groups. Namespace
-// dependencies can force a candidate to survive. A granule is a model choice,
-// not a hardware atomicity claim.
+// Optional crash campaign; by default a crash keeps only synced state.
+// Percentages sample candidate granules, EOF and namespace groups. A granule is
+// a model choice, not a hardware atomicity claim.
 //
-// The candidates are the writes applied and not yet durable, and every write
-// still in flight that carries no injected fault, or a torn or a corrupting
-// one, with the write a crash fault interrupts: the device may have taken
-// any of their sectors without answering. Each lays what its fault would
-// lay: a torn write its prefix, a corrupting one its bytes with one bit
-// flipped. With corrupt_percent, a write in flight with no fault of its own
-// lays its bytes with one bit flipped at a drawn place, by that chance: a
-// device that loses power while it takes a write may leave a sector with a
-// bit wrong. A file's end may survive at its synced end, at its current one,
-// or at any granule boundary between, each kept while its own draw keeps
-// it, as a file grows write by write.
+// Candidates are the writes applied and not yet durable, and writes in flight
+// with no injected fault or a torn or corrupting one: each lays what its fault
+// would lay. With corrupt_percent, a write in flight with no fault of its own
+// lays its bytes with one bit flipped. A file's end may survive at its synced
+// end, its current one, or any granule boundary between.
 //
-// namespace_survivors chooses the namespace groups by name in place of a
-// percentage, which must then be zero: of the groups pending at the crash,
-// oldest first, the one at each set bit survives and no other does, but for
-// those a dependency forces. Groups past the sixty-fourth do not survive.
+// namespace_survivors chooses the surviving namespace groups by bit, oldest
+// first, in place of a percentage, which must then be zero. Groups past the
+// sixty-fourth do not survive.
 struct fake_crash_policy final {
     std::uint8_t data_percent{0};
     std::uint8_t namespace_percent{0};
@@ -186,29 +178,20 @@ struct fake_crash_policy final {
     bool operator==(const fake_crash_policy&) const = default;
 };
 
-// What a flush that fails without effect (an injected error, or a failure
-// before its effect) does to the writes it would have made durable. Whichever
-// flush fails is chosen by the fault schedule, as every flush failure is.
+// What a flush that fails without effect does to the writes it would have made
+// durable.
 //
 // retain: they stay pending, and a later flush may make them durable.
-// forget_file: the writes the failed flush covered are never durable, as a
-// file system that marks its pages clean after a failed writeback leaves
-// them. A later flush succeeds and leaves them out; writes applied after
-// the failed flush was asked for are not forgotten.
-// forget_device: every write not yet durable on the device at the failure,
-// in every file, is never durable, as a device that loses its volatile cache
-// when a cache flush fails leaves them.
-// revert: the writes the failed flush covered, as forget_file forgets them,
-// read back at once as the file's durable content, as a file system that
-// reverts its in-memory state to what is on disk after a failed writeback
-// leaves them, or a device that lost its cache.
+// forget_file: the writes it covered are never durable, as a file system that
+// marks its pages clean after a failed writeback leaves them; writes applied
+// after it was asked for are not forgotten.
+// forget_device: every write not yet durable on the device is never durable,
+// as a device that loses its volatile cache when a cache flush fails.
+// revert: as forget_file, and those writes read back at once as the file's
+// durable content.
 //
-// Forgotten writes stay readable until a crash, which never keeps them,
-// except under revert, where they are unreadable at once. A file whose every
-// change the failed flush covered takes back its durable size too. A later
-// write to a forgotten page starts from what reads there. A write through a
-// handle opened for synchronized writes was durable when it completed, and
-// is never forgotten.
+// Forgotten writes stay readable until a crash, except under revert. A write
+// through a handle opened for synchronized writes is never forgotten.
 enum class fake_failed_flush : std::uint8_t {
     retain,
     forget_file,
@@ -246,15 +229,13 @@ struct fake_file_system_config final {
     std::uint32_t disk_overwrite_dma_alignment{4'096};
     std::uint32_t native_max_length{
       static_cast<std::uint32_t>(maximum_contiguous_allocation_bytes)};
-    // Optional advisory sample independent of modeled file-byte retention.
-    // A configured error replaces the sample after successful path lookup.
+    // Optional advisory sample, independent of modeled file-byte retention.
     std::optional<runtime::file_system_space> space_override;
     std::optional<errc> space_error;
     std::optional<fake_crash_policy> crash_policy;
     std::uint64_t device_scope{1};
     // Whether write_zeroes zero-extends a file, as fallocate's
-    // FALLOC_FL_WRITE_ZEROES does where the file system and device take it.
-    // Off, it is refused as unsupported and changes nothing.
+    // FALLOC_FL_WRITE_ZEROES does; off, it is refused as unsupported.
     bool write_zeroes{false};
     fake_failed_flush failed_flush{fake_failed_flush::retain};
 };
@@ -321,23 +302,16 @@ public:
       runtime::file_path destination,
       runtime::file_rename_policy policy
       = runtime::file_rename_policy::replace);
-    // One operation: the open, flush and close of the directory. It flushes
-    // the directory the path named when it was asked for, and covers the
-    // names changed in it by then: a change applied later is not covered,
-    // though it completes first. Its failure stands for any of the three,
-    // its effect for a flush that took effect.
+    // One operation: the open, flush and close of the directory. It covers the
+    // names changed in it when it was asked for, not a change applied later.
     [[nodiscard]] seastar::future<runtime::result<void>>
     sync_directory(runtime::file_path path);
     // Loses what no flush or directory sync made durable, but what a crash
     // policy keeps, and leaves the device down: every submission but another
-    // crash is refused as unavailable until power_on(). So what the crashed
-    // process still runs, its stop and the work it joins among it, changes
-    // nothing the next start reads. A crash fault on an operation leaves it
-    // down the same way.
+    // crash is refused as unavailable until power_on().
     [[nodiscard]] seastar::future<runtime::result<void>> crash();
-    // Brings a crashed device back, for the start that follows once the
-    // crashed process's owners are stopped and joined. It schedules nothing
-    // and traces nothing.
+    // Brings a crashed device back for the next start. It schedules and traces
+    // nothing.
     void power_on() noexcept;
     [[nodiscard]] seastar::future<runtime::result<void>> stop();
     [[nodiscard]] fake_file_system_state state() const {
@@ -360,10 +334,9 @@ public:
         assert_current();
         return pending_writes_;
     }
-    // Keeps the operations of files opened under `root` from here on in
-    // the order they started, apart from every other device's, as the
-    // native file system does. This file system's own calls on paths are
-    // not kept in it. See runtime::file_flight_watch.
+    // Keeps the operations of files opened under `root` from here on in the
+    // order they started, apart from every other device's. See
+    // runtime::file_flight_watch.
     [[nodiscard]] runtime::result<void> watch_device(
       const runtime::file_path& root, runtime::file_flight_watch watching) {
         assert_current();
@@ -401,19 +374,17 @@ private:
         directory_map durable;
         directory_delta unsynced;
         std::uint64_t synced_sequence{0};
-        // The device's count of namespace changes when the newest sync
-        // applied to this directory was asked for. A sync asked for earlier
-        // covers nothing that sync did not.
+        // The device's count of namespace changes when the newest sync applied
+        // to this directory was asked for.
         std::uint64_t synced_changes{0};
         // Syncs in flight whose cover holds no copy of the names yet: no
         // name in the directory has changed since they were asked for.
         std::uint32_t uncopied_covers{0};
     };
 
-    // What a directory sync covers: the directory it flushes and the names
-    // changed in it when it was asked for. The names are copied only when
-    // one of them first changes while the sync is in flight; a sync that
-    // meets no change covers the directory's changed names as they are.
+    // What a directory sync covers: the directory and the names changed in it
+    // when it was asked for. The names are copied only when one first changes
+    // while the sync is in flight.
     struct directory_cover final {
         fake_object_id directory;
         directory_delta unsynced;
@@ -440,9 +411,8 @@ private:
     using visible_page_map = std::map<std::uint64_t, page_state>;
 
     struct regular_file_state final {
-        // Visible pages contains only volatile overrides. Reads fall through to
-        // durable pages when an override is absent. This ordered map is also
-        // the unique dirty-page set; truncation removes obsolete nodes.
+        // Volatile overrides only; reads fall through to durable pages. Also
+        // the unique dirty-page set.
         visible_page_map visible_pages;
         page_map durable_pages;
         std::optional<std::uint64_t> cleared_from_page;
@@ -463,11 +433,9 @@ private:
         std::uint32_t uncopied_covers{0};
     };
 
-    // What a flush covers: the file's volatile state when it was asked for.
-    // A write applied while the flush is in flight is not covered, as a
-    // direct write the device completes after its cache flush is not. The
-    // pages are copied only when the file first changes while the flush is
-    // in flight; a flush that meets no change covers the file as it is.
+    // What a flush covers: the file's volatile state when it was asked for. A
+    // write applied while the flush is in flight is not covered. The pages are
+    // copied only when the file first changes while the flush is in flight.
     struct flush_cover final {
         visible_page_map pages;
         std::uint64_t size{0};
@@ -649,7 +617,6 @@ private:
         fake_directory_cursor::state* cursor{nullptr};
         runtime::directory_page_limits page_limits{};
         std::optional<seastar::semaphore_units<>> page_reservation;
-        // A directory sync's cover, taken when it was asked for.
         std::optional<directory_cover> sync_cover;
     };
 
@@ -662,7 +629,6 @@ private:
         std::uint64_t position{0};
         std::uint64_t requested_bytes{0};
         std::uint64_t generation{0};
-        // A flush's cover, taken when it was asked for.
         std::optional<flush_cover> cover;
     };
 
@@ -843,9 +809,8 @@ private:
     [[nodiscard]] runtime::result<void> sync_directory(fake_object_id);
     [[nodiscard]] runtime::result<void>
     sync_directory(const directory_cover& cover);
-    // Makes durable the names `cover` holds, every name changed in directory
-    // `id` now if it holds no copy, or, with no cover, every name changed
-    // in it now as of the device's newest change.
+    // Makes durable the names `cover` holds or, with no copy or no cover, every
+    // name changed in directory `id` now.
     [[nodiscard]] runtime::result<void>
     apply_directory_sync(fake_object_id id, const directory_cover* cover);
     // Copies the names into the cover of every directory sync in flight on
@@ -885,35 +850,30 @@ private:
     prepare_truncate(fake_object_id id, std::uint64_t size);
     void commit_truncate(prepared_truncate prepared) noexcept;
     [[nodiscard]] runtime::result<void> flush(const canonical_fake_path& path);
-    // The pages from `first` through `last`.
     struct page_range final {
         std::uint64_t first{0};
         std::uint64_t last{0};
     };
-    // Makes every volatile page and the size durable, but forgotten pages.
-    // The pages `kept` names are made durable even if forgotten: a
-    // synchronized write's own.
+    // Makes every volatile page and the size durable, but forgotten pages other
+    // than those `kept` names.
     [[nodiscard]] runtime::result<void>
     flush(fake_object_id id, std::optional<page_range> kept);
     // Makes durable what the cover holds, but forgotten pages, and never
     // replaces newer durable bytes or a newer durable size.
     [[nodiscard]] runtime::result<void>
     flush(fake_object_id id, const flush_cover& cover);
-    // Synchronized-write durability, at the write's completion: only the
-    // pages it laid and the size needed to read them become durable, never
-    // other volatile writes.
+    // Synchronized-write durability: only the pages the write laid and the size
+    // needed to read them become durable.
     [[nodiscard]] runtime::result<void> flush_written(
       fake_object_id id, std::uint64_t position, std::uint64_t length);
-    // Adds to `file`'s durable pages a copy of each page of `pages` that
-    // `skip` leaves and that is not durable yet, then observes the
-    // operation's effect: all of them, or, on a throw, none.
+    // Adds to `file`'s durable pages a copy of each page of `pages` that `skip`
+    // leaves: all of them, or, on a throw, none.
     template<typename Pages, typename Skip>
     void stage_durable_pages(
       regular_file_state& file, const Pages& pages, Skip skip);
     // Copies the pages into the cover of every flush in flight on the file
     // that has none yet, before the file changes.
     void copy_covers(fake_object_id id, regular_file_state& file);
-    // A failed flush's effect under the configured failed-flush mode.
     void forget_failed_flush(const pending_operation& operation) noexcept;
     // Under revert: the file's forgotten pages read back as durable at once.
     void revert_forgotten(inode& object, regular_file_state& file) noexcept;
@@ -1014,9 +974,8 @@ private:
       fake_operation_id operation, pending_kind kind) const noexcept;
     [[nodiscard]] static bool is_read_operation(pending_kind kind) noexcept;
     [[nodiscard]] static bool is_write_operation(pending_kind kind) noexcept;
-    // Whether an operation of `kind` may change what the device holds or
-    // what of it is durable: every kind but a read of data, of a name or of
-    // a size.
+    // Whether an operation of `kind` may change the device: every kind but a
+    // read of data, of a name or of a size.
     [[nodiscard]] static bool changes_device(pending_kind kind) noexcept;
 
     [[nodiscard]] inode* find_inode(fake_object_id id) noexcept;
@@ -1110,23 +1069,19 @@ private:
     std::unique_ptr<crash_state> crash_;
     std::optional<seastar::future<>> crash_task_;
     object_worklist collection_worklist_;
-    // Objects with an open reference, with room for every handle reserved
-    // when the device is made. Its storage outlives erasure (a chunked set
-    // frees a fragment it empties), so retaining a reference never allocates.
+    // Objects with an open reference, with room for every handle reserved when
+    // the device is made, so retaining a reference never allocates.
     ankerl::unordered_dense::set<std::uint64_t> open_objects_;
     std::uint64_t dirty_head_{0};
     std::vector<std::uint64_t> pending_ids_;
     std::optional<seastar::shared_promise<runtime::result<void>>> stop_done_;
     std::optional<runtime::operation_error> stop_failure_;
     fake_file_system_state state_{fake_file_system_state::open};
-    // Set by every crash, and cleared by power_on(); a test of the down
-    // state sets and clears it without one. While it is set nothing is
-    // submitted but another crash, so what was running when the device
-    // crashed changes nothing afterwards.
+    // Set by every crash, cleared by power_on(). While set nothing is submitted
+    // but another crash.
     bool down_{false};
-    // Operations that may have changed the device and have been applied,
-    // whatever they returned: between two of them a crash leaves the same
-    // device.
+    // Operations applied that may have changed the device: between two of them
+    // a crash leaves the same device.
     std::uint64_t device_changes_{0};
     pending_operation* effect_operation_{nullptr};
     // A test's view of every native write as it is submitted: the object,

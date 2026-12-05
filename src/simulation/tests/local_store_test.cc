@@ -184,12 +184,7 @@ SEASTAR_TEST_CASE(local_store_checks_all_devices_before_mutating_any) {
       });
 }
 
-// A store that was used gains a data device only by the intent that says
-// so and names it. Opened as the store that must exist, or as a first
-// store, the device that holds nothing refuses the start and nothing is
-// written to it. The intent to add never makes a first store, never takes a
-// device that holds something else, and never takes one it does not name:
-// a device the store had and lost holds nothing either.
+// A used store gains a data device only by an intent that names it.
 SEASTAR_TEST_CASE(local_store_adds_a_device_only_by_explicit_intent) {
     co_await with_store_environment(
       config(), [](auto& env, auto& budget, auto drive) -> seastar::future<> {
@@ -280,9 +275,8 @@ SEASTAR_TEST_CASE(local_store_adds_a_device_only_by_explicit_intent) {
                 !take(co_await drive.lifecycle(files.exists(b_identity))));
           }
           {
-              // A device that holds nothing and is not named as added is
-              // one the store had and lost, not a new one; and a name that
-              // is no configured data device adds nothing.
+              // A device that holds nothing and is not named as added is one
+              // the store had and lost.
               const auto lost = co_await open(
                 owns_grown, grown, local_store_intent::add_devices);
               BOOST_REQUIRE(lost.failure.error().has_value());
@@ -336,10 +330,8 @@ SEASTAR_TEST_CASE(local_store_adds_a_device_only_by_explicit_intent) {
       });
 }
 
-// A segment's directory under its deleting name is a removal that a crash or
-// a stop left unfinished. A start knows it by that name and does not look
-// inside: the same directory under the segment's own name, with one of its
-// three files, would be a store with a gap.
+// A start knows a segment's directory under its deleting name as an unfinished
+// removal and does not look inside.
 SEASTAR_TEST_CASE(local_store_knows_a_segment_being_removed_by_its_name) {
     co_await with_store_environment(
       config(), [](auto& env, auto& budget, auto drive) -> seastar::future<> {
@@ -1443,9 +1435,8 @@ seastar::future<std::size_t> publication_history(
     failed.observe(co_await drive.lifecycle(publisher.close()));
     take(failed.outcome());
     storage::testing::qualification_contract::released(budget);
-    // The device stayed down from the crash while this stale publisher was
-    // joined and closed, so it changed nothing, and restart sees only what
-    // survived.
+    // The device stayed down while this stale publisher was joined and closed,
+    // so restart sees only what survived.
     files.power_on();
     const auto recovered = co_await read_bytes(files, path, drive);
     require(

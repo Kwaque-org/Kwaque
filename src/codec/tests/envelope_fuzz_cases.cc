@@ -666,7 +666,6 @@ private:
     observation& seen_;
     envelope_fuzz_options options_;
     // Only the move into the decoder's frame arms the owned cleanup probe.
-    // A temporary rejected before transfer has no owned cleanup obligation.
     bool active_{false};
 };
 
@@ -696,8 +695,7 @@ void exercise_envelope_case(
     for (std::size_t depth = 0; depth < test.depth; ++depth) {
         parser.push_checkpoint().value();
     }
-    // Harness/oracle vectors and native/frame storage are reserved outside
-    // these residuals; the input owner is admitted once before alias creation.
+    // The input owner is admitted once before alias creation.
     auto memory = reserve_decode_input(
                     parser,
                     policy,

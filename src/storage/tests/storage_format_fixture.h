@@ -6,9 +6,7 @@
 namespace kwaque::storage::testing {
 enum class storage_case { header, block, wal, durable, sealed, retry };
 
-// Independently assembled small wire fixtures and caller expectations. None
-// of the storage writers are used to construct their expected bytes. Larger
-// qualification uses bounded public builders rather than a contiguous string.
+// None of the storage writers are used to construct their expected bytes.
 struct storage_fixture final {
     storage_fixture(
       storage_case kind,
@@ -45,8 +43,7 @@ struct storage_observation final {
 };
 
 // Test-thread only: joins each owning codec and releases its result before
-// returning. Output bytes are checked against the actual supplied extent;
-// root/page pins always come from the independent fixture, not the candidate.
+// returning.
 storage_observation observe_storage(
   const storage_fixture&,
   std::string_view candidate,

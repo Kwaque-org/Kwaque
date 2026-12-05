@@ -122,8 +122,7 @@ private:
     batch_sequence sequence_;
 };
 
-// Immutable context of an original producer stream. The associated BatchID
-// supplies the producer/epoch/stream identity; this value supplies its binding.
+// Immutable context of an original producer stream.
 class producer_stream_binding final {
 public:
     [[nodiscard]] static result<producer_stream_binding> make(
@@ -154,8 +153,6 @@ public:
     bool operator==(const producer_stream_binding&) const noexcept = default;
 
     // Expectations must come from the caller's intended stream context.
-    // Matching two values does not prove metadata membership or write
-    // authority.
     [[nodiscard]] result<void>
     validate_expected(const producer_stream_binding& expected) const noexcept {
         if (

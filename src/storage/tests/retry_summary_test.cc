@@ -104,7 +104,6 @@ model::range_logical_span span(std::uint64_t base, std::uint64_t count = 1) {
              model::range_logical_end{base}, model::range_logical_count{count})
       .value();
 }
-// The fact the builder makes of one batch of segment().
 completed_retry
 fact(const model::batch_id& id, std::uint64_t base, std::uint64_t routed = 1) {
     return completed_retry::make(
@@ -190,8 +189,7 @@ bool strictly_ordered(const std::vector<completed_retry>& facts) {
 }
 } // namespace
 
-// At R = 5 ten batches of one prefix keep the last five with their spans,
-// the sixth from last is absent, and the prefix's last is the tenth.
+// At R = 5 ten batches of one prefix keep the last five.
 SEASTAR_TEST_CASE(retry_summary_keeps_each_prefix_last_r) {
     return with_budget([](workload_budget& budget) {
         auto builder
@@ -213,8 +211,7 @@ SEASTAR_TEST_CASE(retry_summary_keeps_each_prefix_last_r) {
     });
 }
 
-// A new epoch of the same producer and stream is a prefix of its own, and
-// its batches never trim the old one's.
+// A new epoch of the same producer and stream is a prefix of its own.
 SEASTAR_TEST_CASE(retry_summary_epoch_change_is_a_new_prefix) {
     return with_budget([](workload_budget& budget) {
         auto builder
@@ -233,9 +230,8 @@ SEASTAR_TEST_CASE(retry_summary_epoch_change_is_a_new_prefix) {
     });
 }
 
-// A prefix takes only sequences above the newest that froze in it, and keeps
-// the routing epoch it was made with; a refusal changes nothing. A walked
-// block that breaks either, or is bound to another segment, is malformed.
+// A prefix takes only sequences above the newest that froze in it; a refusal
+// changes nothing.
 SEASTAR_TEST_CASE(retry_summary_refuses_out_of_order_batches) {
     return with_budget([](workload_budget& budget) {
         auto builder
@@ -283,8 +279,7 @@ SEASTAR_TEST_CASE(retry_summary_refuses_out_of_order_batches) {
     });
 }
 
-// At ⌊65,536 / R⌋ prefixes a new one is refused, and nothing is evicted for
-// it, by time or by count.
+// At ⌊65,536 / R⌋ prefixes a new one is refused, and nothing is evicted for it.
 SEASTAR_TEST_CASE(retry_summary_never_evicts_a_prefix) {
     return with_budget([](workload_budget& budget) {
         auto builder
@@ -299,7 +294,6 @@ SEASTAR_TEST_CASE(retry_summary_never_evicts_a_prefix) {
         auto unwalked = builder.derive(described(batch(limit, 0), bound()));
         BOOST_REQUIRE(unwalked.has_value());
         BOOST_CHECK(!*unwalked);
-        // An existing prefix still takes batches.
         publish(builder, batch(0, 1));
         BOOST_CHECK(
           builder.prefixes() == limit && builder.facts() == limit + 1);
@@ -308,9 +302,7 @@ SEASTAR_TEST_CASE(retry_summary_never_evicts_a_prefix) {
     });
 }
 
-// A stream's batches take seal entries until it holds the depth of them,
-// counting those of the same group still forming; then none, however many
-// more it publishes.
+// A stream's batches take seal entries until it holds the depth of them.
 SEASTAR_TEST_CASE(retry_summary_counts_seal_entries_to_the_depth) {
     return with_budget([](workload_budget& budget) {
         auto builder
@@ -327,7 +319,6 @@ SEASTAR_TEST_CASE(retry_summary_counts_seal_entries_to_the_depth) {
         builder.froze(*ring, model::batch_sequence{1}, true);
         builder.froze(*ring, model::batch_sequence{2}, false);
         BOOST_CHECK(!builder.opens_entry(*ring, 0));
-        // A batch at or below the newest frozen is refused.
         auto refused = builder.admit(batch(1, 2), routing());
         BOOST_REQUIRE(!refused.has_value());
         BOOST_CHECK(refused.error().code() == errc::invalid_argument);
@@ -336,8 +327,7 @@ SEASTAR_TEST_CASE(retry_summary_counts_seal_entries_to_the_depth) {
 }
 
 // A prefix made for a request that then fails goes with everything it was
-// charged, even the map's own memory when it was the only one; one that is
-// kept stays. Neither touches the prefixes kept before.
+// charged; one that is kept stays.
 SEASTAR_TEST_CASE(retry_summary_drops_an_unkept_prefix) {
     return with_budget([](workload_budget& budget) {
         auto builder
@@ -400,15 +390,13 @@ SEASTAR_TEST_CASE(retry_summary_adds_allocate_nothing) {
     });
 }
 
-// A seal reads the prefixes in batch identity order, each prefix's facts
-// oldest first, and a second pass, or any slice read again, returns the same
-// facts.
+// A seal reads the prefixes in batch identity order, oldest fact first, and a
+// second read returns the same facts.
 SEASTAR_TEST_CASE(retry_summary_seals_in_identity_order) {
     return with_budget([](workload_budget& budget) -> seastar::future<> {
         auto builder
           = retry_summary_builder::make(segment(), 3, budget).value();
         std::vector<completed_retry> expected;
-        // Prefixes made out of order, some with a ring that wrapped.
         for (const std::uint32_t source :
              std::array<std::uint32_t, 5>{9, 2, 7, 0, 4}) {
             const auto batches = std::uint64_t{source % 4 + 1};
@@ -448,9 +436,8 @@ SEASTAR_TEST_CASE(retry_summary_seals_in_identity_order) {
     });
 }
 
-// At the prefix limit of the default depth, 8,192 prefixes of eight facts
-// each, the seal sorts and emits all 65,536 in order and twice alike. Its
-// sort polls the work account between bounded steps, so an abort ends it.
+// At the default depth's prefix limit the seal emits all 65,536 facts in order,
+// and an abort ends its sort.
 SEASTAR_TEST_CASE(retry_summary_seals_the_prefix_limit) {
     return with_budget([](workload_budget& budget) -> seastar::future<> {
         const std::uint8_t depth = 8;
@@ -459,7 +446,6 @@ SEASTAR_TEST_CASE(retry_summary_seals_the_prefix_limit) {
         const auto fill = [&]() {
             auto builder
               = retry_summary_builder::make(segment(), depth, budget).value();
-            // Made in an order unlike the identity order.
             for (std::uint32_t i = 0; i != limit; ++i) {
                 const auto source = (i * 5003U) % limit;
                 for (std::uint64_t sequence = 0; sequence != depth + 2;
@@ -488,9 +474,8 @@ SEASTAR_TEST_CASE(retry_summary_seals_the_prefix_limit) {
     });
 }
 
-// Every allocation stays within one contiguous allocation, at the largest
-// map a builder makes: 65,536 prefixes at R = 1, and the default depth's
-// limit.
+// Every allocation stays within one contiguous allocation at the largest map a
+// builder makes.
 SEASTAR_TEST_CASE(retry_summary_allocations_stay_bounded) {
     return with_budget([](workload_budget& budget) -> seastar::future<> {
 #if !defined(SEASTAR_DEFAULT_ALLOCATOR)
@@ -519,8 +504,7 @@ SEASTAR_TEST_CASE(retry_summary_allocations_stay_bounded) {
 }
 
 namespace {
-// A builder with prefixes made out of order, some whose ring wrapped, and
-// every fact it keeps, with the prefixes they are of.
+// A builder with prefixes made out of order, and every fact it keeps.
 struct kept_facts final {
     std::vector<retry_prefix> prefixes;
     std::vector<completed_retry> facts;
@@ -541,10 +525,7 @@ kept_facts fill_unordered(retry_summary_builder& builder, std::uint8_t depth) {
     }
     return kept;
 }
-// Whether `facts` answers as the builder's facts were made: each prefix's
-// entries oldest first, each k-th entry the fact find() makes of it, its
-// last the newest, nothing past its size, and nothing of a prefix it never
-// took.
+// Whether `facts` answers as the builder's facts were made.
 template<typename Facts>
 bool answers(const Facts& facts, const kept_facts& kept, std::uint8_t depth) {
     for (const auto& prefix : kept.prefixes) {
@@ -579,8 +560,7 @@ bool answers(const Facts& facts, const kept_facts& kept, std::uint8_t depth) {
 } // namespace
 
 // The k-th of a prefix's entries is what find() answers for its sequence,
-// for every k below its size, on the builder and on the source taken from
-// it: before its sort, after a sort an abort stopped, and once sorted.
+// before, during and after the sort.
 SEASTAR_TEST_CASE(retry_summary_reads_entries_as_facts) {
     return with_budget([](workload_budget& budget) -> seastar::future<> {
         const std::uint8_t depth = 3;
@@ -620,9 +600,8 @@ SEASTAR_TEST_CASE(retry_summary_reads_entries_as_facts) {
     });
 }
 
-// Says the task quota is spent for as long as it lives, as the reactor's
-// own monitor says once it is: every checkpoint of cooperative work then
-// yields, in every build, as the debug build's always does.
+// Says the task quota is spent while it lives, so every cooperative checkpoint
+// yields in every build.
 class preempting final {
 public:
     preempting() noexcept
@@ -640,9 +619,7 @@ private:
     const seastar::internal::preemption_monitor* saved_;
 };
 
-// While a seal sorts the prefix limit of the default depth, one fact each,
-// every prefix it holds is found between the sort's steps. Each step yields
-// here, so lookups are made between them on every host and in every build.
+// Every prefix is found between the steps of a seal's sort.
 SEASTAR_TEST_CASE(retry_summary_answers_while_it_sorts) {
     return with_budget([](workload_budget& budget) -> seastar::future<> {
         const std::uint8_t depth = 8;
@@ -659,7 +636,6 @@ SEASTAR_TEST_CASE(retry_summary_answers_while_it_sorts) {
         std::uint64_t looked = 0, wrong = 0;
         std::uint32_t source_id = 0;
         while (!sorting.available()) {
-            // A lookup between two of the sort's steps.
             const auto id = batch(source_id, 0);
             if (source.find(id) != std::optional{fact(id, 1000)}) ++wrong;
             source_id = (source_id + 4099U) % limit;
@@ -683,9 +659,7 @@ SEASTAR_TEST_CASE(retry_summary_answers_while_it_sorts) {
     });
 }
 
-// Reading what a builder or a source keeps allocates nothing, with the
-// allocator's injector armed to fail the first allocation, and the
-// allocator counts none.
+// Reading what a builder or a source keeps allocates nothing.
 SEASTAR_TEST_CASE(retry_summary_reads_allocate_nothing) {
     return with_budget([](workload_budget& budget) -> seastar::future<> {
         const std::uint8_t depth = 3;

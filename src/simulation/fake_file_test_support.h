@@ -143,8 +143,7 @@ private:
 class fake_file_test_access final {
 public:
     // Inspect the existing dispatch snapshots before the scheduler completes
-    // I/O. No payload copy, completion driver or replacement file owner is
-    // introduced.
+    // I/O.
     [[nodiscard]] static runtime::result<std::uint32_t>
     verify_pending_write_buffers(fake_file_system& filesystem) {
         filesystem.assert_current();
@@ -581,11 +580,8 @@ public:
     lookup(fake_file_system& filesystem, const canonical_fake_path& path) {
         return filesystem.lookup(path);
     }
-    // Operations at point already counted for one object; a fault rule for
-    // its next one names this count plus one.
-    // Tells `observer` of every native write submitted from now on, before
-    // it is applied: the object, where the write begins and its length. It
-    // replaces an earlier one, and an empty one tells nothing.
+    // Tells `observer` of every native write submitted from now on, before it
+    // is applied; an empty one tells nothing.
     static void observe_writes(
       fake_file_system& filesystem,
       seastar::noncopyable_function<
@@ -593,9 +589,7 @@ public:
         filesystem.assert_current();
         filesystem.write_observer_ = std::move(observer);
     }
-    // Tells `observer` of every native read submitted from now on, as
-    // asked: the object, where the read begins and its length. It replaces
-    // an earlier one, and an empty one tells nothing.
+    // The same for every native read, as asked.
     static void observe_reads(
       fake_file_system& filesystem,
       seastar::noncopyable_function<
@@ -603,6 +597,8 @@ public:
         filesystem.assert_current();
         filesystem.read_observer_ = std::move(observer);
     }
+    // Operations at point already counted for one object; a fault rule for
+    // its next one names this count plus one.
     [[nodiscard]] static runtime::result<std::uint64_t> occurrences(
       const fake_file_system& filesystem,
       fake_object_id id,
@@ -721,19 +717,15 @@ public:
         filesystem.restore_durable_state();
         filesystem.down_ = true;
     }
-    // Operations applied so far that may have changed the device: a write,
-    // a flush, a truncation, a creation, a removal, a rename, a directory
-    // sync, an open and a close. Between two of them a crash leaves the same
-    // device, so a sweep of crashes takes one cut after each.
+    // Operations applied so far that may have changed the device: between two
+    // of them a crash leaves the same device.
     [[nodiscard]] static std::uint64_t
     device_changes(const fake_file_system& filesystem) noexcept {
         filesystem.assert_current();
         return filesystem.device_changes_;
     }
-    // Takes the device down, or brings it back, with no crash: for the tests
-    // of the down state itself. While it is down every submission but a
-    // crash is refused as unavailable. A crash takes the device down on its
-    // own, and power_on() brings it back.
+    // Takes the device down, or brings it back, with no crash: while down every
+    // submission but a crash is refused as unavailable.
     static void set_down(fake_file_system& filesystem, bool down) noexcept {
         filesystem.assert_current();
         filesystem.down_ = down;

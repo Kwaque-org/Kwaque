@@ -27,9 +27,8 @@
 #include <utility>
 
 // One shard's environment on the simulated file system for the storage
-// contracts that check one component at a time: the environment's limits
-// with the test's fault rules, a budget the body must leave as it found it,
-// and the store on one device that most contracts run on.
+// contracts that check one component at a time; the body must leave the budget
+// as it found it.
 namespace kwaque::simulation::testing::local_store_environment {
 using namespace kwaque::storage;
 using namespace kwaque::storage::testing::store_contract;
@@ -108,9 +107,8 @@ history_step(scheduler& events, seastar::future<T>& operation) {
     co_return history_boundary::parked;
 }
 
-// The body that makes the store root /kwaque/store durable on one device
-// and runs a contract there, given the files, the ownership, the device,
-// the budget and the driver.
+// The body that makes the store root /kwaque/store durable on one device and
+// runs a contract there.
 template<typename Contract>
 auto on_one_device(std::uint8_t device, Contract contract) {
     return

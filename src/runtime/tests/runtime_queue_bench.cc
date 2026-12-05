@@ -37,9 +37,6 @@ bounded_work_queue_config admission_config(admission_case selected) {
 }
 
 // This baseline is deliberately limited to serial admission with no waiters.
-// Both paths carry a scalar item charged for 4 KiB, retain native byte units
-// until pop, and return the same checked outcomes. It does not compare worker
-// execution or concurrent producer/consumer fairness.
 class native_admission_queue final : public runtime::shard_affine {
 public:
     explicit native_admission_queue(bounded_work_queue_config config)

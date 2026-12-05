@@ -345,8 +345,6 @@ SEASTAR_TEST_CASE(
     }
 }
 
-// A device that is down takes nothing: a submission is refused and changes
-// nothing, and the device holds what it held when it is brought back.
 SEASTAR_TEST_CASE(a_device_that_is_down_refuses_every_submission) {
     fixture test{config()};
     stable_file(test, "a", 'a');
@@ -364,12 +362,7 @@ SEASTAR_TEST_CASE(a_device_that_is_down_refuses_every_submission) {
     BOOST_CHECK(test.names() == std::set<std::string>{"b"});
 }
 
-// Every crash leaves the device down: the one asked for, one a crash policy
-// selects from, a crash fault on an operation, and a test's synchronous
-// crash. While it is down every submission but another crash is refused as
-// unavailable and changes nothing, so what the crashed process still runs
-// changes nothing; another crash is taken, and leaves it down. power_on()
-// brings it back, and schedules and traces nothing.
+// Every crash leaves the device down until power_on(), which traces nothing.
 SEASTAR_TEST_CASE(a_crash_leaves_the_device_down_until_power_on) {
     enum class way : std::uint8_t { asked, selective, fault, synchronous };
     for (const auto crash :
@@ -430,8 +423,7 @@ SEASTAR_TEST_CASE(a_crash_leaves_the_device_down_until_power_on) {
     }
 }
 
-// The device counts the operations it applied that may have changed it, and
-// no other: a sweep of crashes takes one cut after each.
+// A sweep of crashes takes one cut after each counted operation.
 SEASTAR_TEST_CASE(device_changes_count_what_may_change_the_device) {
     fixture test{config()};
     const auto before = fake_file_test_access::device_changes(*test.files);
@@ -459,8 +451,8 @@ SEASTAR_TEST_CASE(device_changes_count_what_may_change_the_device) {
     fake_file_test_access::set_down(*test.files, false);
 }
 
-// Unsynced names chosen one by one: of the groups pending at the crash,
-// oldest first, those the policy names survive and no other does.
+// Of the groups pending at the crash, oldest first, those the policy names
+// survive and no other does.
 SEASTAR_TEST_CASE(selective_namespace_survivors_are_the_ones_named) {
     for (const std::uint64_t named :
          {std::uint64_t{0},
@@ -1337,8 +1329,7 @@ slow_writes(std::optional<fake_crash_policy> policy = std::nullopt) {
 }
 } // namespace
 
-// A flush covers the writes applied when it was asked for, not one still in
-// flight then: the device may take that write after its cache flush.
+// The device may take a write in flight after its cache flush.
 SEASTAR_TEST_CASE(a_flush_does_not_cover_a_write_in_flight_when_it_was_asked) {
     fixture test{config()};
     stable_file(test, "file", 'a');
@@ -1369,7 +1360,6 @@ SEASTAR_TEST_CASE(a_flush_does_not_cover_a_write_in_flight_when_it_was_asked) {
     BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
 }
 
-// A flush asked for after a write completed covers it.
 SEASTAR_TEST_CASE(a_flush_covers_a_write_completed_before_it_was_asked) {
     fixture test{config()};
     stable_file(test, "file", 'a');
@@ -1386,8 +1376,7 @@ SEASTAR_TEST_CASE(a_flush_covers_a_write_completed_before_it_was_asked) {
     BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'b'));
 }
 
-// A flush that completes late makes durable only what it covered, and never
-// undoes newer bytes or a newer size a later flush already made durable.
+// A late flush never undoes newer bytes or size a later flush made durable.
 SEASTAR_TEST_CASE(a_late_flush_keeps_what_a_newer_flush_made_durable) {
     seastar::chunked_vector<fault_rule> rules;
     rules.push_back(rule(
@@ -1428,9 +1417,7 @@ SEASTAR_TEST_CASE(a_late_flush_keeps_what_a_newer_flush_made_durable) {
     BOOST_CHECK_EQUAL(test.read("file", 4096), std::string(4096, 'd'));
 }
 
-// A truncation applied while a flush is in flight is not covered by it: the
-// flush makes the size and bytes it was asked for durable, and a crash keeps
-// them, not the truncation.
+// A crash keeps the size and bytes the flush was asked for, not the truncation.
 SEASTAR_TEST_CASE(a_flush_does_not_cover_a_truncation_applied_after_it) {
     seastar::chunked_vector<fault_rule> rules;
     rules.push_back(rule(
@@ -1462,9 +1449,8 @@ SEASTAR_TEST_CASE(a_flush_does_not_cover_a_truncation_applied_after_it) {
       std::string(4096, 'a') + std::string(4096, 'b'));
 }
 
-// A flush asked for through a handle opened for synchronized writes makes
-// nothing durable: what another handle wrote and did not flush stays
-// volatile, and no flush reaches the device.
+// What another handle wrote and did not flush stays volatile, and no flush
+// reaches the device.
 SEASTAR_TEST_CASE(a_flush_through_a_synchronized_handle_syncs_nothing) {
     fixture test{config()};
     stable_file(test, "file", 'a');
@@ -1492,9 +1478,8 @@ SEASTAR_TEST_CASE(a_flush_through_a_synchronized_handle_syncs_nothing) {
     BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
 }
 
-// A directory sync covers the names changed when it was asked for. A rename
-// asked for after a delayed sync, which completes first, stays unsynced: the
-// sync makes the name the rename replaced durable, and a crash keeps it.
+// A rename asked for after a delayed sync stays unsynced: a crash keeps the
+// name it replaced.
 SEASTAR_TEST_CASE(a_directory_sync_does_not_cover_a_rename_asked_after_it) {
     for (const bool cursor : {false, true}) {
         seastar::chunked_vector<fault_rule> rules;
@@ -1530,7 +1515,6 @@ SEASTAR_TEST_CASE(a_directory_sync_does_not_cover_a_rename_asked_after_it) {
     }
 }
 
-// A directory sync covers a rename completed before it was asked for.
 SEASTAR_TEST_CASE(a_directory_sync_covers_a_rename_completed_before_it) {
     fixture test{config()};
     test.create("a");
@@ -1546,9 +1530,7 @@ SEASTAR_TEST_CASE(a_directory_sync_covers_a_rename_completed_before_it) {
     BOOST_CHECK_EQUAL(test.read("b"), std::string(4096, 'a'));
 }
 
-// A crash while the device takes a write may leave any of its granules; with
-// every candidate kept, all of it and the size it reaches. A write through a
-// synchronized handle is torn by a crash as any other write is.
+// A synchronized handle's write is torn by a crash as any other write is.
 SEASTAR_TEST_CASE(selective_crash_may_keep_the_write_it_interrupted) {
     seastar::chunked_vector<fault_rule> rules;
     rules.push_back(
@@ -1569,10 +1551,8 @@ SEASTAR_TEST_CASE(selective_crash_may_keep_the_write_it_interrupted) {
     BOOST_CHECK_EQUAL(test.read("file", 4096), std::string(4096, 'b'));
 }
 
-// A crash may leave a write the device was still taking: with every
-// candidate kept, all of it; with half, a granule-by-granule mix of it and
-// what the file held, as for a completed write that was never flushed. A
-// default crash keeps none of it.
+// With half the candidates kept, a granule-by-granule mix; a default crash
+// keeps none of it.
 SEASTAR_TEST_CASE(selective_crash_may_keep_part_of_a_write_in_flight) {
     for (const auto percent :
          {std::uint8_t{0}, std::uint8_t{50}, std::uint8_t{100}}) {
@@ -1637,8 +1617,7 @@ SEASTAR_TEST_CASE(selective_crash_may_keep_part_of_a_write_in_flight) {
     }
 }
 
-// A crash may leave a file's size anywhere its unsynced writes took it: each
-// granule boundary past the synced end survives while its own draw keeps it.
+// Each granule boundary past the synced end survives on its own draw.
 SEASTAR_TEST_CASE(selective_crash_may_keep_an_intermediate_end) {
     std::set<std::uint64_t> sizes;
     for (std::uint64_t scope = 1; scope <= 32; ++scope) {
@@ -1663,11 +1642,8 @@ SEASTAR_TEST_CASE(selective_crash_may_keep_an_intermediate_end) {
     }));
 }
 
-// A device that forgets on a failed flush never makes what that flush
-// covered durable: a later flush, through a new handle, succeeds and leaves
-// it out, and no crash keeps it. It stays readable until the crash. A write
-// applied after the failed flush was asked for is not forgotten. A device
-// that keeps them lets the later flush make them durable.
+// What a failed flush covered stays readable until the crash, and no later
+// flush makes it durable.
 SEASTAR_TEST_CASE(a_failed_flush_that_forgets_is_not_repaired_by_a_later_one) {
     for (const auto mode :
          {fake_failed_flush::retain, fake_failed_flush::forget_file}) {
@@ -1712,9 +1688,7 @@ SEASTAR_TEST_CASE(a_failed_flush_that_forgets_is_not_repaired_by_a_later_one) {
     }
 }
 
-// A device that loses its cache on a failed flush loses every file's writes
-// not yet durable, not only the failed flush's file's; a write through a
-// synchronized handle was durable when it completed, and is kept.
+// A synchronized handle's write was durable when it completed, and is kept.
 SEASTAR_TEST_CASE(a_failed_flush_that_forgets_the_device_forgets_every_file) {
     for (const auto mode :
          {fake_failed_flush::forget_file, fake_failed_flush::forget_device}) {
@@ -1766,12 +1740,8 @@ SEASTAR_TEST_CASE(a_failed_flush_that_forgets_the_device_forgets_every_file) {
     }
 }
 
-// A failed flush that reverts makes what it covered read back at once as the
-// file's durable content, its size included when it covered every change of
-// the file. A later partial write over a reverted page starts from those
-// durable bytes, where under forget_file it starts from the forgotten ones
-// that stay readable; either way a later flush makes durable only what was
-// written after the failure, and the crash keeps that.
+// A reverting failed flush makes what it covered read back as durable content;
+// a later flush makes durable only what was written after it.
 SEASTAR_TEST_CASE(a_failed_flush_that_reverts_reads_back_durable_content) {
     for (const auto mode :
          {fake_failed_flush::forget_file, fake_failed_flush::revert}) {
@@ -1823,9 +1793,7 @@ SEASTAR_TEST_CASE(a_failed_flush_that_reverts_reads_back_durable_content) {
         checked(co_await test.drive(test.files->crash()));
         BOOST_CHECK_MESSAGE(
           test.read("file") == written, "mode " << static_cast<int>(mode));
-        // The page past the old end was forgotten either way: the reverted
-        // file never grew again, and the forgetting one keeps the size its
-        // later flush made durable with nothing durable there.
+        // The page past the old end was forgotten either way.
         BOOST_CHECK_MESSAGE(
           test.read("file", 4096)
             == (reverts ? std::string{} : std::string(4096, '\0')),
@@ -1833,8 +1801,6 @@ SEASTAR_TEST_CASE(a_failed_flush_that_reverts_reads_back_durable_content) {
     }
 }
 
-// The failed-flush mode is part of the recorded configuration: a replay
-// under another refuses before a backend is published.
 SEASTAR_TEST_CASE(failed_flush_mode_is_part_of_the_recorded_configuration) {
     auto configuration = config();
     configuration.failed_flush = fake_failed_flush::forget_device;
@@ -1860,7 +1826,6 @@ SEASTAR_TEST_CASE(failed_flush_mode_is_part_of_the_recorded_configuration) {
 }
 
 namespace {
-// A rule for the `occurrence`th operation at `point`, under its own id.
 fault_rule rule_at(
   std::uint64_t id,
   builtin_fault_point point,
@@ -1879,9 +1844,7 @@ fault_rule rule_at(
 }
 } // namespace
 
-// A flush asked for before a synchronized write grew the file, completing
-// after it, keeps the size the write made durable: the write was
-// acknowledged, and a crash keeps all of it.
+// A late flush keeps the size a later synchronized write made durable.
 SEASTAR_TEST_CASE(a_late_flush_keeps_the_size_a_synchronized_write_made) {
     seastar::chunked_vector<fault_rule> rules;
     rules.push_back(rule(
@@ -1919,10 +1882,8 @@ SEASTAR_TEST_CASE(a_late_flush_keeps_the_size_a_synchronized_write_made) {
     BOOST_CHECK_EQUAL(test.read("file", 4096), std::string(4096, 'c'));
 }
 
-// A flush that covers a truncation drops the durable bytes it cut, though a
-// write past the cut, applied while the flush was in flight, keeps the file
-// changed: once the file grows again, the cut range reads as zeros, never
-// as the bytes the truncation removed.
+// Once the file grows again, the cut range reads as zeros, never as the bytes
+// the truncation removed.
 SEASTAR_TEST_CASE(a_late_flush_drops_what_its_covered_truncation_cut) {
     seastar::chunked_vector<fault_rule> rules;
     rules.push_back(rule(
@@ -1961,9 +1922,7 @@ SEASTAR_TEST_CASE(a_late_flush_drops_what_its_covered_truncation_cut) {
     BOOST_CHECK_EQUAL(test.read("file", 4096), std::string(4096, '\0'));
 }
 
-// A write in flight that carries a delay is not laid by a crash, which
-// keeps every other candidate: the rule names writes the device takes at
-// its own pace.
+// A delayed write is taken at the device's own pace: a crash does not lay it.
 SEASTAR_TEST_CASE(selective_crash_does_not_lay_a_delayed_write) {
     seastar::chunked_vector<fault_rule> rules;
     rules.push_back(rule(
@@ -1992,8 +1951,6 @@ SEASTAR_TEST_CASE(selective_crash_does_not_lay_a_delayed_write) {
     BOOST_CHECK_EQUAL(test.read("file", 4096), std::string{});
 }
 
-// A write in flight past what the device can hold is not laid: the crash
-// commits, and the file keeps its synced size.
 SEASTAR_TEST_CASE(selective_crash_does_not_lay_a_write_the_device_cannot_hold) {
     fixture test{
       slow_writes(fake_crash_policy{.data_percent = 100, .eof_percent = 100})};
@@ -2023,9 +1980,7 @@ SEASTAR_TEST_CASE(selective_crash_does_not_lay_a_write_the_device_cannot_hold) {
     BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
 }
 
-// A flush asked for while a partial resize is prepared, between the
-// resize's completion and its commit, takes its cover then: the commit
-// cannot copy one, and the flush covers the size it was asked for at.
+// The commit cannot copy a cover: the flush covers the size it was asked at.
 SEASTAR_TEST_CASE(a_flush_asked_during_a_partial_resize_covers_what_was_then) {
     seastar::chunked_vector<fault_rule> rules;
     rules.push_back(rule(
@@ -2083,10 +2038,8 @@ SEASTAR_TEST_CASE(a_flush_asked_during_a_partial_resize_covers_what_was_then) {
       std::string(4096, 'a') + std::string(4096, 'a'));
 }
 
-// A synchronized write makes durable what it wrote when it completed, not
-// what a write applied after it, before its caller is answered, put in the
-// same pages; with a truncation pending, it makes durable what was applied
-// up to its own completion, and nothing applied after it.
+// Durable is what was applied up to the synchronized write's completion, not
+// what a later write put in the same pages.
 SEASTAR_TEST_CASE(a_synchronized_write_makes_durable_only_what_it_wrote) {
     for (const bool truncated : {false, true}) {
         fixture test{config()};
@@ -2105,9 +2058,8 @@ SEASTAR_TEST_CASE(a_synchronized_write_makes_durable_only_what_it_wrote) {
         if (truncated) checked(co_await test.drive(plain.truncate(4096)));
         const auto writes = fake_file_test_access::submitted(
           *test.files, fake_submission_kind::write);
-        // Both are asked for before either completes, the synchronized one
-        // first: both complete in one turn of the device, before either
-        // caller is answered.
+        // Both complete in one turn of the device, before either caller is
+        // answered.
         auto first = synced.write(runtime::file_position{}, payload('b'));
         auto second = plain.write(
           runtime::file_position{truncated ? 4096U : 0U}, payload('c'));
@@ -2132,10 +2084,8 @@ SEASTAR_TEST_CASE(a_synchronized_write_makes_durable_only_what_it_wrote) {
     }
 }
 
-// Under revert, a flush asked for before a failed flush reverted every
-// change it covered, completing after it, makes nothing of them durable,
-// their size included: the file stays clean at its durable size, and a
-// crash and a later flush leave it there.
+// A late flush makes nothing durable of what a reverting failed flush covered,
+// its size included.
 SEASTAR_TEST_CASE(a_late_flush_keeps_a_reverted_file_at_its_durable_size) {
     seastar::chunked_vector<fault_rule> rules;
     rules.push_back(rule_at(
@@ -2195,8 +2145,7 @@ SEASTAR_TEST_CASE(a_late_flush_keeps_a_reverted_file_at_its_durable_size) {
     BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
 }
 
-// A crash lays a write in flight far past a file's end, whatever lies
-// between: its walk of the pages up to it fits the work it reserved.
+// Its walk of the pages up to the write fits the work it reserved.
 SEASTAR_TEST_CASE(selective_crash_lays_a_write_in_flight_far_past_the_end) {
     auto configuration = slow_writes(
       fake_crash_policy{.data_percent = 100, .eof_percent = 100});
@@ -2228,9 +2177,7 @@ SEASTAR_TEST_CASE(selective_crash_lays_a_write_in_flight_far_past_the_end) {
     BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
 }
 
-// A write in flight that carries a torn or corrupting fault is a candidate
-// as any other, and lays what its fault lets it: a torn one its prefix, a
-// corrupting one its bytes with one bit flipped.
+// A torn write lays its prefix; a corrupting one its bytes, one bit flipped.
 SEASTAR_TEST_CASE(selective_crash_lays_a_faulted_write_with_its_fault) {
     for (const bool torn : {true, false}) {
         seastar::chunked_vector<fault_rule> rules;
@@ -2280,8 +2227,6 @@ SEASTAR_TEST_CASE(selective_crash_lays_a_faulted_write_with_its_fault) {
 }
 
 namespace {
-// Whether a replay of a run recorded under `recorded` refuses to make the
-// device under `replayed` before a backend is published.
 bool replay_refused(
   const fake_file_system_config& recorded,
   const fake_file_system_config& replayed) {
@@ -2300,10 +2245,8 @@ bool replay_refused(
 }
 } // namespace
 
-// Every field of the configuration that changes what the device does is
-// part of the recorded configuration: a replay whose space override differs
-// only in its inode counts, or whose crash policy differs only in the chance
-// it corrupts a write in flight, refuses before a backend is published.
+// Every field that changes what the device does is recorded: a replay differing
+// only in inode counts or corruption chance refuses.
 SEASTAR_TEST_CASE(
   space_override_inodes_are_part_of_the_recorded_configuration) {
     auto overridden = config();
@@ -2332,10 +2275,8 @@ SEASTAR_TEST_CASE(
     co_return;
 }
 
-// A device whose configuration sets no crash policy, a scope of one, no
-// zero-written spare, the retaining failed flush and no space override still
-// records it: a replay whose device differs only in its size refuses before a
-// backend is published.
+// A configuration that sets none of them still records it: a replay differing
+// only in device size refuses.
 SEASTAR_TEST_CASE(logical_capacity_is_part_of_the_recorded_configuration) {
     const auto recorded = config();
     auto larger = recorded;
@@ -2344,9 +2285,7 @@ SEASTAR_TEST_CASE(logical_capacity_is_part_of_the_recorded_configuration) {
     co_return;
 }
 
-// A crash may lay a write in flight with no fault of its own with one bit
-// flipped, by the policy's chance: at a chance of 100 the write it lays
-// differs from the write in exactly one bit, and at 0 it is the write.
+// At a chance of 100 the laid write differs in one bit; at 0 it is the write.
 SEASTAR_TEST_CASE(selective_crash_may_corrupt_a_write_in_flight) {
     for (const auto percent : {std::uint8_t{0}, std::uint8_t{100}}) {
         fixture test{slow_writes(

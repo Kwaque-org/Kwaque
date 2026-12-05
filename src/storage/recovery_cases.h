@@ -10,18 +10,14 @@
 
 namespace kwaque::storage {
 
-// Evidence about one item: a batch slot, where a PREPARE in the WAL and a
-// block in its segment may both name the same target position, or a byte
-// region of one file. Matching order matters: each predicate precedes the
-// ones it implies.
+// Evidence about one item: a batch slot or a byte region of one file.
+// Matching order matters: each predicate precedes the ones it implies.
 enum class recovery_predicate : std::uint8_t {
-    // The item is a byte region of one file, not a batch slot.
     region,
     // A resolved PREPARE in the WAL's classified content names the slot.
     prepare,
     // The PREPARE's segment is sealed and the slot starts at or after its
-    // sealed root: the end its seal chose left the slot out. The extent is
-    // cold, so no copy is read and nothing else holds.
+    // sealed root: the end its seal chose left the slot out.
     excluded,
     // A complete block starts at the slot, scanned before the segment's first
     // damage.
@@ -29,31 +25,24 @@ enum class recovery_predicate : std::uint8_t {
     // The slot lies inside pinned evidence, which is not scanned again.
     pinned,
     // The slot lies under a footer the walk found intact, before the first
-    // damage or after what restart filled, or inside pinned evidence. A
-    // slot the walk filled is not covered.
+    // damage or after what restart filled, or inside pinned evidence.
     covered,
-    // The PREPARE's target strictly increases within its segment in WAL
-    // order, as formation submits groups.
+    // The PREPARE's target strictly increases within its segment in WAL order.
     ordered,
     // Both copies agree: target, batch identity, original binding, length,
-    // and the child bytes, directly or by the XXH3-128 identity of each
-    // copy's exact child.
+    // and the child bytes.
     identical,
     // The claimed slot fits the layout: at or after the data start, and
     // never inside another object or a certified footer.
     placed,
     // Meaningful only with a PREPARE after the recovered boundary: the slot
-    // lies below the boundary restart publishes, every slot before it filled
-    // by an intact object or from the WAL, and a footer, found intact or
-    // derived, after it.
+    // lies below the boundary restart publishes, every slot before it filled.
     contiguous,
     // The region lies beyond a rotated WAL file's sealed end.
     slack,
     // The region starts at a damaged position of its file.
     damage,
-    // The region lies below what its file proves certified: a rotated WAL
-    // file's sealed prefix, a checkpoint, a published or recovering
-    // boundary, a sealed root, or a stamp an intact object carries.
+    // The region lies below what its file proves certified.
     certified,
     // The damaged region was filled again from the WAL at restart.
     filled,
@@ -74,25 +63,20 @@ enum class recovery_matcher : std::uint8_t {
 // nothing and changes no byte; actions on it are supplied separately.
 enum class recovery_classification : std::uint8_t {
     // Both copies agree under the recovered boundary, or the slot lies in
-    // pinned evidence. Pinned, the local data obligation is met; above the
-    // pin, it is met once restart has written the slot again, from the bytes
-    // it found identical to the PREPARE, flushed and published it.
+    // pinned evidence. Above the pin, the local data obligation is met once
+    // restart has written the slot again, flushed and published it.
     satisfied,
     // A footer-covered block whose PREPARE did not survive in the WAL's
     // classified content. Overlapped barriers make this ordinary.
     footer_only,
     // A PREPARE whose slot lies below the boundary restart publishes, after
-    // the recovered one: its block is written from the PREPARE, or, found
-    // intact and identical, written again, and is flushed before it is
-    // published.
+    // the recovered one: its block is written from the PREPARE and flushed
+    // before it is published.
     materialize,
-    // A PREPARE behind a slot nothing fills: it was never reported. Preserve
-    // it until a supplied resolution.
+    // A PREPARE behind a slot nothing fills: it was never reported.
     candidate,
-    // A PREPARE whose slot its segment's seal left out. The seal's decision
-    // discarded every candidate at or after its end, and its sealed root
-    // carried that out. Nothing local is owed, though the WAL holds the
-    // PREPARE until a cut passes it.
+    // A PREPARE whose slot its segment's seal left out. Nothing local is
+    // owed, though the WAL holds the PREPARE until a cut passes it.
     discarded,
     // A complete block after the recovered boundary: unresolved, never
     // readable merely because its checksums pass.
@@ -131,8 +115,8 @@ struct recovery_case final {
 // fails an assertion of some case: an impossible state.
 [[nodiscard]] std::span<const recovery_case> recovery_cases() noexcept;
 
-// The one case these parameters match. The evidence builders never produce
-// impossible parameters; doing so is an invariant violation.
+// The evidence builders never produce impossible parameters; doing so is
+// an invariant violation.
 [[nodiscard]] const recovery_case&
 classify_recovery(const recovery_parameters& parameters);
 
@@ -161,7 +145,6 @@ struct recovery_copy_identity final {
     segment_write_context target;
     model::batch_id id;
     model::producer_stream_binding binding;
-    // What the block made from it carries beside its child.
     segment_block_stamps stamps;
     runtime::wall_time max_record_time;
     byte_count child_bytes;

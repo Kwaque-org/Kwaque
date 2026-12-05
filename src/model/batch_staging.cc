@@ -33,7 +33,6 @@ codec::result<batch_staging_shape> make_batch_staging(
     }
     if (width == 0) return codec::failure(at(anchor, errc::resource_exhausted));
     // A fixed tail size packs tiny records and gives an exact backing equation.
-    // Reserve a single bounded descriptor array; no per-record container grows.
     auto count = std::min(
       cap.max_buffer_fragments.value(),
       1U + (cap.max_expanded_batch_bytes.value() - 1U) / width);

@@ -412,10 +412,9 @@ seastar::future<segment_barrier_targets> segment_barrier_history(
                   repeated.receipt && repeated.receipt->boundary() == first_cut
                     && inode().occurrences[flush_index] == targets.flush,
                   "same captured success issued another physical flush");
-                // The first flush covered every ordinary write completed
-                // before it began, and the second group's write may or may
-                // not have been among them. The later cut needs one more
-                // flush exactly when it was not.
+                // The second group's write may or may not have been among what
+                // the first flush covered; the later cut needs one more flush
+                // exactly when it was not.
                 const auto [completed, flushed]
                   = segment_writer_test_access::plain_writes(*writer);
                 const auto own_flush = flushed < completed ? 1U : 0U;
@@ -1091,8 +1090,7 @@ std::string segment_sealed_pointer(
   std::string active,
   local_footer_reference footer,
   local_root_reference retry) {
-    // Patch the independent common publication fixture, including its counted
-    // payload/padding. The footer and one root have fixed wire widths.
+    // The footer and one root have fixed wire widths.
     using storage::testing::put;
     put(active, 88, 2, 8);
     put(active, 96, 196, 4);
@@ -1117,12 +1115,9 @@ std::string segment_sealed_pointer(
     return active;
 }
 
-// A crashed process cannot issue new path operations against the recovered
-// filesystem. The session refuses them from the cut, once stopped, before the
-// crash is asked for: what the process's close starts between the cut and the
-// crash's effect would otherwise change the device after the cut. From the
-// crash's effect the device itself refuses every operation until it is
-// powered on, and invalidates the existing file and cursor handles.
+// A crashed process cannot issue new path operations: the session refuses them
+// from the cut, and from the crash's effect the device refuses every operation
+// until it is powered on.
 class crash_file_session final {
 public:
     using directory_cursor_type = fake_file_system::directory_cursor_type;
@@ -1526,14 +1521,9 @@ struct index_history_steps final {
     std::size_t began{0}, total{0};
 };
 
-// One sealed segment's index through a crash. The seal publishes the index,
-// or with `late` the segment is sealed without one and the index is named
-// afterwards. The process is cut after `cut` storage steps, or runs to its
-// end, and the device crashes. What a restart then finds must be a
-// publication that opens: still active, or sealed over the whole extent, and
-// a sealed one either names an index that is whole or names none, in which
-// case the data builds it again. Whatever was returned before the cut is
-// found. A bundle the crash left unnamed goes at the next open.
+// One sealed segment's index through a crash after `cut` storage steps: a
+// restart finds a publication that opens, naming an index that is whole or
+// none, and whatever was returned before the cut.
 seastar::future<index_history_steps> index_crash_history(
   environment& env,
   workload_budget& resources,
@@ -1668,7 +1658,6 @@ seastar::future<index_history_steps> index_crash_history(
               "an uninterrupted index history did not seal and name its "
               "index");
         }
-        // Fence the old process before crashing, then join all its children.
         session.stop();
         caller.request_abort();
         closing.emplace(writer->close());
@@ -1697,7 +1686,6 @@ seastar::future<index_history_steps> index_crash_history(
     }
     static_cast<void>(co_await drive.lifecycle(writer->close()));
     writer.reset();
-    // The old process is joined and closed: what follows is the next life's.
     files.power_on();
     take(failed.outcome());
 
@@ -1884,12 +1872,10 @@ seastar::future<> index_crash_histories(bool late) {
 }
 } // namespace
 
-// A crash at every storage step of a seal that publishes its segment's index.
 SEASTAR_TEST_CASE(sparse_index_fake_seal_every_crash_boundary) {
     co_await index_crash_histories(false);
 }
 
-// A crash at every storage step of naming an index after the seal.
 SEASTAR_TEST_CASE(sparse_index_fake_naming_every_crash_boundary) {
     co_await index_crash_histories(true);
 }

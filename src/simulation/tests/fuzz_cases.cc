@@ -542,10 +542,8 @@ public:
     auto& target = context.event_scheduler();
     scheduled_event_cleanup cleanup{target, ids};
 
-    // This corpus-selected path fills the bounded queue exactly, verifies that
-    // the next admission is rejected, and drains in caller-sized batches.  It
-    // consumes exactly the trace budget: one admission and one selection entry
-    // for each accepted event.
+    // This corpus-selected path consumes exactly the trace budget: one
+    // admission and one selection entry for each accepted event.
     if (
       input.size() > sizeof(std::uint64_t)
       && input[sizeof(std::uint64_t)] == 'S') {
@@ -606,10 +604,9 @@ public:
     for (std::size_t command = 0;
          command < fuzz_commands_max && !cursor.empty();
          ++command) {
-        // Existing events own their terminal credits. Keep enough free trace
-        // capacity for the next admission and all possible time advances;
-        // reaching the campaign budget ends a valid prefix, not a model
-        // failure.
+        // Keep free trace capacity for the next admission and all possible time
+        // advances; reaching the campaign budget ends a valid prefix, not a
+        // model failure.
         const auto headroom = static_cast<std::uint32_t>(model.pending() + 3U);
         auto trace_room = context.trace().reserve(
           headroom, headroom * canonical_entry_encoded_size);
@@ -1102,10 +1099,8 @@ struct file_command_observation final {
       });
 }
 
-// One command. A crash the command asked for, or one injected into one of
-// its operations, leaves the device down; nothing of the command runs on
-// after it returns, so the command that follows is the next life's, on the
-// device powered on again.
+// One command. A crash leaves the device down, so the command that follows is
+// the next life's, on the device powered on again.
 [[nodiscard]] file_command_observation execute_file_command(
   scheduler& events,
   fake_file_system& files,
@@ -1726,8 +1721,6 @@ file_history_model_rules(std::uint8_t profile) {
               }
               if (handles[slot]) {
                   try {
-                      // A close may repeat the handle's first failure. Once
-                      // a replay diverged, the divergence is the answer.
                       auto closed = wait_for(events, handles[slot]->close());
                       if (
                         !closed && !events.trace_failed()
@@ -1744,9 +1737,6 @@ file_history_model_rules(std::uint8_t profile) {
               std::rethrow_exception(failure);
           }
       });
-    // A crash above, asked for or injected into a write, left the device
-    // down; its handles are joined and closed, so what follows is the next
-    // life's.
     files.power_on();
     if (result.code != errc::success || !storage_matches(files, model)) {
         return mismatch(runtime::operation_kind::file);
@@ -2072,9 +2062,7 @@ network_fault_decision(runtime::fault_action action) {
     return *made;
 }
 
-// The dense byte-stream model remains independent of the fake network. This
-// small timeline adds only elapsed-progress bookkeeping around the existing
-// independent exact-rate solver; it never reads fake planner state.
+// The dense byte-stream model remains independent of the fake network.
 class network_transfer_model final {
 public:
     explicit network_transfer_model(std::size_t count)

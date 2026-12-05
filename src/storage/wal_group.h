@@ -41,11 +41,9 @@ struct wal_admission_member final {
     const wal_child_expectation* expected{nullptr};
 };
 
-// Bounded offered membership, not a WAL reservation. Reserve its metadata
-// before adding exact, already admitted children. The consumer freezes this
-// owner by moving it; input aliases and their reservations stay with execution.
-// Retain the separately admitted segment/original alias before offering the
-// WAL child. The supplied target context/pins belong to that enclosing owner.
+// Bounded offered membership, not a WAL reservation. The consumer freezes
+// this owner by moving it; input aliases and their reservations stay with
+// execution.
 class wal_group final {
 public:
     [[nodiscard]] static runtime::result<wal_group>
@@ -55,9 +53,8 @@ public:
     wal_group& operator=(wal_group&&) = delete;
     wal_group(const wal_group&) = delete;
     wal_group& operator=(const wal_group&) = delete;
-    // `target_certified_end` is where the target segment's durable bytes
-    // ended when the member's group froze, which its PREPARE states: on the
-    // target's alignment, from its data start to the member's final target.
+    // `target_certified_end` is on the target's alignment, from its data
+    // start to the member's final target.
     [[nodiscard]] runtime::result<void> append(
       admitted_wal_batch,
       wal_child_expectation,

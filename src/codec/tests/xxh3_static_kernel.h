@@ -5,9 +5,8 @@
 
 namespace kwaque::codec::testing {
 
-// xxHash's own XXH3-64, compiled for the build's baseline processor, never
-// through the run-time dispatcher. Comparing it with the dispatched value
-// checks the kernel the dispatcher selected.
+// xxHash's own XXH3-64 compiled for the baseline processor, never through the
+// dispatcher.
 [[nodiscard]] std::uint64_t
 static_kernel_xxh3_64(const void* data, std::size_t size) noexcept;
 

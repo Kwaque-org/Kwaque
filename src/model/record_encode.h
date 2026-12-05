@@ -6,10 +6,7 @@
 namespace kwaque::model::detail {
 
 // Internal composition for a batch's supplied relative coordinates. The owner
-// admits input and staging, checks coordinates and keeps partial output
-// private. size must be computed from these same fields/value; appending can
-// suspend or fail after earlier fields, and never publishes or rolls back that
-// staging.
+// admits input and staging; size must be computed from these same fields/value.
 seastar::future<codec::result<record_sizes>> record_size_with_fields(
   record_fields fields,
   const record& value,

@@ -18,12 +18,9 @@
 
 namespace kwaque::storage {
 
-// Closes the recovered WAL head as a finished plan calls for: a writer made
-// for the recovered head activates a successor whose predecessor cursor is
-// the head's classified content end, after the head's fresh barrier. The old
-// head is never resumed, written or truncated; the files holding unresolved
-// candidates stay in the chain. A plan with any stopped scope permits no
-// mutation, so nothing runs.
+// The old head is never resumed, written or truncated: a successor whose
+// predecessor cursor is the head's classified content end is activated after
+// the head's fresh barrier. A plan with any stopped scope runs nothing.
 template<runtime::file_system_backend Backend, typename Owner>
 seastar::future<runtime::result<void>> activate_recovered_wal(
   wal_writer<Backend, Owner>& writer,
@@ -36,9 +33,8 @@ seastar::future<runtime::result<void>> activate_recovered_wal(
       wal.action != recovery_plan_action::activate_successor || !wal.predecessor
       || wal.chain.empty())
         co_return runtime::failure(detail::path_error(errc::invalid_argument));
-    // The files the scan found are the ones the shard still holds, and the
-    // writer continues that chain by name. One it cannot name in full has
-    // more files than a shard may hold: what pins them is resolved first.
+    // One the writer cannot name in full has more files than a shard may hold:
+    // what pins them is resolved first.
     if (wal.chain.files() != wal.chain_files) {
         auto refused = detail::path_error(errc::resource_exhausted);
         static_cast<void>(refused.add_context(
@@ -51,26 +47,12 @@ seastar::future<runtime::result<void>> activate_recovered_wal(
       *wal.predecessor, wal.chain, work);
 }
 
-// Everything a ready plan establishes before the shard is ready: each
-// recovered segment's tail written, its fresh flush and recovering
-// publication, and the WAL head's successor. They change disjoint state,
-// each segment's own file and publication and the control's WAL head, and
-// the successor leaves every PREPARE a tail is read from where it was. A
-// crash after any subset of their effects leaves a store the next restart
-// recovers to the same boundaries, so neither has to wait for the other,
-// and both run at once. Admission is refused at once, never waited for: a
-// publication refused beside the others waits for one of them to end and is
-// published again, but the successor is activated once. So when the writer
-// admits from what the publications' `budget` admits from
-// (wal_writer::shares_admission_with), the publications run first and are
-// joined, and only then is the successor activated, which then meets none
-// of their holdings; one order among those running at once allows, so the
-// crash argument holds unchanged. Each runs under its own cooperative work
-// on `abort`. Both are joined before returning; a publication failure is
-// returned first, then the successor's.
-// A plan that activates no successor, a WAL never activated, is refused
-// before anything starts: its segments are published alone. The shard is
-// ready only once this succeeds with every publication complete.
+// The recovered segments' tails, flushes and recovering publications, and the
+// WAL head's successor, change disjoint state: a crash after any subset of
+// them recovers to the same boundaries, so they run at once. When the writer
+// shares admission with the publications' `budget`, the publications are
+// joined first, since the successor is activated once. The shard is ready
+// only once this succeeds with every publication complete.
 template<
   runtime::monotonic_clock Clock,
   runtime::file_system_backend Backend,

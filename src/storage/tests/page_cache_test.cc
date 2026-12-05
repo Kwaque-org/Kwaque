@@ -45,8 +45,7 @@ using value_index = cache_index<std::uint64_t, value>;
 using loaded = runtime::result<value>;
 using fetched = runtime::result<cache_ref<value>>;
 
-// A join as a future of its own, for a case that holds several at once. The
-// object joined is used only before the first suspension.
+// The object joined is used only before the first suspension.
 seastar::future<fetched>
 joining(value_slot& place, seastar::abort_source& caller) {
     co_return co_await place.join(caller);
@@ -72,7 +71,6 @@ seastar::future<> with_budget(Func body) {
           {.tasks = 8, .bytes = byte_count{4_MiB}, .handles = 1},
           bytes::testing::charge};
         co_await body(budget);
-        // Everything a cache was charged went back with its last holder.
         BOOST_CHECK_EQUAL(budget.snapshot().tasks, 0U);
         BOOST_CHECK_EQUAL(budget.snapshot().bytes, 0U);
     } catch (...) {
@@ -94,8 +92,7 @@ std::unique_ptr<page_cache> make_cache(
     return std::move(*made);
 }
 
-// A cache for `body`, stopped whatever becomes of it. Whatever `body` made
-// of the cache's is gone by then.
+// A cache for `body`, stopped whatever becomes of it.
 template<typename Func>
 seastar::future<> with_cache(
   Func body,
@@ -135,7 +132,6 @@ bool boom(seastar::future<T>& settled) {
         return false;
     }
 }
-// Loads a value at once.
 void fill(
   page_cache& cache,
   value_slot& place,
@@ -156,13 +152,11 @@ void fill(
     BOOST_REQUIRE(load.has_value());
     std::move(*load).publish(loaded);
 }
-// A loader for a fetch that must find its value loaded or loading.
 seastar::future<loaded> never_loads(seastar::abort_source&) {
     BOOST_ERROR("a fetch started a second load");
     return seastar::make_ready_future<loaded>(
       runtime::failure(failed(errc::invalid_argument)));
 }
-// One load in a test's hands: it counts its calls and ends when told.
 struct held_load final {
     seastar::promise<loaded> outcome;
     std::uint32_t calls{0};
@@ -190,7 +184,6 @@ SEASTAR_TEST_CASE(page_cache_is_admitted_once_for_its_capacity) {
                 page_cache_config{
                   .capacity = byte_count{1_MiB}, .load_slots = slots}),
               errc::invalid_argument));
-        // More than its budget has.
         BOOST_CHECK(is(
           page_cache::make(
             budget, page_cache_config{.capacity = byte_count{64_MiB}}),
@@ -203,14 +196,12 @@ SEASTAR_TEST_CASE(page_cache_is_admitted_once_for_its_capacity) {
             const auto admitted = budget.snapshot();
             BOOST_CHECK_EQUAL(admitted.tasks, 1U);
             BOOST_CHECK_GE(admitted.bytes, 1_MiB);
-            // What it caches is counted inside that one admission.
             value_slot place;
             fill(*cache, place, byte_count{64_KiB}, 1);
             BOOST_CHECK_GT(cache->snapshot().bytes, 64_KiB);
             BOOST_CHECK_EQUAL(budget.snapshot().tasks, admitted.tasks);
             BOOST_CHECK_EQUAL(budget.snapshot().bytes, admitted.bytes);
             co_await cache->stop();
-            // Stopped, it holds nothing of its own, and its slot is empty.
             BOOST_CHECK(place.empty());
             BOOST_CHECK_EQUAL(cache->snapshot().bytes, 0U);
         }
@@ -226,14 +217,11 @@ SEASTAR_TEST_CASE(page_cache_value_is_reached_through_its_own_slot_alone) {
               auto load = first.lead(cache, byte_count{4_KiB});
               BOOST_REQUIRE(load.has_value());
               BOOST_CHECK(first.loading() && !first.empty());
-              // Nothing is borrowed from a load in flight.
               BOOST_CHECK(!first.get());
               std::move(*load).publish(7);
           }
           BOOST_CHECK(!first.loading() && !first.empty());
-          // Another object's slot does not reach it.
           BOOST_CHECK(second.empty() && !second.get());
-          // A hit holds the one value there is.
           auto held = first.get();
           const auto again = first.get();
           BOOST_REQUIRE(held && again);
@@ -241,7 +229,6 @@ SEASTAR_TEST_CASE(page_cache_value_is_reached_through_its_own_slot_alone) {
           BOOST_CHECK(&*held == &*again);
           const auto charged = cache.snapshot().bytes;
           {
-              // Every copy of a holder holds it.
               const auto copied = held;
               cache_ref<value> assigned;
               assigned = copied;
@@ -251,11 +238,9 @@ SEASTAR_TEST_CASE(page_cache_value_is_reached_through_its_own_slot_alone) {
               BOOST_CHECK(first.empty() && !first.get());
               BOOST_CHECK_EQUAL(*copied, 7U);
           }
-          // The slot let it go, and it is still what it was for its holders.
           BOOST_CHECK_EQUAL(*held, 7U);
           BOOST_CHECK(&*held == &*again);
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, charged);
-          // A slot that let its value go loads another.
           fill(cache, first, byte_count{4_KiB}, 8);
           BOOST_CHECK_EQUAL(*first.get(), 8U);
           BOOST_CHECK_EQUAL(*held, 7U);
@@ -272,11 +257,9 @@ SEASTAR_TEST_CASE(page_cache_index_answers_from_the_key_at_or_below) {
           for (const std::uint64_t key : {20U, 10U, 30U})
               fill(cache, places, key, byte_count{4_KiB}, key * 10);
           BOOST_CHECK(!places.empty());
-          // Another object's index holds none of them.
           BOOST_CHECK(other.empty() && !other.floor(most));
           BOOST_CHECK(!places.get(15) && !places.get(0) && !places.get(most));
           BOOST_CHECK_EQUAL(*places.get(20), 200U);
-          // Before the first key there is nothing.
           BOOST_CHECK(!places.floor(0) && !places.floor(9));
           struct probe final {
               std::uint64_t key;
@@ -294,12 +277,9 @@ SEASTAR_TEST_CASE(page_cache_index_answers_from_the_key_at_or_below) {
               BOOST_REQUIRE(found);
               BOOST_CHECK_EQUAL(*found, expected.found);
           }
-          // One load a key.
           BOOST_CHECK(is(
             places.lead(cache, 20, byte_count{4_KiB}), errc::already_exists));
           {
-              // A key still loading answers nothing, and no key below it
-              // answers for it.
               auto load = places.lead(cache, 25, byte_count{4_KiB});
               BOOST_REQUIRE(load.has_value());
               BOOST_CHECK(places.loading(25) && !places.loading(20));
@@ -308,7 +288,6 @@ SEASTAR_TEST_CASE(page_cache_index_answers_from_the_key_at_or_below) {
               std::move(*load).publish(250);
           }
           BOOST_CHECK_EQUAL(*places.floor(27), 250U);
-          // A key let go of is no longer found, and the one below answers.
           places.drop(20);
           places.drop(21);
           BOOST_CHECK(!places.get(20));
@@ -332,7 +311,6 @@ SEASTAR_TEST_CASE(page_cache_index_lets_go_from_a_key_upwards) {
               return [from](const value& last) noexcept { return last < from; };
           };
           {
-              // Entries of growing length, one after another.
               value_index places;
               std::vector<std::uint64_t> bases;
               std::uint64_t end = 0;
@@ -345,11 +323,8 @@ SEASTAR_TEST_CASE(page_cache_index_lets_go_from_a_key_upwards) {
                   BOOST_CHECK(covered(places, offset));
               for (auto from = end + 10; from-- > 0;) {
                   places.truncate(from, ends_before(from));
-                  // The entry that holds `from` went with everything above.
                   for (auto offset = from; offset < end; ++offset)
                       BOOST_CHECK(!covered(places, offset));
-                  // The entry below stayed if it ends there, which it does
-                  // where the next one began.
                   const bool boundary = from == end
                                         || std::find(
                                              bases.begin(), bases.end(), from)
@@ -381,7 +356,6 @@ SEASTAR_TEST_CASE(page_cache_index_lets_go_from_a_key_upwards) {
               places.truncate(25, ends_before(25));
               BOOST_CHECK(covered(places, 10));
               BOOST_CHECK(!places.loading(11) && !places.get(41));
-              // Its load ends for nobody, and nothing keeps the value.
               std::move(*load).publish(20);
               BOOST_CHECK(!places.get(11));
           }
@@ -406,14 +380,11 @@ SEASTAR_TEST_CASE(page_cache_index_lets_its_entries_go_in_steps) {
           auto load = places.lead(cache, entries, byte_count{512});
           BOOST_REQUIRE(load.has_value());
           auto waiting = joining(places, entries, caller);
-          // The object is closed with two values held and a load in flight.
           co_await places.clear_gently();
           BOOST_CHECK(places.empty());
-          // What nothing held is given back; what is held is what it was.
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, 3 * each);
           BOOST_CHECK_EQUAL(*first, 0U);
           BOOST_CHECK_EQUAL(*last, entries - 1);
-          // The load ends for those waiting on it, and nothing keeps it.
           std::move(*load).publish(entries);
           {
               const auto settled = co_await std::move(waiting);
@@ -425,7 +396,6 @@ SEASTAR_TEST_CASE(page_cache_index_lets_its_entries_go_in_steps) {
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, each);
           last.reset();
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, 0U);
-          // It is an index like any other afterwards.
           fill(cache, places, 5, byte_count{512}, 50);
           BOOST_CHECK_EQUAL(*places.get(5), 50U);
       },
@@ -437,21 +407,17 @@ SEASTAR_TEST_CASE(
     co_await with_cache(
       [](workload_budget&, page_cache& cache) -> seastar::future<> {
           value_slot small, large;
-          // The whole cost is taken before the load does anything: the
-          // bytes asked for and the entry itself.
+          // The whole cost is taken before the load does anything.
           auto loading = small.lead(cache, byte_count{4_KiB});
           BOOST_REQUIRE(loading.has_value());
           const auto resident = cache.snapshot().bytes;
           BOOST_CHECK_GT(resident, 4_KiB);
-          // It is the same when the value is there.
           std::move(*loading).publish(1);
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, resident);
           const auto entry = resident - 4_KiB;
-          // The charge is the bytes asked for and the same entry each time.
           fill(cache, large, byte_count{64_KiB}, 2);
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, resident + 64_KiB + entry);
           {
-              // A value its object let go of stays charged while it is held.
               const auto held = large.get();
               BOOST_REQUIRE(held);
               large.drop();
@@ -460,9 +426,7 @@ SEASTAR_TEST_CASE(
                 cache.snapshot().bytes, resident + 64_KiB + entry);
               BOOST_CHECK_EQUAL(*held, 2U);
           }
-          // Its last holder gave it back.
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, resident);
-          // A value nothing holds goes back when its object lets go.
           small.drop();
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, 0U);
           BOOST_CHECK_EQUAL(cache.snapshot().loads, 2U);
@@ -484,7 +448,6 @@ SEASTAR_TEST_CASE(page_cache_evicts_what_was_not_used_again_for_room) {
           add(0);
           const auto each = cache.snapshot().bytes;
           const auto shell = each - backing.value();
-          // As many as fit, each waiting in the small queue.
           while (cache.snapshot().bytes + each <= capacity)
               add(slots.size());
           const auto full = slots.size();
@@ -492,7 +455,6 @@ SEASTAR_TEST_CASE(page_cache_evicts_what_was_not_used_again_for_room) {
           BOOST_CHECK_EQUAL(cache.snapshot().small_bytes, full * each);
           BOOST_CHECK_EQUAL(cache.snapshot().main_bytes, 0U);
           BOOST_CHECK_EQUAL(cache.snapshot().evicted, 0U);
-          // The oldest is held, and the next was used twice since.
           const auto held = slots[0]->get();
           BOOST_REQUIRE(held);
           BOOST_CHECK(slots[1]->get() && slots[1]->get());
@@ -508,8 +470,6 @@ SEASTAR_TEST_CASE(page_cache_evicts_what_was_not_used_again_for_room) {
           const auto evicted = cache.snapshot().evicted;
           BOOST_CHECK_GE(evicted, 1U);
           BOOST_CHECK_LE(cache.snapshot().bytes, capacity);
-          // A value that went is remembered: its entry stays, charged for
-          // itself alone.
           BOOST_CHECK_EQUAL(cache.snapshot().remembered, evicted);
           BOOST_CHECK_EQUAL(
             cache.snapshot().bytes, before + each - evicted * (each - shell));
@@ -520,7 +480,6 @@ SEASTAR_TEST_CASE(page_cache_evicts_what_was_not_used_again_for_room) {
           BOOST_CHECK_EQUAL(*slots[2]->get(), 2U);
           BOOST_CHECK_EQUAL(cache.snapshot().main_bytes, 2 * each);
           BOOST_CHECK_LE(cache.snapshot().bytes, capacity);
-          // Nothing was refused on the way.
           BOOST_CHECK_EQUAL(cache.snapshot().refused, 0U);
           co_return;
       },
@@ -558,8 +517,7 @@ SEASTAR_TEST_CASE(page_cache_refuses_what_it_cannot_make_room_for) {
           for (auto& held : slots)
               holders.push_back(held->get());
           const auto full = cache.snapshot().bytes;
-          // Every value is in use: nothing is evicted, the load is refused
-          // before any work, and nothing changed.
+          // Every value is in use: nothing is evicted, the load is refused.
           BOOST_CHECK(is(place.lead(cache, backing), errc::queue_full));
           BOOST_CHECK(place.empty());
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, full);
@@ -567,8 +525,7 @@ SEASTAR_TEST_CASE(page_cache_refuses_what_it_cannot_make_room_for) {
           BOOST_CHECK_EQUAL(cache.snapshot().refused, 3U);
           for (std::size_t n = 0; n < slots.size(); ++n)
               BOOST_CHECK_EQUAL(*holders[n], n);
-          // One is let go of, wherever it stands in the queue, and the next
-          // load has its room.
+          // One is let go of, wherever it stands in the queue.
           holders.back().reset();
           fill(cache, place, backing, 9);
           BOOST_CHECK_EQUAL(*place.get(), 9U);
@@ -593,7 +550,6 @@ SEASTAR_TEST_CASE(page_cache_keeps_a_value_for_the_readers_still_to_come) {
           };
           add(0);
           const auto each = cache.snapshot().bytes;
-          // A value that is waited for waits in the main queue.
           BOOST_CHECK_EQUAL(cache.snapshot().main_bytes, each);
           BOOST_CHECK_EQUAL(cache.snapshot().small_bytes, 0U);
           while (cache.snapshot().bytes + each <= capacity)
@@ -601,7 +557,6 @@ SEASTAR_TEST_CASE(page_cache_keeps_a_value_for_the_readers_still_to_come) {
           const auto full = slots.size();
           BOOST_REQUIRE_GE(full, 8U);
           BOOST_CHECK_EQUAL(cache.snapshot().main_bytes, full * each);
-          // Its reader has come for every value but the oldest.
           for (std::size_t n = 1; n < full; ++n)
               BOOST_CHECK_EQUAL(*slots[n]->get(), n);
           add(100);
@@ -611,10 +566,8 @@ SEASTAR_TEST_CASE(page_cache_keeps_a_value_for_the_readers_still_to_come) {
           BOOST_CHECK(slots[1]->empty());
           BOOST_CHECK(!slots[2]->empty());
           BOOST_CHECK_EQUAL(cache.snapshot().evicted, 1U);
-          // What leaves the main queue is not remembered.
           BOOST_CHECK_EQUAL(cache.snapshot().remembered, 0U);
           BOOST_CHECK_EQUAL(cache.snapshot().main_bytes, full * each);
-          // Its reader comes, and finds it.
           BOOST_CHECK_EQUAL(*slots[0]->get(), 0U);
           // It has its place in the order like the others from then on: the
           // next room comes from the oldest ahead of it.
@@ -623,7 +576,6 @@ SEASTAR_TEST_CASE(page_cache_keeps_a_value_for_the_readers_still_to_come) {
           BOOST_CHECK(!slots[0]->empty());
           BOOST_CHECK_EQUAL(cache.snapshot().evicted, 2U);
           BOOST_CHECK_EQUAL(cache.snapshot().refused, 0U);
-          // A value nobody was announced for waits in the small queue.
           value_slot read;
           fill(cache, read, backing, 7);
           BOOST_CHECK_EQUAL(cache.snapshot().small_bytes, each);
@@ -635,8 +587,6 @@ SEASTAR_TEST_CASE(page_cache_keeps_a_value_for_the_readers_still_to_come) {
 SEASTAR_TEST_CASE(page_cache_makes_room_among_values_that_hold_nothing) {
     co_await with_cache(
       [](workload_budget&, page_cache& cache) -> seastar::future<> {
-          // A value that holds no bytes frees none when it is evicted: its
-          // entry is all it costs. Room is made all the same.
           const auto capacity = cache.snapshot().capacity;
           std::vector<std::unique_ptr<value_slot>> slots;
           for (std::uint64_t n = 0; n < 200; ++n) {
@@ -661,7 +611,6 @@ SEASTAR_TEST_CASE(page_cache_load_it_cannot_take_is_shared_under_its_reader) {
           BOOST_CHECK(
             is(place.lead(cache, byte_count{64_KiB}), errc::out_of_range));
           {
-              // A reservation that cannot hold the load funds none.
               auto narrow = budget.try_reserve(byte_count{4_KiB});
               BOOST_REQUIRE(narrow.has_value());
               BOOST_CHECK(is(
@@ -673,10 +622,8 @@ SEASTAR_TEST_CASE(page_cache_load_it_cannot_take_is_shared_under_its_reader) {
             budget.try_reserve(byte_count{256_KiB}).value()};
           auto load = place.lead(cache, byte_count{64_KiB}, reader->share());
           BOOST_REQUIRE(load.has_value());
-          // The cache is charged nothing for it.
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, 0U);
           BOOST_CHECK_EQUAL(cache.snapshot().uncached, 1U);
-          // It is one load all the same: whoever arrives waits for it.
           BOOST_CHECK(place.loading());
           BOOST_CHECK(is(
             place.lead(cache, byte_count{64_KiB}, reader->share()),
@@ -687,7 +634,6 @@ SEASTAR_TEST_CASE(page_cache_load_it_cannot_take_is_shared_under_its_reader) {
           reader.reset();
           BOOST_CHECK_EQUAL(budget.snapshot().tasks, 2U);
           std::move(*load).publish(9);
-          // It is told to those waiting and kept by nothing.
           BOOST_CHECK(place.empty());
           auto one = co_await std::move(first);
           auto other = co_await std::move(second);
@@ -699,10 +645,8 @@ SEASTAR_TEST_CASE(page_cache_load_it_cannot_take_is_shared_under_its_reader) {
           one->reset();
           BOOST_CHECK_EQUAL(**other, 9U);
           BOOST_CHECK_EQUAL(budget.snapshot().tasks, 2U);
-          // The reservation goes back with the last holder.
           other->reset();
           BOOST_CHECK_EQUAL(budget.snapshot().tasks, 1U);
-          // The next request loads again.
           BOOST_CHECK(is(co_await place.join(caller), errc::not_found));
       },
       128_KiB);
@@ -713,14 +657,12 @@ SEASTAR_TEST_CASE(page_cache_load_is_started_once_and_shared) {
       [](workload_budget&, page_cache& cache) -> seastar::future<> {
           value_index places;
           seastar::abort_source caller;
-          // Nothing is there to wait for.
           BOOST_CHECK(is(co_await places.join(3, caller), errc::not_found));
           auto load = places.lead(cache, 3, byte_count{4_KiB});
           BOOST_REQUIRE(load.has_value());
           auto first = joining(places, 3, caller);
           auto second = joining(places, 3, caller);
           BOOST_CHECK(!first.available() && !second.available());
-          // Whoever arrives during the load finds it and starts no other.
           BOOST_CHECK(
             is(places.lead(cache, 3, byte_count{4_KiB}), errc::already_exists));
           BOOST_CHECK_EQUAL(cache.snapshot().loads, 1U);
@@ -730,13 +672,10 @@ SEASTAR_TEST_CASE(page_cache_load_is_started_once_and_shared) {
           const auto other = co_await std::move(second);
           BOOST_REQUIRE(one.has_value() && other.has_value());
           BOOST_CHECK_EQUAL(**one, 30U);
-          // What they hold is the one value, and the one the index answers
-          // with from now on.
           BOOST_CHECK(&**one == &**other);
           const auto hit = places.get(3);
           BOOST_REQUIRE(hit);
           BOOST_CHECK(&*hit == &**one);
-          // A caller that asks once it is ready waits for nothing.
           auto ready = joining(places, 3, caller);
           BOOST_CHECK(ready.available());
           const auto late = co_await std::move(ready);
@@ -758,7 +697,6 @@ SEASTAR_TEST_CASE(page_cache_failed_load_is_told_to_everyone_and_not_kept) {
               auto first = joining(place, caller);
               auto second = joining(place, caller);
               std::move(*load).fail(failed(errc::corrupt_data));
-              // The entry left its slot at once.
               BOOST_CHECK(place.empty());
               {
                   const auto settled = co_await std::move(first);
@@ -769,7 +707,6 @@ SEASTAR_TEST_CASE(page_cache_failed_load_is_told_to_everyone_and_not_kept) {
                   BOOST_CHECK(is(settled, errc::corrupt_data));
               }
           }
-          // Nothing remembers the failure, and its bytes are back.
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, 0U);
           BOOST_CHECK_EQUAL(cache.snapshot().small_bytes, 0U);
           BOOST_CHECK(is(co_await place.join(caller), errc::not_found));
@@ -787,7 +724,6 @@ SEASTAR_TEST_CASE(page_cache_failed_load_is_told_to_everyone_and_not_kept) {
               }
           }
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, 0U);
-          // The next request loads again.
           fill(cache, place, byte_count{4_KiB}, 5);
           BOOST_CHECK_EQUAL(*place.get(), 5U);
           BOOST_CHECK_EQUAL(cache.snapshot().loads, 3U);
@@ -803,7 +739,6 @@ SEASTAR_TEST_CASE(page_cache_waiter_that_leaves_leaves_alone) {
           auto load = place.lead(cache, byte_count{4_KiB});
           BOOST_REQUIRE(load.has_value());
           const auto charged = cache.snapshot().bytes;
-          // A caller already released does not wait.
           BOOST_CHECK(is(co_await place.join(gone), errc::aborted));
           BOOST_CHECK_EQUAL(cache.snapshot().waits, 0U);
           auto first = joining(place, staying);
@@ -813,10 +748,8 @@ SEASTAR_TEST_CASE(page_cache_waiter_that_leaves_leaves_alone) {
               const auto settled = co_await std::move(second);
               BOOST_CHECK(is(settled, errc::aborted));
           }
-          // The load goes on for the other, and for whoever comes next.
           BOOST_CHECK(place.loading() && !first.available());
           auto third = joining(place, staying);
-          // Waiting costs the cache nothing.
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, charged);
           BOOST_CHECK_EQUAL(cache.snapshot().waits, 3U);
           std::move(*load).publish(4);
@@ -878,11 +811,9 @@ SEASTAR_TEST_CASE(page_cache_load_takes_any_number_of_callers) {
               const auto waited = cache.snapshot().waits;
               std::vector<seastar::future<fetched>> waiting;
               waiting.reserve(callers);
-              // Every third caller leaves before the load ends.
               for (std::size_t n = 0; n < callers; ++n)
                   waiting.push_back(
                     joining(places, 9, n % 3 == 0 ? leaving : caller));
-              // None was refused, and none cost the cache a byte.
               BOOST_CHECK_EQUAL(cache.snapshot().waits, waited + callers);
               BOOST_CHECK_EQUAL(cache.snapshot().bytes, charged);
               BOOST_CHECK_EQUAL(cache.snapshot().loads, succeeds ? 1U : 2U);
@@ -907,7 +838,6 @@ SEASTAR_TEST_CASE(page_cache_load_takes_any_number_of_callers) {
               }
               BOOST_CHECK_EQUAL(left, (callers + 2) / 3);
               BOOST_CHECK_EQUAL(told, callers - (callers + 2) / 3);
-              // A value is kept once and a failure not at all.
               BOOST_CHECK_EQUAL(
                 cache.snapshot().bytes, succeeds ? charged : std::uint64_t{0});
               places.drop(9);
@@ -926,14 +856,12 @@ SEASTAR_TEST_CASE(page_cache_fetch_loads_once_as_the_caches_own_work) {
           auto first = places.fetch(
             cache, 7, byte_count{4_KiB}, load.loader(), asked);
           BOOST_CHECK(places.loading(7) && !first.available());
-          // Whoever misses meanwhile waits for that load.
           auto second = places.fetch(
             cache, 7, byte_count{4_KiB}, never_loads, staying);
           auto third = places.fetch(
             cache, 7, byte_count{4_KiB}, never_loads, staying);
           BOOST_CHECK_EQUAL(cache.snapshot().loads, 1U);
           BOOST_CHECK_EQUAL(cache.snapshot().waits, 3U);
-          // The caller that asked for it leaves, alone.
           asked.request_abort();
           {
               const auto settled = co_await std::move(first);
@@ -949,7 +877,6 @@ SEASTAR_TEST_CASE(page_cache_fetch_loads_once_as_the_caches_own_work) {
               BOOST_CHECK(&**one == &**other);
           }
           BOOST_CHECK_EQUAL(load.calls, 1U);
-          // The value is the index's now: a fetch is a hit, at once.
           auto hit = places.fetch(
             cache, 7, byte_count{4_KiB}, never_loads, staying);
           BOOST_CHECK(hit.available());
@@ -958,7 +885,6 @@ SEASTAR_TEST_CASE(page_cache_fetch_loads_once_as_the_caches_own_work) {
               BOOST_REQUIRE(settled.has_value());
               BOOST_CHECK_EQUAL(**settled, 70U);
           }
-          // A caller already released asks for nothing.
           {
               const auto settled = co_await places.fetch(
                 cache, 8, byte_count{4_KiB}, never_loads, asked);
@@ -997,8 +923,7 @@ SEASTAR_TEST_CASE(page_cache_fetch_runs_a_bounded_number_of_loads) {
           auto second = places.fetch(
             cache, 2, byte_count{4_KiB}, two.loader(), caller);
           BOOST_CHECK(places.loading(1) && places.loading(2));
-          // Both slots are taken: the next two wait for one, with nothing
-          // charged and nothing started.
+          // Both slots are taken: the next two wait for one.
           const auto charged = cache.snapshot().bytes;
           auto third = places.fetch(
             cache, 3, byte_count{4_KiB}, three.loader(), caller);
@@ -1007,8 +932,6 @@ SEASTAR_TEST_CASE(page_cache_fetch_runs_a_bounded_number_of_loads) {
           BOOST_CHECK(!places.loading(3) && !places.loading(4));
           BOOST_CHECK_EQUAL(cache.snapshot().loads, 2U);
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, charged);
-          // A reader waiting for a slot leaves, and nothing was started for
-          // it.
           leaving.request_abort();
           {
               const auto settled = co_await std::move(fourth);
@@ -1063,7 +986,6 @@ SEASTAR_TEST_CASE(page_cache_fetch_at_capacity_is_still_one_load) {
           BOOST_CHECK(!places.loading(3));
           BOOST_CHECK_EQUAL(cache.snapshot().loads, 2U);
           BOOST_CHECK_EQUAL(three.calls, 0U);
-          // A slot is given back: the key is loaded once, for both.
           three.outcome.set_value(value{30});
           one.outcome.set_value(value{10});
           {
@@ -1080,8 +1002,6 @@ SEASTAR_TEST_CASE(page_cache_fetch_at_capacity_is_still_one_load) {
           }
           BOOST_CHECK_EQUAL(three.calls, 1U);
           BOOST_CHECK_EQUAL(cache.snapshot().loads, 3U);
-          // The slot that load held is free for another key, which is led
-          // once and joined like any other.
           auto fourth = places.fetch(
             cache, 4, byte_count{4_KiB}, four.loader(), caller);
           BOOST_CHECK(places.loading(4));
@@ -1186,7 +1106,6 @@ SEASTAR_TEST_CASE(page_cache_fetch_tells_everyone_why_a_load_failed) {
           }
           BOOST_CHECK(place.empty());
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, 0U);
-          // Nothing remembers a failure: the next fetch loads again.
           held_load again;
           auto retried = place.fetch(
             cache, byte_count{4_KiB}, again.loader(), caller);
@@ -1231,7 +1150,6 @@ SEASTAR_TEST_CASE(page_cache_fetch_is_funded_by_its_reader_without_room) {
               BOOST_REQUIRE(one.has_value() && other.has_value());
               BOOST_CHECK_EQUAL(**one, 64U);
               BOOST_CHECK(&**one == &**other);
-              // It is nobody's but theirs.
               BOOST_CHECK(place.empty());
           }
           BOOST_CHECK_EQUAL(load.calls, 1U);
@@ -1261,8 +1179,6 @@ SEASTAR_TEST_CASE(page_cache_charges_a_load_what_its_value_turns_out_to_hold) {
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, admitted + 8_KiB);
           BOOST_REQUIRE(led->resize(byte_count{1_KiB}).has_value());
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, admitted - 3_KiB);
-          // More than the cache keeps in one value: refused, and nothing
-          // changed.
           const auto refused = cache.snapshot().refused;
           BOOST_CHECK(is(led->resize(byte_count{512_KiB}), errc::out_of_range));
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, admitted - 3_KiB);
@@ -1270,7 +1186,6 @@ SEASTAR_TEST_CASE(page_cache_charges_a_load_what_its_value_turns_out_to_hold) {
           // Held before it holds a value: what was given of it early stays
           // charged when its object lets go of it.
           auto early = led->hold();
-          // No value yet, and no way to one but to ask.
           BOOST_CHECK(early && early.value() == nullptr);
           std::move(*led).publish(value{7});
           BOOST_REQUIRE(early.value() != nullptr);
@@ -1282,8 +1197,7 @@ SEASTAR_TEST_CASE(page_cache_charges_a_load_what_its_value_turns_out_to_hold) {
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, 0U);
 
           // A value that says what it holds is charged that when its load
-          // ends, whatever it was admitted for: as much as one admitted
-          // for exactly that.
+          // ends, whatever it was admitted for.
           seastar::abort_source caller;
           cache_slot<sized> priced, exact, large;
           const auto loads = [](std::uint64_t holds) {
@@ -1303,8 +1217,7 @@ SEASTAR_TEST_CASE(page_cache_charges_a_load_what_its_value_turns_out_to_hold) {
           BOOST_REQUIRE(same.has_value());
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, 2 * kept);
           std::move(*same).publish(sized{2_KiB});
-          // One that holds more than the cache keeps is not kept: its load
-          // has failed, and everyone is told.
+          // One that holds more than the cache keeps is not kept.
           {
               const auto settled = co_await large.fetch(
                 cache, byte_count{1_KiB}, loads(512_KiB), caller);
@@ -1335,15 +1248,13 @@ SEASTAR_TEST_CASE(page_cache_prefetch_takes_what_it_needs_or_is_dropped) {
           value_index places;
           seastar::abort_source caller;
           held_load load;
-          // Started for nobody. The one load slot is taken, and the key is
-          // loading.
+          // Started for nobody.
           BOOST_CHECK(
             places.prefetch(cache, 5, byte_count{1_KiB}, load.loader()));
           BOOST_CHECK(places.loading(5) && places.holds(5) && !places.holds(6));
           const auto charged = cache.snapshot().bytes;
           BOOST_CHECK(charged != 0);
-          // The same key again, and another key while no slot is free:
-          // dropped, and nothing changed.
+          // The same key again, and another while no slot is free: dropped.
           BOOST_CHECK(
             !places.prefetch(cache, 5, byte_count{1_KiB}, never_loads));
           BOOST_CHECK(
@@ -1351,7 +1262,6 @@ SEASTAR_TEST_CASE(page_cache_prefetch_takes_what_it_needs_or_is_dropped) {
           BOOST_CHECK(!places.holds(6));
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, charged);
           BOOST_CHECK_EQUAL(cache.snapshot().loads, 1U);
-          // A reader that comes for it joins the load that was started.
           auto joined = places.fetch(
             cache, 5, byte_count{1_KiB}, never_loads, caller);
           load.outcome.set_value(value{50});
@@ -1369,8 +1279,7 @@ SEASTAR_TEST_CASE(page_cache_prefetch_takes_what_it_needs_or_is_dropped) {
             !places.prefetch(cache, 5, byte_count{1_KiB}, never_loads));
           BOOST_CHECK(!places.holds(6));
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, charged);
-          // One nobody waited for is an entry like any other, there for
-          // whoever comes.
+          // One nobody waited for is an entry like any other.
           held_load other;
           BOOST_CHECK(
             places.prefetch(cache, 7, byte_count{1_KiB}, other.loader()));
@@ -1424,17 +1333,13 @@ SEASTAR_TEST_CASE(page_cache_held_value_survives_every_eviction) {
               BOOST_CHECK_EQUAL(**got, key * 10);
           }
           BOOST_CHECK_EQUAL(*populated, 3U);
-          // Two of the three are held while everything else passes through.
           auto held = places.get(1);
           auto kept = places.get(2);
           BOOST_REQUIRE(held && kept);
           co_await churn(100);
           BOOST_CHECK_EQUAL(*populated, 203U);
           BOOST_CHECK_GT(cache.snapshot().evicted, 0U);
-          // What nothing held went.
           BOOST_CHECK(!places.get(0));
-          // What is held is what it was and where its object finds it: a
-          // reader that comes for it loads nothing.
           BOOST_CHECK_EQUAL(*held, 10U);
           BOOST_CHECK_EQUAL(*kept, 20U);
           {
@@ -1445,14 +1350,12 @@ SEASTAR_TEST_CASE(page_cache_held_value_survives_every_eviction) {
               const auto found = places.floor(2, false);
               BOOST_CHECK(found && &*found == &*kept);
           }
-          // A value that went loads again when it is asked for.
           {
               const auto got = co_await get(0);
               BOOST_REQUIRE(got.has_value());
               BOOST_CHECK_EQUAL(**got, 0U);
           }
           BOOST_CHECK_EQUAL(*populated, 204U);
-          // Let go of, a value goes like any other, and loads again.
           kept.reset();
           co_await churn(1000);
           BOOST_CHECK(!places.get(2));
@@ -1525,8 +1428,6 @@ SEASTAR_TEST_CASE(page_cache_serves_many_readers_under_pressure) {
           value_index places;
           std::uint64_t served = 0, left = 0, failures = 0;
           std::uint64_t pressed = 0, unexpected = 0;
-          // A load is the cache's and may outlive whoever asked for it, so
-          // its loader owns what it counts in.
           const auto started = seastar::make_lw_shared<std::uint64_t>(0);
           const auto loads = [started](std::uint64_t key) {
               return [started,
@@ -1580,7 +1481,6 @@ SEASTAR_TEST_CASE(page_cache_serves_many_readers_under_pressure) {
           BOOST_CHECK_GT(served, 0U);
           BOOST_CHECK_GT(left, 0U);
           BOOST_CHECK_GT(failures, 0U);
-          // Far fewer loads than reads, and room was made again and again.
           BOOST_CHECK_LT(*started, readers * rounds);
           BOOST_CHECK_GT(cache.snapshot().evicted, 0U);
           // The object is closed. A load a reader left behind is still the
@@ -1641,13 +1541,10 @@ SEASTAR_TEST_CASE(page_cache_stop_joins_loads_and_tells_every_waiter) {
             const auto settled = co_await std::move(second);
             BOOST_CHECK(is(settled, errc::closed));
         }
-        // It let every value go. One something holds is what it was, and
-        // stays charged until that lets go.
         BOOST_CHECK(ready.empty() && idle.empty() && loading.empty());
         BOOST_CHECK_EQUAL(*held, 3U);
         BOOST_CHECK_EQUAL(cache->snapshot().bytes, each);
         BOOST_CHECK_EQUAL(cache->snapshot().small_bytes, 0U);
-        // Nothing starts after it.
         {
             const auto settled = co_await places.fetch(
               *cache, 2, byte_count{4_KiB}, never_loads, caller);
@@ -1665,15 +1562,13 @@ SEASTAR_TEST_CASE(page_cache_stop_joins_loads_and_tells_every_waiter) {
 }
 
 // A reader that waits for a slot is still in the cache: the stop ends its
-// wait and does not return before the reader has left, so a cache destroyed
-// when its stop returns is not one a reader is about to look into.
+// wait and does not return before the reader has left.
 SEASTAR_TEST_CASE(page_cache_stop_joins_a_reader_waiting_for_a_slot) {
     co_await with_budget([](workload_budget& budget) -> seastar::future<> {
         auto cache = make_cache(budget, 1_MiB, 1);
         value_slot loading;
         value_index places;
         seastar::abort_source caller;
-        // A load the cache runs, which ends when the cache stops.
         seastar::promise<loaded> outcome;
         seastar::optimized_optional<seastar::abort_source::subscription> asked;
         auto first = loading.fetch(
@@ -1693,7 +1588,6 @@ SEASTAR_TEST_CASE(page_cache_stop_joins_a_reader_waiting_for_a_slot) {
               return outcome.get_future();
           },
           caller);
-        // The one slot is taken: this reader waits for it.
         auto second = places.fetch(
           *cache, 1, byte_count{4_KiB}, never_loads, caller);
         co_await cache->stop();
@@ -1712,9 +1606,7 @@ SEASTAR_TEST_CASE(page_cache_stop_joins_a_reader_waiting_for_a_slot) {
 }
 
 // A load its owner leads, as a writer fills a value over time, is not one a
-// reader's request waits for: the reader is told there is no room for the
-// value as the cache's own, at once, also when the owner's load began while
-// the reader waited for its turn.
+// reader's request waits for.
 SEASTAR_TEST_CASE(page_cache_fetch_does_not_wait_for_a_load_its_owner_leads) {
     co_await with_cache(
       [](workload_budget&, page_cache& cache) -> seastar::future<> {
@@ -1775,8 +1667,7 @@ SEASTAR_TEST_CASE(page_cache_stop_settles_ten_thousand_waiters) {
         auto cache = make_cache(budget, 1_MiB, 3);
         value_index places;
         seastar::abort_source caller;
-        // A load that ends when the cache stops and not before. It is the
-        // cache's, so its loader owns what it counts in.
+        // A load that ends when the cache stops and not before.
         const auto started = seastar::make_lw_shared<std::uint32_t>(0);
         const auto loads = [started] {
             return [started](
@@ -1821,9 +1712,7 @@ SEASTAR_TEST_CASE(page_cache_stop_settles_ten_thousand_waiters) {
         BOOST_CHECK_EQUAL(cache->snapshot().loads, 3U);
         BOOST_CHECK_EQUAL(cache->snapshot().waits, joined);
         co_await cache->stop();
-        // Nobody is left waiting. Whoever waited on a load is told what
-        // the stopped load returned, and whoever waited for a slot that
-        // the cache is closed.
+        // Nobody is left waiting.
         std::size_t told = 0, closed = 0, other = 0;
         for (auto& pending : waiting) {
             const auto settled = co_await std::move(pending);
@@ -1837,7 +1726,6 @@ SEASTAR_TEST_CASE(page_cache_stop_settles_ten_thousand_waiters) {
         BOOST_CHECK_EQUAL(other, 0U);
         BOOST_CHECK_EQUAL(told, joined);
         BOOST_CHECK_EQUAL(closed, callers - joined);
-        // No load was started for any of them.
         BOOST_CHECK_EQUAL(*started, 3U);
         BOOST_CHECK_EQUAL(cache->snapshot().loads, 3U);
         BOOST_CHECK(places.empty());
@@ -1859,13 +1747,10 @@ SEASTAR_TEST_CASE(page_cache_entry_outlives_its_object_for_those_holding_it) {
           BOOST_REQUIRE(load.has_value());
           auto waiting = joining(*places, 3, caller);
           const auto charged = cache.snapshot().bytes;
-          // The object goes with a value held and a load in flight. Only
-          // the value nothing held is given back.
           places.reset();
           BOOST_CHECK_EQUAL(cache.snapshot().bytes, charged - unheld);
           BOOST_CHECK_EQUAL(cache.snapshot().small_bytes, 0U);
           BOOST_CHECK_EQUAL(*held, 10U);
-          // The load ends for those waiting on it, and nothing keeps it.
           std::move(*load).publish(30);
           auto loaded = co_await std::move(waiting);
           BOOST_REQUIRE(loaded.has_value());
@@ -1893,7 +1778,6 @@ SEASTAR_TEST_CASE(page_cache_bytes_outlive_the_cache_until_they_are_released) {
         auto waiting = joining(pending, caller);
         co_await cache->stop();
         cache.reset();
-        // The capacity stays admitted while anything is charged to it.
         BOOST_CHECK_EQUAL(budget.snapshot().tasks, 1U);
         BOOST_CHECK_EQUAL(*held, 3U);
         BOOST_CHECK(ready.empty() && pending.loading());
@@ -1903,7 +1787,6 @@ SEASTAR_TEST_CASE(page_cache_bytes_outlive_the_cache_until_they_are_released) {
             BOOST_REQUIRE(settled.has_value());
             BOOST_CHECK_EQUAL(**settled, 4U);
         }
-        // A value that outlived its cache is kept by nothing.
         BOOST_CHECK(pending.empty());
         BOOST_CHECK_EQUAL(budget.snapshot().tasks, 1U);
         held.reset();
@@ -2005,7 +1888,6 @@ SEASTAR_TEST_CASE(page_cache_fetch_that_cannot_allocate_keeps_nothing) {
             BOOST_CHECK_EQUAL(starved, 0U);
             BOOST_CHECK_EQUAL(rounds, 1U);
 #endif
-            // Nothing remembers that memory ran short.
             const auto settled
               = places.fetch(cache, 5, byte_count{4_KiB}, never_loads, caller)
                   .get();
@@ -2017,10 +1899,7 @@ SEASTAR_TEST_CASE(page_cache_fetch_that_cannot_allocate_keeps_nothing) {
 
 #if !defined(SEASTAR_DEFAULT_ALLOCATOR)
 // Waiting in the cache allocates nothing: a caller that joins a load in
-// flight allocates what one answered at once does, and so does a caller that
-// waits for a load slot and is then let in, beside one that found a slot
-// free; a caller that leaves its wait for a slot allocates nothing as it
-// leaves. Counted by Seastar's allocator once every path has run once.
+// flight allocates what one answered at once does.
 SEASTAR_TEST_CASE(page_cache_waits_allocate_nothing) {
     co_await with_cache(
       [](workload_budget&, page_cache& cache) -> seastar::future<> {

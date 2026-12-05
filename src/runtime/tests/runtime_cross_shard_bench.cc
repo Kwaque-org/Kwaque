@@ -42,9 +42,7 @@ struct local_borrow : invocation_fixture {};
 struct remote_borrow : invocation_fixture {};
 
 // Both paths retain the same callable/tuple through the same native submit
-// operation. Setup and result validation are outside the measurement window.
-// The native harness reports origin-shard allocation/task counters; remote
-// counters are not aggregated. Time covers the complete round trip.
+// operation. Time covers the complete round trip.
 template<bool Wrapped, bool Suspends>
 seastar::future<std::size_t> sample(unsigned target, bool measured) {
     if (target >= seastar::this_smp_shard_count()) {

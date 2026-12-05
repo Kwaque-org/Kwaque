@@ -706,7 +706,6 @@ constexpr std::array descriptors{
 static_assert(descriptors_are_valid());
 
 [[nodiscard]] consteval bool label_values_are_valid() {
-    // Each value appears once and passes `valid`.
     const auto valid_set = [](auto values, auto valid) {
         for (std::size_t index = 0; index < values.size(); ++index) {
             if (!valid(values[index])) {
@@ -745,8 +744,7 @@ static_assert(label_values_are_valid());
 }
 
 // Every group a broker shard registers has a budget its descriptors fit, and
-// the budgets fit the shard's share of the scrape caps after Seastar's own
-// metrics and the build information series.
+// the budgets fit the shard's share of the scrape caps.
 [[nodiscard]] consteval bool budgets_hold() {
     std::size_t families = metric_native_families + metric_io_queue_families
                            + metric_build_info_families;

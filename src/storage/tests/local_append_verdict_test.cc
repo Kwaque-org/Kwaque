@@ -13,9 +13,7 @@ using S = local_segment_state;
 using E = local_earlier_state;
 using V = local_append_verdict;
 
-// Every combination of placement, WAL state, segment state and how the
-// earlier groups of its segment were published matches exactly one case,
-// and every case is reached.
+// Every case is reached.
 TEST(LocalAppendVerdictTest, EveryStateMatchesOneCase) {
     std::map<std::string_view, unsigned> hits;
     unsigned impossible = 0;
@@ -68,7 +66,6 @@ TEST(LocalAppendVerdictTest, WalPlacedTakesTheFirstBarrier) {
     EXPECT_EQ(verdict(P::wal, W::failed, S::dropped), V::uncertain);
 }
 
-// A segment-placed group has only its segment's barrier.
 TEST(LocalAppendVerdictTest, SegmentPlacedTakesItsBarrier) {
     EXPECT_EQ(verdict(P::segment, W::none, S::frozen), V::wait);
     EXPECT_EQ(verdict(P::segment, W::none, S::submitted), V::wait);
@@ -77,8 +74,7 @@ TEST(LocalAppendVerdictTest, SegmentPlacedTakesItsBarrier) {
     EXPECT_EQ(verdict(P::segment, W::none, S::dropped), V::not_written);
 }
 
-// Without the WAL's answer nothing is decided; a proven refusal is
-// not_written, an unproven one uncertain.
+// A proven refusal is not_written, an unproven one uncertain.
 TEST(LocalAppendVerdictTest, UnacceptedWaitsForTheAnswer) {
     EXPECT_EQ(verdict(P::wal, W::deciding, S::frozen), V::wait);
     EXPECT_EQ(verdict(P::wal, W::refused, S::frozen), V::wait);

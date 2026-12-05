@@ -25,12 +25,10 @@ concept timer_service = requires(
 };
 
 // A service accepts independent concurrent waits. Each accepted wait resolves
-// exactly once. stop() prevents new waits, resolves or drains every accepted
-// wait, and completes before the service is destroyed.
+// exactly once.
 
-// Relative waits share one overflow rule and delegate to the backend's single
-// absolute-deadline primitive. Backends must schedule past/now deadlines rather
-// than returning an inline completion.
+// Backends must schedule past/now deadlines rather than returning an inline
+// completion.
 template<monotonic_clock Clock, timer_service Service>
 [[nodiscard]] seastar::future<result<void>> sleep_for(
   Service& service,

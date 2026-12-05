@@ -17,11 +17,11 @@ namespace kwaque::bytes {
 inline constexpr byte_count max_builder_total_bytes{max_buffer_bytes};
 
 struct fragmented_buffer_builder_config final {
-    // Size of the first allocation. Later allocations grow geometrically from
-    // here so a stream of tiny appends cannot produce a fragment per append.
+    // Later allocations grow geometrically from here, so tiny appends cannot
+    // produce a fragment each.
     byte_count initial_fragment_bytes{byte_count{512}};
-    // Absolute ceiling on any single allocation. Growth stops here and long
-    // appends continue into further fragments instead of one huge allocation.
+    // Absolute ceiling on any single allocation; long appends continue in
+    // further fragments.
     byte_count max_fragment_bytes{byte_count{128_KiB}};
     byte_count max_total_bytes{byte_count{64_MiB}};
     // Bounds backing allocations retained by tails and zero-copy published
@@ -34,25 +34,19 @@ struct fragmented_buffer_builder_config final {
     bool operator==(const fragmented_buffer_builder_config&) const = default;
 };
 
-// The only surface that mutates buffer content. It accumulates owned storage
-// and publishes it exactly once through finish(), after which the bytes are
-// immutable.
+// The only surface that mutates buffer content; finish() publishes it once,
+// after which the bytes are immutable.
 class fragmented_buffer_builder final {
 public:
     using fragment_type = seastar::temporary_buffer<char>;
 
     // A donated fragment at or below this size is copied into spare tail
-    // capacity instead of becoming its own link, trading a small copy for a
-    // shorter fragment list. Fixed rather than configured: packing is a
-    // deterministic property of the builder, and the copy is bounded again by
-    // whatever tail capacity actually exists.
+    // capacity instead of becoming its own link.
     static constexpr byte_count pack_copy_threshold{4_KiB};
 
     fragmented_buffer_builder();
     explicit fragmented_buffer_builder(fragmented_buffer_builder_config config);
-    // Moves reset the source, which becomes finished. A memberwise move would
-    // leave its byte total and tail accounting behind with no fragments to
-    // match, so it would report content it no longer holds.
+    // Moves reset the source, which becomes finished.
     fragmented_buffer_builder(fragmented_buffer_builder&& other) noexcept;
     fragmented_buffer_builder&
     operator=(fragmented_buffer_builder&& other) noexcept;
@@ -74,37 +68,26 @@ public:
         return fragments_.size();
     }
     [[nodiscard]] bool finished() const noexcept { return finished_; }
-    // Unused bytes in the current tail allocation.
     [[nodiscard]] byte_count tail_capacity() const noexcept;
 
-    // Copies bytes in, filling spare tail capacity first and then allocating
-    // further fragments. A long append is split across fragments rather than
-    // triggering one oversized allocation.
-    //
-    // Accepts any contiguous range of chars, so strings, string views, vectors,
-    // and arrays all convert. A character array is refused because its span
-    // would include the terminator; say which bytes you mean.
+    // Copies bytes in, filling spare tail capacity first, then further
+    // fragments. A character array is refused because its span would include
+    // the terminator.
     [[nodiscard]] result<void> append(std::span<const char> bytes);
     template<std::size_t N>
     result<void> append(const char (&literal)[N]) = delete;
 
-    // Copies external storage into frozen builder ownership. External
-    // temporary buffers may have writable aliases, so zero-copy publication is
-    // reserved for append_buffer() of an already-published Kwaque buffer.
-    // Rejects a fragment above max_fragment_bytes before allocating or changing
-    // the builder. Use append() to split a longer contiguous byte range.
+    // Copies external storage into frozen builder ownership. Rejects a fragment
+    // above max_fragment_bytes before changing the builder.
     [[nodiscard]] result<void>
     append_fragment_copy(const fragment_type& fragment);
-    // Copy at most pack_copy_threshold bytes from complete leading fragments
-    // into existing mutable tail room, then splice the remaining owners.
-    // No new payload backing is allocated. Rejection or allocation failure
-    // leaves both byte sequences unchanged; success empties the source.
+    // Copy at most pack_copy_threshold bytes into existing tail room, then
+    // splice the remaining owners. Failure leaves both unchanged; success
+    // empties the source.
     [[nodiscard]] result<void> append_buffer(fragmented_buffer&& other);
 
-    // Transfer exactly count complete leading fragment owners without copying
-    // payload or creating aliases. Success removes that prefix from source;
-    // rejection/allocation failure leaves both owners unchanged. Descriptor
-    // storage can be reserved once before a caller performs bounded batches.
+    // Transfer exactly count complete leading fragment owners without copying.
+    // Success removes that prefix from source; failure leaves both unchanged.
     [[nodiscard]] result<void>
     append_fragments(fragmented_buffer& source, item_count count);
 
@@ -112,20 +95,17 @@ public:
     // max_fragment_bytes.
     [[nodiscard]] result<void> reserve(byte_count bytes);
 
-    // Reserve descriptor storage before bounded splices. This does not add
-    // bytes or fragments. The caller admits the allocation and any migration
-    // of existing descriptors; an empty builder has no migration work.
+    // Reserve descriptor storage before bounded splices; adds no bytes or
+    // fragments.
     [[nodiscard]] result<void> reserve_fragments(item_count count);
 
-    // Zero-copy, of bytes already appended: an append writes only past them,
-    // so they never change, and the share outlives the builder and whatever
-    // it publishes.
+    // Zero-copy, of bytes already appended: they never change, and the share
+    // outlives the builder.
     [[nodiscard]] result<fragmented_buffer>
     share(byte_count offset, byte_count length);
 
-    // Publishes the accumulated bytes. One-way: the builder holds nothing
-    // afterwards and every later append, reserve, or finish reports closed. The
-    // descriptor storage transfers directly, without allocating at publication.
+    // Publishes the accumulated bytes without allocating. One-way: every later
+    // append, reserve, or finish reports closed.
     [[nodiscard]] result<fragmented_buffer> finish();
 
 private:
@@ -140,7 +120,7 @@ private:
     [[nodiscard]] result<void> grow_tail(std::uint64_t requested);
     void grow_tail_unchecked(std::uint64_t requested);
     // Insert before sealing the old tail, so allocation failure changes no
-    // existing presentation. Callers have checked fragment/backing bounds.
+    // existing presentation.
     void push_fragment(
       fragmented_buffer::owned_fragment fragment, std::uint64_t used);
     // Trims the tail allocation to the bytes actually written so donated

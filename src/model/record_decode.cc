@@ -59,10 +59,8 @@ codec::result<bytes::buffer_allocation_cost> slice_cost(
 
 namespace detail {
 
-// One concrete decode owner. Its private model construction follows complete
-// field/extent validation; no public unchecked constructor or decoder registry
-// is exposed. Partial field owners remain here so the outer transaction can
-// drain them in its own frame even after allocation failure.
+// One concrete decode owner. Partial field owners remain here so the outer
+// transaction can drain them in its own frame even after allocation failure.
 template<bool Scan>
 class record_decoder final {
 public:
@@ -78,8 +76,6 @@ public:
     std::optional<field_type> header_value;
     byte_count output_metadata;
 
-    // Transfer the result fields, keeping this owner available for residual
-    // accounting and cleanup of any remaining temporary fields.
     [[nodiscard]] auto release_result() & noexcept {
         if constexpr (Scan) {
             layout.fields = fields;
@@ -183,8 +179,7 @@ public:
         if (*count > cap.value())
             co_return codec::failure(
               at(errc::resource_exhausted, coordinates, count_at));
-        // Even empty names with null values require two framing bytes. This is
-        // checked before allocating the one exact header descriptor array.
+        // Even empty names with null values require two framing bytes.
         if (*count > input.bytes_remaining().value() / 2U) {
             co_return codec::failure(at(
               errc::malformed_data,
@@ -331,8 +326,7 @@ private:
               byte_count{body_offset.value() + input.bytes_consumed().value()},
               length};
             auto left = length.value();
-            // Skip bounded portions even within one large fragment. No field
-            // buffer, deleter promotion or header container is created here.
+            // Skip bounded portions even within one large fragment.
             do {
                 const auto n = std::min(
                   {left,
@@ -399,9 +393,8 @@ private:
         }
     }
 
-    // This helper owns a field's admission/transfer, not an integer coroutine.
-    // The scalar itself is synchronous; partial ownership is kept in the
-    // enclosing state before an awaited operation can fail or observe abort.
+    // Partial ownership is kept in the enclosing state before an awaited
+    // operation can fail or observe abort.
     seastar::future<codec::result<void>> read_nullable(
       fragmented_buffer_parser& input,
       std::optional<field_type>& output,

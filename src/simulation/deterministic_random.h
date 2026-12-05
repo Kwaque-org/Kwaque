@@ -192,10 +192,9 @@ private:
 
 static_assert(runtime::random_source<sequential_random_source>);
 
-// Identity octets from their own domain. The stable ID names the environment
-// that mints and the occurrence its incarnation and shard, so environments
-// given different incarnations never mint the same identity, and draws in
-// other domains never move one.
+// Identity octets from their own domain: environments given different
+// incarnations never mint the same identity, and draws in other domains never
+// move one.
 class identity_entropy final {
 public:
     explicit identity_entropy(sequential_random_source stream) noexcept

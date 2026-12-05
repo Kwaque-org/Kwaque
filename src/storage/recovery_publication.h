@@ -36,9 +36,7 @@ struct recovery_read_bound final {
     bool operator==(const recovery_read_bound&) const = default;
 };
 // Reads stop at the smaller of the supplied visible end and the recovered
-// boundary's covered end, and never before the segment's logical origin.
-// Candidates and the suffix lie after the boundary, so they stay outside
-// reads; without a supplied end nothing is readable.
+// boundary's covered end; without a supplied end nothing is readable.
 [[nodiscard]] recovery_read_bound bound_recovered_reads(
   model::range_logical_end origin,
   model::range_logical_end recovered,
@@ -67,44 +65,21 @@ struct recovered_publications final {
     std::size_t retried{0};
 };
 struct recovered_publication_limits final {
-    // Segments flushed and published at once. A job holds one recovered
-    // writer's metadata operation, not an append workspace, and concurrent
-    // flushes share the block layer's cache flushes, so the most allowed run.
+    // Segments flushed and published at once; concurrent flushes share the
+    // block layer's cache flushes.
     std::uint32_t jobs{maximum_recovery_jobs};
     [[nodiscard]] runtime::result<void> validate() const noexcept;
 };
 
 // Establishes fresh durability for every recovered segment whose classified
 // prefix will seed evidence, then publishes it as recovering. A ready plan
-// only: first one writing pass (detail::run_recovery_tail_pass(),
-// recovery_writes::rewrite) over the tails of the `publish_recovering`
-// segments that have anything to write, which reads their PREPAREs again
-// from `wal` over the union of their spans and writes what each tail walk
-// filled below the boundary, and every slot after the recovered boundary
-// that a PREPARE names and that it found intact again, verified again as it
-// is written (the same boundary, or wrong_context). A segment whose tail
-// failed fails with that failure and is not tried; a failed read of the WAL
-// fails every segment of the pass, each as the WAL's (`wal_failed`). Then
-// each segment is opened as the inventory found it, gets one new flush of
-// its data file, and only after that succeeded a recovering publication
-// pinning its recovered boundary, never below its pin: a publication reads
-// no WAL. That flush covers the pass's writes and the merge's, which wrote
-// again the runs before that boundary that a PREPARE names and that it found
-// intact, and completed before the merge returned; a segment whose merge
-// write failed fails with that failure and is not tried.
-// `retain` segments are not touched. Surviving bytes prove no earlier flush,
-// so nothing is published on them alone. A failed or uncertain flush or
-// publication leaves that segment as published before and the result
-// incomplete: the shard stays out of ready, nothing it holds can seed a
-// checkpoint or reclamation, and the next restart classifies it again. Up to
-// `limits.jobs` segments run at once (detail::run_recovery_jobs), each with
-// its own cooperative work; the caller's work is polled before each, and an
-// abort fails the call. A segment refused admission beside another job waits
-// for a job to end and is published again; a refusal met alone is its
-// outcome, the one a single job would meet.
-// `visible` are the owner's supplied visible ends; each outcome's read bound
-// honours them. The plan, inventory and tails must come from the same
-// targets and merge.
+// only. First one writing pass rewrites the `publish_recovering` tails from the
+// WAL; a failed WAL read fails every segment of the pass (`wal_failed`). Each
+// segment then gets one new flush of its data file, and only after that a
+// recovering publication pinning its recovered boundary, never below its pin; a
+// publication reads no WAL. A failed or uncertain flush or publication leaves
+// that segment as published before and the result incomplete: the shard stays
+// out of ready and the next restart classifies it again.
 template<
   runtime::monotonic_clock Clock,
   runtime::file_system_backend Backend,
@@ -145,7 +120,6 @@ publish_recovered_segments(
     }
     if (auto ready = work.poll(); !ready)
         co_return runtime::failure(detail::path_error(ready.error().code()));
-    // Each publication: its outcome, the inventory entry and the target.
     struct job final {
         std::size_t outcome, entry, target;
     };
@@ -184,10 +158,9 @@ publish_recovered_segments(
         std::optional<model::range_logical_end> supplied;
         for (const auto& value : visible)
             if (value.segment == segment_plan.segment) supplied = value.end;
-        // A segment whose runs the merge could not write again fails as its
-        // own write would have, and is never tried: what it met, admission
-        // refused among it, is the merge's, which nothing here redoes. The
-        // next start writes it again from the WAL.
+        // A segment whose runs the merge could not write again fails as its own
+        // write would have, and is never tried; the next start writes it again
+        // from the WAL.
         const auto* unwritten = tails.failure(i);
         if (
           segment_plan.action == recovery_plan_action::publish_recovering
@@ -214,8 +187,6 @@ publish_recovered_segments(
           });
     };
     {
-        // The writing pass's members: each job whose tail has anything to
-        // write, under its place in the queue.
         seastar::chunked_vector<detail::recovery_tail_member> members;
         members.reserve(queue.size());
         for (std::size_t i = 0; i < queue.size(); ++i) {
@@ -238,9 +209,9 @@ publish_recovered_segments(
                tail,
                &*spec});
         }
-        // A tail whose walk failed fails its segment as the segment's own;
-        // one that reaches another boundary than the proving pass did read
-        // bytes that changed under recovery.
+        // A tail whose walk failed fails its segment; one that reaches another
+        // boundary than the proving pass read bytes that changed under
+        // recovery.
         struct writing final {
             recovered_publications* output;
             const seastar::chunked_vector<job>* queue;
@@ -311,7 +282,6 @@ publish_recovered_segments(
           dropped != 0)
             queue.pop_back_n(dropped);
     }
-    // One segment: open it as the inventory found it, publish, close.
     auto publish_one = [&](
                          this auto, job item, codec::cooperative_work& job_work)
       -> seastar::future<runtime::result<void>> {
@@ -361,7 +331,6 @@ publish_recovered_segments(
         if (failed.exception()) std::rethrow_exception(failed.exception());
         co_return failed.outcome();
     };
-    // Each attempt records its segment's outcome.
     auto attempt =
       [&](this auto, std::size_t index, codec::cooperative_work& job_work)
       -> seastar::future<runtime::result<void>> {

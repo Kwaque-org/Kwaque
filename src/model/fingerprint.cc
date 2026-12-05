@@ -68,7 +68,6 @@ compute_submitted_fingerprint(
             anchor.family(),
             anchor.field(),
             anchor.byte_offset()});
-    // Bounded fixed projection construction, including initialization/copies.
     if (
       auto ready = co_await work.admit(byte_count{768}, item_count{64}, anchor);
       !ready)

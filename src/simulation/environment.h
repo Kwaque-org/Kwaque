@@ -61,16 +61,15 @@ struct environment_config_values final {
     std::uint32_t maximum_fault_rules;
     std::uint64_t master_seed;
     std::uint64_t runtime_stream_stable_id;
-    // Which life of the simulated broker this environment is. The caller
-    // gives each life its own, and environments given different ones never
-    // mint the same identity.
+    // Which life of the simulated broker this is; environments given different
+    // ones never mint the same identity.
     std::uint64_t identity_incarnation;
     // Virtual shards hosted on the one reactor, and how calls between them
     // behave. Shard 0 keeps every coordinate a one-shard simulation has.
     std::uint16_t virtual_shards;
     shard_set_config cross_shard_calls;
-    // Off unless a run asks for it. When on, the setting is folded into the
-    // configuration digest, so a trace replays only under the same setting.
+    // Off unless a run asks for it; when on, it is folded into the
+    // configuration digest.
     buggify_config buggify;
     std::uint64_t event_epoch;
     trace_digest configuration_digest{};
@@ -329,8 +328,7 @@ private:
         sequential_random_source draws;
         identity_entropy_type identities;
         std::unique_ptr<deadlines_type> deadlines;
-        // The shard's own event log: its sequence numbers, its rate bounds
-        // and its shard on every event, as a broker shard's sink keeps them.
+        // The shard's own event log, as a broker shard's sink keeps it.
         std::unique_ptr<event_log_sink> events;
         std::optional<runtime::task_scope> tasks;
     };

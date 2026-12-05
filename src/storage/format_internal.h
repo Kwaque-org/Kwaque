@@ -51,8 +51,7 @@ T load(const std::array<char, N>& input) noexcept {
 }
 
 // Fill a bounded block from small fragments; complete large spans go directly
-// to the digest. Copy and hash work are both admitted before buffering. Nothing
-// is retained after completion, including a final partial block.
+// to the digest. Nothing is retained after completion.
 [[nodiscard]] inline seastar::future<codec::result<void>> hash_fragmented(
   const bytes::fragmented_buffer& input,
   codec::xxh3_128_hasher& hasher,
@@ -102,10 +101,9 @@ T load(const std::array<char, N>& input) noexcept {
     co_return work.poll(anchor);
 }
 
-// Called only after complete envelope validation or codec-stamped reuse. The
-// stored body CRC is therefore evidence for these immutable bytes. Hash the
-// actual header (including its CRC slot and extensions), then concatenate the
-// checked body CRC. The digest still visits every stored byte exactly once.
+// Called only after complete envelope validation or codec-stamped reuse, so
+// the stored body CRC is evidence for these immutable bytes. Hash the actual
+// header, then concatenate the checked body CRC.
 [[nodiscard]] inline seastar::future<codec::result<std::uint32_t>>
 extend_validated_envelope(
   const bytes::fragmented_buffer& input,
@@ -174,8 +172,7 @@ extend_validated_envelope(
     co_return checksum.value();
 }
 
-// These concrete shared leaves are private to storage codecs. The caller
-// retains borrowed arrays/parsers through completion and owns partial buffers.
+// These concrete shared leaves are private to storage codecs.
 [[nodiscard]] seastar::future<codec::result<void>> read_fixed(
   kwaque::bytes::fragmented_buffer_parser& input,
   std::span<char> output,
@@ -199,9 +196,8 @@ encode_padded(
   kwaque::bytes::allocation_charge_fn charge,
   codec::field_context context);
 
-// Page/root entry bytes have no envelope integrity to reuse. This consuming
-// entrance hashes the complete raw tail with the same bounded assembly,
-// allocation checks and joined cleanup as the validated-child entrance.
+// Page/root entry bytes have no envelope integrity to reuse: this consuming
+// entrance hashes the complete raw tail.
 [[nodiscard]] seastar::future<codec::result<kwaque::bytes::fragmented_buffer>>
 encode_padded(
   std::span<const char> fixed,

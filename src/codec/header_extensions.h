@@ -29,20 +29,9 @@ enum class header_extension_field : std::uint16_t {
 };
 
 // Scan only after the enclosing header's integrity has been checked, with the
-// parser positioned at its extension region. fixed_header_bytes is the already
-// consumed fixed prefix (at least 32 bytes); its sum with extension_bytes must
-// fit the shared header cap. The complete region is required, and following
-// body/adjacent-object bytes are never part of a value's declared boundary.
-//
-// The caller has already acquired a parser transaction. This helper acquires,
-// commits and rolls back NO marks; failure may leave speculative advancement.
-// The caller rolls back on any error/exception/abort and performs its own final
-// abort poll and commit. An eighth caller-owned mark is therefore usable.
-// Parser, work and abort source stay alive, unmoved and exclusively accessed
-// through completion. Their backing, frame and native costs are already
-// admitted by the enclosing owner; this scanner creates no shares or payload
-// owners. Only unknown optional tags are currently accepted, and their values
-// are skipped without copying. No extension tag is assigned for production.
+// parser positioned at its extension region. This helper acquires, commits and
+// rolls back NO marks; failure may leave speculative advancement. Only unknown
+// optional tags are accepted, and their values are skipped without copying.
 [[nodiscard]] seastar::future<result<item_count>>
 scan_header_extensions_in_transaction(
   bytes::fragmented_buffer_parser& input,

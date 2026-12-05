@@ -56,7 +56,6 @@ TEST(SegmentLeafTest, FoldsEachBatchAfterTheLeaf) {
     EXPECT_EQ(leaf.value(), hex("31ea9e39ed6a589ca563f0e543e81ae4"));
 }
 
-// A batch out of order, or one twice, is another leaf.
 TEST(SegmentLeafTest, OrderAndRepetitionChangeIt) {
     segment_content_leaf ordered, swapped, twice;
     ordered.fold(span(100, 101), digest(0x11));

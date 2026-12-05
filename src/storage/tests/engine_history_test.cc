@@ -43,7 +43,6 @@ TEST(EngineHistoryTest, EveryByteStringIsAHistory) {
         EXPECT_LT(
           static_cast<std::uint8_t>(decoded.header.survival),
           history_survival_count);
-        // What it decodes to encodes to a history that decodes the same.
         EXPECT_EQ(decode_history(encode_history(decoded)), decoded);
         bytes.push_back(static_cast<std::uint8_t>(251U * (length + 1U)));
     }
@@ -67,7 +66,6 @@ TEST(EngineHistoryTest, TakingBytesAwayTakesOperationsAway) {
           expected.operations.begin() + static_cast<std::ptrdiff_t>(gone));
         EXPECT_EQ(decode_history(shorter), expected);
     }
-    // The end cut anywhere inside an operation drops that operation alone.
     for (std::size_t cut = 1; cut != history_operation_bytes; ++cut) {
         auto torn = bytes;
         torn.resize(torn.size() - cut);

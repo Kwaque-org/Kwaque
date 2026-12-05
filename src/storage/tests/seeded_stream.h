@@ -4,8 +4,7 @@
 
 namespace kwaque::storage::testing {
 // A case's own seeded stream of draws (splitmix64): the same draws on every
-// platform, as the determinism check requires of a test, which may not use a
-// standard engine.
+// platform.
 class seeded_stream final {
 public:
     explicit seeded_stream(std::uint64_t seed) noexcept

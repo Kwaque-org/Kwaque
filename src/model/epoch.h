@@ -12,8 +12,7 @@ namespace kwaque::model {
 
 namespace detail {
 
-// Zero is uninitialized staging. Successor calculation changes only a value;
-// publication and matching owner scope remain caller responsibilities.
+// Zero is uninitialized staging.
 template<typename Tag>
 class positive_counter final {
 public:

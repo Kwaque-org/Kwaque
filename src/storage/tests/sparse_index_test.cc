@@ -135,8 +135,8 @@ bool boom(seastar::future<T>& settled) {
     }
 }
 
-// Writes dense blocks one after another, as a segment does, each a group
-// the index admits before it is written, and keeps where each began.
+// Writes dense blocks one after another, each a group the index admits before
+// it is written.
 struct feeder final {
     active_sparse_index& index;
     std::uint64_t base, position, ordinal{0};
@@ -184,18 +184,15 @@ SEASTAR_TEST_CASE(sparse_index_capacity_follows_the_stride_and_the_blocks) {
     BOOST_CHECK_EQUAL(
       sparse_index_capacity({}, byte_count{128_MiB}, maximum_object_entries),
       4129U);
-    // No more anchors than blocks, whatever the stride; no more blocks than
-    // the file holds of the smallest.
+    // No more anchors than blocks, nor blocks than the file holds.
     BOOST_CHECK_EQUAL(sparse_index_capacity({}, data, 100), 100U);
     BOOST_CHECK_EQUAL(sparse_index_capacity({}, data, UINT32_MAX), 35289U);
-    // Every block may be an anchor.
     BOOST_CHECK_EQUAL(
       sparse_index_capacity({byte_count{0}}, data, maximum_object_entries),
       maximum_object_entries);
     BOOST_CHECK_EQUAL(
       sparse_index_capacity({byte_count{32_KiB}, 1000}, data, 4096), 4096U);
-    // A stride longer than the file leaves the first block, and one per
-    // 2,048 blocks.
+    // A stride longer than the file: the first block, and one per 2,048.
     BOOST_CHECK_EQUAL(
       sparse_index_capacity({byte_count{2_GiB}}, data, maximum_object_entries),
       33U);
@@ -211,11 +208,7 @@ SEASTAR_TEST_CASE(sparse_index_capacity_follows_the_stride_and_the_blocks) {
     co_return;
 }
 
-// An index is admitted its list and its first chunk when it is made, and
-// each later chunk with the group whose blocks could first need it, the
-// blocks of groups admitted before counting until they are written. Without
-// that admission a block past its chunks is passed over. A budget with no
-// room for a chunk refuses the group.
+// A block past its chunks without that admission is passed over.
 SEASTAR_TEST_CASE(sparse_index_admits_a_chunk_with_the_group_that_needs_it) {
     co_await with_budget([](workload_budget& budget) {
         const auto zero = active_sparse_index::make({}, 0, budget);
@@ -237,9 +230,7 @@ SEASTAR_TEST_CASE(sparse_index_admits_a_chunk_with_the_group_that_needs_it) {
         BOOST_CHECK_LE(charged(chunk), maximum_contiguous_allocation_bytes);
         const auto list = sizeof(std::vector<sparse_index_entry>);
         {
-            // The first chunk when made; a group of its blocks takes no
-            // more, and one more block admits the one entry past it, at its
-            // size, under the same reservation.
+            // One more block admits one entry past the first chunk.
             auto small = make(budget, {}, chunk_entries + 1);
             BOOST_CHECK_EQUAL(small.capacity(), chunk_entries + 1);
             const auto first = reserved(charged(2 * list) + charged(chunk));
@@ -255,8 +246,7 @@ SEASTAR_TEST_CASE(sparse_index_admits_a_chunk_with_the_group_that_needs_it) {
         }
         BOOST_CHECK_EQUAL(budget.snapshot().bytes, 0U);
         {
-            // A block past the first chunk that no group admitted is
-            // passed over.
+            // An unadmitted block past the first chunk is passed over.
             auto index = make(budget, {byte_count{0}}, chunk_entries + 1);
             feeder segment{index, 100, 4096};
             for (std::uint32_t i = 0; i < chunk_entries; ++i)
@@ -274,8 +264,8 @@ SEASTAR_TEST_CASE(sparse_index_admits_a_chunk_with_the_group_that_needs_it) {
               used, reserved(charged(chunks * list) + chunks * charged(chunk)));
             BOOST_CHECK_GE(
               used, maximum_object_entries * sizeof(sparse_index_entry));
-            // Leave less than a second one needs: it is made, and the group
-            // that needs the rest of its chunks is refused.
+            // With less room than a second chunk, the group needing it is
+            // refused.
             auto held = budget.try_reserve(byte_count{4_MiB - used - used / 2});
             BOOST_REQUIRE(held.has_value());
             auto second = make(budget, {}, maximum_object_entries);
@@ -302,7 +292,6 @@ SEASTAR_TEST_CASE(sparse_index_anchors_follow_durability_and_are_kept) {
         BOOST_CHECK_EQUAL(index.size(), 1U);
         index.durable(runtime::file_position{16384});
         BOOST_CHECK_EQUAL(index.size(), 2U);
-        // Never fewer.
         index.durable(runtime::file_position{8192});
         index.durable(runtime::file_position{});
         BOOST_CHECK_EQUAL(index.size(), 2U);
@@ -338,8 +327,7 @@ SEASTAR_TEST_CASE(sparse_index_first_block_then_one_per_byte_stride) {
             check(index, 1023, 1023, 4096 + 1023 * stride_bytes);
         }
         {
-            // Variable sizes: a block is an anchor when it begins a stride
-            // or more after the last anchor's block, however long that was.
+            // Variable sizes: an anchor begins a stride or more after the last.
             auto index = make(budget, {}, 16);
             feeder segment{index, 824, 0};
             segment.add(25, 155103);
@@ -348,7 +336,6 @@ SEASTAR_TEST_CASE(sparse_index_first_block_then_one_per_byte_stride) {
             segment.add(25, 142073);
             segment.add(22, 126886);
             segment.add(2, 1667);
-            // Within a stride of the last anchor.
             segment.add(3, 4096);
             segment.sync();
             BOOST_REQUIRE_EQUAL(index.size(), 6U);
@@ -360,8 +347,8 @@ SEASTAR_TEST_CASE(sparse_index_first_block_then_one_per_byte_stride) {
             check(index, 5, 948, 727007);
         }
         {
-            // The boundary itself, one byte short of it, and a block many
-            // strides long, which is one anchor.
+            // The boundary, one byte short of it, and one block many strides
+            // long.
             auto index = make(budget, {}, 16);
             feeder segment{index, 7, 4096};
             segment.add(1, stride_bytes - 1);
@@ -379,7 +366,6 @@ SEASTAR_TEST_CASE(sparse_index_first_block_then_one_per_byte_stride) {
             check(index, 3, 13, 4096 + 12 * stride_bytes);
         }
         {
-            // A zero stride anchors every block.
             auto index = make(budget, {byte_count{0}}, 64);
             feeder segment{index, 0, 4096};
             for (std::uint32_t i = 0; i < 64; ++i)
@@ -447,9 +433,6 @@ SEASTAR_TEST_CASE(sparse_index_record_stride_forces_anchors) {
     });
 }
 
-// Packed small blocks reach the most a run lists long before a byte stride:
-// a block is an anchor once maximum_anchor_blocks lie since the last, so no
-// run between two anchors lists more.
 SEASTAR_TEST_CASE(sparse_index_anchors_at_least_every_run_of_blocks) {
     co_await with_budget([](workload_budget& budget) {
         const sparse_index_stride rule{byte_count{4_MiB}};
@@ -473,18 +456,15 @@ SEASTAR_TEST_CASE(sparse_index_anchors_at_least_every_run_of_blocks) {
     });
 }
 
-// The stride's rule and the capacity it is sized by, together: a table sized
-// for a stride and a data file is never short of room for the blocks that
-// stride chooses in that file, whatever their sizes, and the blocks it
-// chooses are the ones the rule, restated here, chooses.
+// A table sized for a stride and a data file never runs short for the blocks
+// that stride chooses.
 SEASTAR_TEST_CASE(sparse_index_sized_by_its_stride_never_fills) {
     co_await with_budget([](workload_budget& budget) {
         constexpr std::uint64_t cap = 1_MiB;
         storage::testing::seeded_stream choice{0x51ed};
         for (const std::uint64_t stride :
              std::array<std::uint64_t, 5>{1, 4096, 32768, 3000, cap}) {
-            // Blocks of any size, and blocks exactly one stride long, which
-            // put the most anchors in the file.
+            // Blocks of any size, and blocks exactly one stride long.
             for (const bool exact : {false, true}) {
                 const sparse_index_stride rule{byte_count{stride}};
                 const auto capacity = sparse_index_capacity(
@@ -524,8 +504,7 @@ SEASTAR_TEST_CASE(sparse_index_sized_by_its_stride_never_fills) {
     });
 }
 
-// An index is moved with its table. What it was moved from holds no anchor
-// and takes none: nothing can read an entry through it.
+// What an index was moved from holds no anchor and takes none.
 SEASTAR_TEST_CASE(sparse_index_moves_with_its_table) {
     co_await with_budget([](workload_budget& budget) {
         auto index = make(budget, {byte_count{0}}, 4);
@@ -552,8 +531,8 @@ SEASTAR_TEST_CASE(sparse_index_keeps_whole_coordinates) {
     co_await with_budget([](workload_budget& budget) {
         constexpr std::uint64_t wide = std::uint64_t{1} << 32;
         {
-            // The first block is an anchor however far from zero it lies,
-            // and bases more than 32 bits apart resolve to themselves.
+            // The first block anchors however far from zero; wide bases
+            // resolve.
             auto index = make(budget, {byte_count{0}}, 8);
             index.written(block(wide + 1, 0, 1, 4096, 4096));
             index.written(block(wide + 2, 1, 98, 8192, 4096));
@@ -593,8 +572,6 @@ SEASTAR_TEST_CASE(sparse_index_keeps_whole_coordinates) {
     });
 }
 
-// Chunks are admitted with the groups that need them, each under the
-// index's one reservation, until the table is whole.
 SEASTAR_TEST_CASE(sparse_index_grows_by_chunks_admitted_with_its_groups) {
     co_await with_budget([](workload_budget& budget) {
         const auto charged = [&budget](std::uint64_t bytes) {
@@ -690,9 +667,8 @@ SEASTAR_TEST_CASE(sparse_index_page_fits_the_reader_budget) {
       small, alignment, policy, anchors);
     BOOST_REQUIRE(!refused);
     BOOST_CHECK(refused.error().code() == errc::resource_exhausted);
-    // An index of fewer anchors than a page has one short page, and that is
-    // the page its reader holds: limits too small for a full page still read
-    // it. An index without an anchor has no page at all.
+    // An index of fewer anchors than a page has one short page, which limits
+    // too small for a full page still read.
     BOOST_CHECK(validate_sparse_index_pages(small, alignment, policy, 16));
     BOOST_CHECK(validate_sparse_index_pages(small, alignment, policy, 0));
     auto narrow = limits;
@@ -705,8 +681,7 @@ SEASTAR_TEST_CASE(sparse_index_page_fits_the_reader_budget) {
       {}, alignment, policy, anchors);
     BOOST_REQUIRE(!unset);
     BOOST_CHECK(unset.error().code() == errc::invalid_argument);
-    // A policy that lets one object hold fewer pages or entries than the
-    // index has is refused before any index is fed, not when it is named.
+    // A policy whose object cannot hold the index is refused before feeding.
     auto config = policy.config();
     config.max_object_pages = item_count{16};
     const auto paged = codec::limits::make(config).value();
@@ -716,8 +691,7 @@ SEASTAR_TEST_CASE(sparse_index_page_fits_the_reader_budget) {
       limits, alignment, paged, 16 * sparse_index_page_entries + 1);
     BOOST_REQUIRE(!pages);
     BOOST_CHECK(pages.error().code() == errc::resource_exhausted);
-    // Fewer entries an object than a page holds: every index the policy
-    // admits is one short page, which a reader under it decodes.
+    // Fewer entries an object than a page: one short page, still decoded.
     config = policy.config();
     config.max_object_entries = item_count{1000};
     const auto counted = codec::limits::make(config).value();
@@ -747,7 +721,6 @@ SEASTAR_TEST_CASE(sparse_index_finds_the_nearest_anchor_at_or_before) {
           at(30, 300),
           at(50, 400),
           at(60, 500)};
-        // Nothing lies at or before an offset below the first anchor.
         BOOST_CHECK(!find_sparse_index_anchor(anchors, offset(2), end));
         BOOST_CHECK(!find_sparse_index_anchor(anchors, offset(0), end));
         BOOST_CHECK(!find_sparse_index_anchor({}, offset(2), end));
@@ -786,8 +759,8 @@ SEASTAR_TEST_CASE(sparse_index_finds_the_nearest_anchor_at_or_before) {
         }
     }
     {
-        // Variable distances: each anchor's own base, and the offsets
-        // between two anchors and after the last.
+        // Variable distances: each anchor's base, and offsets between and
+        // after.
         const std::array anchors{
           at(824, 0),
           at(849, 155103),
@@ -827,8 +800,6 @@ SEASTAR_TEST_CASE(sparse_index_finds_the_nearest_anchor_at_or_before) {
         }
     }
     {
-        // The page that can hold an offset's anchor: the last one that
-        // begins at or below it.
         const std::array firsts{offset(3), offset(20), offset(50)};
         BOOST_CHECK(!find_sparse_index_page(firsts, offset(2)));
         BOOST_CHECK(!find_sparse_index_page({}, offset(2)));
@@ -870,8 +841,7 @@ SEASTAR_TEST_CASE(sparse_index_lookup_follows_durable_anchors_across_chunks) {
         BOOST_CHECK(bounded->end == durable);
         segment.sync();
         BOOST_CHECK(!index.find(offset(99), written));
-        // Against an ordered map of every block: the floor of the offset,
-        // and where the block after it begins.
+        // Against an ordered map of every block.
         bool same = true;
         for (const std::uint64_t target : std::array<std::uint64_t, 11>{
                100,
@@ -897,8 +867,7 @@ SEASTAR_TEST_CASE(sparse_index_lookup_follows_durable_anchors_across_chunks) {
         }
         BOOST_CHECK(same);
         index.freeze();
-        // A page searched alone answers as the whole table does, up to
-        // where the page ends.
+        // A page searched alone answers as the whole table does.
         const auto paged = find_sparse_index_anchor(
           index.page(4), offset(100 + 2 * 4500 + 1), written);
         BOOST_REQUIRE(paged.has_value());
@@ -939,8 +908,7 @@ SEASTAR_TEST_CASE(sparse_index_keeps_original_bases_across_removed_slots) {
         struct probe {
             std::uint64_t target, base, end;
         };
-        // An offset in removed slots answers with the anchor before the
-        // next surviving block, and the scan ends where that block begins.
+        // An offset in removed slots answers with the anchor before the next.
         for (const auto expected : std::array{
                probe{100, 100, 8192},
                probe{102, 100, 8192},
@@ -1058,7 +1026,6 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_outlives_the_callers_that_leave) {
     }
     BOOST_CHECK(!first.available());
     BOOST_CHECK(rebuilder.running());
-    // It left the rebuild's waiters: nothing of it is kept.
     BOOST_CHECK_EQUAL(rebuilder.waiters(), 1U);
     // So does the caller that started it: the owner runs the work.
     first_caller.request_abort();
@@ -1122,8 +1089,7 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_that_throws_fails_like_any_other) {
         BOOST_CHECK_EQUAL(shard.running(), 0U);
     }
     {
-        // Memory that could not be had is reported as that, not as a
-        // device's failure.
+        // Lost memory is reported as that, not as a device's failure.
         seastar::abort_source caller;
         const auto starved = co_await rebuilder.run(
           [](seastar::abort_source&) -> seastar::future<outcome> {
@@ -1147,9 +1113,8 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_waits_at_its_limits) {
     auto second = b.run(
       [&](seastar::abort_source&) { return work_b.get_future(); }, caller);
     BOOST_CHECK_EQUAL(shard.running(), 2U);
-    // Two more segments' rebuilds are made at once and wait, in the order
-    // they were asked for, for a place among the shard's: never run beside
-    // the limit, and never refused.
+    // Two more rebuilds wait in the order asked for a place among the shard's:
+    // never run beside the limit, never refused.
     std::vector<char> ran;
     auto third = c.run(
       [&](seastar::abort_source&) {
@@ -1195,8 +1160,7 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_waits_at_its_limits) {
     }
     BOOST_CHECK((ran == std::vector<char>{'c', 'd'}));
     {
-        // One rebuild takes any number of callers, and a caller that left
-        // holds nothing of it.
+        // One rebuild takes any number of callers; one that left holds none.
         constexpr std::size_t callers = 100;
         std::vector<seastar::future<outcome>> waiting;
         waiting.reserve(callers);
@@ -1247,8 +1211,7 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_is_ended_by_its_owner_alone) {
     seastar::abort_source caller;
     auto waiting = rebuilder.run(
       [&](seastar::abort_source& stop) {
-          // A code no failed wait is reported with: what a waiter gets is
-          // what the stopped work returned.
+          // A code no failed wait reports: waiters get what work returned.
           asked = stop.subscribe(
             [&work](const std::optional<std::exception_ptr>&) noexcept {
                 work.set_value(failed(errc::unavailable));
@@ -1274,8 +1237,7 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_is_ended_by_its_owner_alone) {
       caller);
     BOOST_CHECK(!ran && is(closed, errc::closed));
     {
-        // A rebuild still waiting for the shard is ended closed, and its
-        // work never runs.
+        // A rebuild still waiting for the shard ends closed, its work unrun.
         sparse_index_rebuild_limit one{1};
         sparse_index_rebuilder holding{one}, queued{one};
         seastar::promise<outcome> held;
@@ -1303,10 +1265,7 @@ SEASTAR_TEST_CASE(sparse_index_rebuild_is_ended_by_its_owner_alone) {
 }
 
 #if !defined(SEASTAR_DEFAULT_ALLOCATOR)
-// Waiting for a rebuild allocates nothing: callers that join one in flight
-// and are told its outcome allocate what callers turned away at once do, and
-// a caller that leaves allocates nothing as it leaves. Counted by Seastar's
-// allocator once every path has run once.
+// Counted by Seastar's allocator once every path has run once.
 SEASTAR_TEST_CASE(sparse_index_rebuild_wait_allocates_nothing) {
     sparse_index_rebuild_limit shard;
     sparse_index_rebuilder rebuilder{shard};
@@ -1460,8 +1419,7 @@ SEASTAR_TEST_CASE(sparse_index_budget_is_checked_before_any_segment) {
                    && wants.value == expected;
         };
         const auto bytes = limits.bytes.value();
-        // Fewer indexes than the budget has admissions, with the rest of
-        // its bytes reserved for whatever else draws on it.
+        // Fewer indexes than admissions, the rest of the bytes reserved.
         const auto most = limits.tasks - 1;
         BOOST_REQUIRE_GE(most, 1U);
         BOOST_REQUIRE_LE(std::uint64_t{most} * each, bytes);
@@ -1519,8 +1477,7 @@ SEASTAR_TEST_CASE(sparse_index_resolves_bases_past_32_bits_to_themselves) {
             const runtime::file_position end{5};
             index.durable(end);
             BOOST_REQUIRE_EQUAL(index.size(), 4U);
-            // An offset below the wide ones finds its own anchor, not the
-            // first entry, and so does the first wide one.
+            // An offset below the wide ones finds its own anchor.
             for (const auto [target, base, position] :
                  std::array<std::array<std::uint64_t, 3>, 7>{
                    {{0, 0, 1},
@@ -1538,13 +1495,12 @@ SEASTAR_TEST_CASE(sparse_index_resolves_bases_past_32_bits_to_themselves) {
                 BOOST_CHECK_EQUAL(
                   found->anchor.block_position().value(), position);
             }
-            // Nothing was dropped to get there.
             check(index, 0, 0, 1);
             check(index, 3, wide + 9, 4);
         }
         {
-            // The first block is an anchor however far its base lies from
-            // zero, and the block after it is found beside it.
+            // The first block anchors however far its base; the next is beside
+            // it.
             auto index = make(budget, {byte_count{1}}, 8);
             index.written(block(wide, 0, 1, 0, 1));
             index.written(block(wide + 1, 1, 1, 1, 1));
@@ -1572,10 +1528,8 @@ SEASTAR_TEST_CASE(sparse_index_lookup_agrees_with_a_sorted_map_on_any_offset) {
             storage::testing::seeded_stream choices{seed};
             const auto step = [&choices] { return choices.uniform(15) + 1; };
             auto index = make(budget, {byte_count{0}}, entries);
-            // An index that holds nothing finds nothing.
             BOOST_CHECK(!index.find(offset(92), runtime::file_position{}));
-            // Offsets and positions that both grow by a step chosen anew
-            // for each entry.
+            // Offsets and positions grow by a step chosen anew each entry.
             std::map<std::uint64_t, std::uint64_t> placed;
             for (std::uint64_t at = first_offset + 1, position = 0;
                  placed.size() < entries;) {
@@ -1599,7 +1553,6 @@ SEASTAR_TEST_CASE(sparse_index_lookup_agrees_with_a_sorted_map_on_any_offset) {
             const runtime::file_position end{placed.rbegin()->second + 1};
             index.durable(end);
             BOOST_REQUIRE_EQUAL(index.size(), entries);
-            // Every offset that was added is found where it was put.
             bool exact = true;
             for (const auto& [at, position] : placed) {
                 const auto found = index.find(offset(at), end);
@@ -1608,8 +1561,7 @@ SEASTAR_TEST_CASE(sparse_index_lookup_agrees_with_a_sorted_map_on_any_offset) {
                         && found->anchor.block_position().value() == position;
             }
             BOOST_CHECK(exact);
-            // Any other offset finds the largest one at or below it, as the
-            // sorted map does; one below them all finds nothing.
+            // Any other offset finds the largest at or below it, like the map.
             std::vector<std::uint64_t> targets;
             for (auto at = first_offset; at < placed.rbegin()->first; ++at)
                 targets.push_back(at);

@@ -123,7 +123,6 @@ std::size_t dropped_by_trim(
     return dropped;
 }
 
-// Copies the bytes of `bytes` from `offset` into `out`; they exist.
 template<std::size_t N>
 void copy_at(
   const bytes::fragmented_buffer& bytes,
@@ -149,15 +148,8 @@ void copy_at(
 }
 
 // Whether the assigned form of a verified submission fits `policy` as every
-// later step that takes it checks it, by the codec's own buffer check: its
-// body, 16 bytes longer, within the body cap; and the buffer the assignment
-// makes, its header and fixed body in a fragment of their own and then the
-// record region's fragments, within the retained, fragment and allocation
-// caps. Its backing is the submission's (`submitted`, as the codec charged
-// it under `charge`) less what the fragments the trim drops wholly were
-// charged, plus that one fragment's: a fragment the trim cuts into keeps all
-// of its allocation. The fragments the two share were within the allocation
-// cap already; the new fragment and the list of all of them are checked.
+// later step that takes it checks it, by the codec's own buffer check. A
+// fragment the trim cuts into keeps all of its allocation.
 codec::result<void> assignable(
   const bytes::fragmented_buffer& bytes,
   const bytes::buffer_allocation_cost& submitted,
@@ -209,8 +201,6 @@ codec::result<void> assignable(
     return {};
 }
 
-// Decodes the submission as decode_submitted_batch does and reads what
-// assignment needs from its exact bytes.
 seastar::future<codec::result<verified_submitted_envelope>> verify(
   bytes::fragmented_buffer& bytes,
   batch_decode_expectation expected,

@@ -10,8 +10,7 @@
 namespace kwaque::storage {
 
 // A borrowed table of `T`: one contiguous run, or the chunked table a large
-// one is kept in, whose fragments stay within the contiguous allocation
-// ceiling. Read by index or in order; what it borrows outlives it.
+// one is kept in. What it borrows outlives it.
 template<typename T>
 class table_view final {
 public:

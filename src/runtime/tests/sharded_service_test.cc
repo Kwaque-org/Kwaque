@@ -343,8 +343,7 @@ fail_on_the_first_shard(startup_probe& service, const lent_buffer& lent) {
 
 } // namespace
 
-// A service reads a lent buffer on the owner's shard and on every shard; the
-// loan stays open until every call resolves, a failed one included.
+// The loan stays open until every call resolves, a failed one included.
 SEASTAR_TEST_CASE(sharded_service_borrows_on_the_owner_and_on_every_shard) {
     const auto shard_count = seastar::this_smp_shard_count();
     lifecycle_counters counters{shard_count};

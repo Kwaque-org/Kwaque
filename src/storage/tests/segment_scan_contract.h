@@ -54,9 +54,6 @@ inline std::string active_a() {
            + local_fixture::read("block_a1") + local_fixture::read("block_a2")
            + local_fixture::read("footer_a");
 }
-// One request of segment A, framed for this store's segment exactly as the
-// block fixtures are: A1 appended at 1 ns, A2 and every later request at
-// 2 ns, each certifying nothing.
 inline std::string block_a(
   std::uint64_t logical,
   std::uint64_t physical,
@@ -89,16 +86,12 @@ inline std::uint64_t footer_a_at() {
 // that closes it begins; that footer ends at 12288.
 inline std::string block_a3() { return block_a(102, 2, 8192, false, 2); }
 inline std::uint64_t footer_a3_at() { return 8192 + block_a3().size(); }
-// What a footer over segment A's blocks records of their times: A1 first
-// appended at 1 ns, the latest at 2 ns, and every child's records at the
-// same time.
 inline boundary_times times_a() {
     return {
       runtime::wall_time{1},
       runtime::wall_time{2},
       runtime::wall_time{max_record_time(data_child())}};
 }
-// The footer naming the prefix through block_a3, right after it.
 inline std::string footer_a3(std::uint32_t crc_delta = 0) {
     const auto stored = local_fixture::read("block_a1")
                         + local_fixture::read("block_a2")
@@ -130,7 +123,6 @@ data_path(const local_device_spec& spec, segment_context context) {
                     local_segment_file::data));
 }
 
-// Objects a walk visited, in file order.
 struct scanned final {
     bool block;
     std::uint64_t position;
@@ -214,8 +206,6 @@ seastar::future<segment_scan_report> proving_walk(
     take(failed.outcome());
     co_return *report;
 }
-// A block of `target` at `position` whose stamp says a barrier had covered
-// its segment up to `certified` when its group formed.
 inline std::string stamped_block(
   std::uint64_t logical,
   std::uint64_t physical,
@@ -237,11 +227,8 @@ inline std::string stamped_block(
         runtime::wall_time{2}, runtime::file_position{certified}});
 }
 
-// A recycled file's earlier bytes are another segment's: where this
-// segment's next object belongs, another segment's intact block or another
-// family's object ends an uncertified tail and is marked stale, never
-// content and never damage. An intact object of this segment that the walk
-// refuses is not stale.
+// Where this segment's next object belongs, another segment's intact block or
+// another family's object is marked stale, never content and never damage.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> stale_objects(
   Backend& files,
@@ -281,10 +268,6 @@ seastar::future<> stale_objects(
     }
 }
 
-// Segment B's groups as a recycled file still holds them past where segment
-// A's writes ended: from `position` to `end`, one block and the footer that
-// pads it to its unit a group, each block's stamp certifying B's bytes up to
-// the block itself.
 inline std::string stale_b(std::uint64_t position, std::uint64_t end) {
     std::string out;
     std::uint64_t logical = 1001;
@@ -307,15 +290,9 @@ inline std::string stale_b(std::uint64_t position, std::uint64_t end) {
     return out;
 }
 
-// A recycled file's earlier life past this segment's own writes: a whole
-// earlier segment's blocks and footers at the positions it wrote them, or
-// its footer alone right after this segment's last. The walk ends at the
-// first of them, an uncertified tail, with this segment's last footer as the
-// boundary: a stale footer is never the boundary, and a stale block's stamp
-// proves nothing, also when restart's walk reads on through the file. A
-// torn first write that mixes new sectors with stale ones is an uncertified
-// tail with no boundary: where a new sector ends inside a block the block is
-// corrupt, and where the first sector is stale the walk ends there.
+// A recycled file's earlier life past this segment's own writes ends the walk
+// at an uncertified tail: a stale footer is never the boundary, and a stale
+// block's stamp proves nothing.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> stale_tails(
   Backend& files,
@@ -403,7 +380,6 @@ seastar::future<> stale_tails(
           files, owner, spec, budget, history_a(), std::nullopt, out, drive);
         const auto proved = co_await proving_walk(
           files, owner, spec, budget, std::nullopt, drive);
-        // Only the visiting walk says whether it went to the end.
         require(walked.complete, test.message);
         for (const auto* report : {&walked, &proved})
             require(
@@ -425,9 +401,8 @@ seastar::future<> stale_tails(
 }
 
 // A walk resumes after its pinned footer without reading the prefix it
-// covers, checks every later footer in the same pass, and ends at its first
-// damage with the last verifying footer as the recovered boundary. No byte
-// changes.
+// covers, and ends at its first damage with the last verifying footer as the
+// recovered boundary.
 template<
   typename Backend,
   typename Owner,
@@ -475,12 +450,10 @@ seastar::future<> resume_and_tails(
           message);
     };
 
-    // From the data start: two blocks under footer_a.
     co_await write_bytes(files, path, active_a(), drive);
     auto read_before = reads(path);
     auto report = co_await walk(
       files, owner, spec, budget, history_a(), std::nullopt, out, drive);
-    // Each byte after the header is read once.
     if (auto read_after = reads(path); read_after && read_before)
         require(
           *read_after - *read_before == active_a().size() - header.size(),
@@ -509,15 +482,12 @@ seastar::future<> resume_and_tails(
         && out[2].position == footer_a_at(),
       "walk did not visit complete objects in file order");
 
-    // Resumed at the pin: only later objects are visited, and their footer
-    // verifies against the seeded prefix.
+    // Resumed at the pin: only later objects are visited.
     const auto full = active_a() + block_a3() + footer_a3();
     co_await write_bytes(files, path, full, drive);
     read_before = reads(path);
     report = co_await walk(
       files, owner, spec, budget, history_a(), pin, out, drive);
-    // The pinned footer is read once to check its digest, then each byte
-    // after it once; nothing the pin covers is read.
     if (auto read_after = reads(path); read_after && read_before)
         require(
           *read_after - *read_before == footer_a.size() + full.size() - 8192,
@@ -565,9 +535,7 @@ seastar::future<> resume_and_tails(
       (co_await read_bytes(files, path, drive)) == hollow,
       "scanning changed segment bytes");
 
-    // Tails after the pin: each ends the content at its first damage, the
-    // pin stays the boundary and a later valid object is never evidence.
-    // The file ends inside block_a3.
+    // Tails after the pin: each ends the content at its first damage.
     auto torn_block = block_a3();
     torn_block.resize(torn_block.size() / 2);
     auto corrupt_block = block_a3();
@@ -663,10 +631,7 @@ seastar::future<> resume_and_tails(
       "a file shorter than its pin was not proven corruption");
 
     // Stamps are evidence wherever an intact block of this segment holds
-    // them, its checksums, context and position checked first. Restart reads
-    // on after the first damage, once: an object whose header checksum holds
-    // is passed over by its verified length, so what follows a body that
-    // fails its checksum still counts.
+    // them. Restart reads on after the first damage, once.
     const auto a1 = local_fixture::read("block_a1");
     auto bad_a2 = local_fixture::read("block_a2");
     bad_a2[300] ^= 1;
@@ -716,9 +681,7 @@ seastar::future<> resume_and_tails(
         12288,
         segment_scan_stop::corrupt,
         "a stamp after zeros did not count"},
-      // A stamp that moves back along verified content is malformed. The
-      // write ends on its unit: the walk admits objects only below the file
-      // size rounded down to one.
+      // A stamp that moves back along verified content is malformed.
       proof{
         active_a() + stamped_block(102, 2, 8192, 8192)
           + stamped_block(103, 3, 8192 + block_a3().size(), 4096)
@@ -801,10 +764,8 @@ close_generation(local_recovery_generation& generation, Driver drive) {
     generation.owner.reset();
 }
 
-// Restart selects each publication by its fixed path and opens every root
-// against the pins it carries: a missing index is derived-state loss, while a
-// missing or wrong mandatory object, boundary or root rejects even with
-// correct checksums.
+// A missing index is derived-state loss, while a missing or wrong mandatory
+// object, boundary or root rejects even with correct checksums.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> publication_pins(
   Backend& files,
@@ -835,7 +796,6 @@ seastar::future<> publication_pins(
       "active publication did not yield its pinned resume point");
     co_await close_generation(generation, drive);
 
-    // Sealed, with every root.
     co_await write_bytes(
       files, published, local_fixture::read("publication_all_roots"), drive);
     generation = co_await open_generation(files, owner, spec, budget, drive);
@@ -846,7 +806,6 @@ seastar::future<> publication_pins(
       "sealed publication roots did not all verify");
     co_await close_generation(generation, drive);
 
-    // A missing or damaged index is derived state only.
     const auto index = object(42);
     take(co_await drive.lifecycle(files.remove_file(index)));
     generation = co_await open_generation(files, owner, spec, budget, drive);
@@ -861,8 +820,6 @@ seastar::future<> publication_pins(
       local_fixture::read("index_root") + local_fixture::read("index_page"),
       drive);
 
-    // Mandatory evidence: missing, or a valid object other than the pinned
-    // one, rejects.
     const auto retry = object(41);
     const auto rejects = [&](const char* message) -> seastar::future<> {
         auto result = co_await try_open_generation(
@@ -887,7 +844,6 @@ seastar::future<> publication_pins(
     take(co_await try_open_generation(files, owner, spec, budget, drive));
 }
 
-// One batch slot's or file region's classification.
 struct classified final {
     // Absent for a WAL file's region.
     std::optional<segment_context> segment;
@@ -932,7 +888,6 @@ struct retain_blocks final {
         return seastar::make_ready_future<runtime::result<bool>>(true);
     }
 };
-// The scanned block, decoded again from its retained exact bytes.
 inline seastar::future<segment_block>
 decode_retained(const retained& block, const segment_history_context& history) {
     seastar::abort_source abort;
@@ -960,8 +915,6 @@ decode_retained(const retained& block, const segment_history_context& history) {
 inline std::string label_of(const recovery_slot& slot) {
     return std::string{classify_recovery(batch_parameters(slot)).label};
 }
-// Joins each PREPARE with its target segment's scanned evidence. The test
-// keeps that evidence resident; the bounded merge is separate work.
 struct classify_prepares final {
     std::vector<segment_evidence>* segments;
     std::vector<classified>* out;
@@ -1009,8 +962,6 @@ struct collect_files final {
     }
 };
 
-// Scans both copies of every request and classifies each slot and file region
-// from those bytes alone.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<classification> classify_store(
   Backend& files,
@@ -1060,7 +1011,6 @@ seastar::future<classification> classify_store(
         *catalog,
         classify_prepares{&segments, &out.slots},
         collect_files{&wal_files})));
-    // Blocks no PREPARE named, then each file's region.
     for (const auto& evidence : segments) {
         for (const auto& block : evidence.blocks) {
             if (block.matched) continue;
@@ -1094,8 +1044,6 @@ seastar::future<classification> classify_store(
     co_return out;
 }
 
-// Every matrix row reachable from scanned bytes, each derived again from the
-// same bytes on the next restart.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> recovery_classification(
   Backend& files,

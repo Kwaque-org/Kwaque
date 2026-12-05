@@ -275,7 +275,6 @@ SEASTAR_TEST_CASE(production_sink_prints_object_ids_and_bounds_refusals) {
         return *made;
     };
     BOOST_REQUIRE(sink.emit(refusal(0)).has_value());
-    // The RFC 9562 text form, octets in canonical order.
     BOOST_CHECK(
       output.str().find("topic_id=a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf")
       != std::string::npos);

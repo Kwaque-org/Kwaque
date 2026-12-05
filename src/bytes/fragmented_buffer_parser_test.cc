@@ -161,7 +161,6 @@ TEST(BufferParser, MoveTransfersPositionAndCheckpointsAndClearsSource) {
     ASSERT_TRUE(moved.skip(byte_count{3}).has_value());
     fragmented_buffer_parser assigned;
     assigned = std::move(moved);
-    // Move assignment provides the same canonical source state.
     // NOLINTBEGIN(bugprone-use-after-move)
     EXPECT_EQ(moved.total_bytes().value(), 0U);
     EXPECT_EQ(moved.bytes_consumed().value(), 0U);
@@ -183,7 +182,6 @@ TEST(BufferParser, FailedReadsLeaveTheCursorUntouched) {
     ASSERT_TRUE(parser.skip(byte_count{4}).has_value());
     EXPECT_EQ(parser.bytes_consumed().value(), 4U);
 
-    // Overrun by exactly one byte.
     std::array<char, 3> three{};
     const auto truncated = parser.read_to(three);
     ASSERT_FALSE(truncated.has_value());
@@ -206,7 +204,6 @@ TEST(BufferParser, FailedReadsLeaveTheCursorUntouched) {
     EXPECT_EQ(peeked.error(), make_error_code(errc::truncated_data));
     EXPECT_EQ(parser.bytes_consumed().value(), 4U);
 
-    // The exact remainder still reads.
     std::array<char, 2> two{};
     ASSERT_TRUE(parser.read_to(two).has_value());
     EXPECT_EQ(std::string_view(two.data(), 2), "ef");
@@ -343,7 +340,6 @@ TEST(BufferParser, CheckpointsRollBackAndCommitWithinTheirBound) {
     EXPECT_FALSE(parser.rollback().has_value());
     EXPECT_FALSE(parser.commit().has_value());
 
-    // The stack is hard-bounded.
     for (std::size_t depth = 0; depth < max_parser_checkpoints; ++depth) {
         ASSERT_TRUE(parser.push_checkpoint().has_value());
     }
@@ -357,8 +353,7 @@ TEST(BufferParser, CheckpointsRollBackAndCommitWithinTheirBound) {
 }
 
 // Compares every parser operation against a contiguous oracle for every
-// fragmentation of an eight-byte payload, including empty fragments and cursors
-// that land exactly on the end.
+// fragmentation of an eight-byte payload.
 TEST(BufferParser, ExhaustiveFragmentationMatchesContiguousOracle) {
     constexpr std::size_t length = 8;
     const std::string oracle = "ABCDEFGH";

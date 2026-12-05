@@ -34,8 +34,7 @@ public:
 
     seastar::future<> start() {
         auto pending = release_.get_future();
-        // The notification belongs to the probe's coordinator shard. Await
-        // its delivery, then remain suspended on the service-owned promise.
+        // The notification belongs to the probe's coordinator shard.
         co_await seastar::smp::submit_to(
           0, [entered = entered_] { entered.get().set_value(); });
         co_await std::move(pending);
@@ -67,7 +66,6 @@ seastar::future<int> run_probe(std::string_view scenario) {
             auto notification = entered.get_future();
             auto starting = service->start(std::ref(entered));
             // Await an actual lifecycle event, not a number of reactor turns.
-            // Retain both futures and detect unexpected startup completion.
             auto checkpoint = co_await seastar::when_any(
               std::move(notification), std::move(starting));
             auto& startup = std::get<1>(checkpoint.futures);

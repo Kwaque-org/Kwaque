@@ -62,9 +62,8 @@ told_detail(const local_storage_failure& told) noexcept {
       runtime::file_failure_detail::unknown);
 }
 
-// An independent assigned child of `stream` bound to generation: the request
-// sequence and logical base follow logical, and the semantic digest is
-// recomputed over the bound submitted fields, as the footer fixtures do.
+// An independent assigned child of `stream` bound to generation; its semantic
+// digest is recomputed as the footer fixtures do.
 inline std::string child_wire(
   std::uint64_t logical,
   std::uint64_t generation = 1,
@@ -141,9 +140,8 @@ seastar::future<local_append_request> request(
       {}};
 }
 
-// A request whose batch was validated under looser limits than `policy`,
-// the owner's, so its preparation decodes it again: the defaults, which are
-// the loosest.
+// A request validated under looser limits than `policy`, so its preparation
+// decodes it again.
 template<typename Budget>
 seastar::future<local_append_request> looser_request(
   std::string wire, Budget& resources, const codec::limits& policy) {
@@ -180,8 +178,7 @@ seastar::future<> yield_until(Condition reached, const char* never) {
     require(reached(), never);
 }
 
-// Limits narrower than the defaults in one member, for an owner that runs
-// under a policy some batches were not validated under.
+// Limits narrower than the defaults in one member.
 inline codec::limits narrow_limits() {
     auto config = codec::limits::defaults().config();
     config.max_record_headers = item_count{
@@ -193,12 +190,10 @@ inline codec::limits narrow_limits() {
 // takes less than it, and one large request's more.
 inline constexpr byte_count middle_placement{32_KiB};
 inline constexpr std::size_t large_value = 40'000;
-// Fragments for a large request's child, so its WAL copy stays within the
-// WAL's child metadata.
+// Fragments for a large request's child.
 inline constexpr std::size_t large_width = 4096;
 
-// A request larger than a metadata fixture may be, in fragments of the
-// large width, built as the fixtures' own buffers are.
+// A request larger than a metadata fixture may be, in large-width fragments.
 template<typename Budget>
 seastar::future<local_append_request> large_request(
   std::string wire, Budget& resources, codec::cooperative_work& work) {
@@ -229,9 +224,8 @@ seastar::future<local_append_request> large_request(
       {}};
 }
 
-// Where a contract written for any placement puts its portions, and how
-// long a WAL-placed one is held in its segment. Such a contract offers a
-// large request among its small ones.
+// Where a contract written for any placement puts its portions, and how long a
+// WAL-placed one is held.
 struct placement_profile final {
     byte_count placement{std::numeric_limits<std::uint64_t>::max()};
     byte_count hold{};
@@ -248,11 +242,7 @@ inline constexpr std::array placement_profiles{
     byte_count{std::numeric_limits<std::uint64_t>::max()}, byte_count{64_KiB}},
 };
 
-// What a close of the fixture's owners may fail with when a test means it:
-// nothing; its device failing, an I/O error there, which every owner on it
-// reports; or anything, for a test that crashes the device, after which
-// whatever the crashed process still runs is refused, or that stops the
-// WAL before the owners close.
+// What a close of the fixture's owners may fail with when a test means it.
 enum class tolerated_close : std::uint8_t { none, device_io, any };
 [[nodiscard]] inline bool tolerates(
   tolerated_close tolerated, const runtime::operation_error& why) noexcept {
@@ -274,36 +264,29 @@ struct options final {
     byte_count wal_capacity{1_MiB};
     // Segments a test fences on purpose: their close may report that failure.
     std::uint32_t fenced{0};
-    // Records each storage failure the owner reports, from a sink that also
-    // reads the owner back.
+    // Records each storage failure the owner reports.
     std::vector<local_storage_failure>* failures{nullptr};
-    // What the test does on purpose that every owner's close may report:
-    // see tolerated_close.
+    // What the test does on purpose that every owner's close may report.
     tolerated_close tolerate_close{tolerated_close::none};
     // Bound to the group commit's shutdown, so a test can stop the WAL first.
     seastar::abort_source* wal_shutdown{nullptr};
     // Every segment's alignment, independent of the WAL's 8 KiB.
     std::uint64_t segment_alignment{8192};
-    // The most WAL files the shard may hold: by default the most a shard
-    // can hold.
+    // By default the most a shard can hold.
     std::uint32_t retained_files{maximum_retained_wal_files};
-    // Records each rotation the retained limit refused, as the owner
-    // reports it.
+    // Records each rotation the retained limit refused.
     std::vector<local_retention_pressure>* pressure{nullptr};
     // Funds the control owner and its allocator, apart from the appends.
     workload_budget* control_budget{nullptr};
     // Receives the handle credits the segments hold once all are created.
     std::uint64_t* segment_handles{nullptr};
-    // The placement threshold. The contracts written for the WAL's
-    // mechanics place every portion there; the placement contracts choose.
-    byte_count placement{std::numeric_limits<std::uint64_t>::max()};
-    // How long a run of WAL-placed groups is held in its segment. The
-    // contracts written for writes made at once hold nothing; the hold
+    // The WAL-mechanics contracts place every portion there; the placement
     // contracts choose.
+    byte_count placement{std::numeric_limits<std::uint64_t>::max()};
+    // How long a run of WAL-placed groups is held in its segment.
     byte_count hold{};
     // Syncs the owner runs at once.
     std::uint32_t syncs{16};
-    // Every segment's retry depth.
     std::uint8_t retry_depth{default_retry_depth};
     // The policy the owner, its segments and the body's work run under.
     std::optional<codec::limits> policy;
@@ -313,15 +296,13 @@ struct options final {
     byte_count admission{};
     // Every segment's lifetime: the descriptor's by default.
     std::optional<runtime::monotonic_duration> lifetime;
-    // The device each segment is made on: none is the one that holds the
-    // WAL and the control record, and any other is a data device apart from
-    // it, initialized with it as one store.
+    // None is the device that holds the WAL and the control record; any other
+    // is a data device initialized with it.
     std::array<const local_device_spec*, 2> on{};
-    // The WAL's configuration in place of the contracts' profile; the
-    // capacity and the retained limit above still apply.
+    // Replaces the contracts' WAL profile; capacity and retained limit still
+    // apply.
     std::optional<wal_writer_config> wal;
-    // How long a rotation, or the relief it waits for, refused for want of
-    // space waits before it is tried again: the owner's default by default.
+    // How long a space-refused rotation waits before it is tried again.
     std::optional<runtime::monotonic_duration> space_retry;
 };
 
@@ -472,8 +453,7 @@ seastar::future<> with_local_append(
             if (chosen.lifetime)
                 description.maximum_lifetime = *chosen.lifetime;
             const auto& on = chosen.on[i] ? *chosen.on[i] : spec;
-            // Made with its device's latch, which the append owner it is
-            // attached to shares with every owner there.
+            // Made with its device's latch.
             config.device_latch = take(
               append->device_latch_of(on.owner.device()));
             segments[i] = take(
@@ -524,8 +504,7 @@ seastar::future<> with_local_append(
     } catch (...) {
         failed.observe(std::current_exception());
     }
-    // A tolerated close may report what the test did on purpose, and
-    // nothing else.
+    // A tolerated close may report what the test did on purpose, nothing else.
     const auto close =
       [&](auto operation, tolerated_close tolerated) -> seastar::future<> {
         try {
@@ -558,12 +537,8 @@ seastar::future<> with_local_append(
     take(failed.outcome());
 }
 
-// What a shard checks before it starts, and the count that check rests on.
-// Two created segments hold exactly the handle credits
-// segment_writer_handles() gives for their configuration, so the count is
-// the code's and not an estimate. The budget is then accepted for every
-// number of segments it can hold beside a reserve and what those in creation
-// need, and refused for one more with its limit and what was expected of it.
+// What a shard checks before it starts: the budget is accepted for every
+// segment count it can hold beside a reserve, and refused for one more.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -655,9 +630,7 @@ durable(const local_append_outcome& outcome) {
 }
 
 // Whether `next` lies exactly where its segment's records ended after
-// `previous`: at the end of previous's block within one group, and at the end
-// of previous's group otherwise. A hole between them is a place a refused or
-// given-up request kept.
+// `previous`; a hole is where a refused or given-up request kept.
 inline bool follows(
   const local_append_receipt& previous, const local_append_receipt& next) {
     return next.boundary == previous.boundary
@@ -703,18 +676,16 @@ refused_with(local_append_stages stages, Driver drive, errc code) {
       && outcome.status == local_append_status::not_written && !outcome.receipt;
 }
 
-// A case's caller of one append owner: it builds each independent child,
-// charges it to the budget and submits it, and checks the stages it gets
-// back. Nothing here awaits what the case would not await itself.
+// A case's caller of one append owner: it builds, charges and submits each
+// child, and checks the stages it gets back.
 template<typename Append, typename Driver>
 struct caller final {
     Append& append;
     workload_budget& budget;
     codec::cooperative_work& work;
     Driver drive;
-    // Each request this caller submits draws on an account of its own, never
-    // on one another request in acceptance draws on. The caller outlives
-    // every request it submits, and so every acceptance's account.
+    // Each request draws on an account of its own; the caller outlives every
+    // request it submits.
     seastar::abort_source never{};
     std::deque<codec::cooperative_work> accounts{};
 
@@ -755,7 +726,6 @@ struct caller final {
     seastar::future<local_append_receipt> durable(local_append_stages& stages) {
         return durable_result(stages, drive);
     }
-    // Refused before acceptance with code, and nothing written.
     seastar::future<> refused(local_append_stages stages, errc code) {
         require(
           co_await refused_with(std::move(stages), drive, code),
@@ -815,10 +785,7 @@ inline segment_write_context written_at(
 }
 
 // The expected PREPARE, built independently at a WAL position and naming the
-// member's final block. The WAL is 8-KiB aligned and its header fills its
-// first 8 KiB; a segment's header fills its first alignment unit. Unless
-// given, its stamps are those of the first group of both files: it ends its
-// write, at the request's time, and both data starts certify nothing.
+// member's final block; by default its stamps certify nothing.
 inline std::string prepare_at(
   const std::string& child,
   model::wal_incarnation_id incarnation,
@@ -846,9 +813,8 @@ inline wal_prepare_stamps stamps_of(std::string_view stored) {
       runtime::file_position{get(stored, 32 + 144, 8)},
       runtime::file_position{get(stored, 32 + 152, 8)}};
 }
-// The block made of `child` where its receipt placed it, stamped as its
-// receipt says, or, without stamps, as a first group is: at the request's
-// time, certifying nothing.
+// The block made of `child` where its receipt placed it, stamped as its receipt
+// says.
 inline std::string block_at(
   const std::string& child,
   std::uint64_t generation,
@@ -886,8 +852,7 @@ probe(Driver drive, Timer& timer, runtime::monotonic_time until) {
     take(co_await drive.lifecycle(timer.sleep_until(until, never)));
 }
 
-// An operation's deadline a case arms, disarmed when the case leaves its
-// scope, also when a check fails first.
+// A case's deadline, disarmed when the case leaves its scope.
 struct case_deadline final {
     case_deadline() = default;
     case_deadline(const case_deadline&) = delete;
@@ -898,13 +863,12 @@ struct case_deadline final {
 template<runtime::monotonic_clock Clock>
 class hand_deadlines final {
 public:
-    // The alarm keeps the time the wheel asks for and rings only when the
-    // case rings it, so a deadline ends a wait at a point the case chose,
-    // once the clock has passed it.
+    // The alarm rings only when the case rings it, so a deadline ends a wait at
+    // a point the case chose.
     using wheel = runtime::basic_deadlines<runtime::testing::hand_alarm, Clock>;
     [[nodiscard]] wheel& deadlines() noexcept { return deadlines_; }
-    // Runs the environment to each time the wheel asks for and rings it,
-    // until `deadline` has expired its source.
+    // Runs the environment to each time the wheel asks for, until `deadline`
+    // expires.
     template<typename Driver, typename Timer>
     seastar::future<>
     expire(Driver drive, Timer& timer, runtime::operation_deadline& deadline) {
@@ -920,10 +884,8 @@ private:
     wheel deadlines_{wheel::default_touches_per_task};
 };
 
-// A WAL-placed request is published by its WAL barrier, and its segment
-// syncs only when asked. Asks every attachment for a sync, then waits until
-// every group is released and no obligation is open, so every barrier owed
-// has settled.
+// Asks every attachment for a sync, then waits until every barrier owed has
+// settled.
 template<
   runtime::monotonic_clock Clock,
   typename Append,
@@ -944,10 +906,8 @@ seastar::future<> covered(Append& append, Driver drive, Timer& timer) {
         co_await probe(drive, timer, Clock::now().checked_add(poll).value());
     }
 }
-// Settled requests keep charges until background work ends: the append
-// owner's group task releases its members after publishing them, and the
-// segment writer's deferred digest releases a written group's memory. Waits
-// for both, so a charge comparison starts from an idle owner.
+// Waits until background work releases settled requests' charges, so a charge
+// comparison starts from an idle owner.
 template<
   runtime::monotonic_clock Clock,
   typename Append,
@@ -979,11 +939,9 @@ seastar::future<std::string> read_segment(
       files, segment_path(spec, generation), drive);
 }
 
-// One request becomes locally durable: its PREPARE names the frozen block
-// position, the block and footer are written there, and whichever barrier
-// came first published it at its group's cut, where the reported prefix
-// then ends. The segment's alignment is independent of the WAL's; a
-// different one shows each is used where it belongs.
+// One request becomes locally durable, published at its group's cut by
+// whichever barrier came first. The segment's alignment differs from the WAL's
+// to show each is used where it belongs.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1067,8 +1025,7 @@ seastar::future<> durable_append(
 }
 
 // A group forms when the WAL can take it: requests accepted while the only
-// outstanding group is in flight form the next group together, under one
-// footer. deterministic is false where I/O may overtake acceptance.
+// outstanding group is in flight form the next group together.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1096,9 +1053,8 @@ seastar::future<> occupancy_batching(
           caller client{append, budget, work, drive};
           auto first = co_await client.accept(
             *targets[0], child_wire(100), "first request rejected");
-          // Its formation runs after its acceptance resolves, and may yield
-          // before it takes the forming set: the next requests must find the
-          // first group formed, not join it.
+          // Formation may yield before it takes the forming set: the next
+          // requests must find the first group formed.
           co_await yield_until(
             [&append] { return append.forming() == 0; },
             "the first request's group never formed");
@@ -1133,13 +1089,8 @@ seastar::future<> occupancy_batching(
       });
 }
 
-// Members of one group across two segments keep each segment's acceptance
-// order in the WAL (A1 before A2, with B1 wherever its own segment's
-// acceptance put it); each segment freezes its own contiguous blocks and
-// footer.
-// deterministic is false where I/O may overtake acceptance: the requests may
-// then form more than one group, and a segment's two members lie in order
-// with a footer between them.
+// Members of one group across two segments keep each segment's acceptance order
+// in the WAL; each segment freezes its own contiguous blocks and footer.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1171,8 +1122,8 @@ seastar::future<> multi_segment_group(
           const std::array wires{
             child_wire(101), child_wire(100, 2), child_wire(102)};
           const std::array<std::uint32_t, 3> owners{0, 1, 0};
-          // A segment's requests join in call order whatever each one's
-          // validation costs; the WAL order below checks it.
+          // A segment's requests join in call order whatever their validation
+          // costs.
           std::vector<local_append_stages> grouped;
           for (std::size_t i = 0; i != wires.size(); ++i)
               grouped.push_back(
@@ -1203,12 +1154,8 @@ seastar::future<> multi_segment_group(
                        == a1.block.records.bytes().end(),
                 "a segment's members did not freeze contiguously under one "
                 "footer");
-          // After the blocker's PREPARE: A1, B1 and A2 back to back within
-          // a group, whose last pads to the boundary; A1 before A2, as each
-          // segment's members join in call order, and B1 wherever its
-          // segment's acceptance put it. Each states the certified ends the
-          // writers stamped, read back: which barriers had completed
-          // depends on when each froze.
+          // After the blocker's PREPARE: A1, B1 and A2 back to back within a
+          // group, A1 before A2.
           const auto incarnation = writer.prepared_head()->incarnation;
           const auto stored = co_await read_wal(
             files, spec, incarnation, drive);
@@ -1265,12 +1212,9 @@ seastar::future<> multi_segment_group(
       });
 }
 
-// A segment writer is attached only when it was made with its device's
-// latch here (local_append::device_latch_of()), the one it shares with every
-// owner there from its first write: one made with no latch, or with
-// another, is refused (wrong_context) and left as it was, and the latch it
-// kept its first writes' failures in stays its own. One made with its
-// device's latch is attached and takes appends.
+// A segment writer is attached only when made with its device's latch here
+// (local_append::device_latch_of()); any other is refused (wrong_context) and
+// left as it was.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1355,8 +1299,7 @@ seastar::future<> attach_takes_its_devices_latch(
       });
 }
 
-// Rejections before acceptance leave no PREPARE, segment byte or charge; the
-// next valid request is written where the rejected ones would have been.
+// Rejections before acceptance leave no PREPARE, segment byte or charge.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1439,10 +1382,8 @@ seastar::future<> rejections_have_no_effect(
 }
 
 // WAL-side pressure after acceptance is found before any segment position
-// freezes: the request completes not_written, the segment is not fenced and
-// the next request is written with no hole. The earlier group is retired
-// and the formation held while the request is accepted and the budget
-// filled, so nothing in flight returns what the WAL admission takes.
+// freezes: the request completes not_written and the next is written with no
+// hole.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1475,8 +1416,7 @@ seastar::future<> pressure_before_freeze(
             append);
           auto waiting = co_await client.accept(
             *targets[0], child_wire(101), "forming request rejected");
-          // Fill the budget in a few reservations, below what the WAL
-          // admission's execution allowance takes.
+          // Fill the budget below the WAL admission's execution allowance.
           std::vector<workload_reservation> squeeze;
           auto amount = budget.limits().bytes.value();
           while (amount >= 65536 && squeeze.size() != 16) {
@@ -1507,13 +1447,8 @@ seastar::future<> pressure_before_freeze(
       });
 }
 
-// A decode allowance is reserved only for a batch that decodes. With the
-// budget's room below either decode allowance (the WAL child's and the
-// segment group's), a request validated under the owner's policy is
-// accepted, its segment group prepared and its WAL group admitted, and it
-// becomes durable; one validated under looser limits is refused at its
-// preparation, and with room it decodes with its allowance and becomes
-// durable after the first.
+// A decode allowance is reserved only for a batch that decodes: one validated
+// under looser limits is refused at preparation when the room is short.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1585,8 +1520,7 @@ seastar::future<> decode_allowance_only_for_decodes(
       });
 }
 
-// A group that fits only a fresh WAL file rotates before any position
-// freezes; every request stays durable and no segment is fenced.
+// A group that fits only a fresh WAL file rotates before positions freeze.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1635,16 +1569,14 @@ seastar::future<> rotation_before_freeze(
               && !segments[0]->failure().failed()
               && segments[0]->progress()->durable.blocks == 4,
             "a full WAL file did not rotate before freezing");
-          // The file left behind holds no open obligation; the current one is
-          // still being written.
+          // The file left behind holds no open obligation.
           const auto current = writer.progress()->reserved.incarnation();
           require(
             !(current == initial) && append.reclaimable(initial)
               && !append.reclaimable(current),
             "WAL reclamation ignored the file's state");
-          // With every group durable, the discharged prefix and the durable
-          // end are positions in the current file: nothing still names the
-          // rotated file's end.
+          // With every group durable, nothing still names the rotated file's
+          // end.
           const auto snapshot = obligations(append).second;
           require(
             snapshot.obligations == 0
@@ -1664,11 +1596,8 @@ seastar::future<> rotation_before_freeze(
                    == segments[0]->progress()->durable.bytes,
             "the newest durable footer was not the last group's");
 
-          // A rotation that is only refused for pressure is retried, never
-          // latched. Every turn of the control is taken: one edit in flight
-          // and as many waiting as may wait. The request that needs the next
-          // WAL file is then refused with no effect, and the owner stays
-          // healthy.
+          // A rotation refused for pressure is retried, never latched; the
+          // request that needs the next WAL file is refused with no effect.
           seastar::promise<runtime::result<void>> proceed;
           std::array<
             std::optional<seastar::future<local_publication_outcome>>,
@@ -1722,9 +1651,8 @@ seastar::future<> rotation_before_freeze(
               edit.reset();
           }
           take(failed.outcome());
-          // With the control free again the same rotation resumes: the
-          // refused batch is appended after the last durable one, in a new
-          // WAL file.
+          // With the control free again the same rotation resumes in a new WAL
+          // file.
           const auto rotations = writer.statistics().rotations;
           auto resumed = co_await client.settle(
             *targets[0], child_wire(logical - 1));
@@ -1737,9 +1665,8 @@ seastar::future<> rotation_before_freeze(
       });
 }
 
-// Close stops acceptance, publishes accepted requests and makes every one
-// durable in its segment: it runs the barriers they are owed and syncs what
-// only the WAL holds, a held run written first.
+// Close stops acceptance and makes every accepted request durable in its
+// segment.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1790,13 +1717,9 @@ seastar::future<> close_drains_accepted(
       });
 }
 
-// One attachment's admission closes while its requests are in flight. The
-// wait ends only when what was accepted is published and a barrier of its
-// segment covers it, and the attachment detaches at once; a request that
-// arrives after is rejected as closed and reserves nothing; the other
-// attachment's requests are accepted and durable meanwhile and afterwards; a
-// second wait ends with the first, and a wait for the detached attachment is
-// refused.
+// One attachment's admission closes while its requests are in flight: the wait
+// ends once what was accepted is durable in its segment, and later requests are
+// rejected as closed.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1868,10 +1791,8 @@ seastar::future<> quiesce_drains_one_attachment(
       });
 }
 
-// Groups submitted while a segment's barrier runs are covered together by
-// its next barrier: one receipt, while each group keeps its own footer.
-// Segment-placed, so each is published by its segment's barrier. Needs I/O
-// that acceptance cannot overtake.
+// Groups submitted while a segment's barrier runs are covered together by its
+// next barrier, each keeping its own footer.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1928,15 +1849,10 @@ seastar::future<> barrier_coalescing(
       });
 }
 
-// One WAL group across two segments whose second segment's barrier flush
-// fails for its device: the first segment's members stay durable; the
-// failed one's member is durable by its WAL barrier alone, its segment is
-// fenced, and later requests there are refused. The failure is reported
-// once, classified, and that obligation stays pinned in the WAL file, which
-// alone holds the member. The second segment is on `data`, a device of its
-// own: one device's failure ends no receipt on another, so the first
-// segment, with the WAL on theirs, goes on. The caller's environment fails
-// the second segment's next flush.
+// One WAL group across two segments whose second segment's barrier flush fails:
+// the first segment's members stay durable, the failed one's is durable by its
+// WAL barrier alone and its obligation stays pinned. One device's failure ends
+// no receipt on another.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2004,8 +1920,7 @@ seastar::future<> independent_segment_outcomes(
             !decision.accepted()
               && outcome.status == local_append_status::not_written,
             "the fenced segment accepted a later request");
-          // The failed segment holds the fact of what it published, and its
-          // reported prefix ends there.
+          // The failed segment's reported prefix ends at what it published.
           const auto* published = take(append.completed_retries(*targets[1]));
           require(
             published->facts() == 1
@@ -2023,9 +1938,7 @@ seastar::future<> independent_segment_outcomes(
               && failed->failure.error()
               && failed->failure.error()->code() == errc::io_failure,
             "the segment failure was not reported once and classified");
-          // Only the failed segment group keeps the WAL file obligated: the
-          // discharged prefix stops where that group's PREPAREs begin, the
-          // unit after the blocker's.
+          // Only the failed segment group keeps the WAL file obligated.
           co_await covered<Clock>(append, drive, timer);
           const auto [open, obligated] = obligations(append);
           const auto file = writer.progress()->reserved.incarnation();
@@ -2043,11 +1956,8 @@ seastar::future<> independent_segment_outcomes(
       });
 }
 
-// Ending the caller's interest only detaches it. Before acceptance an ended
-// source refuses with no effect: aborted for a plain abort, timed_out for a
-// deadline the shard's wheel expired. After it, the result reports aborted
-// and the append continues, as it does when the result is dropped.
-// deterministic is false where I/O may overtake the abort.
+// Ending the caller's interest only detaches it: before acceptance an ended
+// source refuses with no effect; after it the append continues.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2148,9 +2058,8 @@ seastar::future<> interest_ends_without_cancelling(
       });
 }
 
-// A deadline the shard's wheel expires after acceptance ends the caller's
-// interest with timed_out; the append still becomes durable. The formation
-// is held, so nothing is published before the deadline whatever the I/O.
+// A deadline expired after acceptance ends the caller's interest with
+// timed_out; the append still becomes durable.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2210,12 +2119,8 @@ seastar::future<> deadline_detaches_waiter(
 }
 
 // The caller's source ends every wait before the request joins: a request
-// waiting for its segment's order, one waiting while its segment freezes,
-// and one waiting for room in its full forming set, is refused at once with
-// no effect when its deadline expires or its source is aborted, before the
-// order is let go, the freeze settles or a formation takes the set. Each is
-// refused while the order, the freeze or the formation is still held; the
-// next request then takes the place the refused one would have.
+// waiting for its segment's order, its freeze or room in its forming set is
+// refused at once with no effect.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2262,8 +2167,7 @@ seastar::future<> abort_ends_freeze_and_room_waits(
                 "an ended wait was not refused with its source's end");
           };
           const auto empty = segments[0]->progress()->reserved;
-          // While it waits for its segment's order, which another request
-          // holds.
+          // While it waits for its segment's order.
           {
               const auto charged = budget.snapshot();
               const auto order = co_await local_append_test_access::hold_order(
@@ -2340,9 +2244,7 @@ seastar::future<> abort_ends_freeze_and_room_waits(
           require(
             segments[0]->progress()->reserved == empty,
             "a request refused in a freeze moved its segment's end");
-          // While its forming set has no room: a 64-KiB WAL file holds seven
-          // of these PREPAREs, so the eighth waits for a formation, which is
-          // held.
+          // While its forming set has no room.
           std::vector<local_append_stages> offered;
           {
               const auto held
@@ -2395,12 +2297,8 @@ seastar::future<> abort_ends_freeze_and_room_waits(
       });
 }
 
-// Nothing is armed per append under a caller's source: no timer-service
-// sleep is started, and once warm an observed append's acceptance allocates
-// what an unobserved one's does, so its wait allocates nothing; nor does the
-// end of the wait when its deadline expires. Unobserved appends go to one
-// segment and observed ones to the other, so both segments' forming sets
-// grow alike; the formation is held, so no I/O runs while counting.
+// Nothing is armed per append under a caller's source: once warm an observed
+// acceptance allocates what an unobserved one does.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2447,9 +2345,7 @@ seastar::future<> observed_wait_allocates_nothing(
               else
                   return timer.pending_waits();
           };
-          // Only Seastar's allocator counts allocations: under the system
-          // allocator the counts below are not compared, and the case checks
-          // the sleeps and the expiry alone.
+          // Only Seastar's allocator counts allocations.
           constexpr bool counted =
 #if !defined(SEASTAR_DEFAULT_ALLOCATOR)
             true;
@@ -2468,7 +2364,6 @@ seastar::future<> observed_wait_allocates_nothing(
                 = co_await local_append_test_access::hold_formation(append);
               const auto slept = sleeps();
               for (std::size_t round = 0; round != rounds; ++round) {
-                  // Every deadline but the last lies an hour away.
                   deadlines[round].deadline.arm(
                     wheel.deadlines(),
                     Clock::now()
@@ -2500,9 +2395,8 @@ seastar::future<> observed_wait_allocates_nothing(
               require(
                 sleeps() == slept,
                 "an observed append started a timer-service sleep");
-              // The first round warms the path. Other tasks the reactor runs
-              // while an acceptance yields only add to a count, so the
-              // fewest of each kind is what an acceptance itself allocates.
+              // The first round warms the path; the fewest of each kind is what
+              // an acceptance itself allocates.
               const auto fewest = [](const auto& counts) {
                   return *std::min_element(counts.begin() + 1, counts.end());
               };
@@ -2517,8 +2411,7 @@ seastar::future<> observed_wait_allocates_nothing(
                   require(
                     due.has_value() && rung != 64, "no deadline came due");
                   co_await probe(drive, timer, *due);
-                  // The expiry ends the wait within the ring: the wheel
-                  // expires the source, whose subscription tells the waiter.
+                  // The expiry ends the wait within the ring.
                   const auto before = mallocs();
                   wheel.deadlines().alarm().ring();
                   const auto rung_allocations = mallocs() - before;
@@ -2541,12 +2434,8 @@ seastar::future<> observed_wait_allocates_nothing(
       });
 }
 
-// Completed facts are derived, never supplied: each batch published durable
-// becomes its stream's newest fact with its original digest, span and
-// binding, a stream keeps its last R, and its later batches open no prefix
-// and reserve no seal entry past R. Detaching hands the facts and the newest
-// durable footer to the segment's seal, which takes them in batch identity
-// order.
+// Completed facts are derived, never supplied: each durable batch becomes its
+// stream's newest fact, and a stream keeps its last R.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2631,10 +2520,8 @@ seastar::future<> completed_retry_facts(
       });
 }
 
-// A segment holds as many streams as its retry depth allows, ⌊65,536 / R⌋:
-// 2,048 at R = 32. The next new stream is refused before anything of it is
-// written or charged, its segment's owner is told to roll it for its retry
-// state, and the streams it holds still append.
+// A segment holds ⌊65,536 / R⌋ streams; the next new stream is refused before
+// anything is written or charged, and its segment is told to roll.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2673,8 +2560,8 @@ seastar::future<> stream_limit_rolls(
                 }}));
           caller client{append, budget, work, drive};
           const auto limit = retry_summary_builder::prefix_limit(depth);
-          // Each request a stream of its own, submitted in bursts that the
-          // WAL takes as few groups.
+          // Each request a stream of its own, in bursts the WAL takes as few
+          // groups.
           constexpr std::uint32_t burst = 16;
           std::vector<local_append_stages> staged;
           staged.reserve(burst);
@@ -2719,8 +2606,7 @@ seastar::future<> stream_limit_rolls(
               && take(append.completed_retries(*targets[0]))->prefixes()
                    == limit,
             "a refused stream left positions, charges or a prefix behind");
-          // Its logical position is still free for a stream the segment
-          // holds.
+          // Its logical position is still free for a held stream.
           const auto kept = co_await client.settle(
             *targets[0], child_wire(100 + limit, 1, 1));
           const auto* after = take(append.completed_retries(*targets[0]));
@@ -2732,12 +2618,8 @@ seastar::future<> stream_limit_rolls(
       });
 }
 
-// Each WAL file's open obligations toward each segment, and the discharged
-// prefix: open while a group's segment barrier is pending, gone once every
-// group is segment-durable. What is open while a group is in flight is
-// looked at only with `ordered`, where no I/O overtakes an acceptance and no
-// acceptance overtakes the group it formed; what is left once every group is
-// segment-durable is looked at everywhere.
+// Each WAL file's open obligations toward each segment: open while a group's
+// segment barrier is pending, gone once every group is segment-durable.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2788,8 +2670,7 @@ seastar::future<> obligations_track_segments(
             !append.reclaimable(file), "the WAL's head file was called free");
           for (auto* stages : {&blocker, &a1, &b1})
               static_cast<void>(co_await client.durable(*stages));
-          // Published by a WAL barrier, a group is still open until a
-          // barrier of its segment covers it.
+          // Published by a WAL barrier, a group stays open until its segment's.
           co_await covered<Clock>(append, drive, timer);
           const auto [late, after] = obligations(append);
           require(
@@ -2874,13 +2755,8 @@ auto uninterrupted(Func operation) {
     return operation();
 }
 
-// Each placement waits for one barrier. A WAL-placed request is published
-// by its WAL barrier; its segment's is not on its path and runs only when a
-// sync asks, so its obligation stays open until then. A segment-placed one
-// is published by its segment's barrier and writes nothing to the WAL. The
-// caller's environment delays by a second the flush the placement does not
-// wait for: the segment's for a WAL-placed request, the WAL's for a
-// segment-placed one.
+// Each placement waits for one barrier: a WAL-placed request for its WAL
+// barrier, a segment-placed one for its segment's, writing nothing to the WAL.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2948,10 +2824,7 @@ seastar::future<> barrier_order(
       });
 }
 
-// A slow segment does not hold back another segment's request: completions
-// arrive out of call order. Segment-placed, so each request waits for its
-// own segment's barrier. The caller's environment delays segment A's first
-// append flush.
+// A slow segment does not hold back another segment's request.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2990,16 +2863,10 @@ seastar::future<> reordered_completions(
       });
 }
 
-// The WAL flush fails for its device after the request's PREPARE took
-// effect, and the failure is reported once; later work is refused. With its
-// segment on a `data` device of its own, the WAL's failure asks the segment
-// for a sync before it is reported, and the segment barrier rescues the
-// request, held or not; its obligation is discharged because the segment
-// holds it. With the segment on the device that holds the WAL, one device
-// is one failure domain: a later barrier there proves nothing of what the
-// failed flush left, so the segment fails with the WAL's failure, which is
-// reported after it, and the request is uncertain, its obligation kept. The
-// caller's environment fails the request's WAL flush.
+// The WAL flush fails after the request's PREPARE took effect. With the segment
+// on its own device the segment barrier rescues the request; on the WAL's
+// device one device is one failure domain, so the request is uncertain and its
+// obligation kept.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3077,21 +2944,9 @@ seastar::future<> wal_failure_after_segment(
       });
 }
 
-// One device holds the WAL, the control record and both segments, and the
-// WAL zero-writes its window ahead of the requests placed there. A request
-// placed in the second segment alone is accepted first, and its group is
-// formed; its write there completes late (the caller's environment delays
-// it). Requests placed in the WAL for the first segment then bring the WAL
-// near its window's end, so it extends the window in the background, and
-// that extension's truncate or flush fails for the device once no group
-// waits on the WAL (the caller's environment fails it). Nothing asks the append
-// owner of the WAL until a later group of it would, so the second segment is
-// not failed with it. Its barrier completes after the WAL's failure on the same
-// device: one device is one failure domain, so it gives no receipt, the
-// request is not durable, and the segment's failure is told with the
-// device's cause. `found` is asked with the second segment's data file
-// before its request, and with the WAL's head once the extension has run;
-// it says whether the run delays that write, and fails that step.
+// A WAL window extension fails for the device after a segment write on the same
+// device was issued: that segment's later barrier gives no receipt, since one
+// device is one failure domain.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3141,8 +2996,7 @@ seastar::future<> segment_receipt_after_wal_failure(
                 placed.status == local_append_status::durable && placed.receipt
                   && placed.receipt->placement == local_append_placement::wal,
                 "a request below the threshold was not placed in the WAL");
-              // Whatever the extension does runs to its end before the
-              // next request.
+              // The extension runs to its end before the next request.
               co_await probe(
                 drive, timer, Clock::now().checked_add(half_second).value());
               if (
@@ -3176,16 +3030,8 @@ seastar::future<> segment_receipt_after_wal_failure(
       });
 }
 
-// One device holds the WAL, the control record and both segments. The
-// first segment, given a request, leaves the append owner and seals, and
-// the sync of the directory its sealed publication is renamed into fails for
-// the device (the caller's environment fails it): the seal fails. A request
-// then placed in the second segment alone, its barrier on the same device,
-// gives no receipt: a sync that failed there proves that no later one
-// proves anything, whichever owner's it was. The second segment's failure
-// is told with the device's cause. `found` is asked with the first segment's
-// directory before its seal, and says whether the run set that directory's
-// next sync to fail.
+// A seal's directory sync fails for the device: a later barrier of another
+// segment on that device gives no receipt.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3273,21 +3119,10 @@ seastar::future<> segment_receipt_after_publication_failure(
 // Where a seal first meets its device's latch: before its retry bundle, or
 // before its sealed publication's rename.
 enum class latched_seal_step : std::uint8_t { bundle, publication };
-// A segment on the device that holds the WAL leaves the append owner and
-// seals while its device's latch holds a failure, kept there as another
-// owner's device failure keeps it. The seal gives no proof from the device:
-// it fails with the latch's failure, as the segment's own, and leaves the
-// segment as published before, what is durable unmoved. Only an idle
-// attachment leaves the append owner, so what it took is durable in its
-// segment before the seal. `step` chooses where the seal meets the latch:
-// - bundle: the latch is set before the seal, and no retry bundle is
-//   published;
-// - publication: the latch is set while the seal's sealed publication is
-//   being written (the caller's environment delays that write), after the
-//   retry bundle, so only the rename is withheld.
-// `found` is asked with the segment's data file before the seal, and says
-// whether the run sets the latch (for `publication`, whether it delays that
-// write).
+// A segment seals while its device's latch holds a failure: the seal fails with
+// the latch's failure and leaves the segment as published before. `step`
+// chooses whether the latch is met before the retry bundle or before the sealed
+// publication's rename.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3398,16 +3233,9 @@ seastar::future<> seal_withheld_on_latched_device(
       });
 }
 
-// The WAL and the control record share a device with the first segment;
-// the second segment is on a data device of its own. A request placed in
-// the first segment alone meets its barrier's flush failing for the device
-// (the caller's environment fails it), and fails with it. A request then
-// placed in the WAL for the second segment: the WAL's barrier on the device
-// that failed proves nothing, so it gives no receipt, and the WAL fails
-// with the device's cause. The request is durable by the second segment's
-// barrier on its own device, which the WAL's failure asks for. `found` is asked
-// with the first segment's data file before its request, and says whether the
-// run set its next flush to fail.
+// After a segment barrier fails on the WAL's device, a WAL barrier there proves
+// nothing; a request placed in the WAL for a segment on another device is
+// durable by that segment's barrier.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3471,14 +3299,7 @@ seastar::future<> wal_receipt_after_segment_failure(
       });
 }
 
-// The WAL, the control record and the first segment are on one device, the
-// second segment on a data device of its own, and the second segment's
-// barrier flush fails for its device (the caller's environment fails it).
-// That ends nothing on the other device: a request placed in the WAL for
-// the first segment is made durable by the WAL's barrier, and one placed in
-// the first segment alone by that segment's. `found` is asked with the
-// second segment's data file before its request, and says whether the run
-// set its next flush to fail.
+// A segment barrier failure on a data device ends nothing on the WAL's device.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3538,14 +3359,8 @@ seastar::future<> device_failure_kept_to_its_device(
       });
 }
 
-// A segment's barrier flush fails, and then the WAL's: each failure is
-// reported, though the owner had already reported one. The first reported
-// stays the owner's. Each request still has one durable place: the first
-// its WAL barrier, the second its segment's, whose sync the WAL's failure
-// asked for before it was reported, since the first segment is on `data`
-// and the second on `second`, each a device apart from the WAL's: one
-// device's failure ends no receipt on another. The caller's environment
-// fails the second segment's next flush and the WAL's second.
+// A segment's barrier flush fails, then the WAL's: each failure is reported,
+// the first stays the owner's, and each request keeps one durable place.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3587,8 +3402,8 @@ seastar::future<> every_failure_reported(
               && failures[0].path == local_storage_path::segment
               && failures[0].segment == context(2),
             "the segment failure was not reported");
-          // Its sync failed after the request was published: only the WAL
-          // holds what was reported, and the report says how far.
+          // Its sync failed after publication: only the WAL holds what was
+          // reported.
           require(
             failures[0].reported
               && *failures[0].reported
@@ -3623,20 +3438,13 @@ enum class survival_history : std::uint8_t {
     // The WAL flush takes effect but its completion is lost.
     lost_wal_completion,
 };
-// Where the history's request is placed: in the WAL and written to its
-// segment at once; in the WAL and held in its segment's run, which only a
-// sync writes; or in its segment alone, with nothing in the WAL.
+// In the WAL, written at once or held in its segment's run, or in its segment
+// alone.
 enum class survival_placement : std::uint8_t { wal, held, segment };
 
-// One request and a crash: the surviving bytes follow which flushes took
-// effect. Its segment is asked to cover it at once, as a seal asks, so every
-// barrier it can have runs: a held run is written first. Its first barrier
-// to complete publishes it durable, so it keeps that copy: its WAL barrier,
-// unless it has no PREPARE, or its segment's. With none complete it is not
-// published, and surviving bytes never make it successful. A second crash
-// changes nothing durable. The caller's environment delays (or drops) the
-// flushes the history names; a WAL flush a request with no PREPARE does not
-// wait for changes nothing of it.
+// One request and a crash: its first barrier to complete publishes it durable,
+// and with none complete it is not published; surviving bytes never make it
+// successful. A second crash changes nothing durable.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3714,8 +3522,7 @@ seastar::future<> crash_history(
           if (!outcome)
               outcome.emplace(
                 co_await drive.lifecycle(std::move(stages.result)));
-          // The owners are still open, but hold only handles the crash
-          // ended: the device is read as a start would find it.
+          // The device is read as a start would find it.
           files.power_on();
           const auto wal_image = co_await read_wal(
             files, spec, incarnation, drive);
@@ -3764,11 +3571,8 @@ seastar::future<> crash_history(
       });
 }
 
-// Many concurrent requests across two segments, with a window of them
-// outstanding: every one becomes durable, and each segment's blocks, cuts and
-// WAL receipts follow call order. Acceptance rejects under budget pressure
-// rather than waiting, so the caller bounds what is outstanding to what the
-// fixture's budget admits.
+// Many concurrent requests across two segments: every one becomes durable, and
+// each segment's blocks, cuts and receipts follow call order.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3805,7 +3609,6 @@ seastar::future<> concurrent_pipeline(
                   outcomes.push_back(
                     co_await settle(std::move(staged[i - window]), drive));
               const auto logical = std::uint64_t{100} + i / 2;
-              // Every fifth one is large.
               staged.push_back(
                 co_await client.submit(
                   *targets[i % 2],
@@ -3841,9 +3644,8 @@ seastar::future<> concurrent_pipeline(
       });
 }
 
-// Close while accepted requests wait for a slow WAL flush: close waits for
-// them, every one becomes durable and close succeeds. The caller's
-// environment delays the first WAL flush.
+// Close waits for accepted requests behind a slow WAL flush, and every one
+// becomes durable.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3885,9 +3687,8 @@ seastar::future<> close_during_slow_flush(
 
 #if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION) && !defined(SEASTAR_DEBUG)
 // One allocation failure at the at-th allocation of a request's synchronous
-// path: acceptance, then formation up to the group's task. A rejected request
-// has no effect; an accepted one settles; the owner continues. Returns whether
-// the cut was reached.
+// path: a rejected request has no effect, an accepted one settles. Returns
+// whether the cut was reached.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3963,11 +3764,8 @@ seastar::future<bool> acceptance_allocation_cut(
 }
 #endif
 
-// The environment's stop reaches the WAL owner after a group's positions are
-// admitted but before the WAL accepts it: the group's frozen segment group is
-// dropped unwritten, its requests are not_written with no PREPARE, the
-// segment is fenced as dropped frozen groups require, and the owner refuses
-// later work.
+// Stop after a group's positions are admitted but before the WAL accepts it:
+// the frozen group is dropped unwritten and the segment fenced.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3982,8 +3780,7 @@ seastar::future<> wal_stops_before_acceptance(
   Driver drive,
   Timer& timer) {
 #if !defined(SEASTAR_DEBUG)
-    // Native debug mode preempts at every await, so the synchronous window
-    // this case targets does not exist there.
+    // Native debug mode preempts at every await: no synchronous window there.
     seastar::abort_source wal_stop;
     co_await with_local_append<Clock>(
       files,
@@ -4038,10 +3835,8 @@ seastar::future<> wal_stops_before_acceptance(
 }
 
 #if !defined(SEASTAR_DEBUG)
-// Close right after a request forms its group, before the group's task has
-// frozen anything: close publishes it and runs the barrier it is owed. Debug
-// mode preempts at every await, so this synchronous window does not exist
-// there.
+// Close right after a request forms its group, before its task froze anything,
+// publishes it and runs its barrier.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4083,9 +3878,8 @@ seastar::future<> close_before_group_runs(
 }
 #endif
 
-// A normal append keeps the exact original identity and rejects sparse,
-// relocated and wrongly routed children with no effect, while the requests
-// around them stay contiguous.
+// A normal append rejects sparse, relocated and wrongly routed children with no
+// effect.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4151,11 +3945,8 @@ seastar::future<> identity_and_rejections(
       });
 }
 
-// A request that would take its segment's forming members past one WAL
-// group waits until a formation takes them, then starts the next group:
-// nothing is refused, and call order holds. A 64-KiB WAL file holds seven
-// of these PREPAREs after its header, and ten are offered while formation
-// is held.
+// A request that would take its segment's forming members past one WAL group
+// waits for a formation; nothing is refused, and call order holds.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4188,8 +3979,8 @@ seastar::future<> full_group_starts_next(
                   offered.push_back(
                     co_await client.submit(
                       *targets[0], valued_wire(logical, 7'000), large_width));
-              // An acceptance may yield before it joins, so the first seven
-              // are seen forming before the formation is let go.
+              // An acceptance may yield before it joins: seven are seen forming
+              // first.
               for (std::size_t i = 0; i != 7; ++i)
                   co_await client.accepted(
                     offered[i], "a request beside a full group was refused");
@@ -4212,10 +4003,8 @@ seastar::future<> full_group_starts_next(
       });
 }
 
-// Acceptance order is per segment: while one segment's next request waits
-// for room in its full forming set, holding that segment's order behind a
-// held formation, a request of another segment is accepted; then every
-// request becomes durable, each segment's in call order.
+// Acceptance order is per segment: one segment's waiting request does not hold
+// back another's.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4245,8 +4034,8 @@ seastar::future<> segment_orders_independent(
           {
               const auto held
                 = co_await local_append_test_access::hold_formation(append);
-              // Seven fill the first segment's forming set; the eighth
-              // waits for room, holding that segment's order.
+              // Seven fill the forming set; the eighth waits, holding the
+              // order.
               for (std::uint64_t logical = 100; logical != 108; ++logical)
                   first.push_back(
                     co_await client.submit(
@@ -4275,10 +4064,8 @@ seastar::future<> segment_orders_independent(
       });
 }
 
-// A slot whose attachment was detached while a request of it still holds
-// its order is not attached again until that request has left: the order's
-// units name the slot's queue, which a new attachment would remake. The new
-// attachment takes another slot and its first request its order at once.
+// A slot is not attached again while a request of its detached attachment still
+// holds its order.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4336,10 +4123,8 @@ seastar::future<> detached_order_holder(
       });
 }
 
-// Admission units are taken in arrival order from the owner's two queues,
-// requests then bytes, and never from a budget: with a waiter queued the
-// budget still admits at once. A charge above the family is refused at once;
-// an aborted wait leaves every unit free.
+// Admission units are taken in arrival order from the owner's queues, never
+// from a budget; an aborted wait leaves every unit free.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4428,9 +4213,8 @@ seastar::future<> admission_units_in_order(
       });
 }
 
-// A request's units are bound to its backing: they are returned when the
-// last share of it is dropped, never while one lives, and at once when the
-// request is refused, also for holding less than its charge.
+// A request's units are returned when the last share of its backing is dropped,
+// or at once when it is refused.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4503,12 +4287,8 @@ seastar::future<> admission_units_follow_backing(
       });
 }
 
-// A start refuses an admission family the budget cannot hold beside the
-// reservations of every role that draws on it, summed: the owner's own, its
-// groups', its segment writers', its WAL writer's and its group commit's for
-// as many groups as requests, all on one budget here. The refusal names the
-// budget's limit and what it would need. The largest family the budget holds
-// is accepted and one byte more refused; and task units are checked too.
+// A start refuses an admission family the budget cannot hold beside every
+// role's reservations, summed, naming the limit and what it would need.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4546,7 +4326,6 @@ seastar::future<> admission_start_checked(
           const auto closed = [&](auto owner) -> seastar::future<> {
               take(co_await drive.lifecycle(owner->close()));
           };
-          // What the budget holds before any start is asked of it.
           const auto used = budget.snapshot().bytes;
           const auto refused = made(limit);
           require(
@@ -4559,8 +4338,6 @@ seastar::future<> admission_start_checked(
                 == limit
               && need && *need > limit,
             "a refused family did not name the budget's limit and its need");
-          // What the start needs beside the family, and the largest family
-          // the budget then holds.
           const auto base = *need - limit;
           const auto largest = limit - base;
           auto held = made(largest);
@@ -4572,11 +4349,8 @@ seastar::future<> admission_start_checked(
           require(
             !over && over.error().code() == errc::resource_exhausted,
             "a family one byte above what the budget holds was accepted");
-          // What the start needs beside the family holds every role's group
-          // charge for as many groups as requests. Two requests more add
-          // two of each, beside the owner's own state for two more, which
-          // is less than any role's: a role left out of the sum, or counted
-          // once and not per group, is seen.
+          // Two requests more add one group charge of each role: a role left
+          // out of the sum, or not counted per group, is seen.
           const auto writers = take(
             append_type::segment_type::group_charge(budget, config.writers));
           const auto wal = take(writer.group_charge());
@@ -4631,13 +4405,8 @@ seastar::future<> admission_start_checked(
       });
 }
 
-// Each segment's portion of a group is placed whole, by its size: a mixed
-// group offers the WAL exactly its small portion's members, in acceptance
-// order, and nothing of its large one, which its segment's barrier alone
-// publishes; a group of large portions writes nothing to the WAL; and a
-// portion holding a large batch with a small one is placed in its segment
-// whole. deterministic is false where I/O may overtake acceptance: then the
-// requests may form more than one group.
+// Each segment's portion of a group is placed whole, by its size: the WAL is
+// offered only small portions' members.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4665,9 +4434,7 @@ seastar::future<> placement_by_size(
           caller client{append, budget, work, drive};
           const auto other = segments[1]->progress()->reserved;
           const auto unfrozen = segments[0]->progress()->reserved;
-          // A blocker holds the WAL, so the next three form one group. Its
-          // formation may yield before it takes the blocker, so the next
-          // requests are made once its group has frozen.
+          // A blocker holds the WAL, so the next three form one group.
           auto blocker = co_await client.accept(
             *targets[0], child_wire(100), "blocking request rejected");
           co_await yield_until(
@@ -4702,8 +4469,8 @@ seastar::future<> placement_by_size(
               && b1.segment->boundary().end().bytes >= b1.boundary.end().bytes,
             "a group's portions were not placed by their size");
           co_await covered<Clock>(append, drive, timer);
-          // After the blocker's PREPARE only A1 and A2, back to back, and
-          // nothing names segment 2.
+          // After the blocker's PREPARE only A1 and A2; nothing names segment
+          // 2.
           const auto incarnation = writer.prepared_head()->incarnation;
           const auto stored = co_await read_wal(
             files, spec, incarnation, drive);
@@ -4747,8 +4514,7 @@ seastar::future<> placement_by_size(
               && writer.progress()->reserved == reserved,
             "a group of large portions reached the WAL");
 
-          // A small batch and a large one in one forming set, held behind
-          // a blocker: its portion is placed in its segment whole.
+          // A mixed portion in one forming set is placed in its segment whole.
           auto holding = co_await client.accept(
             *targets[0], child_wire(103), "blocking request rejected");
           auto small = co_await client.submit(*targets[1], child_wire(102, 2));
@@ -4770,10 +4536,7 @@ seastar::future<> placement_by_size(
       });
 }
 
-// What one threshold made of the same requests: each result's placement,
-// each segment's reported prefix, both segments' bytes, and the WAL groups
-// accepted; what the owner counted, and the flushes of both segments' data
-// files while the requests ran, where the backend counts them.
+// What one threshold made of the same requests.
 struct placement_trace final {
     std::vector<local_append_placement> placements;
     std::array<std::optional<local_reported_boundary>, 2> reported;
@@ -4790,10 +4553,8 @@ struct uncounted_flushes final {
     }
 };
 
-// The same requests at a threshold: small and large ones in both segments,
-// each waited for until every barrier it is owed has run. Results, reported
-// prefixes and segment bytes must not depend on the threshold, which only
-// chooses each portion's place.
+// Results, reported prefixes and segment bytes must not depend on the
+// threshold.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4856,12 +4617,8 @@ seastar::future<placement_trace> placement_run(
     co_return trace;
 }
 
-// Runs one of placement_run's requests at three thresholds, each through
-// run(threshold): every portion in its segment, by size, every one in the
-// WAL. They agree on everything but placement, and only the WAL-placed
-// portions reach the WAL. With nothing held they agree on every byte too;
-// with a hold, the held portions share footers, so they agree on the
-// records each reported prefix covers.
+// Runs placement_run's requests at three thresholds: they agree on everything
+// but placement.
 template<typename Run>
 seastar::future<> placement_ends(Run run, bool held = false) {
     const auto segment = co_await run(byte_count{0});
@@ -4895,10 +4652,8 @@ seastar::future<> placement_ends(Run run, bool held = false) {
       segment.wal_groups == 0 && !segment.wal_written && middle.wal_groups == 3
         && logged.wal_groups == 6,
       "a portion placed in its segment reached the WAL");
-    // Each portion became durable in its segment by one barrier: the one its
-    // result waited for when it was placed there, a sync when it was placed
-    // in the WAL. So every threshold flushes the segments as often, and none
-    // but zero runs a barrier its result waits for.
+    // Each portion became durable in its segment by one barrier, so every
+    // threshold flushes the segments as often.
     constexpr auto wal = static_cast<std::size_t>(local_append_placement::wal);
     constexpr auto in_segment = static_cast<std::size_t>(
       local_append_placement::segment);
@@ -4923,16 +4678,8 @@ seastar::future<> placement_ends(Run run, bool held = false) {
     }
 }
 
-// Results publish in their segment's file order, whichever barrier makes
-// each durable. S1 (small), L (large) and S2 (small) are each their own
-// group in one segment. With the WAL slow, L's segment barrier also covers
-// S1 and publishes it while S1's WAL barrier is still pending; S2, which
-// waits for the WAL, is not published. With the segment slow, S1 is
-// published by its WAL barrier, and S2 waits behind L although its own WAL
-// barrier has passed. The caller's environment delays the slow file's
-// first flush by a second. With a hold, S1 is held in its segment, and L is
-// frozen after a footer of S1's run's own, which L's write and barrier
-// carry.
+// Results publish in their segment's file order, whichever barrier makes each
+// durable.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5065,16 +4812,9 @@ seastar::future<> file_order_publication(
                       });
 }
 
-// WAL-placed groups held in their segment. Each request is published by its
-// WAL barrier while its segment writes and syncs nothing: the reported
-// prefix advances, readers are told so, and the newest durable footer
-// stays. A sync asked of the attachment closes the run with one footer,
-// writes it and syncs it once: that footer then covers every reported
-// request, whose blocks lie back to back from the data start, and the
-// obligations close. Requests held again lie back to back from that
-// footer's end, are synced by a quiesce, and the attachment detaches with a
-// footer covering everything reported.
-// `flushes` counts a file's flushes where the backend can.
+// WAL-placed groups held in their segment: each is published by its WAL
+// barrier, and a sync closes the run with one footer that covers every reported
+// request.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5107,7 +4847,6 @@ seastar::future<> held_until_synced(
           const auto before = flushes(path);
           std::vector<std::string> wires;
           std::vector<local_append_receipt> receipts;
-          // Where the next held block begins, once a block was held.
           std::optional<runtime::file_position> follows;
           const auto held = [&](std::uint64_t logical) -> seastar::future<> {
               wires.push_back(child_wire(logical));
@@ -5137,8 +4876,7 @@ seastar::future<> held_until_synced(
                   && open.size() == 1 && open[0].pending == 4,
                 "a held run was written, synced or discharged with no sync "
                 "asked for");
-              // One run holds the four, reported past every durable footer
-              // and kept in the head alone.
+              // One run holds the four, reported past every durable footer.
               const auto counted = append.statistics();
               require(
                 counted.held_portions == 4 && counted.held_runs == 1
@@ -5199,11 +4937,8 @@ seastar::future<> held_until_synced(
       });
 }
 
-// The WAL moving to a new file syncs exactly the segments whose WAL-placed
-// groups the file left behind still holds, once each; one that only wrote
-// into the new head is not synced.
-// Two PREPAREs fill a file here. `flushes` counts a file's flushes where the
-// backend can.
+// The WAL moving to a new file syncs exactly the segments whose groups the file
+// left behind still holds, once each.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5237,7 +4972,6 @@ seastar::future<> rotation_syncs(
                        ? std::nullopt
                        : std::optional{*flushes(paths[i]) - *before[i]};
           };
-          // Settles until every sync asked for has run.
           const auto settled = [&]() -> seastar::future<> {
               constexpr runtime::monotonic_duration poll{10'000'000};
               for (int i = 0; i != 100; ++i)
@@ -5265,8 +4999,7 @@ seastar::future<> rotation_syncs(
                   && open[0].segment == context(2) && open[0].wal == second,
                 "a rotation did not sync exactly the segment the closed file "
                 "held, once");
-              // One round asked one sync, and the barrier it ran was that
-              // sync: no result waited for a barrier.
+              // One round asked one sync; no result waited for a barrier.
               const auto counted = append.statistics();
               require(
                 counted.sync_rounds == 1 && counted.round_syncs == 1
@@ -5279,9 +5012,8 @@ seastar::future<> rotation_syncs(
           const auto b3 = durable(
             co_await client.settle(*targets[1], child_wire(101, 2)));
           co_await settled();
-          // The sync asked of B covers its group in the closed file. Its
-          // barrier cuts at the newest footer passed when its loop runs,
-          // which may come after B's group in the head has passed too.
+          // The sync asked of B covers its group in the closed file, and maybe
+          // its head group too.
           const auto reached = segments[1]->progress()->durable;
           const bool past = reached == b3.boundary.end();
           require(
@@ -5291,8 +5023,8 @@ seastar::future<> rotation_syncs(
               && (!synced(0) || *synced(0) == 2)
               && (!synced(1) || *synced(1) == 1) && append.reclaimable(second),
             "a rotation did not sync each segment the closed file held once");
-          // B's last group went to the head, which no rotation has left:
-          // unless the sync reached it, it alone keeps a WAL file, the head.
+          // Unless the sync reached B's head group, the head alone keeps a WAL
+          // file.
           const auto counted = append.statistics();
           require(
             counted.sync_rounds == 2 && counted.round_syncs == 3
@@ -5302,11 +5034,8 @@ seastar::future<> rotation_syncs(
       });
 }
 
-// Held runs give their memory back under pressure instead of refusing for
-// good. A request refused for memory while a run is held has the held runs
-// written, a sync then settles through the footer that closed them, and the
-// next one finds the memory; with nothing held the refusal stands. The run
-// holds up to 4 MiB, which its opening reserves.
+// Held runs give their memory back under pressure: a request refused for memory
+// has the held runs written, and the next finds the memory.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5336,8 +5065,7 @@ seastar::future<> pressure_releases_holds(
             durable(co_await client.settle(*targets[0], child_wire(100))));
           require(
             segment.held().value() != 0, "the first request was not held");
-          // The children of the next requests are charged before memory is
-          // squeezed.
+          // Children are charged before memory is squeezed.
           std::vector<local_append_request> requests;
           for (std::uint64_t logical : {101U, 101U, 102U, 102U})
               requests.push_back(co_await client.request(child_wire(logical)));
@@ -5390,8 +5118,7 @@ seastar::future<> pressure_releases_holds(
             co_await settle(
               append.append(*targets[0], std::move(requests[1]), work),
               drive)));
-          // Nothing left to release: the memory is taken again and the
-          // refusal stands.
+          // Nothing left to release: the refusal stands.
           take(co_await drive.lifecycle(append.sync(*targets[0])));
           take(co_await drive.lifecycle(segment.digest_caught_up()));
           squeezed();
@@ -5403,14 +5130,7 @@ seastar::future<> pressure_releases_holds(
       });
 }
 
-// A rotation syncs as many segments at once as the owner lets. Both
-// segments wrote into the first file; the second request of the first
-// segment moves the WAL on, which asks both for a sync. The caller's
-// environment delays each segment's first flush by a second, so half a
-// second later exactly as many syncs have started as the owner lets and
-// none has finished, whichever segment took the first turn; a sync that
-// waited for its turn runs after. Two PREPAREs fill a file. `flushes`
-// counts a file's flushes.
+// A rotation syncs as many segments at once as the owner lets.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5441,7 +5161,6 @@ seastar::future<> sync_limit(
       [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
-          // The flushes both segments have started.
           const auto started = [&] {
               return flushes(segment_path(spec, 1)).value()
                      + flushes(segment_path(spec, 2)).value();
@@ -5548,8 +5267,7 @@ seastar::future<byte_count> submission_charge(
       {}};
     co_return take(append.request_charge(target, priced));
 }
-// A case's caller of requests holding units: each a submission of a fixture
-// child with the units of `charge`, which every child of the case costs.
+// A case's caller of requests holding units, each costing `charge`.
 template<typename Append, typename Driver>
 struct holder final {
     Append& append;
@@ -5576,9 +5294,7 @@ struct holder final {
             drive));
     }
 };
-// The units a case's requests take, and the family that holds `count` of
-// them: what a submission of the fixture child costs, checked against the
-// family the case was made with.
+// The units a case's requests take, and the family that holds `count` of them.
 template<typename Append, typename Budget>
 seastar::future<byte_count> holder_charge(
   Append& append,
@@ -5597,12 +5313,9 @@ seastar::future<byte_count> holder_charge(
     co_return charge;
 }
 
-// Storage assigns: submissions holding units, queued in their segment's
-// order behind a held head, are each assigned where the segment's records
-// end when their turn comes, in call order and with no gap; one aborted while
-// it waits is refused with nothing assigned and no other moves. The stored
-// block of each is that of the child assigned at its place (the stored
-// PREPARE of a submission is checked by submission_stored_as_its_child).
+// Storage assigns: queued submissions are each assigned where the segment's
+// records end, in call order and with no gap; one aborted while it waits moves
+// nothing.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5733,9 +5446,8 @@ seastar::future<> submissions_assigned_in_order(
       });
 }
 
-// One submission holding units is stored as its child assigned where its
-// segment's records end: its PREPARE and its block are those of the
-// independently built child at that place, byte for byte.
+// One submission holding units is stored byte for byte as its child assigned
+// where its segment's records end.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5790,9 +5502,8 @@ seastar::future<> submission_stored_as_its_child(
       });
 }
 
-// Requests holding units wait for one of the shard's forming places, in
-// arrival order, and are never refused for one; one that gives up while it
-// waits leaves every unit, place and order free.
+// Requests holding units wait in arrival order for a forming place and are
+// never refused for one; one that gives up leaves everything free.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -5912,11 +5623,8 @@ seastar::future<> holders_wait_for_places(
       });
 }
 
-// A forming set that held a request with units fails before its group
-// freezes, here because its batch's append time is below its segment's
-// floor: the attachment then refuses every later request with that failure
-// and nothing assigned, also the one that waited for its order meanwhile,
-// and no later group of the segment is reported durable.
+// A forming set holding a request with units fails before its group freezes:
+// the attachment refuses every later request with that failure.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6008,13 +5716,9 @@ seastar::future<> unfrozen_failure_latches(
       });
 }
 
-// Pressure with nothing in flight leaves a forming set of requests holding
-// units forming, where it fails requests without them: the WAL admission is
-// squeezed out of the budget, and the request stays accepted, unwritten,
-// while the squeeze holds. Its release is seen by nothing this owner
-// observes, so formation is retried from the shard's deadlines: the request
-// becomes durable with no new acceptance, and the next follows with no
-// hole.
+// Pressure with nothing in flight leaves a set of requests holding units
+// forming; formation is retried from the shard's deadlines and the request
+// becomes durable.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6075,8 +5779,8 @@ seastar::future<> pressure_keeps_holders_forming(
               && segments[0]->progress()->reserved == head.boundary.end()
               && !segments[0]->failure().failed(),
             "pressure failed or froze a request holding units");
-          // Nothing this owner sees tells it the room is free: formation
-          // runs again from the shard's deadlines, with no new acceptance.
+          // Nothing this owner sees frees the room: formation reruns from
+          // deadlines.
           squeeze.reset();
           for (std::uint32_t i = 0; i != 100 && !waiting.result.available();
                ++i)
@@ -6100,16 +5804,9 @@ seastar::future<> pressure_keeps_holders_forming(
       });
 }
 
-// A rotation at the retained limit whose relief is refused for want of
-// space keeps the requests holding units forming, and formation runs again
-// once the space period has passed, with no new request and nothing else
-// this owner sees: nothing pins the WAL below its head and no group is left
-// to settle. The relief is asked again then, and again a period after it is
-// refused again; with room back it removes the oldest file, the rotation
-// goes on and the kept request is durable. The checkpoint owner is stood in
-// for: its relief answers what a run whose bundle was refused for want of
-// space answers, and then removes the oldest file as a run that reclaims it
-// does.
+// A rotation at the retained limit whose relief is refused for want of space
+// keeps the requests forming, and formation runs again once the space period
+// has passed.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6179,8 +5876,8 @@ seastar::future<> relief_refused_for_space(
           const auto unbound = seastar::defer(
             [&append] noexcept { append.unbind_checkpointer(); });
           take(append.start_reclaiming());
-          // Requests, each durable, until one needs the rotation the limit
-          // holds: that one stays accepted and forming.
+          // Requests until one needs the rotation the limit holds; it stays
+          // forming.
           std::optional<local_append_stages> kept;
           for (std::uint64_t logical = 100; !kept && logical != 116;
                ++logical) {
@@ -6222,8 +5919,7 @@ seastar::future<> relief_refused_for_space(
             asked == 1 && !kept->result.available(),
             "a relief refused for want of space was asked again before the "
             "space period had passed");
-          // Asked again once it has, and refused again: asked again a period
-          // after that.
+          // Asked again once it has, and again a period after that.
           for (std::uint32_t i = 0; i != 100 && asked < 2; ++i)
               co_await probe(
                 drive, timer, Clock::now().checked_add(poll).value());
@@ -6248,10 +5944,8 @@ seastar::future<> relief_refused_for_space(
       });
 }
 
-// Age is judged when a request heads its segment's order. A request holding
-// units accepted before the segment's lifetime ends is appended after the
-// end, and one that reaches the head after the end is refused roll-required
-// for age with nothing assigned, its units free again.
+// Age is judged when a request heads its segment's order: one that reaches the
+// head after the lifetime ends is refused roll-required.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6392,7 +6086,6 @@ seastar::future<> quiesce_refuses_waiting_holders(
           {
               const auto head = co_await access::hold_order(
                 append, *targets[0]);
-              // One account per request in flight.
               waiting.push_back(
                 append.append(*targets[0], std::move(first), first_work));
               waiting.push_back(
@@ -6419,15 +6112,9 @@ seastar::future<> quiesce_refuses_waiting_holders(
 // How a case ends the acceptance of requests waiting in an owner.
 enum class waiters_ended_by : std::uint8_t { shutdown, close, detach };
 
-// Requests wait in each of the owner's queues before they join: one holding
-// units for a forming place, every place taken; one of the second segment
-// for its order, behind a held head; and an admission for its family's
-// bytes, every byte taken. The owner's stop (its bound shutdown source) or
-// its close refuses each of them closed at once, while the places, the head
-// and the bytes are still held, with nothing assigned, and the close then
-// completes. A detach of the second segment refuses the request waiting for
-// its order at once in the same way; the others go on once what they wait
-// for is let go.
+// Requests wait in each of the owner's queues; stop or close refuses each of
+// them closed at once with nothing assigned, and a detach refuses the one
+// waiting for its segment's order.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6469,13 +6156,11 @@ seastar::future<> waiters_refused_at_stop(
             segments[1]->progress()->reserved};
           auto placing = co_await client.request(child_wire(100));
           auto ordering = co_await client.request(child_wire(100, 2));
-          // Every byte of the family left is taken: the next admission
-          // waits for bytes.
+          // Every byte of the family is taken: the next admission waits.
           std::optional<append_units> rest{take(
             co_await drive.lifecycle(append.admit(
               byte_count{access::admission_free(append).second}, never)))};
           auto admitting = append.admit(client.charge, never);
-          // One account per request in flight.
           codec::cooperative_work placing_work{work.policy(), never};
           codec::cooperative_work ordering_work{work.policy(), never};
           std::optional<local_append_stages> waiting_place, waiting_order;
@@ -6551,16 +6236,9 @@ seastar::future<> waiters_refused_at_stop(
       });
 }
 
-// The WAL fails while a set of requests holding units forms. The segment is
-// on a data device of its own, so the WAL's failure does not fail it. A
-// request of the segment is in flight in the WAL, its write delayed (the
-// caller's environment delays it), when formation is held and a request
-// holding units joins the next set; the WAL's flush of the first then fails
-// for its device (the caller's environment fails it). Formation let go, the
-// forming set cannot take the WAL: the request is not written, its
-// attachment refuses every later request, and the WAL's failure is reported
-// once. `found` is asked with the WAL's head before the first request; it
-// says whether the run delays that write and fails that flush.
+// The WAL fails while a set of requests holding units forms: the set is not
+// written, its attachment refuses every later request, and the failure is
+// reported once.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6666,10 +6344,8 @@ seastar::future<> wal_failure_while_holders_form(
       });
 }
 
-// The group commit stops while a set of requests holding units forms. Its
-// formation, let go, finds the WAL's admission refused, which is no
-// pressure: the set fails unwritten, with nothing assigned, its attachment
-// refuses every later request, and the owner refuses later work.
+// The group commit stops while a set holding units forms: the set fails
+// unwritten and the owner refuses later work.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6742,13 +6418,8 @@ seastar::future<> wal_stopped_while_holders_form(
       });
 }
 
-// One WAL group holds a request of each segment, the first on the device
-// that holds the WAL and the second on a data device of its own, and the
-// WAL's flush of the group fails for its device (the caller's environment
-// fails it). Each member settles by its own device: the second is durable
-// by its segment's barrier, which stands in for the WAL, and the first,
-// whose segment fails with the WAL's device, is uncertain. The WAL's
-// failure is reported once, first.
+// One WAL group with a request on each of two devices, and the WAL's flush
+// fails: each member settles by its own device.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6823,9 +6494,8 @@ seastar::future<> wal_group_failure_across_devices(
       });
 }
 
-// A request granted its order while its segment freezes is assigned after
-// the freeze, at the end the freeze moved its segment to; a batch assigned
-// at an end read before is refused wrong_context with no effect.
+// A request granted its order during a freeze is assigned at the end the freeze
+// moved to; a stale end is refused wrong_context.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -6873,8 +6543,7 @@ seastar::future<> freeze_moves_the_assigned_end(
                     return access::frozen_waiters(append, *targets[0]) == 1;
                 },
                 "a request did not wait for its segment's freeze");
-              // The formation takes the forming set and freezes it, which
-              // tells the waiting request when it settles.
+              // The formation freezes the set, which tells the waiting request.
               formation.return_all();
               co_await require_accepted(*thawed, drive);
               const auto kept = co_await durable_result(first, drive);
@@ -6887,8 +6556,7 @@ seastar::future<> freeze_moves_the_assigned_end(
                 "a request granted its order during a freeze was assigned "
                 "before the end the freeze moved to");
           }
-          // An assigned batch of the stream's next sequence that begins at
-          // an end the segment has passed.
+          // The stream's next batch, at an end the segment has passed.
           const auto end = segments[0]->progress()->reserved;
           auto stale = co_await local_append_contract::request(
             child_assigned_at(103, 101), budget, work);
@@ -6907,13 +6575,9 @@ seastar::future<> freeze_moves_the_assigned_end(
       });
 }
 
-// Requests holding units, to two segments, overlap in acceptance: each
-// round submits up to four at once, a seeded draw choosing each one's
-// segment and whether its caller gives up at once, and one draw a round
-// whether the first segment's order is held while they are submitted. No
-// request is refused but those given up, none of them wrong_context; each
-// segment's accepted requests are assigned consecutively from where its records
-// end, in the order each segment takes them, and its end counts exactly those.
+// Seeded concurrent requests holding units, to two segments: none is refused
+// but those given up, and each segment's accepted requests are assigned
+// consecutively.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -7012,8 +6676,7 @@ seastar::future<> overlapping_submissions(
                       continue;
                   }
                   ++accepted[k];
-                  // A caller that gave up after acceptance learns nothing;
-                  // the request still settles.
+                  // A caller that gave up after acceptance learns nothing.
                   if (!outcome) {
                       require(
                         each.given_up
@@ -7029,9 +6692,8 @@ seastar::future<> overlapping_submissions(
                     "a segment's requests were not assigned consecutively "
                     "in the order it took them");
               }
-              // A request given up after acceptance has its result at once
-              // and may still be forming: every accepted request forms
-              // before its segment's end is read.
+              // A given-up request may still be forming: wait for every
+              // formation first.
               constexpr runtime::monotonic_duration poll{10'000'000};
               for (std::uint32_t i = 0; i != 1000 && append.forming() != 0; ++i)
                   co_await probe(
@@ -7053,11 +6715,8 @@ seastar::future<> overlapping_submissions(
       });
 }
 
-// A request holding units whose set has no room is assigned where the set
-// ends and waits for the next; given up while it waits, it is refused with
-// nothing written, and the request after it is assigned the same offsets: an
-// assignment the caller gave up burns no offset. Two 20,000-byte PREPAREs
-// fill a 64-KiB WAL file, so the third waits for a formation, which is held.
+// An assignment the caller gave up while waiting burns no offset: the next
+// request is assigned the same offsets.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -7163,18 +6822,9 @@ seastar::future<> room_wait_burns_nothing(
 }
 
 #if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION) && !defined(SEASTAR_DEBUG)
-// One allocation failure at the at-th allocation of the synchronous path of
-// a submission holding units that joins a forming member: its acceptance,
-// from its order through the assignment to the join. A refusal has no
-// effect: the forming member stays accepted and becomes durable, and the
-// next request is assigned the base the refused one would have had. Every
-// allocation the synchronous path makes refuses the request when it fails:
-// none is swallowed with the request accepted. A cut past the last is no
-// failure, and the request is accepted and durable with the forming member.
-// Returns whether the cut was reached. (A failure of the formation the
-// acceptance starts is not reached here: its frame and its task are made
-// once the formation is let go, after the acceptance. The latch it leads to
-// is shown by unfrozen_failure_latches and wal_failure_while_holders_form.)
+// One allocation failure on the synchronous path of a submission holding units
+// that joins a forming member: a refusal has no effect, and no failure is
+// swallowed with the request accepted. Returns whether the cut was reached.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -7266,16 +6916,9 @@ seastar::future<bool> submission_allocation_cut(
 #endif
 
 #if !defined(SEASTAR_DEFAULT_ALLOCATOR)
-// The allocations of one acceptance of a submission holding units, once
-// warm: each joins a forming set of up to `members` across `segments`
-// segments while the formation is held, so nothing but acceptance runs while
-// it is counted. The first member of each set also prepares the set's
-// group, and the first of all starts the formation: at most `first`. Every
-// later member counts at most `joining`, whatever its set's size: a join
-// plans and reserves only what it adds, one reservation for each of the
-// group's two needs that grew. Both are the counts measured when this was
-// written; more fails. Counted by Seastar's allocator, which only its builds
-// have.
+// The allocations of one warm acceptance of a submission holding units: every
+// later member of a set counts at most `joining`, whatever the set's size.
+// Counted by Seastar's allocator, which only its builds have.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -7312,8 +6955,7 @@ seastar::future<> acceptance_allocations(
             drive,
             co_await holder_charge(
               append, *targets[0], budget, work, members, family)};
-          // Warm: each segment's stream is open and the pools have served
-          // these sizes.
+          // Warm: streams open, and pools have served these sizes.
           std::array<std::uint64_t, 2> next{100, 100};
           for (std::uint32_t round = 0; round != 2; ++round)
               for (std::uint32_t k = 0; k != segments; ++k)
@@ -7332,7 +6974,6 @@ seastar::future<> acceptance_allocations(
           std::vector<std::int64_t> reserved;
           counted.reserve(members);
           reserved.reserve(members);
-          // One account per request in flight.
           seastar::abort_source never;
           std::deque<codec::cooperative_work> accounts;
           {
@@ -7370,9 +7011,7 @@ seastar::future<> acceptance_allocations(
                 segments,
                 counted[i],
                 reserved[i]);
-          // Beside the reservations it takes, every member that joins a set
-          // allocates the same, whatever the set's size: no join grows with
-          // the members before it.
+          // Every joining member allocates the same, whatever the set's size.
           const auto beside = [&](std::size_t i) {
               return static_cast<std::int64_t>(counted[i]) - reserved[i];
           };

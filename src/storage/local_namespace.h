@@ -83,10 +83,9 @@ struct local_classified_entry final {
   const runtime::directory_entry&);
 } // namespace detail
 
-// Quiescent owned namespace, one borrowed entry per joined callback. Unknown
-// entries are reported without opening/following them. An early consumer stop
-// returns complete=false; an admission/I/O/close error never means an empty or
-// complete inventory. No sorting, whole-store collection, repair or removal.
+// Quiescent owned namespace, one borrowed entry per joined callback. An early
+// consumer stop returns complete=false; an admission/I/O/close error never
+// means an empty or complete inventory.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,

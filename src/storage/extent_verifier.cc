@@ -414,8 +414,6 @@ codec::result<verified_extent> extent_verifier::finish(
         digest.close();
         return codec::failure(at(errc::malformed_data, context));
     }
-    // Also hashes the empty stream. This walk is already closed if native
-    // initialization/finalization throws; no partial proof can escape.
     if (!digest.hasher_)
         digest.hasher_ = std::make_unique<codec::xxh3_128_hasher>();
     auto hasher = std::move(digest.hasher_);

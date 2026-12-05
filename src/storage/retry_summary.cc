@@ -236,7 +236,6 @@ retry_summary_builder::seal(
 retry_summary_source
 retry_summary_source::take(retry_summary_builder&& builder) noexcept {
     auto rings = std::move(builder.rings_).extract();
-    // An empty map holds no buckets.
     builder.rings_ = retry_summary_builder::ring_map{};
     return retry_summary_source{
       builder.segment_,
@@ -252,9 +251,7 @@ retry_summary_source::sort(codec::cooperative_work& work) {
     const auto less = [](const auto& left, const auto& right) noexcept {
         return left.first.canonical_less(right.first);
     };
-    // A heap sort in place: each push or pop is one bounded step. Between
-    // them the rings are all there, in some order, and ring_of() looks at
-    // each.
+    // A heap sort in place: each push or pop is one bounded step.
     for (std::size_t i = 2; i <= rings_.size(); ++i) {
         auto admitted = co_await work.admit(byte_count{}, item_count{1});
         if (!admitted)

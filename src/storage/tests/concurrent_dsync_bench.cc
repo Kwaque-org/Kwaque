@@ -33,14 +33,9 @@
 #include <string>
 #include <vector>
 
-// Synchronized writes in flight at once to one device: N files, each
-// zero-written over every byte its writes reach and flushed before the timed
-// region, then opened for synchronized writes, so each write is durable when
-// it completes and needs no flush, as a zero-written segment's small writes
-// are. Each round writes the same number of bytes to every file at once, at
-// the next offset, and waits for all of them. Whether N such writes cost one
-// device round trip or N decides whether a group across N segments is
-// cheaper made durable in each segment or in one WAL write.
+// Synchronized writes in flight at once to one device. Whether N such writes
+// cost one device round trip or N decides whether a group across N segments
+// is cheaper made durable in each segment or in one WAL write.
 namespace kwaque::storage::testing::concurrent_dsync_bench {
 namespace {
 using store_contract::require;

@@ -12,24 +12,11 @@
 namespace kwaque::model {
 
 // Incremental original submission with no clock, logical base or placement.
-// add() borrows the complete record's payload/headers; supplied relative fields
-// are replaced by checked timestamp - first_timestamp and the next dense
-// ordinal. Donors remain unchanged on every path. Count advances only after a
-// complete append. Any add/finalize rejection, exception or abort closes the
-// builder and drains staging; it cannot later publish a shortened prefix. A
-// native failure to allocate the outer coroutine frame occurs before entry and
-// changes nothing. finalize() succeeds at most once; close() joins abandonment
-// cleanup.
-//
-// Each operation uses the same policy/allocator profile and exclusive live
-// work/abort owner. The builder and borrowed record remain alive and unmoved
-// until completion. parent_remaining excludes caller-owned input, verified
-// native hash/frame/opaque reservations and other live allocations, but
-// INCLUDES this builder's entire staging allowance. Staging costs are checked
-// again on each call, never given a fresh child budget. Returned byte
-// reservations live until their owners are freed. Synchronous destruction
-// requires caller-bounded native/opaque cleanup; close() is available for
-// joined cleanup.
+// Donors remain unchanged on every path. Any add/finalize rejection, exception
+// or abort closes the builder and drains staging; it cannot later publish a
+// shortened prefix. finalize() succeeds at most once. parent_remaining
+// INCLUDES this builder's entire staging allowance.
+// The builder and a borrowed record stay alive and unmoved until completion.
 class batch_builder final {
 public:
     [[nodiscard]] static codec::result<batch_builder> make(

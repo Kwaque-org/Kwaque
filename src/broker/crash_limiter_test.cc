@@ -198,8 +198,7 @@ SEASTAR_TEST_CASE(
     const auto configuration = identity();
     const auto path = directory.get_path() / tracker_name;
     for (std::uint64_t count = 1; count <= 6; ++count) {
-        // Destruction without record_clean_shutdown models a failed start,
-        // failed mandatory cleanup, or a process that never finished drain.
+        // Destruction without record_clean_shutdown models a failed start.
         crash_limiter limiter{fixed_time};
         co_await limiter.start(
           directory.get_path(), configuration, false, abort);

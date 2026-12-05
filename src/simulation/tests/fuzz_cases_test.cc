@@ -46,9 +46,9 @@ replay_trace_limits(kwaque::simulation::testing::fuzz_harness harness) {
     return *made;
 }
 
-// Keep complete text envelopes in bounded chunks when exercising both stream
-// codecs. A stringstream would flatten larger trace histories into one heap
-// allocation before the decoder can apply its own limits.
+// Keeps text envelopes in bounded chunks: a stringstream would flatten large
+// trace histories into one heap allocation before the decoder applies its
+// limits.
 class reproduction_stream_buffer final : public std::streambuf {
     static constexpr std::size_t chunk_bytes{4'096};
     static constexpr std::size_t maximum_bytes{12U * 1'024U * 1'024U};
@@ -197,10 +197,9 @@ std::vector<std::size_t> mutation_indices(
         }
         return indices;
     }
-    // First/last mutations for each relevant action and event kind retain
-    // startup, steady work and teardown boundaries without replaying a large
-    // concurrent-flow history once for every entry. Full-flow coverage belongs
-    // to the dedicated network scenario suite.
+    // First/last mutations for each action and event kind keep startup, steady
+    // work and teardown boundaries without replaying a large history once per
+    // entry.
     for (const auto action :
          {trace_action::scheduled,
           trace_action::selected,
@@ -553,10 +552,8 @@ SEASTAR_TEST_CASE(fuzz_file_bootstrap_preserves_parent_and_child_durability) {
             BOOST_REQUIRE(replay_fuzz_case(*result).has_value());
         };
 
-        // The model and fixture must agree before executing any commands.
         check(std::vector<std::uint8_t>(8, 0));
 
-        // The data directory remains available after an immediate restart.
         std::vector<std::uint8_t> restarted(8, 0);
         restarted.insert(restarted.end(), {7, 0, 0, 0, 0, 0, 0});   // crash
         restarted.insert(restarted.end(), {0, 0, 0, 0, 0, 0, 'a'}); // write
@@ -689,7 +686,7 @@ SEASTAR_TEST_CASE(fuzz_network_controls_preserve_delivery_boundaries) {
         for (std::uint8_t controls = 1; controls <= 3; ++controls) {
             for (std::uint8_t topology = 0; topology < 2; ++topology) {
                 // One connection, no payload fault, then the selected directed
-                // link controls around the shared active-transfer scenario.
+                // link controls.
                 std::vector<std::uint8_t> script(8, 0);
                 script.insert(script.end(), {0, topology, 0, 17, controls});
                 const auto result = execute_fuzz_case(
@@ -888,8 +885,7 @@ SEASTAR_TEST_CASE(fuzz_reproduction_text_is_independent_of_storage_chunks) {
         const auto captured = execute_fuzz_case(
           fuzz_harness::semantic_canary, input("SEED0005semantic"));
         BOOST_REQUIRE(captured.has_value());
-        // This fixed canary is small; the large-artifact test above uses the
-        // bounded chunked stream fixture instead of string streams.
+        // This fixed canary is small enough for string streams.
         std::ostringstream canonical;
         BOOST_REQUIRE(
           write_fuzz_reproduction(canonical, *captured).has_value());

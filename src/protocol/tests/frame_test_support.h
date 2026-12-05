@@ -25,8 +25,8 @@ inline constexpr codec::field_context context{
   .origin = 71, .family = 91, .field = 92};
 inline constexpr frame_extent_limits bounds{
   byte_count{16'777'216}, byte_count{16'781'312}};
-// The other half of the operation budget remains unavailable for native/frame
-// costs. This fixture does not infer frame sizes or claim a shard RSS bound.
+// The other half of the operation budget stays unavailable for native/frame
+// costs.
 inline constexpr byte_count parent_budget{33'554'432};
 inline constexpr frame_metadata metadata{
   frame_kind::submitted_batch,
@@ -90,7 +90,6 @@ inline std::string extension(
 }
 
 // Bounded, independent large-byte fixture shared by qualification and timing.
-// The header is constructed directly; generic byte assembly does no framing.
 struct patterned_payload {
     bytes::fragmented_buffer bytes;
     std::uint32_t checksum;

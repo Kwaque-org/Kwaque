@@ -7,30 +7,22 @@
 
 namespace kwaque::storage {
 
-// The bytes a crash restart's recovered seals walk are those of every
-// segment left unsealed: each is read from its data start to its recovered
-// boundary. A shard keeps them near a target by telling the largest of its
-// segments that take appends to roll once they pass it, never one smaller
-// than this: the size the catalog and the manifest arithmetic count a
-// segment at, so that no restart roll makes a segment smaller.
+// A crash restart walks every unsealed segment from its data start to its
+// recovered boundary. A shard keeps those bytes near a target by telling its
+// largest appendable segments to roll, never one smaller than this.
 inline constexpr byte_count minimum_restart_roll_bytes{128_MiB};
 // The target of one shard that is given none: the default of a whole broker
 // as one shard. A broker divides its own among its shards.
 inline constexpr byte_count default_unsealed_target{10_GiB};
 
-// One segment's part of its shard's unsealed bytes: what its file holds past
-// its data start, whether the shard counts it, and whether it is among the
-// untold, those of segments that take appends and were not told to roll for
-// them.
+// One segment's part of its shard's unsealed bytes.
 struct unsealed_share final {
     std::uint64_t bytes{0};
     bool counted{false}, untold{false};
 };
 
-// A shard's unsealed bytes, the untold part of them, and its target. Each
-// segment's share is told what its writer wrote and whether it counts; the
-// shard asks which share to tell when the untold bytes pass the target.
-// Nothing here allocates, suspends or throws.
+// A shard's unsealed bytes, the untold part of them, and its target. Nothing
+// here allocates, suspends or throws.
 class unsealed_bytes final {
 public:
     unsealed_bytes(byte_count target, byte_count floor) noexcept
@@ -44,11 +36,8 @@ public:
     // The untold bytes passed the target: a share should be told.
     [[nodiscard]] bool over() const noexcept { return untold_ > target_; }
 
-    // `share`'s writer wrote `bytes` more past where its file's bytes
-    // ended. True when whoever keeps the shares should tell the largest that
-    // may be told: the untold bytes passed the target with these, or are
-    // past it and `share` reached the floor with these. Past the target
-    // with no share that may be told, nothing is asked again until one may.
+    // `share`'s writer wrote `bytes` more. True when the largest tellable share
+    // should be told.
     bool wrote(unsealed_share& share, std::uint64_t bytes) noexcept {
         const bool was = over();
         const bool below = share.bytes < floor_;
@@ -58,9 +47,8 @@ public:
         untold_ += bytes;
         return over() && (!was || (below && share.bytes >= floor_));
     }
-    // What `share` counts in from now on. A share that stops being counted
-    // leaves both sums; its bytes stay its own. True when that took the
-    // untold bytes past the target.
+    // What `share` counts in from now on. True when that took the untold bytes
+    // past the target.
     bool count(unsealed_share& share, bool counted, bool untold) noexcept {
         const bool was = over();
         untold = counted && untold;
@@ -85,9 +73,8 @@ public:
     [[nodiscard]] bool tellable(const unsealed_share& share) const noexcept {
         return share.untold && share.bytes >= floor_;
     }
-    // Of the shares `of` gives for each element of `range`, the largest
-    // tellable one's element, the first of them in the range's order among
-    // equals; none when no share is tellable. One pass, nothing allocated.
+    // The largest tellable share's element, first among equals; none when no
+    // share is tellable.
     template<typename Range, typename Of>
     [[nodiscard]] auto largest(Range& range, Of of) const noexcept
       -> decltype(&*std::begin(range)) {

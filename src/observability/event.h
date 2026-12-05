@@ -733,8 +733,6 @@ private:
       event_shard shard,
       std::uint64_t sequence,
       std::span<const event_field> fields) noexcept;
-    // A rate-bounded kind carries the count of the events of its kind the
-    // shard dropped before it, when there were any.
     [[nodiscard]] static event from_request(
       const event_request& request,
       event_shard shard,

@@ -34,12 +34,10 @@
 namespace kwaque::storage {
 
 struct space_sampler_config final {
-    // How often each filesystem is read.
     std::uint64_t period_nanoseconds{space_sample_period_nanoseconds};
-    // What is never promised to a segment: this part of the filesystem, and
-    // at least this much. It is for what no segment's bound counts: index
-    // bundles, checkpoints, decisions, pointers and temporaries. Seals,
-    // checkpoints and removals draw on it when nothing else is left.
+    // What is never promised to a segment: this part of the filesystem, and at
+    // least this much. Seals, checkpoints and removals draw on it when nothing
+    // else is left.
     std::uint32_t floor_percent{1};
     byte_count floor_minimum{1_GiB};
     // A filesystem whose free inodes are below this part of its inodes has
@@ -62,10 +60,9 @@ struct space_division final {
     byte_count floor, headroom, share;
     bool operator==(const space_division&) const = default;
 };
-// `available` is what an unprivileged process may use, and `owed` what the
-// segments and logs that exist may still come to write. What is left after
-// those and the floor is divided evenly: a shard that promises only inside
-// its part can never promise what another already did.
+// `available` is what an unprivileged process may use, `owed` what existing
+// segments and logs may still write. The rest after the floor is divided
+// evenly, so no shard promises what another already did.
 [[nodiscard]] constexpr space_division divide_space(
   byte_count capacity,
   byte_count available,
@@ -94,18 +91,10 @@ struct space_division final {
                 < static_cast<unsigned __int128>(inodes) * percent;
 }
 
-// The one sampler of a process, on one shard. Each period it asks each shard
-// what it still owes, then reads every filesystem that holds data, and hands
-// each shard its share of what is left. Asked first, so that what a file
-// grows by between the two is counted in both rather than in neither. It is
-// the only thing about space that crosses shards, and no append and no
-// creation waits for it.
-//
-// A filesystem that could not be read, and every filesystem when a shard
-// could not be asked, is handed as not sampled: the shards then promise
-// nothing there, and the last good number is not used. A pass that throws is
-// counted and the next period samples again; failed_passes of them in a row
-// report the internal failure, once, and the sampling goes on.
+// The one sampler of a process, on one shard: each period it asks each shard
+// what it owes, then reads every filesystem and hands each shard its share. A
+// filesystem that could not be read is handed as not sampled; failed_passes
+// passes in a row that throw report the internal failure, once.
 class space_sampler final : public runtime::shard_affine {
 public:
     static constexpr std::size_t maximum_pools = maximum_local_devices;
@@ -193,15 +182,13 @@ public:
         assert_current();
         return failing_;
     }
-    // What the last pass that threw failed with.
     [[nodiscard]] runtime::first_failure failure() const {
         assert_current();
         return ended_;
     }
 
-    // One sample: every shard asked, every filesystem read, every shard
-    // handed its shares. One at a time. Every call it starts is joined, even
-    // in a pass that threw.
+    // One sample, one at a time. Every call it starts is joined, even in a pass
+    // that threw.
     [[nodiscard]] seastar::future<> sample() {
         assert_current();
         if (sampling_) co_return;
@@ -298,10 +285,8 @@ public:
         sampling_ = false;
     }
 
-    // Samples now and every period from here on, from the shard's
-    // `deadlines`, which outlive stop(): each period is an entry there, so no
-    // sleep is made and none can fail. A period that a sample overran is
-    // not caught up.
+    // Samples now and every period from the shard's `deadlines`, which outlive
+    // stop(). A period that a sample overran is not caught up.
     [[nodiscard]] runtime::result<void>
     start(runtime::deadlines_handle deadlines) {
         assert_current();
@@ -414,7 +399,6 @@ private:
     std::optional<seastar::future<>> running_;
     runtime::first_failure ended_;
     bool sampling_{false}, stopping_{false}, stirred_{false}, reported_{false};
-    // stop() joins the sampling.
     bool joining_{false};
 };
 

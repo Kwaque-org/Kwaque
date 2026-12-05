@@ -32,9 +32,7 @@ struct is_object_id<object_id<Tag>> : std::true_type {};
 // A new version-4 UUID (RFC 9562 section 5.4) of the requested kind, such as
 // topic_id: 122 drawn bits with octet 6 set to 0100xxxx and octet 8 to
 // 10xxxxxx. Those fixed bits hold both a one and a zero, so the value is never
-// Nil or Max and needs no retry. A version-7 UUID would spend 48 of the drawn
-// bits on a creation time, which commands already carry; nothing orders
-// identities.
+// Nil or Max and needs no retry.
 template<typename Id, object_id_entropy Entropy>
 requires detail::is_object_id<Id>::value
 [[nodiscard]] Id mint_object_id(Entropy& entropy) noexcept {

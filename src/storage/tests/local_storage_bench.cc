@@ -67,23 +67,11 @@ constexpr bool timing_only = false;
 #endif
 constexpr std::size_t flush_records = 1024;
 
-// Who runs the append: the local append owner, or the calls it makes composed
-// in a straight line, either overlapped as the owner overlaps them or with
-// each segment write held back until the WAL barrier. The sequential
-// composition exists only here, to measure what the overlap is worth.
-//
-// Two more compositions store the same segment bytes with one barrier per
-// group instead of two, to measure what each durable place would cost before
-// the append owner is changed to choose one:
-// - segment_placed: no WAL record; a group is acknowledged when its segment
-//   barriers succeed.
-// - wal_placed: a group is acknowledged when its WAL barrier succeeds; its
-//   segment groups are written at once and made durable by one barrier per
-//   segment after the last group, inside the timed region.
-// - wal_held: acknowledged the same way, but its segment groups are frozen
-//   and held unwritten until every group is acknowledged; then they are
-//   written together, gathered as the writer gathers queued groups, and made
-//   durable by one barrier per segment.
+// Who runs the append: the owner, or its calls composed in a straight line,
+// overlapped or sequential. segment_placed, wal_placed and wal_held store the
+// same bytes with one barrier per group: on the segment; on the WAL with
+// segment barriers at the end; or on the WAL with segment groups held until
+// every group is acknowledged.
 enum class scope : std::uint8_t {
     candidate,
     baseline,
@@ -183,8 +171,6 @@ codec::decode_budget memory() {
 model::range_routing_epoch routing() {
     return model::range_routing_epoch::make(1).value();
 }
-// The broker time every request is assigned at, as the segment fixture
-// stamps its blocks.
 constexpr runtime::wall_time request_time{1};
 template<std::size_t Octets>
 std::array<char, 2 * Octets + 1>
@@ -198,9 +184,6 @@ hex_digest(std::array<unsigned char, Octets> digest) {
     return result;
 }
 
-// One request: its input until it is offered, a shared copy of its child for
-// the exact-byte check, where its block was stored and the certified end its
-// block and PREPARE state.
 struct pending final {
     std::uint32_t segment{0};
     std::optional<local_append_request> request;
@@ -213,8 +196,7 @@ struct request_sample final {
 };
 
 struct measurement final {
-    // When the last request was acknowledged, on the timer that measures
-    // `epoch`. A wal_placed run is still syncing its segments after it.
+    // When the last request was acknowledged; wal_placed still syncs after it.
     std::uint64_t acknowledged{0};
     std::uint64_t epoch{0}, elapsed{0}, cpu{0}, allocations{0}, tasks{0},
       runtime_operations{0};
@@ -279,8 +261,6 @@ private:
     seastar::thread_cputime_clock::time_point cpu_;
 };
 
-// The durable local path: the WAL writer with its group commit, the segment
-// writers and, for the candidate, the local append owner over them.
 struct stack final {
     file_system& files;
     owner_type& owner;
@@ -298,19 +278,15 @@ struct stack final {
     std::vector<local_append_target> targets;
 };
 
-// A segment's workspace for validating a group's children: the contract's,
-// or four times the child from 1 MiB, the ratio the WAL benchmark's 32 MiB
-// gives 8 MiB children.
+// A segment's validation workspace: the contract's, or 4x the child from 1 MiB.
 byte_count segment_working(const case_shape& selected) {
     if (selected.payload_bytes >= 4_MiB) return fixture::working_bytes;
     if (selected.payload_bytes >= 1_MiB) return byte_count{4_MiB};
     return byte_count{1_MiB};
 }
 
-// The zero-written range a synchronized run's writes fit inside: every child
-// with its envelopes and padding, and every footer, rounded up to whole MiB
-// and capped by the file's limit. It is written and made durable when the
-// file is made, before the timed region, as a recycled file would already be.
+// The zero-written range a synchronized run's writes fit, made durable before
+// the timed region as a recycled file would be.
 byte_count synchronized_window(
   const case_shape& selected, std::uint32_t requests, byte_count limit) {
     const std::uint64_t child = std::max<std::uint64_t>(
@@ -338,8 +314,6 @@ seastar::future<> open_stack(
         store_contract::limits(),
         s.work));
     s.ids = take(allocator_type::make(*s.control, s.budget, 4));
-    // Each child's validation workspace: the contract's, or for children of
-    // 4 MiB and more the WAL benchmark's.
     const bool large = selected.payload_bytes >= 4_MiB;
     auto wal = wal_writer_contract::configuration();
     wal.capacity_bytes = byte_count{128_MiB};
@@ -447,22 +421,15 @@ seastar::future<> close_stack(stack& s, runtime::first_failure& failed) {
     s.control.reset();
 }
 
-// A wal_placed run's segment groups written but not yet durable: each
-// segment's newest submitted boundary, and every write still to join. A
-// wal_held run's groups are also kept frozen here, in order, until settled.
+// A wal_placed run's written segment groups not yet durable.
 struct deferred_segments final {
     std::vector<std::optional<segment_captured_boundary>> cuts;
     std::vector<seastar::future<segment_write_completion>> written;
     std::vector<std::pair<std::size_t, segment_frozen_group>> held;
 };
 
-// Held groups are submitted first, in the order they were frozen. Then one
-// barrier per segment covers every group written to it since the last, and
-// every write is joined. A failed step still joins what was entered; a held
-// group never submitted is abandoned, which fails its writer.
-// A group published by its WAL barrier is synced in its segment only when
-// asked. The interval asks and holds it, as it holds the compositions' last
-// barriers.
+// Held groups are submitted first, then one barrier per segment, joining
+// every write; a held group never submitted is abandoned.
 seastar::future<> settle_owner(append_type& owner) {
     for (;;) {
         local_append_test_access::sync_all(owner);
@@ -525,18 +492,8 @@ seastar::future<> settle_deferred(
       receipts == expected, "a deferred segment barrier returned no receipt");
 }
 
-// The calls the local append owner makes for one group, composed in a
-// straight line: validation and aliasing per member, one preparation per
-// segment, the WAL admission, the freeze, the offer at final positions and
-// the WAL acceptance. Each segment group submits once encoded, before the WAL
-// barrier, or after it when sequential; the WAL result and one barrier per
-// segment complete every member. Each segment group has its own work
-// account, as concurrent branches must.
-//
-// segment_placed leaves out the WAL admission, offer and barrier: its members
-// are complete when their segment barriers are. wal_placed leaves the segment
-// barriers to settle_deferred: its members are complete when the WAL barrier
-// is. Both keep the validation and aliasing every path shares.
+// The owner's calls for one group, composed in a straight line; each segment
+// group has its own work account, as concurrent branches must.
 seastar::future<> compose_group(
   stack& s,
   std::span<pending> members,
@@ -804,13 +761,8 @@ stored_field(File& file, std::uint64_t at, std::uint64_t count) {
     co_return value;
 }
 
-// The data file holds exactly the expected extent: the children encoded
-// under the cut that formed, which for a fixed case is the fixed one. Each
-// block states where its file's certified prefix ended when its group
-// formed, which depends on which barriers had completed then: the stamp is
-// read back and held to its rule (on a boundary between the data start and
-// the block, never decreasing, and the one its PREPARE states), and every
-// other byte is compared exactly.
+// The data file holds exactly the expected extent; stamps depend on barrier
+// timing, so they are held to their rule and every other byte compared.
 seastar::future<std::array<char, 33>> verify_data(
   stack& s,
   const case_shape& selected,
@@ -888,12 +840,8 @@ seastar::future<std::array<char, 33>> verify_data(
     co_return hex_digest(digest);
 }
 
-// The WAL holds each request's exact PREPARE, naming the block it was
-// stored as, and nothing after them: a segment's in call order, and those of
-// different segments in the order their segments' acceptance put them. Each
-// stored PREPARE is matched to its request by the segment, generation and
-// position its target names. Members of one group lie back to back and the
-// last ends the write.
+// The WAL holds each request's exact PREPARE and nothing after; stored
+// PREPAREs are matched to requests by target.
 seastar::future<std::array<char, 33>> verify_wal(
   stack& s,
   const local_wal_cursor& start,
@@ -952,8 +900,7 @@ seastar::future<std::array<char, 33>> verify_wal(
               = take(s.segments[member.segment]->capture()).history();
             const auto& block = *member.block;
             auto alias = (co_await member.alias->share(memory(), work)).value();
-            // The run starts on a WAL file nothing was written to, so the
-            // start is where its header ends.
+            // A fresh WAL file: the start is where its header ends.
             const wal_prepare_expectation expected{
               wal_write_context::make(
                 start.incarnation(),
@@ -972,11 +919,8 @@ seastar::future<std::array<char, 33>> verify_wal(
               {history.segment.topic(), history.segment.range()},
               s.writer->profile(),
               history.profile};
-            // Whether it ends its write, and where each file's certified
-            // prefix ended when its group formed, depend on how groups
-            // formed and which barriers had completed: they are read back
-            // and held to their rules, and every other byte is compared
-            // exactly. Its block must state the same target stamp.
+            // Barrier-dependent fields are held to their rules; the rest
+            // compared exactly.
             const bool ends = co_await stored_field(
                                 file, position + 32 + 126, 2)
                               != 0;
@@ -1375,15 +1319,8 @@ private:
         const auto& data_spec = separate ? *separate : wal_spec;
         const std::array specs{wal_spec, data_spec};
         owner_type owner{specs};
-        // Appends are produce-path work, admitted as the owner's tests admit
-        // them. Each segment owner holds its data handle, write staging and
-        // metadata workspace, about 8 MiB, for its lifetime. It also keeps its
-        // creation publications and two prepared publishers, so it takes the
-        // segment benchmark's 16 handles per owner. The WAL owners take the
-        // WAL benchmark's 32. Each request's backing, and each segment's
-        // workspace for validating a group, are charged on top. The whole
-        // must stay within the foreground class's share of the reactor's
-        // memory: about 282 MiB at the smoke test's 1 GiB.
+        // Owners take the segment and WAL benchmarks' handles; everything must
+        // fit the foreground share of the smoke test's 1 GiB, about 282 MiB.
         const std::uint64_t owners = selected.segments;
         workload_budget budget{
           manager.acquire_workload(
@@ -1522,9 +1459,7 @@ private:
             result.wal_writes = wal_after.write_calls - wal_before.write_calls;
             result.wal_synchronized = wal_after.synchronized_writes
                                       - wal_before.synchronized_writes;
-            // Each barrier claimed reached the device: the shard issued at
-            // least the WAL's own flushes, and a synchronized run completed
-            // synchronized writes as well, or flushed where it could not.
+            // Each claimed barrier reached the device.
             std::uint64_t synchronized_writes = result.wal_synchronized;
             if constexpr (!timing_only)
                 synchronized_writes
@@ -1618,10 +1553,7 @@ private:
           affinity);
     }
 
-    // The local append owner. A held burst forms one group per segment once
-    // every member is accepted; serial and isolated requests each form their
-    // own; burst and paced requests group as pipeline occupancy decides.
-    // Observed profiles time every request's two stages.
+    // The local append owner; observed profiles time each request's stages.
     static seastar::future<> run_candidate(
       stack& s,
       const case_shape& selected,
@@ -1642,9 +1574,8 @@ private:
               observed.peak_admission, s.budget.snapshot().bytes);
             return stages;
         };
-        // A rejection names its typed pressure or failure. A held burst is
-        // sized so that none occurs; arrivals that do not wait for their
-        // result are held back at the owner's own bound, below.
+        // A rejection names its pressure or failure; none occurs at these
+        // sizes.
         const auto admitted = [](const local_append_acceptance& acceptance) {
             take(acceptance.failure.outcome());
             require(
@@ -1688,13 +1619,8 @@ private:
             const auto arrival_start = std::chrono::steady_clock::now();
             std::vector<std::optional<seastar::future<>>> pending_results(
               count);
-            // Requests offered whose result is not in. The owner refuses a
-            // request while as many as one WAL group holds wait to form,
-            // which a device slower than the arrivals brings about. A
-            // producer waits then, and so does this one: an arrival is held
-            // back until a result is in, and what it waited shows between
-            // the time it was planned for and the time it started. No
-            // request is dropped for a stall, and none is refused.
+            // An arrival is held back while a WAL group's worth wait to form;
+            // its wait shows as delay. No request is dropped or refused.
             std::size_t outstanding = 0;
             seastar::condition_variable drained;
             runtime::first_failure failed;
@@ -1807,15 +1733,8 @@ struct segment_placement : local_storage_bench {};
 struct wal_placement : local_storage_bench {};
 struct wal_held_placement : local_storage_bench {};
 
-// One barrier per group against today's two, on one fixed cut: the same
-// segment bytes stored by today's composition, with no WAL record, or
-// acknowledged on the WAL with the segment barriers left to the end, the
-// segment writes either issued at once or held until every group is
-// acknowledged. A held
-// case is one group across every segment; a serial case is one request a
-// group. A child of `payload_bytes` carries about 1 KiB less record value.
-// The widest cases are as wide as the budget's share of the smoke test's
-// 1 GiB allows: 24 segments, or 16 with 1 MiB children.
+// One barrier per group against two, on one fixed cut; the widest cases are
+// as wide as the smoke test's 1 GiB allows.
 #define LOCAL_PLACEMENT(Name, ...)                                             \
     PERF_TEST_F(two_barrier_placement, Name) {                                 \
         return run_case(LOCAL_CASE(Name, __VA_ARGS__), scope::baseline);       \

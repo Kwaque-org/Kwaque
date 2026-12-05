@@ -20,13 +20,11 @@ namespace {
 runtime::operation_error read_error(errc code) noexcept {
     return runtime::operation_error{code, runtime::operation_kind::file};
 }
-// Whether a request was turned away for want of room or of a turn: it says
-// nothing of the bytes, and may be granted the next time.
+// Turned away for want of room or of a turn: it says nothing of the bytes.
 bool refused(errc code) noexcept {
     return code == errc::queue_full || code == errc::resource_exhausted;
 }
-// What a batch adds to a read's table at most: its place in it, and the
-// bookkeeping of its share of the run's bytes.
+// What a batch adds to a read's table at most.
 std::uint64_t table_cost(const segment_run_block& block) noexcept {
     const auto fragments = 1U
                            + block.batch_bytes
@@ -61,11 +59,9 @@ segment_read_index active_read_index(const active_sparse_index& index) {
             runtime::result<sparse_index_answer>>(
             fed_answer(index, bound, target));
       },
-      // Nothing rebuilds the index of a segment that is still written: a
-      // read that meets an anchor its data does not bear out fails, and
-      // says why.
+      // Nothing rebuilds the index of a segment that is still written: a read
+      // that meets an anchor its data does not bear out fails.
       [](const sparse_index_answer&, runtime::operation_error) noexcept {},
-      // It is all in memory.
       [&index](
         model::range_logical_offset target,
         const sparse_index_place&,
@@ -114,25 +110,20 @@ struct segment_reader::state final : detail::segment_session_link {
     segment_read_held held;
     workload_budget& budget;
     segment_reader_config config;
-    // The list of its segment's owner, while the session is in it.
     segment_sessions* among{nullptr};
     bool reading{false};
-    // Opened in its owner's list and not yet asked for a read.
     bool fresh{false};
     // Its segment's owner ended it; `released` once it let go of what it
     // was opened with, which a read in flight puts off until it returns.
     bool revoked{false};
     bool released{false};
-    // Where the session stands in the index: see segment_read_index.
     sparse_index_place place{};
     // Where the run read last began and ended, and how many were read in a
     // row, each beginning where the one before it ended.
     std::optional<runtime::file_position> entered_run{};
     std::optional<runtime::file_position> last_end{};
     std::uint32_t streak{0};
-    // How many runs ahead the session looks now.
     std::uint32_t reach{0};
-    // The run of the cache's that this session marked its use of last.
     std::optional<runtime::file_position> used_run{};
 
     seastar::future<segment_read>
@@ -144,10 +135,8 @@ struct segment_reader::state final : detail::segment_session_link {
                  ? std::min<std::uint32_t>(1, config.read_ahead)
                  : config.read_ahead;
     }
-    // This session's one use of a run that it was given by a lookup which
-    // is not a use, or of one it reads while its writer fills it: a run is
-    // used once by each reader that reads it, however many reads that
-    // takes. A session that leaves nothing behind earns a run nothing.
+    // A run is used once by each reader that reads it, however many reads that
+    // takes.
     template<typename Held>
     void use(const segment_run& run, const Held& held) noexcept {
         if (!config.fill || used_run == std::optional{run.begin()}) return;
@@ -329,7 +318,6 @@ void segment_reader::state::ahead(
         base = *first;
     auto begins = run.end();
     std::uint64_t asked = 0;
-    // Only what is in the file is asked for.
     const auto in_file = std::min(bound.durable, runs.written_position());
     for (std::uint32_t looked_at = 0; base && looked_at < reach; ++looked_at) {
         if (bound.visible <= base->as_end()) return;
@@ -340,8 +328,6 @@ void segment_reader::state::ahead(
         const auto start = segment_run_at(
           runs.history(), answer->position->anchor);
         const auto end = answer->position->end;
-        // The run that begins where the one before it ends, whole, and
-        // below the session's bounds and in the file.
         if (
           !start || start->position != begins || start->base != *base
           || !(end < bound.durable || (end == bound.durable && bound.sealed))
@@ -351,10 +337,8 @@ void segment_reader::state::ahead(
         // length: runs that are longer are fewer.
         asked += end.value() - begins.value();
         if (looked_at != 0 && asked > config.read_ahead_bytes.value()) return;
-        // One that is there or on its way is passed over. One that is
-        // dropped ends it: nothing is asked for past a run that was not.
-        // Where readers behind this one were announced, its own read of
-        // what it asks for is one more still to come.
+        // One that is there or on its way is passed over; one that is dropped
+        // ends it.
         const auto readers
           = config.behind == 0
                 || config.behind == std::numeric_limits<std::uint32_t>::max()
@@ -381,10 +365,8 @@ seastar::future<segment_read> segment_reader::state::read(
         co_return out;
     }
     runs.assert_current();
-    // Its first read: it is no longer fresh. When it was the last fresh
-    // session and nothing reads, its owner is told now; a read that goes on
-    // is in use again, by reading_, before anything else runs, so the owner
-    // looks again and finds it in use.
+    // Its first read: it is no longer fresh. When it was the last fresh session
+    // and nothing reads, its owner is told now.
     if (
       std::exchange(fresh, false) && among && --among->fresh_ == 0
       && among->reading_ == 0 && among->idle_)
@@ -457,9 +439,7 @@ seastar::future<segment_read> segment_reader::state::read(
     if (among) ++among->reading_;
     const auto idle = seastar::defer([this] noexcept {
         reading = false;
-        // What its owner asked of it while it read.
         if (revoked) release();
-        // The last session in use among its owner's ended its read.
         if (
           among && --among->reading_ == 0 && among->fresh_ == 0 && among->idle_)
             among->idle_(among->idle_context_);
@@ -497,8 +477,6 @@ seastar::future<segment_read> segment_reader::state::read(
     };
     // Takes the batches of one run from the cursor on, while they lie below
     // `readable` and the offset the session may see, and fit the limits.
-    // `cached` says the cache is charged for the run: what this read keeps
-    // of such a run is charged to its reader as well.
     const auto take = [&](
                         const segment_run& run,
                         const cache_hold<segment_run>& held,
@@ -530,9 +508,7 @@ seastar::future<segment_read> segment_reader::state::read(
                 return step::limit;
             }
             if (cached && charged != std::optional{run.begin()}) {
-                // Its reader's budget takes the run on, or the read ends
-                // here: with what it has, or, having nothing, with the
-                // refusal.
+                // Its reader's budget takes the run on, or the read ends here.
                 const auto pinned = run.charge().value();
                 if (
                   !out.batches.empty()
@@ -604,8 +580,6 @@ seastar::future<segment_read> segment_reader::state::read(
                 stop_at(segment_read_stop::cancelled);
                 break;
             }
-            // Its segment's owner ended the session: the read ends here,
-            // with what it has.
             if (revoked) {
                 if (out.batches.empty())
                     fail(read_error(errc::closed));
@@ -632,12 +606,9 @@ seastar::future<segment_read> segment_reader::state::read(
                 start = std::exchange(resume, std::nullopt);
                 end = resume_end;
             } else {
-                // What the cache keeps of the segment, and then what its
-                // writer fed that the cache does not answer with yet. A run
-                // that reaches this session's bound and holds nothing at or
-                // after the offset says there is nothing to read: no file
-                // is touched to find that out. Looking is not a use: the
-                // run is used when it holds the offset.
+                // A run that reaches this session's bound and holds nothing at
+                // or after the offset says there is nothing to read. Looking is
+                // not a use: the run is used when it holds the offset.
                 std::optional<runtime::result<step>> stepped;
                 bool exhausted = false;
                 if (auto kept = runs.floor(*wanted, false)) {
@@ -683,11 +654,8 @@ seastar::future<segment_read> segment_reader::state::read(
                 // What its writer handed over that the feed has not taken
                 // yet: taken now, and looked for again.
                 if (runs.catch_up(*wanted)) continue;
-                // The index, which is waited for when it is owed.
                 auto answer = co_await index.locate(
                   *wanted, caller, place, durable);
-                // A caller that left while it was looked up is not read
-                // for.
                 if (caller.abort_requested()) {
                     stop_at(segment_read_stop::cancelled);
                     break;
@@ -760,7 +728,6 @@ seastar::future<segment_read> segment_reader::state::read(
             }
             std::optional<runtime::file_position> held_from;
             if (!loaded && page_cache::unkept(loaded.error().code())) {
-                // For this reader alone.
                 auto from = *start;
                 if (placed) {
                     const auto physical = history.physical_origin.checked_add(
@@ -794,10 +761,9 @@ seastar::future<segment_read> segment_reader::state::read(
                   held_from && code == errc::out_of_range
                   && runs.written_position() > *held_from)
                     continue;
-                // Whatever a place that was handed back led to, short of
-                // the caller's leaving or a refusal, says the place was
-                // wrong before it says anything of the data: it is
-                // forgotten, and the anchor is read from.
+                // Whatever a place that was handed back led to, short of the
+                // caller's leaving or a refusal, says the place was wrong: it
+                // is forgotten, and the anchor is read from.
                 if (
                   hinted && code != errc::aborted && code != errc::closed
                   && !refused(code)) {
@@ -812,7 +778,6 @@ seastar::future<segment_read> segment_reader::state::read(
                     reported = true;
                     continue;
                 }
-                // Turned away with batches in hand.
                 if (!out.batches.empty() && refused(code))
                     stop_at(segment_read_stop::limit);
                 else

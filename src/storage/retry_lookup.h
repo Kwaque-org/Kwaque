@@ -33,25 +33,18 @@
 
 namespace kwaque::storage {
 
-// The batch identities one page of a retry summary begins and ends with, and
-// how many entries it holds.
 struct retry_page_span final {
     model::batch_id first, last;
     std::uint32_t entries{0};
 };
 
-// A search directory derived from verified pages: each page's first and last
-// batch identity, in page order. A root's page references carry no keys, so
-// the directory is built by reading every page once; that read is the cold
-// cost of the first lookup, unless whoever wrote the pages built it as it
-// went. It holds one span per page and no entry, so a root of the largest
-// size costs a fixed, admitted table.
+// Each page's first and last batch identity, in page order, built by reading
+// every page once: one span per page, a fixed admitted table.
 class retry_page_directory final {
 public:
     [[nodiscard]] static runtime::result<retry_page_directory>
     make(workload_budget& budget, std::uint32_t pages);
-    // The same under an allowance already held, a share of it: no admission
-    // of its own. Refused when the allowance cannot hold it.
+    // Under an allowance already held; refused when it cannot hold it.
     [[nodiscard]] static runtime::result<retry_page_directory> make(
       const workload_budget& budget,
       workload_reservation held,
@@ -59,14 +52,12 @@ public:
     // The same, admitted by whoever keeps it, as a cache charges a value.
     [[nodiscard]] static runtime::result<retry_page_directory>
     make(std::uint32_t pages);
-    // What a directory of `pages` pages allocates: one span a page, and one
-    // for a root with none.
+    // One span a page, and one for a root with none.
     [[nodiscard]] static constexpr byte_count
     bytes(std::uint32_t pages) noexcept {
         return byte_count{
           std::max<std::uint64_t>(pages, 1) * sizeof(retry_page_span)};
     }
-    // What a directory of `pages` pages is charged under `budget`.
     [[nodiscard]] static runtime::result<byte_count>
     charge(const workload_budget& budget, std::uint32_t pages) noexcept;
     retry_page_directory(retry_page_directory&&) noexcept = default;
@@ -74,16 +65,14 @@ public:
     retry_page_directory(const retry_page_directory&) = delete;
     retry_page_directory& operator=(const retry_page_directory&) = delete;
 
-    // The next page, in ordinal order. Its entries are already in order; it
-    // must begin after the page before it ended.
+    // The next page in ordinal order; it must begin after the previous one
+    // ended.
     [[nodiscard]] runtime::result<void>
     add(std::span<const completed_retry> entries);
-    // The same, for a page known by its span alone.
     [[nodiscard]] runtime::result<void> add(const retry_page_span& page);
     [[nodiscard]] std::uint32_t pages() const noexcept {
         return static_cast<std::uint32_t>(spans_.size());
     }
-    // Every page the root pins has been added.
     [[nodiscard]] bool complete() const noexcept {
         return spans_.size() == expected_;
     }
@@ -97,7 +86,6 @@ public:
     // first page.
     [[nodiscard]] std::optional<std::uint32_t>
     floor(const model::batch_id& id) const noexcept;
-    // One page added, by its ordinal.
     [[nodiscard]] const retry_page_span&
     span(std::uint32_t ordinal) const noexcept {
         return spans_[ordinal];
@@ -117,19 +105,13 @@ private:
     std::uint32_t expected_;
 };
 
-// The entry with this identity among one page's, which are in order.
 [[nodiscard]] const completed_retry* find_completed_retry(
   std::span<const completed_retry> entries, const model::batch_id& id) noexcept;
-// The greatest entry at or below this identity among one page's.
 [[nodiscard]] const completed_retry* find_completed_retry_floor(
   std::span<const completed_retry> entries, const model::batch_id& id) noexcept;
 
-// Exact and floor lookups and page-wise reading of one opened sealed retry
-// summary. Opening reads each page once, checks that the pages continue one
-// another in batch identity order, and keeps only their directory. A lookup
-// then reads at most one page, and none when the directory already excludes
-// the identity. No history is kept in memory and nothing here expires an
-// entry: how long a result is retained is its owner's decision.
+// Opening reads each page once and keeps only their directory; a lookup then
+// reads at most one page. Retention is the owner's decision.
 class retry_root_reader final {
 public:
     [[nodiscard]] static seastar::future<runtime::result<retry_root_reader>>
@@ -145,7 +127,6 @@ public:
     [[nodiscard]] local_root_reference reference() const {
         return pin_.reference();
     }
-    // Entries the root holds, by its own count.
     [[nodiscard]] std::uint32_t facts() const noexcept { return facts_; }
     [[nodiscard]] std::uint32_t pages() const noexcept {
         return directory_.pages();
@@ -153,16 +134,13 @@ public:
     // Pages read so far, the directory's included.
     [[nodiscard]] std::uint64_t pages_read() const noexcept { return read_; }
 
-    // The stored original with this identity, whole, or nothing.
     [[nodiscard]] seastar::future<
       runtime::result<std::optional<completed_retry>>>
     find(model::batch_id id, codec::cooperative_work& work);
-    // The newest stored entry of one stream: the greatest at or below the
-    // stream's largest identity, when it is the stream's. One page read.
+    // The greatest stored entry at or below the stream's largest identity.
     [[nodiscard]] seastar::future<
       runtime::result<std::optional<completed_retry>>>
     find_stream_last(retry_prefix prefix, codec::cooperative_work& work);
-    // One page, for a walk in batch identity order.
     [[nodiscard]] seastar::future<runtime::result<local_retry_page>>
     page(std::uint32_t ordinal, codec::cooperative_work& work);
 
@@ -182,13 +160,10 @@ private:
     std::uint64_t read_;
 };
 
-// The durable completed-retry state of one pinned segment generation: its
-// sealed summary, which a generation has once it is sealed. Each original
-// result is returned as it was stored: its binding and acknowledgement
-// generation are the original ones, whatever generation holds it now.
+// One pinned generation's sealed retry summary. Results are returned as
+// stored, with their original binding and acknowledgement generation.
 class completed_retry_lookup final {
 public:
-    // Opens the summary the generation's publication pins, if it has one.
     [[nodiscard]] static seastar::future<
       runtime::result<completed_retry_lookup>>
     open(
@@ -218,9 +193,7 @@ public:
       runtime::result<std::optional<completed_retry>>>
     find_stream_last(retry_prefix prefix, codec::cooperative_work& work);
 
-    // Every durable fact once, in batch identity order, a page at a time.
-    // visit(const completed_retry&) returns false to stop; the result says
-    // whether the walk ran to the end.
+    // visit returns false to stop; the result says whether the walk finished.
     template<typename Visit>
     [[nodiscard]] seastar::future<runtime::result<bool>>
     enumerate(Visit visit, codec::cooperative_work& work) {
@@ -242,20 +215,14 @@ private:
     std::optional<retry_root_reader> summary_;
 };
 
-// What a segment generation's completed results answer for one lookup: no
-// summary, for a generation storage holds no facts for (not appended to, or
-// recovered and not yet sealed); no fact; or the fact, as it was derived or
-// stored.
+// No summary (storage holds no facts for the generation), no fact, or the
+// fact.
 enum class retry_answer_state : std::uint8_t {
     no_summary,
     absent,
     fact,
 };
-// Which of what storage keeps of a generation's facts answered: the builder
-// its appends feed while it is attached, what a failed generation kept (its
-// builder once it was let go, or its seal's source when the seal failed after
-// its detach), the source its seal reads until the sealed publication, or the
-// sealed summary after it.
+// Which holder of a generation's facts answered.
 enum class retry_holder : std::uint8_t {
     none,
     appending,
@@ -269,12 +236,8 @@ struct retry_answer final {
     retry_holder from{retry_holder::none};
 };
 
-// What a cache holds of one sealed retry summary: its directory, and a place
-// for each of its pages, each loaded once as the cache's own work for
-// everyone who asks meanwhile. Lookups in flight share it, so it stays where
-// it is until the last of them has returned, whatever becomes of its owner
-// meanwhile. Nothing here pins the summary's root: a load pins it for as
-// long as it reads, and what is kept is the directory and the entries.
+// Shared by lookups in flight, so it stays put until the last returns. Pins no
+// root: a load pins it while it reads.
 struct cached_retry_summary final {
     explicit cached_retry_summary(local_root_reference root)
       : reference(root)
@@ -293,10 +256,7 @@ struct cached_retry_summary final {
     std::uint64_t read{0};
 };
 
-// What a load of a sealed retry summary is given to reach its root: pin()
-// pins the root, for that load alone, and the source keeps whatever the root
-// is read through open for as long as the load holds it. Copied into each
-// load.
+// pin() pins the root for one load. Copied into each load.
 template<typename Root>
 concept retry_root_source
   = std::is_nothrow_move_constructible_v<Root>
@@ -304,15 +264,9 @@ concept retry_root_source
            { root.pin() } -> std::same_as<runtime::result<local_root_pin>>;
        };
 
-// Lookups of a sealed retry summary through the page cache.
-//
-// The directory is loaded once for everyone who asks meanwhile; the load
-// reads every page, and keeps in the cache each page there is room for, so
-// a cold summary's first lookups read each page once. A page is then loaded
-// once in the same way. A value the cache has no room for is read all the
-// same under a reservation of `lender`'s, for whoever asks meanwhile, and
-// kept by nothing once they let go. `caller` releases its caller alone,
-// with `aborted`: a load goes on for the others and for the cache.
+// Lookups through the page cache: the directory and each page load once for
+// everyone who asks meanwhile. A value the cache has no room for is read under
+// `lender`'s reservation. `caller` releases its caller alone.
 class sealed_retry_lookup final {
 public:
     template<retry_root_source Root>
@@ -339,8 +293,6 @@ public:
           retry_answer{retry_answer_state::fact, *found, retry_holder::sealed}};
     }
 
-    // The newest stored entry of one stream: the greatest at or below the
-    // stream's largest identity, when it is the stream's.
     template<retry_root_source Root>
     [[nodiscard]] static seastar::future<runtime::result<retry_answer>>
     find_stream_last(
@@ -377,12 +329,10 @@ public:
           retry_answer{retry_answer_state::fact, *found, retry_holder::sealed}};
     }
 
-    // What the cache is charged for the directory of `pages` pages.
     [[nodiscard]] static runtime::result<byte_count>
     directory_charge(const page_cache& cache, std::uint32_t pages) noexcept {
         return cache.allocation_charge(retry_page_directory::bytes(pages));
     }
-    // What the cache is charged for one page of `entries` entries.
     [[nodiscard]] static runtime::result<byte_count>
     page_charge(const page_cache& cache, std::uint32_t entries) noexcept {
         return cache.allocation_charge(
@@ -394,8 +344,6 @@ private:
         return {retry_answer_state::absent, std::nullopt, retry_holder::sealed};
     }
 
-    // The directory, held: what the cache keeps, or read once as the cache's
-    // own work for everyone who asks meanwhile.
     template<retry_root_source Root>
     static seastar::future<runtime::result<cache_ref<retry_page_directory>>>
     directory_of(
@@ -418,7 +366,6 @@ private:
           caller,
           lender);
     }
-    // One page, held, in the same way.
     template<retry_root_source Root>
     static seastar::future<runtime::result<cache_ref<retry_page>>> page_of(
       page_cache& cache,
@@ -442,8 +389,7 @@ private:
           lender);
     }
 
-    // What the cache runs to read the directory and one page. Each owns what
-    // it reads through: no caller's leaving ends it.
+    // Each owns what it reads through: no caller's leaving ends it.
     template<retry_root_source Root>
     [[nodiscard]] static auto directory_loader(
       page_cache& cache,
@@ -466,10 +412,8 @@ private:
         };
     }
 
-    // Reads every page once, in order, checks that they continue one
-    // another and that they hold the facts the root counts, and keeps the
-    // directory. Each page read is kept as well, where there is room for it
-    // and nothing holds its place yet.
+    // Reads and checks every page once; keeps the directory, and pages with
+    // room.
     template<retry_root_source Root>
     static seastar::future<runtime::result<retry_page_directory>>
     load_directory(

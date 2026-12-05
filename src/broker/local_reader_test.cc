@@ -28,9 +28,7 @@ struct native_driver final {
         return operation;
     }
 };
-// Runs `function` over a store on one native device, with a budget of the
-// metadata class; `function` is also given the resource manager that budget
-// comes from.
+// Runs `function` over a one-device native store with a metadata budget.
 template<typename Func>
 seastar::future<>
 with_readers_and_resources(std::uint8_t device, Func function) {
@@ -388,8 +386,7 @@ SEASTAR_TEST_CASE(local_recovery_decisions_native) {
             files, owner, spec, budget, drive);
       });
 }
-// A native device cannot crash under the case: the unlinks it makes are
-// read back as made.
+// A native device cannot crash: its unlinks read back as made.
 SEASTAR_TEST_CASE(local_recovery_decision_collection_native) {
     co_await with_readers(51, [](auto&&... shared) {
         return storage::testing::recovery_contract::decision_collection(
@@ -397,8 +394,7 @@ SEASTAR_TEST_CASE(local_recovery_decision_collection_native) {
     });
 }
 
-// The other budget is of the maintenance class, whose admission the writer
-// does not draw on.
+// The other budget is maintenance class, which the writer does not draw on.
 SEASTAR_TEST_CASE(local_recovered_write_staging_held_native) {
     co_await with_readers_and_resources(
       51,

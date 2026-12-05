@@ -327,8 +327,7 @@ SEASTAR_TEST_CASE(segment_writer_native_exact_fit) {
       64);
 }
 
-// Each alignment in a store of its own. A 64-block group holds a reservation
-// per child: two tasks per block.
+// A 64-block group holds a reservation per child: two tasks per block.
 SEASTAR_TEST_CASE(segment_writer_native_prepared_extent) {
     for (const std::uint64_t unit : {4096U, 8192U})
         co_await with_installation(
@@ -348,8 +347,6 @@ SEASTAR_TEST_CASE(segment_writer_native_prepared_extent) {
           128);
 }
 
-// A forming set planned a batch at a time plans as a whole, natively, on
-// fewer shapes than the fake runs.
 SEASTAR_TEST_CASE(segment_writer_native_incremental_plan) {
     for (const std::uint64_t unit : {4096U, 8192U})
         co_await with_installation(

@@ -97,11 +97,9 @@ public:
 } // namespace detail
 
 // Single-use authorization handoff. Dropping it before submission fences its
-// owner; frozen positions are never rewound. Layout/blocks are borrowed only
-// until the next operation, move or destruction. Keep it alive and exclusive
-// across encode_group. A moved-from handoff has no usable borrows.
-// Closing the writer fences an unsubmitted handoff but preserves its existing
-// byte borrows until this handoff is moved, submitted or destroyed.
+// owner. Layout/blocks are borrowed only until the next operation, move or
+// destruction: keep it alive and exclusive across encode_group. Closing the
+// writer fences an unsubmitted handoff but preserves its existing byte borrows.
 class segment_frozen_group final {
 public:
     segment_frozen_group(const segment_frozen_group&) = delete;
@@ -115,9 +113,7 @@ public:
     std::span<const segment_block> blocks() const&& = delete;
     // Whether its blocks wait unwritten in the run held open.
     [[nodiscard]] bool held() const noexcept;
-    // The run held open before it, if its freeze closed that run, and why:
-    // with a footer of the run's own before this group, or with this
-    // group's footer once the run reached its hold with it.
+    // The run held open before it, if its freeze closed that run, and why.
     [[nodiscard]] std::optional<segment_run_close> closed() const noexcept;
 
 private:

@@ -26,8 +26,7 @@ runtime::operation_error buffer_cost_error(std::error_code source) noexcept {
       false,
       "buffer cost query returned an unexpected error category");
 }
-// Includes the shared allocation's control words and alignment. The profile
-// still determines the allocator-served charge for this bounded request.
+// Includes the shared allocation's control words and alignment.
 constexpr std::uint64_t reservation_allocation_bound = 512;
 } // namespace
 

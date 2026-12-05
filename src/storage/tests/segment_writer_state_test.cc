@@ -178,11 +178,8 @@ SEASTAR_TEST_CASE(segment_capacity_packs_blocks_under_one_padded_footer) {
     }
 }
 
-// A block is at least 399 bytes: 32 + 144 around a child of one record with
-// no key, value or header (32 + 184 + 7). Blocks pack, so a segment of D
-// bytes holds at most D / 399 facts, and its disk bound keeps room for the
-// retry bundle of that many, as the plan of the group that reaches that
-// count projects it.
+// A block is at least 399 bytes, so a segment of D bytes holds at most D /
+// 399 facts, and its disk bound keeps room for that many.
 SEASTAR_TEST_CASE(segment_disk_bound_counts_minimal_packed_blocks) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -288,7 +285,6 @@ SEASTAR_TEST_CASE(
     BOOST_CHECK(plan.decision == segment_capacity_decision::roll_required);
     BOOST_CHECK(
       plan.reasons == segment_roll_reasons{segment_roll_reason::count});
-    // Reasons that hold together are each given.
     full = empty;
     full.blocks = UINT32_MAX;
     full.retry_entries = 1;
@@ -576,11 +572,7 @@ SEASTAR_TEST_CASE(segment_capacity_full_summary_and_ref_memory_intersections) {
       pages->reasons == segment_roll_reasons{segment_roll_reason::retry_state});
 }
 
-// Every footer pads from where its group's blocks end to the next boundary,
-// so at a segment alignment A the largest one takes A - 1 bytes of padding.
-// At every power of two from 512 B to 32 KiB that footer fits its cap and a
-// segment of that alignment is planned; above, the alignment is refused before
-// anything is planned, while the same 64 KiB stays a valid metadata alignment.
+// Every power-of-two alignment from 512 B to 32 KiB is planned; above, refused.
 SEASTAR_TEST_CASE(segment_alignment_bounded_by_the_largest_footer) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -648,7 +640,6 @@ SEASTAR_TEST_CASE(segment_alignment_bounded_by_the_largest_footer) {
             }
         }
     }
-    // The metadata alignment shares the type and keeps 64 KiB.
     BOOST_CHECK(storage_alignment::make(byte_count{64_KiB}).has_value());
     auto largest = descriptor();
     largest.alignment = alignment(maximum_segment_alignment_bytes.value());
@@ -687,8 +678,6 @@ seastar::future<encoded_assigned_batch> sized_child(
     co_return std::move(*value);
 }
 
-// The children of a sweep, made once each: one for each header size and
-// logical position the sweep asks for.
 using sized_key = std::pair<std::uint64_t, std::uint64_t>;
 seastar::future<const encoded_assigned_batch*> sized_child_once(
   std::map<sized_key, encoded_assigned_batch>& made,
@@ -702,13 +691,8 @@ seastar::future<const encoded_assigned_batch*> sized_child_once(
     co_return &made.emplace(key, std::move(value)).first->second;
 }
 
-// At the largest segment alignment, under a policy whose pages are no larger
-// than that alignment, a group is planned wherever its blocks end: at every
-// offset within one block of a boundary, on either side, its footer is priced
-// as the encoder lays it out, from the footer's own cap, never the policy's
-// page bound. Each group is one block of what is left first, at the first
-// logical position, then blocks of 4,463 bytes, then of 399, so that only the
-// first block's child differs from one end to the next.
+// Footers are priced at every offset near a boundary as the encoder lays them
+// out.
 SEASTAR_TEST_CASE(planner_prices_footers_as_the_encoder_does) {
     seastar::abort_source abort;
     auto narrowed = codec::limits::defaults().config();
@@ -719,7 +703,6 @@ SEASTAR_TEST_CASE(planner_prices_footers_as_the_encoder_does) {
     description.alignment = alignment(maximum_segment_alignment_bytes.value());
     const auto unit = maximum_segment_alignment_bytes.value();
     const runtime::file_position data_start{unit};
-    // The plan's constants, made once as a writer makes them.
     auto fixed = storage::detail::segment_capacity_constants::make(
                    description,
                    data_start,
@@ -791,15 +774,7 @@ SEASTAR_TEST_CASE(planner_prices_footers_as_the_encoder_does) {
     BOOST_TEST_MESSAGE("children made: " << made.size());
 }
 
-// A footer's body is capped by the policy's body bound as well as by its
-// own: under a bound narrowed below the body of the footer that pads the
-// most, the segment alignment is refused wherever the policy meets it, as
-// one above the largest is, never planned impossible. At each device
-// alignment, a bound one byte short of that body refuses the disk bound,
-// the empty segment's bound and the plan's constants; at that body, all
-// three take it and the constants price the closing footer. At 4 KiB, one
-// block whose footer pads the most is refused with the constants under the
-// shorter bound and planned under the other.
+// A policy body bound below the worst footer's body refuses the alignment.
 SEASTAR_TEST_CASE(segment_alignment_bounded_by_the_policy_footer) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -892,13 +867,7 @@ SEASTAR_TEST_CASE(segment_alignment_bounded_by_the_policy_footer) {
     }
 }
 
-// A join's retry projection begins its search below every capacity whose
-// page references or page memory did not fit a smaller count's: what it
-// plans is exactly what a search from the top plans. Under metadata limits
-// from the default down to where little fits, from several counts already in
-// the segment, a run of counts that grows, then one that falls and grows
-// again, then the smallest counts again, is planned twice for each count:
-// with constants that planned every count before it, and with fresh ones.
+// A join's retry projection plans exactly what a search from the top plans.
 SEASTAR_TEST_CASE(join_projection_begins_where_smaller_counts_failed) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -909,8 +878,6 @@ SEASTAR_TEST_CASE(join_projection_begins_where_smaller_counts_failed) {
         counts.push_back(k);
     for (std::uint32_t k = 300; k <= 420; k += 7)
         counts.push_back(k);
-    // Below every count a search left the start at: each is a search from
-    // the top again.
     for (std::uint32_t k = 1; k <= 64; ++k)
         counts.push_back(k);
     std::uint64_t compared = 0;

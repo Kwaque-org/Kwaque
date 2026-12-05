@@ -30,8 +30,8 @@ error framing_error(
       code, context.family, static_cast<std::uint16_t>(field), offset};
 }
 
-// The only owner here is the header alias. Keep its cleanup outside the try
-// block so native failures cannot bypass joined teardown. No body is shared.
+// Keep the header alias's cleanup outside the try block so native failures
+// cannot bypass joined teardown.
 seastar::future<result<void>> check_header(
   bytes::fragmented_buffer_parser& input,
   byte_count header_bytes,

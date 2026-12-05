@@ -138,10 +138,7 @@ std::string root_over(footer_expectation root, std::uint64_t end) {
       root);
 }
 
-// A pinned root is its extent's only where that extent ends: a root whose
-// coverage, digest and encoded end an expectation names, but placed a unit
-// past the coverage's end, is not the extent's, as the walk proof refuses
-// it; an encoded end or a digest other than the root's is refused too.
+// A pinned root is its extent's only where that extent ends.
 TEST(SealedFormatTest, SealedRootMatchesItsExtentOnlyAtItsEnd) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};

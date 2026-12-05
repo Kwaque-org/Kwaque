@@ -884,8 +884,6 @@ SEASTAR_TEST_CASE(fake_open_allocates_handles_before_create_or_truncate) {
     BOOST_CHECK(
       *fake_file_test_access::durable_size(*filesystem, file)
       == payload.size());
-    // This fake runs no scheduler, so the close cannot be scheduled: the
-    // handle is released all the same, and the close says it failed.
     const auto truncated_closed = co_await truncated_handle->close();
     BOOST_REQUIRE(!truncated_closed.has_value());
     BOOST_CHECK(truncated_closed.error().code() == kwaque::errc::io_failure);
@@ -947,7 +945,6 @@ SEASTAR_TEST_CASE(fake_sparse_state_matches_an_independent_dense_image) {
 }
 
 SEASTAR_TEST_CASE(fake_truncate_prepares_node_before_nonallocating_commit) {
-    // Cross the former dirty-index chunk boundary with distinct live pages.
     constexpr std::size_t pages = 16'384;
     auto filesystem = make_filesystem("/disk", 128_MiB);
     const auto root = path(*filesystem, ".");

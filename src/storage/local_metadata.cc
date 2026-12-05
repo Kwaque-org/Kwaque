@@ -369,8 +369,7 @@ seastar::future<codec::result<void>> validate_local_payload(
         auto order = checkpoint_root->begin.compare(
           header.owner(), checkpoint_root->end, header.owner());
         // The end never precedes the begin. Entries are pins, not WAL
-        // intervals, so a table can change while the cursors stand still
-        // and the cursors can move while the table is empty.
+        // intervals.
         if (!order || *order > 0) co_return bad();
         std::uint32_t first = 0, ordinal = 0;
         for (const auto& ref : pages) {
@@ -440,9 +439,8 @@ seastar::future<codec::result<void>> validate_local_payload(
             if (
               entry.disposition
               == local_checkpoint_disposition::segment_boundary) {
-                // The inline reference of a durable footer on a named
-                // data device. A segment has one, first among its
-                // entries.
+                // The inline reference of a durable footer on a named data
+                // device: one per segment, first among its entries.
                 if (
                   entry.device.is_nil() || entry.family != durable_footer_family
                   || !local_footer_reference::make(

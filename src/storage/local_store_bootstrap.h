@@ -14,9 +14,7 @@
 namespace kwaque::storage {
 namespace detail {
 // Called only after independent metadata validation, under the same exclusive
-// namespace owner. A fresh checked file owner renews data/name durability;
-// there is no retry of a failed barrier on an existing owner and no
-// replacement.
+// namespace owner. A failed barrier is never retried on an existing owner.
 template<runtime::file_system_backend Backend>
 seastar::future<local_publication_outcome> confirm_local_metadata(
   Backend& files,
@@ -127,10 +125,8 @@ seastar::future<local_publication_outcome> confirm_local_metadata(
     co_return output;
 }
 
-// A directory made under `parent` when none is there, and `parent` synced.
-// Its making and the sync are write-side steps on the device, kept in
-// `latch`, the latch of the device's owner (latched()); what it reads is
-// not.
+// A directory made under `parent` when none is there, and `parent` synced. Its
+// making and the sync are write-side steps kept in `latch`; its reads are not.
 template<runtime::file_system_backend Backend>
 seastar::future<runtime::result<void>> ensure_local_directory(
   Backend& files,
@@ -236,11 +232,8 @@ seastar::future<local_publication_outcome> publish_initial_metadata(
     }
     co_return output;
 }
-// Unlinks each temporary in `kept` that lies on a device whose store
-// exists, with no directory sync, counting in `output` those unlinked and
-// those that were not. One step of `work` for each. Nothing removes a
-// temporary between the inspection that listed it and this, so one that is
-// not there was named wrong and is not counted removed.
+// Unlinks each temporary in `kept` on a device whose store exists, with no
+// directory sync, counting those unlinked and those not.
 template<runtime::file_system_backend Backend, typename Outcome>
 seastar::future<runtime::result<void>> remove_local_temporaries(
   Backend& files,
@@ -283,43 +276,28 @@ struct local_bootstrap_outcome final {
     std::array<local_bootstrap_stage, maximum_local_devices> stages{};
     std::size_t inspected{0};
     bool mutation_attempted{false};
-    // Temporaries of interrupted publications on the devices whose store
-    // exists: unlinked, those whose unlink failed, and those beyond what one
-    // start keeps. The last two are left for the next start.
+    // Temporaries of interrupted publications: unlinked, failed to unlink, and
+    // beyond what one start keeps; the last two are left for the next start.
     std::uint32_t temporaries_removed{0}, temporaries_unremoved{0},
       temporaries_beyond{0};
     runtime::first_failure failure;
     std::optional<local_publication_outcome> last_publication;
 };
 
-// All specs and the external ownership provider outlive this joined operation.
-// Own configured roots must already exist on their expected mounts. This never
-// creates/replaces a root, resets counters, or activates a WAL.
-// Creation/resumption is limited to a fully matching zero-state bootstrap
-// prefix across the complete device set. Any failure requires a fresh
-// classified startup attempt; no data/ID admission follows this outcome's
-// failure.
+// All specs and the ownership provider outlive this joined operation. This
+// never creates/replaces a root, resets counters, or activates a WAL; creation
+// is limited to a fully matching zero-state bootstrap prefix across the device
+// set. Any failure requires a fresh startup attempt.
 //
-// What interrupted publications left is removed here, before anything a
-// start publishes: once every device is inspected, each temporary the
-// inspection accepted on a device whose store exists is unlinked, with no
-// directory sync, up to maximum_start_temporaries of them; one a crash
-// brings back, one whose unlink failed and one beyond them are removed by
-// the next start. A publication names its temporaries by its target and
-// generation, and repeats them, so one left over would cost its later
-// attempts their names. Kept: a WAL file's, which the WAL takes in at a
-// restart, and every name on a device whose store is not yet made, whose
-// identity and first control temporaries are what the bootstrap resumes
-// from. A name the inspection does not know fails the inspection, as it
-// did, and nothing is removed.
+// Temporaries of interrupted publications on devices whose store exists are
+// unlinked before anything a start publishes, with no directory sync, up to
+// maximum_start_temporaries; the rest go at the next start. A WAL file's and
+// those on a device whose store is not yet made are kept.
 //
-// add_devices extends the store that is there: its control device must
-// exist, every other device either exists or is a data device the options
-// name as added that holds nothing but the bootstrap prefix of itself, and
-// only those are initialized. With no store to extend it is refused
-// not_found; with a device that is neither the store's nor empty, or that
-// is empty and not named, wrong_context; with a name that is no configured
-// data device, invalid_argument. Nothing is written in any of them.
+// add_devices extends the store with named, empty data devices: with no store
+// it is refused not_found; with a device neither the store's nor empty, or
+// empty and not named, wrong_context; with a name that is no configured data
+// device, invalid_argument.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<local_bootstrap_outcome> initialize_local_stores(
   Backend& files,
@@ -541,8 +519,7 @@ seastar::future<local_bootstrap_outcome> initialize_local_stores(
                             .value();
             output.mutation_attempted = true;
             // The bootstrap runs before any shard's owners: no latch is made
-            // yet, so its directories keep their failures in none, and what
-            // fails fails the bootstrap.
+            // yet, so what fails fails the bootstrap.
             auto created = co_await detail::ensure_local_directory(
               files,
               spec,

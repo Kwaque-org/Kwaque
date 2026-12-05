@@ -130,7 +130,6 @@ public:
           "txt");
         server._routes.put(httpd::GET, "/", handler.get());
         static_cast<void>(handler.release());
-        // This fixture owns one HTTP server; other shards only supply metrics.
         seastar::listen_options options;
         options.reuse_address = true;
         options.set_fixed_cpu(seastar::this_shard_id());
@@ -423,8 +422,7 @@ TEST(
                   ? before - seastar::memory::stats().free_memory()
                   : 0;
     for (auto& connection : clients) {
-        // Competing scrapes queue for each source shard's snapshot slot, so
-        // every response is a complete 200, never a truncated body.
+        // Competing scrapes queue for each source shard's snapshot slot.
         std::string head;
         std::string tail;
         while (true) {
@@ -478,7 +476,6 @@ TEST(AdminResourceTest, DisabledSeriesDoNotConsumeSnapshotCapacity) {
     EXPECT_EQ(snapshot->values.size(), 1U);
     snapshot.destroy().get();
 
-    // Enabled series remain bounded.
     for (unsigned index = 0; index < limits.series; ++index) {
         group.add_group(
           "enabled_bound",
@@ -520,7 +517,6 @@ TEST(AdminResourceTest, HealthRoutesFollowTheLifecycleOverHttp) {
           .start(
             endpoint.address, endpoint.port, seastar::this_smp_shard_count())
           .get();
-        // Live but not yet ready.
         EXPECT_NE(
           request("GET /v1/health/live").find("200 OK"), std::string::npos);
         const auto starting = request("GET /v1/health/ready");
@@ -540,7 +536,6 @@ TEST(AdminResourceTest, HealthRoutesFollowTheLifecycleOverHttp) {
         EXPECT_NE(method.find("405 Method Not Allowed"), std::string::npos);
         EXPECT_NE(method.find("Allow: GET, HEAD"), std::string::npos);
 
-        // Draining leaves service but must not be restarted.
         server.begin_shutdown().get();
         EXPECT_NE(
           request("GET /v1/health/live").find("200 OK"), std::string::npos);
@@ -735,7 +730,6 @@ TEST(AdminResourceTest, BoundedSnapshotReplacesCleanUnboundedCacheCapacity) {
     EXPECT_LT(implementation->functions().capacity(), previous_capacity);
     auto metadata = bounded->metadata;
     bounded.destroy().get();
-    // A clean unbounded accessor does not rebuild or change the cache's mode.
     // Retain the metadata reference to make identity reuse deterministic.
     static_cast<void>(implementation->functions());
     auto repeated = metrics::impl::get_values(
@@ -966,9 +960,8 @@ public:
 
     void add_large_output() {
         const metrics::label series{"series"};
-        // Each histogram is formatted before its first write. Keep one
-        // 128-bucket sample below 64 KiB while the complete scrape still
-        // exceeds the deliberately constrained socket buffers.
+        // Keep one 128-bucket sample below 64 KiB while the complete scrape
+        // still exceeds the deliberately constrained socket buffers.
         for (unsigned index = 0; index < 8; ++index) {
             group_.add_group(
               "admin_parked_output",
@@ -1101,7 +1094,6 @@ TEST(AdminResourceTest, AdminStopDrainsParkedExporterAndForeignSnapshots) {
             throw std::runtime_error(
               "exporter did not retain source snapshots");
         }
-        // Both source shards remain admitted while output cannot progress.
         // The real owner's stop must release these before destroying its group.
         EXPECT_GT(
           sources

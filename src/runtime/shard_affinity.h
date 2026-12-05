@@ -71,9 +71,8 @@ private:
 };
 
 // Base for objects that belong to the reactor thread as a whole rather than
-// to one shard: the simulation's world (its scheduler, clock and fakes),
-// which every virtual shard on that thread uses. In production every shard is
-// a reactor, so it checks what shard_affine checks.
+// to one shard. In production every shard is a reactor, so it checks what
+// shard_affine checks.
 class reactor_affine {
 public:
     reactor_affine(const reactor_affine&) = delete;

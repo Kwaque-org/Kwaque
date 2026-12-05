@@ -38,8 +38,8 @@ void scalar_operation(std::string_view name) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     const auto value = segment_header::make(sc(), alignment(a)).value();
-    // Empty extent evidence permits measuring footer codecs without a hidden
-    // pre-existing hash owner or a large fixture owner.
+    // Empty extent evidence measures footer codecs without a hidden hash or
+    // fixture owner.
     const footer_expectation expected{
       history(0x30, 1, a), runtime::file_position{a}};
     auto verifier = extent_verifier::make(
@@ -255,7 +255,6 @@ void wrapper_operation(std::string_view name) {
     auto child
       = large_child(compressed, work, observation::residual).get().value();
     const auto facts = child.info();
-    // Exercise independently selected WAL/target alignment endpoints.
     const auto a = alignment_bytes(name);
     const auto wc = wal_expected(a, a == 512 ? 65536 : 512);
     const auto bc = block_expected(0x30, 1, a, 0, a);

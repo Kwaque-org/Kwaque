@@ -72,16 +72,6 @@ concept collection_entry = collection_value<T>
 
 // Decode into caller-owned PRIVATE staging. The sink owner drains/discards it
 // on failure; this helper rolls back the parser, not arbitrary sink effects.
-// Readers and insertion are synchronous result-returning callbacks. They share
-// memory/work by reference and must account their retained allocations without
-// widening either allowance. entry_* bounds cover the entire synchronous entry
-// step, including callbacks, comparison, moves and destruction. Returned keys
-// and values own their members; known direct borrows are rejected, but
-// arbitrary aggregate ownership still requires review. Parser, budget, work,
-// sink and all borrowed callback state remain alive and exclusively accessed
-// until joined. The enclosing owner has already reserved the input, private
-// sink, instantiated coroutine frame and callback storage outside memory's
-// residuals; this helper does not infer their allocation size.
 template<
   detail::collection_value Key,
   detail::collection_value Value,
@@ -264,15 +254,8 @@ requires std::is_nothrow_invocable_r_v<bool, Less&, const Key&, const Key&>
     co_return item_count{*count};
 }
 
-// Append count and already-ordered pairs to the owner's PRIVATE builder. This
-// is a composition leaf, not a complete encoder: no whole-builder rollback is
-// promised. Range elements must be stable lvalues for the operation's lifetime.
-// Callbacks have the same bounded synchronous/shared-budget contract as reads.
-// The owner pre-admits its builder's capacities and reserves contiguous tail
-// space for the count prefix before calling; this helper does not grow it.
-// Range, instantiated coroutine frame and callback storage are already reserved
-// outside memory's residuals. An lvalue binding is required, and every owner
-// remains alive and exclusively accessed until the returned future completes.
+// Append count and already-ordered pairs to the owner's PRIVATE builder. No
+// whole-builder rollback is promised.
 template<
   std::ranges::forward_range Range,
   typename WriteKey,
@@ -469,7 +452,6 @@ template<typename Entry, std::size_t ChunkEntries>
     return *product;
 }
 
-// Deterministic admission calculation, separate from run/merge ownership.
 // Requests and charge order match the allocations in the constructor below.
 enum class collection_allocation { retained_input, output, scratch };
 
@@ -587,23 +569,10 @@ template<typename Entry, std::size_t ChunkEntries, typename HeapEntry>
 
 } // namespace detail
 
-// Construct a canonical owner from fixed-size metadata entries. Entry
-// operations must have reviewed bounded work and no allocations hidden in
-// members or ADL swap; moves, swaps, destruction and key comparison are
-// noexcept. A comparison
-// reads at most the two entries. Other resources owned by entries/callbacks are
-// already excluded from memory's residual allowances. The profile charges
-// actual native chunk headers/alignment, run capacities and overlapping
-// heap/output owners. Instantiated coroutine frame and callback storage are
-// already reserved by the caller; this component does not infer frame sizes.
-//
-// Source must have no reserve-created free chunks: the native shrink operation
-// cannot release those incrementally. Unsupported cleanup shapes reject before
-// moving source. Otherwise the coroutine takes ownership before its first
-// await; failure to allocate the coroutine frame leaves the caller's source
-// untouched. Every in-body rejection/exception drains owned entries before
-// completion. Returned ownership, including eventual cooperative disposal,
-// belongs to caller.
+// Construct a canonical owner from fixed-size metadata entries; moves, swaps,
+// destruction and key comparison are noexcept. Source must have no
+// reserve-created free chunks: the native shrink operation cannot release
+// those incrementally.
 template<
   detail::collection_entry Entry,
   std::size_t ChunkEntries = 16,

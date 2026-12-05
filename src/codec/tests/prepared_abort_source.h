@@ -6,10 +6,9 @@
 
 namespace kwaque::codec::testing {
 
-// Prepare cancellation's exception before an observed operation or failure
-// sweep. Requesting abort then performs no exception allocation. Supplying an
-// exception to request_abort_ex alone is insufficient: the native source also
-// evaluates its default exception while choosing the supplied value.
+// Prepares cancellation's exception up front, so requesting abort allocates
+// nothing; the native source evaluates its default exception even when one is
+// supplied.
 class prepared_abort_source final : public seastar::abort_source {
 public:
     prepared_abort_source()

@@ -12,10 +12,7 @@
 namespace kwaque::storage {
 
 // What an interrupted publication left: the temporary of a file it was
-// publishing, named for that file, its generation and its attempt. Where the
-// file lies: the store's identity, a shard's control record, a segment's
-// descriptor, data or publication, one of its objects, or a file of a
-// shard's checkpoints, their evidence, its decisions or its deletions.
+// publishing, named for that file, its generation and its attempt.
 enum class local_temporary_place : std::uint8_t {
     store,
     control,
@@ -28,9 +25,7 @@ enum class local_temporary_place : std::uint8_t {
     decision,
     deletion
 };
-// One such temporary, by what names it again: its device by its place in
-// the device set, its shard, its place, the segment of a segment's file,
-// the sequence of a sequence file, and its generation and attempt.
+// One such temporary, by what names it again.
 struct local_temporary final {
     std::uint32_t shard{0};
     std::uint8_t device{0};
@@ -44,16 +39,14 @@ static_assert(sizeof(local_temporary) == 48);
 // The temporaries one start keeps to remove. Any beyond are counted, left,
 // and removed by the next start.
 inline constexpr std::uint32_t maximum_start_temporaries = 256;
-// Where an inspection keeps the temporaries it accepts, for the device it
-// inspects; nothing is kept without one. WAL temporaries are not kept: the
-// WAL's reclaimer takes each in at a restart.
+// Where an inspection keeps the temporaries it accepts. WAL temporaries are not
+// kept: the WAL's reclaimer takes each in at a restart.
 struct local_temporary_sink final {
     fragment_table<local_temporary>* kept{nullptr};
     std::uint8_t device{0};
     // Those there was no room to keep.
     std::uint32_t beyond{0};
 };
-// The path a kept temporary has under `paths`.
 [[nodiscard]] inline runtime::result<runtime::file_path>
 local_temporary_path(const local_paths& paths, const local_temporary& kept) {
     runtime::result<runtime::file_path> target = runtime::failure(
@@ -443,11 +436,9 @@ private:
         } else if (frame.kind == node::checkpoints && !(frame.seen & 1U))
             missing_ = true;
         else if (frame.kind == node::segment && (frame.seen & 7U) != 7U) {
-            // Creation makes the empty objects directory and publishes the
-            // descriptor, then the data file, then the publication, and
-            // admits no append or object before the last. Without a
-            // publication a prefix of the others is an interrupted creation;
-            // any other gap is missing data.
+            // Creation publishes the descriptor, then the data file, then the
+            // publication: without a publication a prefix of the others is an
+            // interrupted creation; any other gap is missing data.
             const bool creation = !(frame.seen & 12U)
                                   && (!(frame.seen & 2U) || (frame.seen & 1U));
             if (creation)
@@ -456,8 +447,6 @@ private:
                 missing_ = true;
         }
     }
-    // A temporary of a known file, kept for its removal when there is a
-    // place for it.
     void keep(
       local_temporary_place place,
       const frame& at,
@@ -646,9 +635,8 @@ private:
                 co_return runtime::failure(path_error(errc::wrong_context));
             if (frame.head && frame.head->incarnation == *id)
                 co_return runtime::result<void>{};
-            // A name below the durable cutoff's file is a reclaimed file
-            // whose removal was undone or is owed. Nothing reads it, so what
-            // it holds decides nothing here; the reopen removes it unread.
+            // A name below the durable cutoff's file is a reclaimed file whose
+            // removal was undone or is owed; the reopen removes it unread.
             if (frame.wal_floor && id->canonical_less(*frame.wal_floor))
                 co_return runtime::result<void>{};
             auto loaded_file = co_await read_local_metadata_file(
@@ -791,14 +779,10 @@ private:
 };
 } // namespace detail
 
-// Quiescent-startup namespace/selected-control classification; the external
-// owner excludes concurrent namespace mutation until this operation joins.
-// Existing is not a
-// recovered-store or checkpoint-proof capability; those owners must still
-// resolve data/catalog/dependency histories before admitting append/read work.
-// Given `temporaries`, it keeps there each temporary of an interrupted
-// publication it accepts, but a WAL file's, and counts those it has no room
-// for; it removes nothing.
+// Quiescent-startup classification; the external owner excludes concurrent
+// namespace mutation until this operation joins. It is not a recovered-store or
+// checkpoint-proof capability. Given `temporaries`, it keeps there each
+// temporary it accepts, but a WAL file's; it removes nothing.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<local_store_report>> inspect_local_store(
   Backend& files,

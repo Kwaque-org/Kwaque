@@ -171,8 +171,7 @@ TEST(Crc32cTest, KnownZeroSuffixesMatchIndependentByteWalk) {
 }
 
 // Zero extension for lengths that set every bit of a 64-bit length: the
-// checksum library's own known answers, since its zero extension keeps one
-// constant per length bit.
+// checksum library's own known answers.
 TEST(Crc32cTest, ZeroExtensionCoversEveryLengthBit) {
     constexpr std::uint32_t base = 0xc99465aaU;
     constexpr std::array<std::pair<std::uint64_t, std::uint32_t>, 5> cases{{
@@ -192,8 +191,7 @@ TEST(Crc32cTest, ZeroExtensionCoversEveryLengthBit) {
 }
 
 // Combining a prefix's checksum with a suffix's gives the whole's; the same
-// combination with the whole's checksum in place of the suffix's removes
-// the prefix, which is how a checksum moves from one prefix to another.
+// combination with the whole's removes the prefix.
 TEST(Crc32cTest, CombinationJoinsAndRemovesAPrefix) {
     constexpr auto hello = "Hello, "sv;
     constexpr auto world = "world!"sv;

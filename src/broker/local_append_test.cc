@@ -37,8 +37,7 @@ SEASTAR_TEST_CASE(local_append_native_placement_by_size) {
     });
 }
 
-// The same requests at three thresholds, each in a store of its own, with
-// nothing held and with a hold.
+// The same requests at three thresholds, with and without a hold.
 SEASTAR_TEST_CASE(local_append_native_placement_ends) {
     for (const auto hold : {byte_count{}, byte_count{64_KiB}})
         co_await contract::placement_ends(
@@ -276,8 +275,6 @@ SEASTAR_TEST_CASE(segment_lifecycle_native_running_seal_without_room) {
     });
 }
 
-// Sixty-four writable segments, each with the tasks and handle credits a
-// writable segment takes.
 SEASTAR_TEST_CASE(segment_lifecycle_native_writable_footprint) {
     co_await with_append_store(
       [](auto&&... shared) {
@@ -617,10 +614,8 @@ SEASTAR_TEST_CASE(local_append_native_acceptance_allocation_cuts) {
 }
 #endif
 
-// Storage assigns 64 submissions holding units, queued at once in their
-// segment's order, where its records end in call order; the tenth, given up
-// while it waits, takes no place. The family's 64 requests need the task
-// units and bytes of as many groups.
+// Submissions are assigned in call order; one given up while it waits takes
+// no place.
 SEASTAR_TEST_CASE(local_append_native_submissions_assigned_in_order) {
     co_await with_append_store(
       [](auto&&... shared) {
@@ -632,8 +627,7 @@ SEASTAR_TEST_CASE(local_append_native_submissions_assigned_in_order) {
       byte_count{96_MiB});
 }
 
-// Requests holding units wait for the shard's forming places in arrival
-// order, which takes more of them than the family's of the other cases.
+// Requests holding units wait for forming places in arrival order.
 SEASTAR_TEST_CASE(local_append_native_holders_wait_for_places) {
     co_await with_append_store(
       [](auto&&... shared) {
@@ -729,8 +723,7 @@ SEASTAR_TEST_CASE(local_append_native_identity_and_rejections) {
     });
 }
 
-// The owner's stop, its close and a detach while requests wait for a place,
-// for their order and for their units.
+// Stop, close and detach while requests wait for a place, order or units.
 SEASTAR_TEST_CASE(local_append_native_waiters_refused_at_stop) {
     for (const auto end :
          {contract::waiters_ended_by::shutdown,

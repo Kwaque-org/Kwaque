@@ -10,11 +10,9 @@ struct decoded_control_frame final {
     codec::decode_budget remaining;
 };
 
-// One existing frame transaction: integrity, independently selected kind,
-// exact control decoding, joined temporary cleanup, then final poll/commit.
-// Expectations are checked before framing and never inferred from the wire.
-// Uses decode_frame's input reservation, incremental and lifetime contracts.
-// Raw kinds are invalid arguments; there is no trial payload dispatch.
+// One frame transaction: integrity, independently selected kind, exact control
+// decoding, joined cleanup, then final poll/commit. Expectations are never
+// inferred from the wire; raw kinds are invalid arguments.
 [[nodiscard]] seastar::future<frame_read_result<decoded_control_frame>>
 decode_control_frame(
   bytes::fragmented_buffer_parser&,
@@ -26,10 +24,7 @@ decode_control_frame(
   codec::field_context = {},
   codec::input_boundary = codec::input_boundary::open);
 
-// Borrow the immutable control through completion. Kind follows its concrete
-// value and stream is zero; only connection-local correlation/sequence are
-// supplied. other_live/parent_remaining have encode_control's contract and
-// cover both serialization and frame assembly. Temporary payload and any
+// Borrow the immutable control through completion. Temporary payload and any
 // abandoned frame are destroyed before failure or final publication.
 [[nodiscard]] seastar::future<codec::result<bytes::fragmented_buffer>>
 encode_control_frame(

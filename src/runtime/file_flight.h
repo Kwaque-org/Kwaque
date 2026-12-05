@@ -23,22 +23,16 @@ namespace kwaque::runtime {
 inline constexpr std::uint64_t no_file_operation_in_flight
   = std::numeric_limits<std::uint64_t>::max();
 
-// How one device's operations in flight are timed and shown. `now` is read
-// once for each admitted operation. `stamp`, when given, is written with the
-// start of the oldest operation in flight each time that operation changes,
-// and with no_file_operation_in_flight when none is left. It is the one
-// value another thread may read, so that a stall can be judged while the
-// shard that owns the operation does not run. It outlives the file system.
+// `stamp`, when given, is written with the start of the oldest operation in
+// flight each time that operation changes; another thread may read it. It
+// outlives the file system.
 struct file_flight_watch final {
     monotonic_time (*now)() noexcept {nullptr};
     std::atomic<std::uint64_t>* stamp{nullptr};
 };
 
 // The file operations in flight on one device of one shard, in the order
-// they started. An operation links itself when it is admitted and unlinks
-// when it ends, whatever its outcome: no allocation, no task and no timer.
-// The oldest one's start is a read, so a device that stopped answering is
-// seen by how long its oldest operation has been in flight.
+// they started: no allocation, no task and no timer.
 class file_flight final {
 public:
     // One operation's place in the order; empty when its device keeps none.
@@ -94,7 +88,6 @@ public:
               no_file_operation_in_flight, std::memory_order_relaxed);
     }
 
-    // When the oldest operation in flight started.
     [[nodiscard]] std::optional<monotonic_time> oldest() const noexcept {
         return oldest_ != nullptr
                  ? std::optional{monotonic_time{oldest_->start_}}
@@ -119,8 +112,6 @@ private:
 // admitted operation cannot outlive the order it is in.
 using file_flight_ptr = seastar::lw_shared_ptr<file_flight>;
 
-// One admitted file operation: its terminal statistics token and, on a
-// device whose operations are kept in order, its place in that order.
 class file_operation final {
 public:
     file_operation(
@@ -147,7 +138,6 @@ public:
 
     // Operations under `root` are kept in start order from here on. Files
     // already open are not: watch a device before anything on it is opened.
-    // A native allocation failure throws.
     [[nodiscard]] result<void>
     watch(std::string_view root, file_flight_watch watching) {
         if (watching.now == nullptr || root.empty() || root.back() == '/')
@@ -175,7 +165,6 @@ public:
             if (covers(devices_[i].root, path)) return devices_[i].flight;
         return none_;
     }
-    // When the oldest operation in flight under a watched root started.
     [[nodiscard]] std::optional<monotonic_time>
     oldest(std::string_view root) const noexcept {
         const auto& flight = under(root);

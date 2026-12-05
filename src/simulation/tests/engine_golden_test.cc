@@ -21,9 +21,9 @@
 #include <utility>
 #include <vector>
 
-// What the engine stores, as goldens on the simulated file system: the store
-// a fixed history leaves, as one number, and the engine started on a store
-// image it never wrote. Every build and processor runs these.
+// Goldens of what the engine stores on the simulated file system: the store a
+// fixed history leaves, as one number, and the engine started on a store image
+// it never wrote.
 namespace {
 using namespace kwaque;
 using namespace kwaque::simulation;
@@ -86,10 +86,9 @@ SEASTAR_TEST_CASE(engine_fixture_fake_lost_device_set_aside) {
             files, owner, devices, budget, reserve, drive, timer);
       });
 }
-// Three devices of their own beside the fixture's store, as the image is
-// laid out on, and `body` run on them: with `long_run`, room in the trace
-// for the events of several lives.
-// `failed_flush` is what a flush the faults fail does to what it covered.
+// Three devices of their own beside the fixture's store, as the image is laid
+// out on, and `body` run on them. `failed_flush` is what a flush the faults
+// fail does to what it covered.
 template<typename Body>
 seastar::future<> on_three_devices(
   Body body,
@@ -125,11 +124,9 @@ seastar::future<> on_three_devices(
        .long_run = long_run,
        .failed_flush = failed_flush});
 }
-// The file a contract asks about before the flush it sets to fail, and the
-// flushes the fake had been asked for of it then, found by a run with
-// nothing set to fail. Creation order is deterministic, so a later
-// environment makes the file the same object, and its next flush is the one
-// to fail.
+// The file a contract fails a flush of, found by a run with nothing set to
+// fail; creation order is deterministic, so a later environment makes it the
+// same object.
 struct flush_target final {
     std::uint64_t object{0}, flushes{0};
     // The operation counted and failed: flushes, or another.
@@ -194,19 +191,8 @@ seastar::future<> materialized_on_the_image() {
 }
 } // namespace
 
-// The store that history leaves is the same store on every build: every
-// name and every byte of it, as one number written down here. A debug and
-// an optimized build, either allocator, a shuffled task order and another
-// processor all reach it. A change to anything this history stores changes
-// it, and is then a change made on purpose with this number beside it. What
-// it stores is the tests' configuration's: its WAL holds no spare file and
-// no control reserve, and its one life has no crash, so it holds no seal
-// decision, recovered seal or temporary; those are pinned by the cases that
-// make them, not by this number. No compressor runs in the history, so none
-// of these bytes is one's output.
-// When the number differs, the files, sizes and page digests that follow it
-// are set beside the same listing from a build that holds the number, which
-// it prints at Boost's message level (BOOST_TEST_LOG_LEVEL=message).
+// The store that history leaves is the same on every build, as one number; a
+// mismatch prints its files and page digests at BOOST_TEST_LOG_LEVEL=message.
 SEASTAR_TEST_CASE(engine_history_fake_the_store_is_the_same_on_every_build) {
     std::uint64_t left = 0;
     std::vector<stored_file> stored;
@@ -236,8 +222,7 @@ SEASTAR_TEST_CASE(engine_history_fake_the_store_is_the_same_on_every_build) {
                                  << "; its files:" << listing.str());
 }
 
-// The engine starts on a store image it never wrote: every record, the WAL
-// and both segments are the checked-in files, on three devices.
+// Every record, the WAL and both segments are the checked-in files.
 SEASTAR_TEST_CASE(engine_fixture_fake_started_on_the_image) {
     co_await on_the_image(false);
 }
@@ -283,13 +268,9 @@ SEASTAR_TEST_CASE(engine_fixture_fake_lost_device_keeps_decision) {
       true);
 }
 
-// The image whose start meets one read of a data device failing for its
-// device: a run with nothing set to fail finds the file, and for the walk
-// how many reads the start made of it before its merge began to scan the
-// WAL's records (the first read of the WAL that does not begin at its start:
-// what reads the WAL before it reads only its head); the next run fails the
-// read after those. With `point` another operation on the file fails, its
-// first, with `detail`.
+// The image's start meets one read of a data device failing for its device,
+// after the reads it made before its merge began to scan the WAL. With `point`
+// another operation on the file fails, with `detail`.
 namespace {
 seastar::future<> read_failed_at_start(
   storage::testing::engine_fixture_contract::failed_read which,
@@ -359,12 +340,8 @@ seastar::future<> read_failed_at_start(
 }
 } // namespace
 
-// The image after a crash lost the blocks of segment A, whose start meets
-// one read of the WAL failing for its device while it writes the run of
-// segment A back from it: a run with nothing set to fail counts the WAL's
-// reads until the start first writes the data file of segment A, which only
-// the recovering publications' pass does, writing what it has just read; the
-// next run fails the last of them.
+// A crash lost segment A's blocks; the start meets one read of the WAL failing
+// while it writes A's run back from it.
 namespace {
 seastar::future<> wal_read_failed_at_start() {
     namespace image = storage::testing::engine_fixture_contract;
@@ -436,12 +413,8 @@ seastar::future<> wal_read_failed_at_start() {
 }
 } // namespace
 
-// The same failure while the start reads a long tail again
-// from the WAL in one pass over its span: a run with nothing set to fail
-// counts the WAL's reads, from the store's first life on, until the start
-// first writes the data file of segment A, which only the recovering
-// publications' pass does, writing what that pass has just read; the next
-// run fails the last of them.
+// The same failure while the start reads a long tail again from the WAL in one
+// pass over its span.
 namespace {
 seastar::future<> streamed_wal_read_failed_at_start() {
     namespace image = storage::testing::engine_fixture_contract;
@@ -559,14 +532,9 @@ SEASTAR_TEST_CASE(engine_fixture_fake_unnamed_stat_sets_aside) {
       runtime::file_failure_detail::unknown);
 }
 
-// A store on the image's three devices whose second data device fails a
-// flush of what a start writes there itself: the seal of a decision it
-// carries out (`deciding`), or the fresh flush before a recovering
-// publication. A run with nothing failing finds the segment's data file and
-// its flushes first. Each crash leaves the devices down while the shard
-// stops, so the stop writes nothing. The failed flush does to what it
-// covered what `mode` says. With `refused`, the device refuses the first
-// write the start makes there for want of permission instead.
+// A data device fails a flush of what a start writes there itself, as `mode`
+// says; with `refused`, the device refuses the start's first write there for
+// want of permission instead.
 namespace {
 seastar::future<> data_device_failed_at_start(
   bool deciding,

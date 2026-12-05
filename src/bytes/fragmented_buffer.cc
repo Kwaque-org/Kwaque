@@ -492,9 +492,8 @@ result<void> fragmented_buffer::trim_front(byte_count bytes) {
     size_ = *size_.checked_sub(bytes);
     retained_bytes_ = *retained_bytes_.checked_sub(released);
     invalidate_presentation();
-    // Exhausted fragments were popped above and a partial trim remains
-    // nonempty. The untouched suffix is already canonical; rescanning it
-    // would make repeated bounded front consumption quadratic.
+    // The untouched suffix is already canonical; rescanning it would make
+    // repeated bounded front consumption quadratic.
     return {};
 }
 
@@ -634,9 +633,8 @@ fragmented_buffer::copy_to(std::span<char> destination) const {
 }
 
 result<seastar::net::packet> fragmented_buffer::copy_to_packet() const {
-    // The transfer type records its total in an unsigned int, so a buffer wider
-    // than that cannot be handed over without wrapping. Refuse rather than
-    // silently truncate; the caller can split or send in batches instead.
+    // The transfer type records its total in an unsigned int: refuse rather
+    // than silently truncate.
     if (size_.value() > std::numeric_limits<unsigned>::max()) {
         return failure(errc::out_of_range);
     }
@@ -644,8 +642,7 @@ result<seastar::net::packet> fragmented_buffer::copy_to_packet() const {
         return seastar::net::packet{};
     }
     // Coalesce hostile tiny-fragment layouts using the bounded deep-copy
-    // policy, then transfer those independent chunks directly into the packet.
-    // Pre-sizing the packet avoids a descriptor vector and repeated growth.
+    // policy.
     auto copied = copy();
     seastar::net::packet packet{copied.fragments_.size()};
     for (auto& fragment : copied.fragments_) {

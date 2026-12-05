@@ -28,20 +28,15 @@
 #include <utility>
 #include <vector>
 
-// One shard's store on the simulated file system, for the storage contracts
-// that run there: the environment's limits, a driver that keeps native
-// continuations ahead of simulated completions, a step of one scheduler
-// event, and the store itself with its budgets. A store that leaves a file
-// open, an operation pending or a budget charged fails its body, and nothing
-// here needs a test framework: a fuzz input runs the same store.
+// One shard's store on the simulated file system for the storage contracts. A
+// store that leaves a file open, an operation pending or a budget charged fails
+// its body; a fuzz input runs the same store.
 namespace kwaque::simulation::testing::local_store_fixture {
 using namespace kwaque::storage;
 using namespace kwaque::storage::testing::store_contract;
 
-// The device and the scheduler a store's environment runs on, where the
-// contracts' stores differ: the resource memory, the scheduler's events and
-// the trace's room, and the device's objects, handles and operations in
-// flight.
+// Where the contracts' stores differ: resource memory, scheduler events, trace
+// room, and the device's objects, handles and operations in flight.
 struct environment_profile final {
     byte_count resource_total_memory;
     std::uint32_t total_events;
@@ -65,18 +60,10 @@ inline constexpr environment_profile store_profile{
   .maximum_pending_operations = 32,
   .maximum_pending_writes = 16};
 
-// What one test sets of its store's environment; what it leaves is its
-// profile's.
-//
-// With `long_run`, a run whose length its caller does not choose, such as a
-// fuzz input's, ends on the scheduler's budget or the store's own and not on
-// the fixture's: the trace has room for every event the scheduler may run,
-// three entries an event, and the device has a handle for each one the two
-// budgets may grant and for the harness's own. Every entry of a trace is
-// allocated when it is made, so its room is what a run may need and no more.
-//
-// `failed_flush` is what a flush the faults fail does to the writes it would
-// have made durable (see fake_failed_flush): by default they stay pending.
+// What one test sets of its store's environment. With `long_run`, a run ends on
+// the scheduler's or the store's own budget, not the fixture's: the trace has
+// room for every event the scheduler may run. `failed_flush` is what a flush
+// the faults fail does to the writes it would have made durable.
 struct environment_options final {
     std::vector<fault_rule> faults{};
     std::optional<fake_crash_policy> crash{};
@@ -85,18 +72,14 @@ struct environment_options final {
     std::optional<std::uint32_t> maximum_objects{};
     // Unset, 64 for a long run and the profile's otherwise.
     std::optional<std::uint32_t> maximum_open_handles{};
-    // Unset, the profile's: the operations and the writes the device holds
-    // in flight, past which it refuses one undispatched. A production
-    // reactor queues what its device does not take yet, so a store whose
-    // writers together submit more than the profile admits needs a device
-    // that deep.
+    // Unset, the profile's: the operations and writes the device holds in
+    // flight, past which it refuses one undispatched.
     std::optional<std::uint32_t> maximum_pending_operations{};
     std::optional<std::uint32_t> maximum_pending_writes{};
     // Unset, the profile's: the memory the shard's classes divide.
     std::optional<byte_count> resource_total_memory{};
-    // Unset, the profile's: the events the scheduler runs, and with a long
-    // run the trace's room for them, for a store whose start walks many
-    // segments.
+    // Unset, the profile's: the events the scheduler runs, and with a long run
+    // the trace's room for them.
     std::optional<std::uint32_t> total_events{};
     std::uint32_t native_max_length{
       static_cast<std::uint32_t>(maximum_contiguous_allocation_bytes)};
@@ -166,10 +149,9 @@ inline environment_config config(environment_options options = {}) {
         config_values(std::move(options), store_profile)));
 }
 
-// The `nth` operation at `point`, on fake object key `object` or any, under
-// rule `id`: its completion dropped, an injected error, or a file failure
-// with `detail`, before its effect, after its first 512 bytes, or after its
-// effect.
+// The `nth` operation at `point`, on fake object `object` or any, under rule
+// `id`: its completion dropped, an injected error, or a file failure with
+// `detail`.
 inline fault_rule fault_at(
   std::uint64_t id,
   runtime::builtin_fault_point point,
@@ -203,11 +185,9 @@ inline fault_rule fault_at(
         decision));
 }
 
-// Drain native continuations before returning or advancing virtual time, so
-// acceptance work never loses a race against simulated I/O completion. A
-// future that is ready on entry still drains first: native preemption is
-// timed, so an acceptance may complete inside the call, before the group
-// formation it started.
+// Drain native continuations before returning or advancing virtual time, even
+// for a future ready on entry, so acceptance work never loses a race against
+// simulated I/O completion.
 struct ordered_driver final {
     scheduler& events;
     template<typename T>
@@ -310,9 +290,8 @@ seastar::future<> with_store(
     co_await drive.lifecycle(target->stop());
     if (first) std::rethrow_exception(first);
 }
-// The fake object a path names now. Creation order is deterministic, so a
-// later environment makes the same file the same object: a run with nothing
-// set to fail finds it, and the next run is given a fault on it.
+// The fake object a path names now; creation order is deterministic, so a later
+// environment makes the same file the same object.
 inline std::uint64_t
 object_at(fake_file_system& files, const runtime::file_path& path) {
     return take(
@@ -337,10 +316,9 @@ inline fault_rule fails_at(
       runtime::fault_action::file_failure_before_effect,
       detail);
 }
-// Crashes the device and stops the shard while the crash leaves the device
-// down, so that nothing of the shard changes it after the crash. The stop
-// joins what the shard ran: it holds no file and no operation when the
-// device is powered on for the next start.
+// Crashes the device and stops the shard while the device is down: the stop
+// joins what the shard ran, so nothing of it changes the device after the
+// crash.
 template<typename Driver>
 auto crash_and_stop(fake_file_system& files, Driver drive) {
     return [&files, drive](this auto, auto& engine) -> seastar::future<> {

@@ -11,17 +11,14 @@ namespace kwaque::storage {
 // 4 KiB physical block whole, so a footer that shares one with the next
 // group's write would be rewritten under it.
 inline constexpr byte_count minimum_device_segment_alignment_bytes{4_KiB};
-// The alignment of segments on a data device whose files report `geometry`:
-// the largest of its write, read and overwrite DMA alignments, at least 4 KiB.
-// A device whose files need more than every footer can pad to
-// (maximum_segment_alignment_bytes) is refused as unsupported_format, with
-// the limit and the alignment it needs; its caller names the device.
+// The largest of the files' write, read and overwrite DMA alignments, at least
+// 4 KiB. More than every footer can pad to (maximum_segment_alignment_bytes) is
+// refused as unsupported_format.
 [[nodiscard]] runtime::result<storage_alignment>
 device_segment_alignment(const runtime::file_geometry& geometry) noexcept;
 
-// These common fields must agree. Physical origin, layout, record profile and
-// lifetime/size policy remain independently supplied descriptor facts; the
-// segment header has no representation of them.
+// These common fields must agree; the segment header has no representation of
+// the other descriptor facts.
 [[nodiscard]] runtime::result<void> validate_local_segment(
   const local_device_spec&,
   std::uint32_t shard,
@@ -33,12 +30,9 @@ struct local_loaded_segment final {
     decoded_segment_header header;
 };
 
-// Called after complete-device initialization, with a newly assigned segment
-// identity. Installs only the descriptor; data creation and append admission
-// remain the segment owner's responsibility after successful durability.
-// Existing final names, including byte-identical ones, are never overwritten.
-// Its directories and its publication keep their failures in `latch`, the
-// latch of spec's device (latched()); none for an owner that holds no latch.
+// Installs only the descriptor, for a newly assigned identity; existing final
+// names are never overwritten. Its directories and publication keep their
+// failures in `latch`, the latch of spec's device.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<local_publication_outcome> publish_local_segment_descriptor(
   Backend& files,
@@ -174,10 +168,9 @@ seastar::future<local_publication_outcome> publish_local_segment_descriptor(
     co_return output;
 }
 
-// The complete expected descriptor comes from independently owned catalog/
-// configuration state. Compare every field, then validate the actual data
-// header against the common fields. No generation is inferred from filenames.
-// This reads metadata only; it neither recovers blocks nor grants append/ACK.
+// Compares every field of the independently supplied expected descriptor, then
+// the data header's common fields. Reads metadata only; it neither recovers
+// blocks nor grants append/ACK.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<local_loaded_segment>> load_local_segment(
   Backend& files,

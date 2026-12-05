@@ -282,8 +282,8 @@ void decode_operation(
     std::size_t cancel_at = shape == "abort" ? 1U : 0U;
     const bool exact = shape == "exact" || shape == "short";
     if (exact || shape == "late_abort") {
-        // Only boundary/late-abort scenarios warm the path to discover its
-        // returned residual or final admission. Cold scenarios never do this.
+        // Only boundary/late-abort scenarios warm the path; cold scenarios
+        // never do.
         byte_count conversion;
         {
             fragmented_buffer_parser baseline_input{

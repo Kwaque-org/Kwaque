@@ -172,9 +172,7 @@ void install_all(checkpoint_capture& cut, unsigned char content) {
 }
 } // namespace
 
-// The cutoff is the lowest bound under the checked WAL order. With A/B/A and
-// B unresolved it stops at B, whatever became durable later; a group that is
-// segment-durable before its WAL barrier does not raise it.
+// The cutoff is the lowest bound under the checked WAL order.
 SEASTAR_TEST_CASE(checkpoint_cutoff_is_the_lowest_bound) {
     const auto shard = owner();
     const auto cut =
@@ -189,20 +187,15 @@ SEASTAR_TEST_CASE(checkpoint_cutoff_is_the_lowest_bound) {
             held,
             previous);
       };
-    // B's first PREPARE holds the prefix below later durable groups.
     BOOST_CHECK(cut(at(1, 65536), at(1, 8192)).value() == at(1, 8192));
-    // Nothing open: the discharged prefix is the reserved end, past what the
-    // WAL made durable.
     BOOST_CHECK(cut(at(1, 16384), at(1, 32768)).value() == at(1, 16384));
     // A file's order comes before its positions.
     BOOST_CHECK(cut(at(2, 4096), at(1, 65536)).value() == at(1, 65536));
     BOOST_CHECK(cut(at(1, 65536), at(2, 4096)).value() == at(1, 65536));
-    // A hold bounds it like an obligation, and only when it is lower.
     BOOST_CHECK(
       cut(at(2, 8192), at(2, 8192), at(1, 12288)).value() == at(1, 12288));
     BOOST_CHECK(
       cut(at(2, 8192), at(2, 8192), at(2, 16384)).value() == at(2, 8192));
-    // It never falls below the durable checkpoint's end.
     BOOST_CHECK(
       cut(at(2, 8192), at(2, 8192), std::nullopt, at(2, 8192)).value()
       == at(2, 8192));
@@ -236,8 +229,6 @@ runtime::result<seastar::chunked_vector<local_pinned_obligation>> fold_all(
 }
 } // namespace
 
-// Rebuilt rows fold to one pin per segment: every pinned PREPARE it has
-// across WAL files, at the oldest of them.
 SEASTAR_TEST_CASE(checkpoint_folds_rebuilt_rows_per_segment) {
     const auto shard = owner();
     const auto row = [](
@@ -251,7 +242,6 @@ SEASTAR_TEST_CASE(checkpoint_folds_rebuilt_rows_per_segment) {
     const std::array rows{
       row(2, 1, 1, at(2, 4096)),
       row(1, 1, 2, at(1, 8192)),
-      // Satisfied PREPAREs alone pin nothing.
       row(1, 2, 0, std::nullopt),
       row(2, 2, 1, at(2, 8192))};
     const auto folded = fold_all(rows, shard).value();
@@ -264,7 +254,6 @@ SEASTAR_TEST_CASE(checkpoint_folds_rebuilt_rows_per_segment) {
       && folded[1].pinned == 1 && folded[1].first == at(2, 8192));
     BOOST_CHECK(fold_all({}, shard).value().empty());
 
-    // A pinned row names where its oldest PREPARE begins, in its own file.
     const std::array unplaced{row(1, 1, 1, std::nullopt)};
     BOOST_CHECK(code(fold_all(unplaced, shard)) == errc::invalid_argument);
     const std::array misfiled{row(1, 1, 1, at(2, 4096))};
@@ -278,9 +267,6 @@ SEASTAR_TEST_CASE(checkpoint_folds_rebuilt_rows_per_segment) {
     co_return;
 }
 
-// A segment's newest durable footer is pinned by the next cut from the bytes
-// read for it, and an entry whose segment made no progress is carried into
-// later cuts unchanged, with nothing to read.
 SEASTAR_TEST_CASE(checkpoint_pins_refresh_and_carry_forward) {
     co_await with_budget([](workload_budget& budget) {
         const auto shard = owner();
@@ -294,7 +280,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_refresh_and_carry_forward) {
           cut.end() == at(1, 8192) && cut.entries().empty()
           && cut.refresh().size() == 1 && cut.refresh()[0] == first
           && !cut.complete());
-        // Only the reference of that exact footer is its pin.
         const auto other = boundary(1, 12288);
         BOOST_CHECK(
           code(cut.install(reference(other, 1))) == errc::wrong_context);
@@ -304,7 +289,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_refresh_and_carry_forward) {
               first.footer.begin(), first.footer.size(), 7, digest(1))
               .value()))
           == errc::wrong_context);
-        // An incomplete cut is never adopted.
         const auto incomplete = pins.adopt(std::move(cut));
         BOOST_CHECK(code(incomplete) == errc::wrong_context);
 
@@ -319,7 +303,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_refresh_and_carry_forward) {
         BOOST_REQUIRE_EQUAL(pins.entries().size(), 1U);
         BOOST_CHECK(pins.entries()[0] == pinned(first, 1) && pins.stale() == 0);
 
-        // No progress: the same footer again, and a cut that reads nothing.
         ok(pins.observe(first));
         BOOST_CHECK(pins.stale() == 0);
         auto carried = pins.capture(shard, at(1, 16384)).value();
@@ -330,8 +313,7 @@ SEASTAR_TEST_CASE(checkpoint_pins_refresh_and_carry_forward) {
         ok(pins.adopt(std::move(carried)));
         BOOST_CHECK(pins.entries()[0] == pinned(first, 1));
 
-        // Progress replaces the segment's one entry. A footer observed while
-        // the cut is in flight waits for the next cut.
+        // A footer observed while the cut is in flight waits for the next cut.
         const auto second = boundary(1, 16384), third = boundary(1, 24576);
         ok(pins.observe(second));
         auto advanced = pins.capture(shard, at(1, 16384)).value();
@@ -361,7 +343,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_refresh_and_carry_forward) {
     });
 }
 
-// Only a cut that is complete, and the latest issued, becomes the table.
 SEASTAR_TEST_CASE(checkpoint_pins_adopt_only_the_latest_complete_cut) {
     co_await with_budget([](workload_budget& budget) {
         const auto shard = owner();
@@ -376,7 +357,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_adopt_only_the_latest_complete_cut) {
         install_all(latest, 2);
         ok(pins.adopt(std::move(latest)));
         BOOST_CHECK(pins.entries()[0] == pinned(boundary(1, 8192), 2));
-        // Adopted once.
         auto again = pins.capture(shard, at(1, 8192)).value();
         auto copy = pins.capture(shard, at(1, 8192)).value();
         ok(pins.adopt(std::move(copy)));
@@ -385,10 +365,7 @@ SEASTAR_TEST_CASE(checkpoint_pins_adopt_only_the_latest_complete_cut) {
     });
 }
 
-// An entry leaves only when the segment's own publication covers it: a sealed
-// or deleting one, or a recovering one that pins at least the segment's
-// newest known footer. A publication that lands while a cut is in flight is
-// not undone by adopting that cut.
+// An entry leaves only when the segment's own publication covers it.
 SEASTAR_TEST_CASE(checkpoint_pins_leave_with_the_segments_publication) {
     co_await with_budget([](workload_budget& budget) {
         const auto shard = owner();
@@ -401,17 +378,14 @@ SEASTAR_TEST_CASE(checkpoint_pins_leave_with_the_segments_publication) {
         install_all(cut, 1);
         ok(pins.adopt(std::move(cut)));
         BOOST_REQUIRE_EQUAL(pins.entries().size(), 3U);
-        // Canonical order: by segment.
         BOOST_CHECK(
           pins.entries()[0] == pinned(one, 1)
           && pins.entries()[1] == pinned(two, 1)
           && pins.entries()[2] == pinned(three, 1));
 
-        // An active publication covers nothing.
         BOOST_CHECK(
           code(pins.cover(published(1, local_object_state::active)))
           == errc::invalid_argument);
-        // A recovering one without a pin, or pinned below, leaves the entry.
         ok(pins.cover(published(1, local_object_state::recovering)));
         const auto below
           = local_footer_reference::make(
@@ -419,7 +393,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_leave_with_the_segments_publication) {
               .value();
         ok(pins.cover(published(1, local_object_state::recovering, below)));
         BOOST_CHECK(pins.entries().size() == 3);
-        // The newest known footer counts, pinned or not yet.
         const auto newer = boundary(1, 16384);
         ok(pins.observe(newer));
         ok(pins.cover(
@@ -434,7 +407,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_leave_with_the_segments_publication) {
         ok(pins.cover(published(2, local_object_state::sealed)));
         BOOST_CHECK(
           pins.entries().size() == 1 && pins.entries()[0] == pinned(three, 1));
-        // Covering a segment that holds nothing changes nothing.
         ok(pins.cover(published(2, local_object_state::deleting)));
         BOOST_CHECK(pins.entries().size() == 1);
 
@@ -453,14 +425,11 @@ SEASTAR_TEST_CASE(checkpoint_pins_leave_with_the_segments_publication) {
 }
 
 // The durable checkpoint carries a segment's entries until a cut taken after
-// its publication covered them is adopted. Until then a restart would look
-// for the segment, whatever the table still holds of it: the table lets an
-// entry go at once, the checkpoint on the device only with its successor.
+// its publication covered them is adopted.
 SEASTAR_TEST_CASE(checkpoint_pins_name_a_segment_until_a_later_cut) {
     co_await with_budget([](workload_budget& budget) {
         const auto shard = owner();
         auto pins = checkpoint_pins::make(budget, {}).value();
-        // Before the first cut is durable no checkpoint names anything.
         ok(pins.observe(boundary(1, 8192)));
         ok(pins.observe(boundary(2, 8192)));
         BOOST_CHECK(!pins.names(segment(1)) && !pins.names(segment(2)));
@@ -471,8 +440,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_name_a_segment_until_a_later_cut) {
           pins.names(segment(1)) && pins.names(segment(2))
           && !pins.names(segment(3)));
 
-        // Covered: out of the table, and in the durable checkpoint still,
-        // which is what a cut at the same cutoff is then written for.
         BOOST_CHECK(!pins.lingering());
         ok(pins.cover(published(1, local_object_state::deleting)));
         BOOST_CHECK(
@@ -487,8 +454,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_name_a_segment_until_a_later_cut) {
           !pins.names(segment(1)) && pins.names(segment(2))
           && !pins.lingering());
 
-        // Covered while the cut that carries it is being published: that
-        // cut is the durable checkpoint once adopted, and carries it.
         auto racing = pins.capture(shard, at(1, 8192)).value();
         ok(pins.cover(published(2, local_object_state::sealed)));
         install_all(racing, 1);
@@ -499,8 +464,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_name_a_segment_until_a_later_cut) {
         ok(pins.adopt(std::move(last)));
         BOOST_CHECK(!pins.names(segment(2)));
 
-        // A footer no cut took is in no checkpoint. One that the cut being
-        // published took may be in the next.
         ok(pins.observe(boundary(3, 8192)));
         ok(pins.cover(published(3, local_object_state::sealed)));
         BOOST_CHECK(!pins.names(segment(3)));
@@ -541,11 +504,7 @@ SEASTAR_TEST_CASE(checkpoint_pins_name_a_segment_until_a_later_cut) {
 }
 
 // A discard its segment's sealed or deleting publication covered is retired
-// once no durable checkpoint can carry it: at once when no cut took it, and
-// otherwise only after a cut taken since the cover is adopted. One the
-// durable checkpoint carries, or the cut being published may, waits; each is
-// retired once, in sequence order, and the oldest is let go when more wait
-// than the table holds decisions.
+// once no durable checkpoint can carry it.
 SEASTAR_TEST_CASE(checkpoint_pins_retire_covered_discards) {
     co_await with_budget([](workload_budget& budget) {
         const auto shard = owner();
@@ -556,15 +515,12 @@ SEASTAR_TEST_CASE(checkpoint_pins_retire_covered_discards) {
         const auto live = boundary(2, 8192);
         ok(pins.observe(live));
 
-        // Held and covered with no cut taken: no checkpoint carries it.
         ok(pins.hold(discard(5, 3, at(1, 8192))));
         ok(pins.cover(published(3, local_object_state::sealed)));
         BOOST_CHECK(pins.next_retirable(0) == std::optional<std::uint64_t>{5});
         pins.retired(5);
         BOOST_CHECK(none(pins) && pins.retiring() == 0);
 
-        // Carried by the durable checkpoint, then covered: the next cut
-        // adopted lets it go, not before.
         const auto carried = discard(6, 1, at(1, 8192));
         ok(pins.hold(carried));
         auto first = pins.capture(shard, at(1, 16384)).value();
@@ -579,8 +535,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_retire_covered_discards) {
         ok(pins.adopt(std::move(second)));
         BOOST_CHECK(pins.next_retirable(0) == std::optional<std::uint64_t>{6});
 
-        // Covered while a cut that took it is being published: that cut's
-        // adoption carries it, and only the one after lets it go.
         const auto racing = discard(7, 4, at(1, 8192));
         ok(pins.hold(racing));
         auto open = pins.capture(shard, at(1, 16384)).value();
@@ -594,7 +548,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_retire_covered_discards) {
         auto after = pins.capture(shard, at(1, 16384)).value();
         install_all(after, 1);
         ok(pins.adopt(std::move(after)));
-        // In sequence order; one gone is asked for no more.
         BOOST_CHECK(pins.next_retirable(0) == std::optional<std::uint64_t>{6});
         BOOST_CHECK(pins.next_retirable(6) == std::optional<std::uint64_t>{7});
         pins.retired(6);
@@ -628,8 +581,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_carry_passed_discards) {
         const auto late = discard(3, 1, at(1, 16384));
         ok(pins.hold(late));
         ok(pins.hold(early));
-        // Held again, nothing changes; another record under the same
-        // sequence, or a decision that discards nothing, is refused.
         ok(pins.hold(early));
         auto forged = early;
         forged.pin.digest = digest(0x55);
@@ -641,7 +592,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_carry_passed_discards) {
         kept.value.action = local_recovery_action::preserve;
         BOOST_CHECK(code(pins.hold(kept)) == errc::invalid_argument);
 
-        // The cutoff stops at the first PREPARE: neither is passed.
         auto none = pins.capture(shard, at(1, 8192)).value();
         install_all(none, 1);
         BOOST_CHECK(
@@ -650,7 +600,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_carry_passed_discards) {
 
         auto one = pins.capture(shard, at(1, 16384)).value();
         BOOST_REQUIRE_EQUAL(one.entries().size(), 2U);
-        // The discarded segment sorts first; its decision is the locator.
         BOOST_CHECK(
           one.entries()[0] == discarded(early)
           && one.entries()[1] == pinned(live, 1) && one.complete());
@@ -676,7 +625,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_carry_passed_discards) {
         BOOST_CHECK(
           pins.entries().size() == 1 && pins.entries()[0] == pinned(live, 1));
 
-        // Covered before any cut carried it: it never appears.
         ok(pins.hold(discard(5, 3, at(1, 8192))));
         ok(pins.cover(published(3, local_object_state::deleting)));
         auto after = pins.capture(shard, at(2, 4096)).value();
@@ -685,9 +633,7 @@ SEASTAR_TEST_CASE(checkpoint_pins_carry_passed_discards) {
     });
 }
 
-// No table is one large allocation. The largest limits are admitted, and a
-// table that outgrows one fragment keeps its order through a cut, an adoption
-// and a segment leaving.
+// No table is one large allocation.
 SEASTAR_TEST_CASE(checkpoint_pins_span_fragments) {
     co_await with_budget([](workload_budget& budget) {
         const auto shard = owner();
@@ -718,7 +664,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_span_fragments) {
           pins.entries()[98] == pinned(boundary(99, 8192), 1)
           && pins.entries()[99] == pinned(boundary(101, 8192), 1)
           && pins.entries()[count - 2] == pinned(boundary(count, 8192), 1));
-        // The whole table is carried into the next cut without a read.
         auto carried = pins.capture(shard, at(1, 8192)).value();
         BOOST_CHECK(
           carried.complete() && carried.entries().size() == count - 1
@@ -729,8 +674,7 @@ SEASTAR_TEST_CASE(checkpoint_pins_span_fragments) {
 }
 
 // A page carries what a reader held to the same limits can decode, never
-// just what the format can express: under the default budgets that is fewer
-// entries than the encoded maximum, and the maximum once the budgets allow.
+// just what the format can express.
 SEASTAR_TEST_CASE(checkpoint_pages_are_cut_by_the_readers_budget) {
     const auto policy = codec::limits::defaults();
     const auto alignment = storage_alignment::make(byte_count{4096}).value();
@@ -765,11 +709,7 @@ SEASTAR_TEST_CASE(checkpoint_pages_are_cut_by_the_readers_budget) {
     co_return;
 }
 
-// A cut's table is encoded as pages in table order under one root. The first
-// pass yields the references the root pins and the second the same pages, so
-// the stream a bundle is published from verifies against its root under the
-// limits the pages were cut for; a page out of its place does not. It holds
-// for the default budgets and for ones that allow the largest page.
+// A cut's table is encoded as pages in table order under one root.
 SEASTAR_TEST_CASE(checkpoint_bundle_pages_follow_the_table) {
     co_await with_budget([](workload_budget& budget) -> seastar::future<> {
         seastar::abort_source abort;
@@ -839,8 +779,6 @@ SEASTAR_TEST_CASE(checkpoint_bundle_pages_follow_the_table) {
                 }
                 ok(verifier.finish(work));
             }
-            // The second page where the first belongs is not what the root
-            // pins.
             pages.first = pages.ordinal = 0;
             static_cast<void>((co_await pages.next(work)).value());
             auto second = (co_await pages.next(work)).value();
@@ -849,7 +787,6 @@ SEASTAR_TEST_CASE(checkpoint_bundle_pages_follow_the_table) {
             BOOST_CHECK(!misplaced.has_value());
         }
 
-        // An empty table is a root with no page.
         const local_store_io_limits limits{.charge = bytes::testing::charge};
         const seastar::chunked_vector<local_checkpoint_entry> none;
         storage::detail::checkpoint_pages empty{
@@ -867,8 +804,6 @@ SEASTAR_TEST_CASE(checkpoint_bundle_pages_follow_the_table) {
     });
 }
 
-// The table is bounded by its limits: past them a new segment or decision is
-// refused, and room returns when a publication covers one.
 SEASTAR_TEST_CASE(checkpoint_pins_are_bounded) {
     co_await with_budget([](workload_budget& budget) {
         BOOST_CHECK(
@@ -892,7 +827,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_are_bounded) {
         ok(pins.observe(boundary(1, 8192)));
         BOOST_CHECK(
           code(pins.observe(boundary(2, 8192))) == errc::resource_exhausted);
-        // The tracked segment still advances.
         ok(pins.observe(boundary(1, 16384)));
         ok(pins.hold(discard(1, 3, at(1, 8192))));
         BOOST_CHECK(
@@ -985,9 +919,7 @@ table_of(std::vector<local_checkpoint_entry> entries) {
 }
 } // namespace
 
-// The names are a run of the chain, oldest first. Only files before the one
-// the cutoff lies in are below it, the newest file named always stays, and
-// the table is fixed.
+// Only files before the one the cutoff lies in are below it.
 SEASTAR_TEST_CASE(retained_wal_names_the_chain_oldest_first) {
     retained_wal chain;
     BOOST_CHECK(
@@ -998,7 +930,6 @@ SEASTAR_TEST_CASE(retained_wal_names_the_chain_oldest_first) {
       == errc::invalid_argument);
     for (const std::uint8_t file : std::array<std::uint8_t, 3>{2, 4, 5})
         ok(chain.extend(wal(file)));
-    // A chain's incarnations only grow.
     BOOST_CHECK(code(chain.extend(wal(5))) == errc::wrong_context);
     BOOST_CHECK(code(chain.extend(wal(3))) == errc::wrong_context);
     BOOST_CHECK(
@@ -1008,7 +939,6 @@ SEASTAR_TEST_CASE(retained_wal_names_the_chain_oldest_first) {
     BOOST_CHECK(chain.below(at(3, 4096)) == 1);
     BOOST_CHECK(chain.below(at(4, 8192)) == 1);
     BOOST_CHECK(chain.below(at(5, 4096)) == 2);
-    // A cutoff past every name still leaves the newest, which is the head.
     BOOST_CHECK(chain.below(at(9, 4096)) == 2);
     chain.drop_oldest();
     BOOST_CHECK(
@@ -1031,10 +961,7 @@ SEASTAR_TEST_CASE(retained_wal_names_the_chain_oldest_first) {
     return seastar::make_ready_future<>();
 }
 
-// After a restart the durable checkpoint's table is the table: it is carried
-// forward unchanged and leaves entry by entry with each segment's own
-// publication. It is restored once, in canonical order and within the
-// owner's bounds.
+// After a restart the durable checkpoint's table is the table.
 SEASTAR_TEST_CASE(checkpoint_pins_continue_from_the_durable_table) {
     return with_budget([](workload_budget& budget) {
         const auto shard = owner();
@@ -1080,7 +1007,6 @@ SEASTAR_TEST_CASE(checkpoint_pins_continue_from_the_durable_table) {
             const auto wide = pins.restore(
               loaded_table(budget, {pinned(one, 1), pinned(two, 2)}));
             BOOST_CHECK(code(wide) == errc::resource_exhausted);
-            // A refused table leaves the owner as it was.
             ok(pins.observe(one));
             BOOST_CHECK(pins.entries().empty() && pins.stale() == 1);
         }
@@ -1088,9 +1014,7 @@ SEASTAR_TEST_CASE(checkpoint_pins_continue_from_the_durable_table) {
 }
 
 // A restart resumes each active or recovering segment at the higher of its
-// publication's pin and its checkpoint entry. A segment its own sealed
-// publication or a pending seal decides is superseded. An entry whose
-// segment, device or decision is not what it names fails the reopen.
+// publication's pin and its checkpoint entry.
 SEASTAR_TEST_CASE(checkpoint_resume_takes_the_higher_pin) {
     return with_budget([](workload_budget& budget) {
         const auto pin = [](std::uint64_t generation, std::uint64_t footer) {
@@ -1143,7 +1067,6 @@ SEASTAR_TEST_CASE(checkpoint_resume_takes_the_higher_pin) {
             BOOST_CHECK(
               resumed.raised == 2 && resumed.superseded == 2
               && resumed.discards == 1);
-            // Above its checkpoint entry already: the publication's pin stays.
             BOOST_CHECK(
               restart.targets[0].pin == reference(boundary(3, 24576), 9));
             BOOST_CHECK(restart.targets[1].pin == reference(pin(1, 16384), 1));
@@ -1158,16 +1081,12 @@ SEASTAR_TEST_CASE(checkpoint_resume_takes_the_higher_pin) {
               return code(resume_from_checkpoint(
                 table_of(std::move(entries)), restart, known));
           };
-        // A segment the catalog does not hold.
         BOOST_CHECK(refused({pinned(pin(8, 16384), 1)}, {}) == errc::not_found);
-        // A segment found on another device than the one pinned.
         BOOST_CHECK(
           refused({pinned(boundary(1, 16384, device(0x21)), 1)}, {})
           == errc::wrong_context);
-        // Two durable records pin one position as different bytes.
         BOOST_CHECK(
           refused({pinned(pin(2, 8192), 1)}, {}) == errc::corrupt_data);
-        // A discard whose decision is absent, or is another record.
         BOOST_CHECK(refused({discarded(held)}, {}) == errc::not_found);
         auto other = held;
         other.pin.digest = digest(0x66);
@@ -1177,8 +1096,6 @@ SEASTAR_TEST_CASE(checkpoint_resume_takes_the_higher_pin) {
     });
 }
 
-// The relocation disposition is recognized and unsupported: no table that
-// carries it is restored, and no restart resumes from one.
 SEASTAR_TEST_CASE(checkpoint_refuses_the_relocation_disposition) {
     return with_budget([](workload_budget& budget) {
         auto relocated = pinned(boundary(2, 8192), 2);
@@ -1189,7 +1106,6 @@ SEASTAR_TEST_CASE(checkpoint_refuses_the_relocation_disposition) {
             const auto restored = pins.restore(
               loaded_table(budget, {pinned(boundary(1, 8192), 1), relocated}));
             BOOST_CHECK(code(restored) == errc::unsupported_format);
-            // The owner is as it was: nothing of the table was taken.
             BOOST_CHECK(pins.entries().empty());
             ok(pins.observe(boundary(1, 8192)));
         }
@@ -1205,16 +1121,13 @@ SEASTAR_TEST_CASE(checkpoint_refuses_the_relocation_disposition) {
     });
 }
 
-// The oracle that checks a reopened store: every PREPARE below the cutoff
-// needs a pin at or after its block, its segment's own publication, or the
-// discard that names it. One above the cutoff needs nothing.
+// Every PREPARE below the cutoff needs a pin at or after its block, its
+// segment's own publication, or the discard that names it.
 SEASTAR_TEST_CASE(checkpoint_coverage_oracle_names_what_nothing_covers) {
     using storage::testing::checkpoint_coverage_oracle;
     const auto shard = owner();
     const runtime::file_position first{8192}, second{16384};
     checkpoint_coverage_oracle seen;
-    // Segment 1 has two PREPAREs, segment 2 one that a decision discards,
-    // and segment 3 one above every cutoff used here.
     seen.appended(at(1, 8192), segment(1), first);
     seen.appended(at(1, 16384), segment(1), second);
     seen.appended(at(1, 24576), segment(2), first, at(1, 16384));
@@ -1235,20 +1148,13 @@ SEASTAR_TEST_CASE(checkpoint_coverage_oracle_names_what_nothing_covers) {
        runtime::file_position{8192},
        local_recovery_action::discard,
        7}};
-    // Nothing durable: the first PREPARE is the first uncovered.
     BOOST_CHECK(check({}) == 0U);
-    // A pin that ends before the second block covers only the first.
     BOOST_CHECK(check({pinned(boundary(1, 8192), 1)}) == 1U);
-    // A pin at the end of the second block covers both; segment 2 is next.
     BOOST_CHECK(check({pinned(boundary(1, 16384), 1)}) == 2U);
-    // The discard that names the PREPARE covers it; another decision does
-    // not.
     auto other = discarded(held);
     other.locator = 8;
     BOOST_CHECK(check({pinned(boundary(1, 16384), 1), other}) == 2U);
     BOOST_CHECK(!check({pinned(boundary(1, 16384), 1), discarded(held)}));
-    // A segment's own publication covers it: sealed whatever it pins, or
-    // recovering with a boundary at or after the block.
     BOOST_CHECK(
       !check({discarded(held)}, {published(1, local_object_state::sealed)}));
     BOOST_CHECK(
@@ -1261,7 +1167,6 @@ SEASTAR_TEST_CASE(checkpoint_coverage_oracle_names_what_nothing_covers) {
       {discarded(held)},
       {published(
         1, local_object_state::recovering, reference(boundary(1, 16384), 1))}));
-    // A lower cutoff asks for less.
     BOOST_CHECK(!seen.uncovered(
       shard,
       at(1, 8192),
@@ -1270,10 +1175,7 @@ SEASTAR_TEST_CASE(checkpoint_coverage_oracle_names_what_nothing_covers) {
     co_return;
 }
 
-// A process's cuts are numbered above the floor its start was given, so a
-// cut after a restart follows every cut and restart mark of the process
-// before. The floor is set once, before any cut; none is set that no cut can
-// follow.
+// A process's cuts are numbered above the floor its start was given.
 SEASTAR_TEST_CASE(checkpoint_cuts_follow_their_floor) {
     co_await with_budget([](workload_budget& budget) {
         const auto shard = owner();
@@ -1297,10 +1199,7 @@ SEASTAR_TEST_CASE(checkpoint_cuts_follow_their_floor) {
     });
 }
 
-// A sealed publication's cover names the cut its restart mark waits for: the
-// next cut captured, while the durable checkpoint or the cut being published
-// may carry an entry of the segment; zero for a segment no checkpoint can
-// carry, one never pinned and with no cut in flight.
+// A sealed publication's cover names the cut its restart mark waits for.
 SEASTAR_TEST_CASE(checkpoint_cover_names_the_mark_cut) {
     co_await with_budget([](workload_budget& budget) {
         const auto shard = owner();
@@ -1312,17 +1211,13 @@ SEASTAR_TEST_CASE(checkpoint_cover_names_the_mark_cut) {
         install_all(cut, 1);
         ok(pins.adopt(std::move(cut)));
         BOOST_REQUIRE(pins.entries().size() == 1);
-        // Pinned by the durable checkpoint, cut 10: the next cut, 11, is the
-        // first that does not carry it.
         BOOST_CHECK_EQUAL(
           pins.cover(published(1, local_object_state::sealed)).value(), 11U);
         BOOST_CHECK(pins.names(segment(1)));
-        // Never pinned, no cut in flight: nothing can carry it.
         const auto two = boundary(2, 8192);
         ok(pins.observe(two));
         BOOST_CHECK_EQUAL(
           pins.cover(published(2, local_object_state::sealed)).value(), 0U);
-        // Pending while a cut that took it is published: the cut after it.
         const auto three = boundary(3, 8192);
         ok(pins.observe(three));
         auto racing = pins.capture(shard, at(1, 12288)).value();
@@ -1331,8 +1226,6 @@ SEASTAR_TEST_CASE(checkpoint_cover_names_the_mark_cut) {
           pins.cover(published(3, local_object_state::sealed)).value(), 12U);
         install_all(racing, 2);
         ok(pins.adopt(std::move(racing)));
-        // Cut 11 is durable: the first segment's entry is gone, the third's
-        // stays named until cut 12 is.
         BOOST_CHECK(!pins.names(segment(1)) && pins.names(segment(3)));
         auto next = pins.capture(shard, at(1, 16384)).value();
         BOOST_CHECK_EQUAL(next.cut(), 12U);
@@ -1343,8 +1236,7 @@ SEASTAR_TEST_CASE(checkpoint_cover_names_the_mark_cut) {
 }
 
 // A told checkpoint passes a restart mark when its cut and its cutoff are
-// both at least the mark's; a mark whose position is unknown is passed by
-// none.
+// both at least the mark's.
 SEASTAR_TEST_CASE(checkpoint_mark_passes_restart_marks) {
     const auto shard = owner();
     const auto told =
@@ -1362,7 +1254,6 @@ SEASTAR_TEST_CASE(checkpoint_mark_passes_restart_marks) {
     const restart_mark unknown{0, std::nullopt};
     BOOST_CHECK(!unknown.quiet());
     BOOST_CHECK(!told(9, at(3, 4096), unknown));
-    // Positions of no one shard have no order.
     const checkpoint_mark later{9, at(3, 4096)};
     BOOST_CHECK(!later.passes(mark, owner(local_store_shard)));
     BOOST_CHECK_EQUAL(sizeof(restart_mark), 32U);

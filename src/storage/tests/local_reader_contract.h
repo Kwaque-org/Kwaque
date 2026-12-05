@@ -947,8 +947,6 @@ seastar::future<> discovery_cleanup(
         runtime::file_name::make("store.meta").value(),
         local_publication_generation::make(1).value(),
         7))));
-    // Match this independently configured data identity, retaining valid
-    // framing.
     auto marker = local_fixture::read("store");
     marker.replace(68, 16, 16, static_cast<char>(0x44));
     repair(marker);

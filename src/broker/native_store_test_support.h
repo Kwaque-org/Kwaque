@@ -34,22 +34,14 @@
 #include <utility>
 #include <vector>
 
-// One shard's storage in directories of the production file system, for the
-// storage contracts that take two budgets or more than one device, and for
-// whatever else runs a store natively: the shard's resource owners, the
-// directories taken and locked as a broker takes them, a budget for appends
-// and one for what appends must not be able to starve, and a timer with the
-// shard's deadlines.
+// One shard's storage on production-file-system directories, locked as a
+// broker locks them, with an appends budget, a reserve and a timer.
 namespace kwaque::broker::testing {
 
-// The clock a store on the production file system runs by.
 using native_clock = runtime::production::monotonic_clock;
 
-// Native continuations are run before an operation is waited for. Native
-// preemption is timed, so an acceptance may complete inside the call that
-// asked for it, before the group formation it started: a body that then
-// offers its next request finds the first where the simulated driver would
-// have let it get to.
+// Native preemption is timed, so an acceptance may complete inside the call
+// that asked for it, before the group formation it started.
 struct draining_driver final {
     template<typename T>
     seastar::future<T> lifecycle(seastar::future<T> operation) const {
@@ -63,8 +55,7 @@ struct draining_driver final {
     }
 };
 
-// One turn of the reactor for a pending operation: what can run runs and
-// what the kernel has finished is taken. False once the operation is done.
+// One reactor turn for a pending operation; false once it is done.
 struct one_turn final {
     template<typename T>
     seastar::future<bool> operator()(seastar::future<T>& pending) const {
@@ -74,9 +65,8 @@ struct one_turn final {
     }
 };
 
-// An operation is waited for as it is, with nothing drained first: beside a
-// task that never sleeps the reactor is never idle, and a drain would not
-// return.
+// Beside a task that never sleeps the reactor is never idle, so a drain would
+// not return.
 struct waiting_driver final {
     template<typename T>
     seastar::future<T> lifecycle(seastar::future<T> operation) const {
@@ -93,9 +83,7 @@ struct one_yield final {
     }
 };
 
-// A task that does nothing but yield, and what it saw: its turns and the
-// longest wait between two of them, which is how long anything else kept
-// the reactor from it.
+// A task that only yields, and the longest wait between its turns.
 struct foreground final {
     bool stop{false};
     std::uint64_t turns{0}, longest_nanoseconds{0};
@@ -122,8 +110,7 @@ std::array<runtime::file_path, N> paths_of(
     return {storage::testing::store_contract::take(
       runtime::file_path::make(roots[I].string()))...};
 }
-// One root, made if it is not there, and what the host says of its directory
-// now.
+// One root, made if missing, and the host's identity of its directory now.
 inline seastar::future<storage::local_directory_identity>
 made(std::filesystem::path root) {
     co_await seastar::recursive_touch_directory(root.string());
@@ -140,8 +127,7 @@ std::array<storage::local_directory_identity, N> identities_of(
 }
 } // namespace detail
 
-// What the appends' budget and the reserve grant, each in bytes at most its
-// lease.
+// Each in bytes, at most its lease.
 struct native_budgets final {
     storage::workload_budget_limits appends{
       .tasks = 128, .bytes = byte_count{48_MiB}, .handles = 32};
@@ -149,10 +135,7 @@ struct native_budgets final {
       .tasks = 64, .bytes = byte_count{8_MiB}, .handles = 16};
 };
 
-// Runs `function(files, owner, devices, budget, reserve, drive, timer)` over
-// the devices `specify(roots, directories)` says the directories are. Every
-// root is made if it is not there, and each device's directory is what the
-// host says of it now. A budget left charged is the body's failure.
+// A budget left charged is the body's failure.
 template<std::size_t N, typename Specify, typename Func>
 seastar::future<> with_native_devices(
   std::array<std::filesystem::path, N> roots,
@@ -170,10 +153,8 @@ seastar::future<> with_native_devices(
     std::exception_ptr first;
     try {
         co_await manager.start();
-        // Each directory's identity is whole when it is kept, and is kept
-        // where a wait cannot reach it. An array filled an element a pass,
-        // with a wait in every pass, is not kept across those waits by an
-        // optimized build: it lies on the stack the wait gives up.
+        // An optimized build does not keep an array filled across waits: it
+        // lies on the stack the wait gives up.
         std::vector<storage::local_directory_identity> directories;
         directories.reserve(N);
         for (const auto& root : roots)
@@ -226,8 +207,7 @@ seastar::future<> with_native_devices(
     if (first) std::rethrow_exception(first);
 }
 
-// One device that holds everything, in `root`:
-// `function(files, owner, spec, budget, reserve, drive, timer)`.
+// One device that holds everything, in `root`.
 template<typename Func>
 seastar::future<> with_native_store(
   std::filesystem::path root, Func function, native_budgets limits = {}) {
@@ -253,8 +233,7 @@ seastar::future<> with_native_store(
       limits);
 }
 
-// Each operation passed through as it is: the native backend's operations
-// run as their futures resolve, with nothing drained before them.
+// Each operation passed through, with nothing drained before it.
 struct passing_driver final {
     template<typename T>
     seastar::future<T> lifecycle(seastar::future<T> operation) const {
@@ -262,10 +241,8 @@ struct passing_driver final {
     }
 };
 
-// One device in a directory of its own with its whole store on it, and one
-// appends budget of `handles` handle credits, `tasks` tasks and `bytes`:
-// `function(files, owner, spec, budget, drive, timer)`, each operation passed
-// through (passing_driver). The budget holds nothing once it returns.
+// One device holding its whole store and one appends budget; the budget
+// holds nothing once it returns.
 template<typename Func>
 seastar::future<> with_append_store(
   Func function,

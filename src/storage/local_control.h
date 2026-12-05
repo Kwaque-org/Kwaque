@@ -75,12 +75,8 @@ struct unchanged_control_dependencies final {
 };
 } // namespace detail
 
-// Exactly one instance per selected mutable control target, after successful
-// complete-device initialization. The external directory owner and metadata
-// workload outlive this instance and all returned outcomes. Join it in the
-// enclosing operation_scope, then destroy it and its outcomes before stopping
-// either provider. Closing drains I/O; retained state stays admitted until
-// freed.
+// One per mutable control target. The directory owner and workload outlive
+// it and its outcomes; join it in the enclosing operation_scope.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 class local_control_owner final : public runtime::shard_affine {
 public:
@@ -143,9 +139,8 @@ public:
             checkpoint_end
               = std::get<local_checkpoint_root>(root->value.payload()).end;
         }
-        // Reconcile a selected, validated record using fresh joined handles.
-        // Generation/counters are preserved; this does not activate append or
-        // claim checkpoint proof discharge from an existing file alone.
+        // Generation and counters are preserved; no append or checkpoint
+        // authority.
         auto confirmed = co_await detail::confirm_local_metadata(
           files,
           spec,
@@ -192,15 +187,9 @@ public:
         assert_current();
         return checkpoint_end_;
     }
-    // The edit is synchronous and changes only a candidate copy. It runs after
-    // nonwaiting admission, under serialization through directory sync and
-    // in-memory installation. Caller-owned captures/pins are already admitted.
-    // Updates take turns in call order: one that finds another in flight
-    // waits, and its edit then runs against the fields current when its turn
-    // starts. Each owner of the control has at most one update outstanding,
-    // so at most maximum_control_waiters wait; one more is rejected with no
-    // effect, as untouched admission pressure. An update still waiting when
-    // the owner closes or fences is rejected as closed.
+    // The edit is synchronous, on a candidate copy. Updates take turns in call
+    // order, each edit against the fields current at its turn; a waiter beyond
+    // maximum_control_waiters is rejected, and waiters are rejected at close.
     template<typename Edit>
     requires std::same_as<
                std::invoke_result_t<Edit&, local_shard_control&>,
@@ -211,13 +200,9 @@ public:
         return update(
           std::move(edit), detail::unchanged_control_dependencies{}, work);
     }
-    // New head/checkpoint references require an explicit readiness validator.
-    // Its owning capture retains old/new dependency pins through publication;
-    // success asserts independent durable installation/full proof obligations
-    // owned by the WAL/checkpoint producer. Read-only header/root checks below
-    // corroborate identity and extent; they cannot manufacture that authority.
-    // A new checkpoint must continue the durable one: its root begins where
-    // that one ended. With the root's own order, the end never moves back.
+    // New head/checkpoint references need a readiness validator, whose capture
+    // pins dependencies through publication. A new checkpoint's root begins
+    // where the durable one ended.
     template<typename Edit, typename Dependencies>
     requires std::same_as<
                std::invoke_result_t<Edit&, local_shard_control&>,
@@ -292,36 +277,22 @@ public:
         assert_current();
         return fenced_;
     }
-    // Shares `latch`, the latch of the device the record is on, with the
-    // owners there (device_latch), once the shard's owners of that device
-    // run: what its publication meets that fails the device is kept in it,
-    // and an update after a failure kept there is refused with it before
-    // anything is touched, since a device that failed an I/O is trusted for
-    // no later proof. A start's updates, before then, have none.
+    // Shares the record's device latch: a device failure is kept there, and
+    // every later update is refused with it before anything is touched.
     void share_device_latch(device_latch_ptr latch) noexcept {
         assert_current();
         publisher_.share_device_latch(latch);
         latch_ = std::move(latch);
     }
-    // The shard's reserve on this record's device while it holds one: the
-    // bytes of the file the WAL writer keeps beside its own (see
-    // wal_writer_config::control_reserve_bytes). Nothing before a start
-    // made it, or once it was given up.
+    // The reserve's bytes while one is held (control_reserve_bytes).
     [[nodiscard]] std::optional<byte_count> reserve() const noexcept {
         assert_current();
         return reserve_;
     }
-    // Gives the reserve up for a publication on this record's device that
-    // was refused for want of space with nothing of it visible
-    // (local_publication_outcome::space_refused): its file is unlinked and
-    // its directory synced, so that the file system may give its blocks to
-    // that publication, which its owner then asks once more, at once
-    // (space_given()). True when its bytes were given back, by this call or
-    // by one in flight it joined; false when none is held or its release
-    // failed, and then the refusal stands. What the release meets that
-    // fails the device is kept in the latch. Only the next start makes it
-    // again. Whoever joined a release is told its answer on every path out
-    // of it.
+    // Gives the reserve up for a publication refused for space with nothing
+    // visible: unlinked and its directory synced. True when its bytes were
+    // given back, here or by a joined release; only the next start makes it
+    // again.
     [[nodiscard]] seastar::future<bool> release_reserve() {
         assert_current();
         if (releasing_) co_return co_await releasing_->get_shared_future();
@@ -371,28 +342,18 @@ public:
         }
         co_return released;
     }
-    // Whether a publication on this record's device that was refused for
-    // want of space with nothing of it visible (`space_refused`, see
-    // local_publication_outcome::space_refused) is asked once more, at
-    // once: the reserve, while one is held, is given up for it
-    // (release_reserve()), and no failure of the device was kept in `latch`
-    // since, the release's own included, since a device that failed an I/O
-    // is trusted for no later proof. Its owner then encodes it again and
-    // publishes it once. Every owner that publishes on this record's device
-    // asks here.
+    // Whether a publication refused for space with nothing visible is tried
+    // once more: the reserve was given up and no device failure was kept since.
     [[nodiscard]] seastar::future<bool>
     space_given(bool space_refused, const device_latch_ptr& latch) {
         assert_current();
         if (!space_refused || !co_await release_reserve()) co_return false;
         co_return latch_proof(latch).has_value();
     }
-    // Updates waiting for their turn behind the one in flight.
     [[nodiscard]] std::uint32_t waiting() const noexcept {
         assert_current();
         return waiting_;
     }
-    // What every update is admitted against: the record it encodes, the
-    // dependencies it loads and its publication.
     [[nodiscard]] const workload_budget& budget() const noexcept {
         assert_current();
         return budget_;
@@ -436,7 +397,6 @@ private:
            runtime::file_name::make("control").value(),
            runtime::file_rename_policy::replace,
            current.generation}) {}
-    // Waits for the turn in call order, then runs as any other update.
     template<typename Edit, typename Dependencies>
     seastar::future<local_publication_outcome> update_queued(
       Edit edit,
@@ -577,11 +537,9 @@ private:
                   {header.owner(), *generation, current_.generation},
                   std::move(encoded->bytes),
                   work);
-                // Refused for want of space with nothing of it visible:
-                // asked once more at once, encoded again, once the reserve
-                // was given up for it (space_given()). A refusal with nothing
-                // visible does not fence the publisher, and only this
-                // owner's one update at a time publishes through it.
+                // Refused for space with nothing visible: encoded again and
+                // tried once more once the reserve was given up. Such a refusal
+                // does not fence the publisher.
                 if (co_await space_given(output.space_refused, latch_)) {
                     auto again = co_await encode_local_metadata(
                       {header, spec_.identity.metadata_alignment},
@@ -624,13 +582,10 @@ private:
     workload_budget& budget_;
     local_store_io_limits limits_;
     local_control_snapshot current_;
-    // Where the durable checkpoint ends, from its root.
     std::optional<local_wal_cursor> checkpoint_end_;
     local_file_publisher<Backend> publisher_;
-    // See share_device_latch().
     device_latch_ptr latch_;
-    // See reserve() and release_reserve(): the bytes held, set by the WAL
-    // writer that made or found the file at a start; the release in flight.
+    // Bytes held, set by the WAL writer at a start; the release in flight.
     std::optional<byte_count> reserve_;
     std::optional<seastar::shared_promise<bool>> releasing_;
     seastar::gate operations_;

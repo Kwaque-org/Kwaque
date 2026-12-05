@@ -49,12 +49,9 @@ public:
     crash_limiter& operator=(crash_limiter&&) = delete;
     ~crash_limiter() = default;
 
-    // The caller must hold the data directory's PID lock until crash
-    // bookkeeping finishes. A limiter instance admits at most one startup
-    // attempt. Developer mode bypasses startup metadata inspection and writes;
-    // a qualified clean shutdown still removes an existing tracker. A null
-    // limit disables finite rejection while retaining unsuccessful-start
-    // counts.
+    // The caller holds the data directory's PID lock until crash bookkeeping
+    // finishes. One startup attempt per instance. A null limit disables
+    // rejection but still counts unsuccessful starts.
     [[nodiscard]] seastar::future<> start(
       const std::filesystem::path& data_directory,
       const detail::configuration_identity& configuration,
@@ -62,9 +59,8 @@ public:
       seastar::abort_source& abort,
       std::optional<std::uint32_t> limit = 5);
 
-    // Call only after completed startup and successful mandatory cleanup.
-    // Concurrent calls serialize. Failure leaves the remaining bookkeeping
-    // eligible for retry, including a directory sync after completed unlink.
+    // Only after completed startup and mandatory cleanup. Calls serialize; a
+    // failure leaves the rest of the bookkeeping to retry.
     [[nodiscard]] seastar::future<> record_clean_shutdown();
 
     [[nodiscard]] static std::int64_t system_time_milliseconds() noexcept;

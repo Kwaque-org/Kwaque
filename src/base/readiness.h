@@ -16,7 +16,6 @@ enum class readiness_reason : std::uint8_t {
     no_space = 1U << 1U,
 };
 
-// A set of readiness reasons, one bit each.
 using readiness_reasons = std::uint8_t;
 
 inline constexpr std::array readiness_reason_values{

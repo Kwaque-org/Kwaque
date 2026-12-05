@@ -45,7 +45,6 @@ enum class recovery_store_verdict : std::uint8_t {
     ready,
     // A read or ownership check failed: never absent, empty or torn.
     unavailable,
-    // Required metadata is missing.
     incomplete,
     // Nothing where a store must exist: a lost disk never looks empty.
     lost,
@@ -58,7 +57,6 @@ struct recovery_device_report final {
     recovery_store_verdict verdict{recovery_store_verdict::ready};
     // The store's classification, when its inspection ran to the end.
     std::optional<local_store_report> store;
-    // What made the device anything but ready.
     std::optional<runtime::operation_error> error;
 };
 struct recovery_store_report final {
@@ -72,17 +70,12 @@ struct recovery_store_report final {
 // for a failure of the operation itself (budget, abort, a bad argument).
 [[nodiscard]] std::optional<recovery_store_verdict>
   recovery_failure_verdict(errc) noexcept;
-// A must-exist store's classification as a restart verdict.
 [[nodiscard]] recovery_store_verdict
   recovery_state_verdict(local_store_state) noexcept;
 
-// Inspects every configured device before restart changes anything: its
-// ownership, its identity and the metadata its controls pin, as a store that
-// must exist. Every device is inspected, so a set with several failed devices
-// reports each. A pristine device is lost, never an empty store to start
-// again; a store naming another identity or device is corrupt; a newer format
-// is unsupported. Nothing is written, created or bootstrapped. A store whose
-// WAL was never activated is ready; its WAL owner decides that.
+// Inspects every configured device, as a store that must exist, before restart
+// changes anything; each failed device is reported. A pristine device is lost,
+// never an empty store to start again. Reads only.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<recovery_store_report>> inspect_local_recovery(
   Backend& files,
@@ -118,41 +111,26 @@ seastar::future<runtime::result<recovery_store_report>> inspect_local_recovery(
     co_return output;
 }
 
-// What one discovery of a shard's decisions found besides its records.
 struct recovery_decision_discovery final {
     std::uint32_t decisions{0};
-    // Temporaries of publications that never completed: never decisions,
-    // and removed by the next start's store step (initialize_local_stores).
+    // Temporaries of publications that never completed: never decisions.
     std::uint32_t temporaries{0};
-    // Records naming a segment outside the catalog: never decoded or held,
-    // and not counted against the limit. Each is handed to its caller by its
-    // sequence, for a start to retire.
+    // Records naming a segment outside the catalog: never decoded, held or
+    // counted against the limit.
     std::uint32_t unmatched{0};
     // False when the visitor stopped early.
     bool complete{false};
 };
-// What a discovery does with a record naming a segment outside the catalog
-// when its caller keeps nothing of one.
 struct ignore_unmatched_decisions final {
     void operator()(local_decision_sequence) const noexcept {}
 };
 
-// Every durable decision record of one shard, after a restart. A record a
-// publication renamed into place survives a process restart even when that
-// publication's directory sync never ran, and a power loss could still remove
-// it; so the decisions directory is synced once before anything is read, and
-// no record is acted on that is not durable. Each <sequence>.meta is read
-// exactly, hashed whole into the pin its log minted, and its segment claim
-// resolved against the owner's catalog before it is decoded under the full
-// expectation. A sequence above the control's decision high mark was never
-// allocated: wrong_context. Temporaries are counted and never read. Nothing
-// is changed but the directory's durability.
-// visit(const recovery_decision_record&) returns future<result<bool>>; false
-// stops the discovery. More records naming catalog segments than
-// `limits.decisions` refuse it: the decisions live at once are bounded by
-// that, and a record a crash brought back was live at the last directory
-// sync. unmatched(local_decision_sequence) is told, and must not throw, of
-// each record naming no catalog segment.
+// Every durable decision record of one shard, after a restart. The decisions
+// directory is synced once before anything is read, since a record a rename put
+// in place may not survive a power loss until then. A sequence above the
+// control's decision high mark is wrong_context; more catalog-segment records
+// than `limits.decisions` refuse the discovery. visit(record) returns
+// future<result<bool>>, false stops; unmatched(sequence) must not throw.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
@@ -203,7 +181,6 @@ discover_recovery_decisions(
     auto cursor = std::move(*opened);
     recovery_decision_discovery output;
     runtime::first_failure failed;
-    // One record: exact bytes, their pin, the claim, then the full decode.
     auto record = [&](const runtime::file_path& path, std::uint64_t sequence)
       -> seastar::future<runtime::result<bool>> {
         if (sequence > fields.decision_high.value())
@@ -377,53 +354,40 @@ discover_recovery_decisions(
 struct recovery_catalog_entry final {
     local_segment_descriptor descriptor;
     segment_header header;
-    // Where it starts in its range: its owner's activation record. None for
-    // a segment that was prepared and never activated: nothing was appended
-    // to it, and its origin is given when it is.
+    // None for a segment prepared and never activated.
     std::optional<model::range_logical_end> logical_origin;
-    // For a segment its owner marks as expiring: the authorization its
-    // removal was accepted with, supplied again at every start, so that a
-    // removal a restart resumes is checked as the first request was.
+    // For an expiring segment: the authorization its removal was accepted with,
+    // so a removal a restart resumes is checked as the first request was.
     std::optional<deletion_authorization> expiring{};
-    // The data device its owner placed it on, when its owner records it. A
-    // segment no readable device holds is unavailable, not lost, only when
+    // A segment no readable device holds is unavailable, not lost, only when
     // this names a device the start could not read.
     std::optional<device_store_id> device{};
-    // For a segment its owner holds sealed: the publication generation the
-    // expectation its sealed row keeps was published at. A segment found
-    // sealed at another generation, or sealed while its owner holds it
-    // unsealed, is reported with the expectation its device holds.
+    // For a segment its owner holds sealed: the generation its sealed row's
+    // expectation was published at.
     std::optional<local_publication_generation> sealed{};
 };
 enum class recovery_entry_state : std::uint8_t {
     // Active, recovering or sealed, its pins opened: the merge reconciles it.
     target,
-    // A durable seal decision its active or recovering publication has not
-    // carried out. Its root may already have replaced the pinned footer, so
-    // the pins are not opened and the merge must not read it: the recovered
+    // A durable seal decision not carried out: its root may already have
+    // replaced the pinned footer, so the pins are not opened and the recovered
     // seal resumes first.
     sealing,
-    // Being removed: its directory is under its deleting name, its
-    // publication is deleting, or its owner marks it expiring with an
-    // authorization that names what the device holds. Whoever owns removals
-    // goes on with it, and the merge never reads it.
+    // Being removed: under its deleting name, with a deleting publication, or
+    // marked expiring with an authorization naming what the device holds. The
+    // merge never reads it.
     deleting,
-    // Its owner marks it expiring and no device holds it under either name:
-    // a removal that finished. Reported again, and nothing is read.
+    // Marked expiring and held by no device: a removal that finished.
     gone,
-    // Listed with no origin: prepared and never activated. Its first
-    // pointer, active and naming nothing, is all it published. It is taken
-    // in as prepared unless something says it was written (`conflict`), and
-    // the merge never reads it.
+    // Listed with no origin: prepared and never activated, unless something
+    // says it was written (`conflict`). The merge never reads it.
     prepared,
-    // On a data device the start could not read, which its owner named:
-    // nothing of it is read, merged or changed, its decisions stay, and its
-    // PREPAREs stay pinned as unresolved claims. Only its state, its device
-    // and its segment are known.
+    // On a named data device the start could not read: nothing of it is read or
+    // changed, and its PREPAREs stay pinned as unresolved claims.
     unavailable,
 };
-// One catalog segment as restart found it, from its fixed publication and the
-// pins it carries. Only values are kept; nothing stays open.
+// One catalog segment as restart found it. Only values are kept; nothing stays
+// open.
 struct recovery_entry final {
     recovery_entry_state state{recovery_entry_state::target};
     device_store_id device;
@@ -433,25 +397,18 @@ struct recovery_entry final {
     std::optional<runtime::operation_error> index_rebuild;
     // The decision a sealing entry's recovered seal resumes.
     std::optional<recovery_decision_pin> pending_seal;
-    // Found under its deleting name. Nothing inside such a directory is
-    // read, so of this entry only the state, the device and the segment
-    // are known. A marked segment its owner still lists as retained is
-    // removed all the same, and whoever starts the shard says so.
+    // Found under its deleting name: removed even if its owner still lists it
+    // as retained.
     bool marked{false};
-    // What the catalog marks it expiring with, as supplied.
     std::optional<deletion_authorization> expiring;
-    // For a segment found sealed under its own name: the sealed extent its
-    // sealed root holds, and that root's times, as its pins read them. For an
-    // expiring one, what its authorization was refused with when it does not
-    // name that extent. A refused one changes nothing: the segment is kept
-    // and read as any other.
+    // For a segment found sealed under its own name: the extent and times its
+    // sealed root holds. An expiring one whose authorization does not name that
+    // extent is kept and read as any other.
     std::optional<segment_immutable_expectation> sealed;
     std::optional<boundary_times> sealed_times;
     std::optional<authorization_verdict> refused;
-    // A prepared entry that something says was written: a publication other
-    // than its first, an object of its own at its data start, an entry of
-    // the durable checkpoint or a PREPARE that names it. Its owner decides,
-    // and the start changes nothing.
+    // A prepared entry that something says was written; its owner decides, and
+    // the start changes nothing.
     bool conflict{false};
 };
 struct recovery_inventory final {
@@ -466,18 +423,11 @@ struct recovery_inventory final {
     std::size_t retried{0};
 };
 
-// Whether a start retires a decision it found once its plan lets it change
-// anything: nothing it or a later start reads needs the decision any more.
-// A discard that `durable`, the durable checkpoint's table, carries is kept,
-// whatever its segment: a start fails on a carried discard whose decision is
-// absent. Otherwise one of a segment the catalog does not list goes, as does
-// any decision of a segment being removed or gone, or one sealed on its
-// device, which consumed its seal decision at the decided end (sealed
-// anywhere else, the inventory refuses the start) and decides every
-// candidate whatever end it chose; and every discard no durable entry
-// carries. A sealing or unavailable segment's seal and candidate decisions
-// stay, as do an unsealed segment's candidate decisions but its discards.
-// `entries` are the inventory's, one per catalog segment.
+// Whether a start retires a decision it found: nothing it or a later start
+// reads needs it any more. A discard `durable` carries is kept, since a start
+// fails on a carried discard whose decision is absent. A sealing or unavailable
+// segment's seal and candidate decisions stay, as do an unsealed segment's
+// candidate decisions; the rest go.
 [[nodiscard]] bool recovery_decision_retired(
   const recovery_decision_record& found,
   table_view<recovery_entry> entries,
@@ -488,8 +438,8 @@ struct recovery_inventory final {
 inline constexpr std::uint32_t maximum_recovery_jobs = 8;
 
 namespace detail {
-// The segment's current publication, selected by its fixed path on its device
-// and checked against its pins' rules, with its generation. Nothing is opened.
+// The segment's current publication, selected by its fixed path, with its
+// generation. Nothing is opened.
 template<runtime::file_system_backend Backend>
 seastar::future<runtime::result<
   std::pair<local_publication_generation, local_object_publication>>>
@@ -543,10 +493,9 @@ select_recovery_publication(
       selected->value.header().generation(), std::move(publication)};
 }
 
-// The seal decision among `decisions` that `publication` has not carried out:
-// one for an active or recovering segment. A segment sealed at the decided
-// end consumed it; sealed anywhere else, or two different seal decisions for
-// one segment, is wrong_context.
+// The seal decision among `decisions` that `publication` has not carried out.
+// Sealed other than at the decided end, or two different seal decisions for one
+// segment, is wrong_context.
 [[nodiscard]] runtime::result<std::optional<recovery_decision_pin>>
 pending_recovery_seal(
   const local_object_publication& publication,
@@ -554,10 +503,9 @@ pending_recovery_seal(
 } // namespace detail
 
 namespace detail {
-// Whether a prepared segment's data file holds anything of its own at its
-// data start: the first object its scan meets there, or anything that is
-// not the end of the file, zeros, or an intact object of another segment,
-// which a spare's earlier life left. Reads one object at most.
+// Whether a prepared segment's data file holds anything of its own at its data
+// start; zeros, the end of the file or another segment's intact object are not.
+// Reads one object at most.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<bool>> written_since_prepared(
   Backend& files,
@@ -591,8 +539,6 @@ seastar::future<runtime::result<bool>> written_since_prepared(
           && !(report.intact && report.stale));
 }
 
-// One catalog segment as the inventory finds it: its entry, and the merge's
-// target when it is one.
 struct recovery_found final {
     recovery_entry entry;
     std::optional<recovery_target> target;
@@ -653,17 +599,13 @@ seastar::future<runtime::result<recovery_found>> find_recovery_segment(
     }
     // What fails from here is read from the device its directory is on.
     reading = (*place)->device;
-    // Under the deleting name it is being removed whatever it holds and
-    // whatever the catalog says of the segment.
     if ((*place)->marked) {
         auto output = unread(recovery_entry_state::deleting, (*place)->device);
         output.entry.marked = true;
         co_return output;
     }
-    // Under its own name. One its owner discards as not sealed is decided by
-    // what is published of it, before anything else of it is read or
-    // resumed: a creation that was interrupted published nothing, and what
-    // it left goes as what it is. A sealed one is kept, below.
+    // One its owner discards as not sealed is decided by what is published of
+    // it, before anything else of it is read or resumed.
     if (
       item.expiring
       && authorize_deletion(
@@ -751,8 +693,6 @@ seastar::future<runtime::result<recovery_found>> find_recovery_segment(
         co_return output;
     }
     if (!item.logical_origin) {
-        // Prepared and never activated, as its owner says: its first pointer
-        // and nothing of its own at its data start bear that out.
         entry.state = recovery_entry_state::prepared;
         if (
           publication.state != local_object_state::active
@@ -781,11 +721,8 @@ seastar::future<runtime::result<recovery_found>> find_recovery_segment(
       limits,
       work);
     if (!opened) co_return runtime::failure(opened.error());
-    // An expiring segment is checked as the first request for its removal
-    // was: against what the device holds it to be.
-    // A sealed one's extent and times, read from the sealed root under the
-    // pin the pins' open took: no second pin, so no room another job takes
-    // between two pins can leave the find without them.
+    // Read under the pin the pins' open took: no second pin, so no room another
+    // job takes between two pins can leave the find without them.
     entry.sealed = opened->sealed;
     entry.sealed_times = opened->sealed_times;
     std::optional<authorization_verdict> verdict;
@@ -825,15 +762,11 @@ seastar::future<runtime::result<recovery_found>> find_recovery_segment(
     co_return output;
 }
 
-// Admission refused for want of room another job of the call gives back,
-// never for the data: the budget's, a file's own admission, descriptors. A
-// job that met it beside another job of its call is tried again once a job
-// ends (run_recovery_jobs). A file system out of space or quota is not
-// admission: another job's end returns none of it, and a write or a flush
-// it failed is not repaired by doing the rest again, since a later flush
-// that succeeds proves nothing of what the failed one may have lost. Such a
-// job fails for good with that failure, and the next start writes it anew
-// from the WAL, which keeps its copy.
+// Admission refused for want of room another job of the call gives back, never
+// for the data; such a job is tried again once a job ends (run_recovery_jobs).
+// A file system out of space or quota is not admission: a failed write or flush
+// is not repaired by doing the rest again, so the job fails for good and the
+// next start writes it anew from the WAL.
 [[nodiscard]] inline bool
 recovery_admission_refused(const runtime::operation_error& error) noexcept {
     return (error.code() == errc::resource_exhausted
@@ -854,42 +787,21 @@ enum class recovery_jobs_order : std::uint8_t {
 // What one call of run_recovery_jobs did.
 struct recovery_jobs_run final {
     std::size_t attempts{0};
-    // Attempts made again after a refusal.
     std::size_t retried{0};
 };
 
-// Runs `jobs` restart jobs, numbered from 0 and taken in that order, up to
-// `workers` (1 to maximum_recovery_jobs) at once, each worker with its own
-// cooperative work. `attempt(job, job_work)` tries a job once, records its
-// outcome where its pool keeps it, and answers success or the failure; an
-// attempt that has ended holds nothing of any budget. The caller's `work` is
-// polled before each attempt: once it is aborted no further attempt starts
-// and the call fails with the abort. An attempt already running is not
-// stopped: each worker's own work has its own abort source, which nothing
-// requests, so a job's recovery, once begun, runs to its end, and an abort
-// waits for at most one attempt a worker. The first exception an attempt
-// throws stops further attempts too, and is rethrown once every worker is
-// joined.
+// Runs `jobs` restart jobs in order, up to `workers` (1 to
+// maximum_recovery_jobs) at once, each worker with its own cooperative work.
+// `attempt(job, job_work)` tries a job once and holds nothing of any budget
+// once it ends. Once `work` is aborted no further attempt starts, and an abort
+// waits for at most one attempt a worker; the first exception an attempt throws
+// stops further attempts and is rethrown once every worker is joined.
 //
-// Admission is refused at once, never waited for, because a wait under
-// shared budgets could wait on what the waiter's own holders need. So the
-// wait is the pool's own, and only a job of the same call ends it. A job
-// refused admission (recovery_admission_refused) by an attempt that another
-// attempt of the call overlapped, at its start or while it ran, is not ended:
-// its worker waits in arrival order and holds nothing. A job that ends, done
-// or failed for good, wakes the first waiting job to be tried again; a
-// refusal wakes no one, so refused jobs never wake each other. Whenever no
-// attempt of the call runs and no woken job has yet been tried again, the
-// first waiting job is woken. A refusal met by an attempt that ran alone ends
-// its job: nothing else of the call held anything then, so it is the outcome
-// one worker would meet.
-//
-// The bound. Each job's first attempt is one attempt, and every other
-// follows a wake of its job: by a completion, at most one per job, or when
-// nothing ran. A job woken when nothing ran is tried alone: every other
-// worker then waits or has finished, and none is woken before that attempt
-// ends, so it ends its job, done or refused alone. So a call makes at most
-// 3 * jobs attempts, and ends.
+// Admission is refused at once, never waited for, since a wait under shared
+// budgets could wait on what the waiter's own holders need. A job refused while
+// another attempt of the call overlapped it waits in arrival order, holding
+// nothing, until a job ends or nothing runs; a refusal met alone ends its job.
+// So a call makes at most 3 * jobs attempts.
 template<typename Attempt>
 seastar::future<runtime::result<recovery_jobs_run>> run_recovery_jobs(
   std::size_t jobs,
@@ -981,26 +893,23 @@ seastar::future<runtime::result<recovery_jobs_run>> run_recovery_jobs(
 }
 } // namespace detail
 
-// The most segments one catalog may list. Every table a restart keeps per
-// catalog segment, or per target, is chunked, so this bounds the work of one
-// start rather than an allocation. A shard that could leave more than this
-// writable, prepared or being removed could not be started again.
+// The most segments one catalog may list: it bounds one start's work, not an
+// allocation. A shard that could leave more than this writable, prepared or
+// being removed could not be started again.
 inline constexpr std::size_t maximum_recovery_catalog = 8192;
 static_assert(
   std::uint64_t{maximum_recovery_catalog} * maximum_retained_wal_files
   == maximum_recovery_obligations);
 
 namespace detail {
-// The positions of a catalog's entries, sorted by their segments' canonical
-// order, where two entries of one segment lie side by side; charged to the
-// budget it was made under and reserved before it was made, one chunk (32 KiB
-// at the bound), and held while the order is.
+// A catalog's entry positions in their segments' canonical order; one chunk (32
+// KiB at the bound), reserved before it is made.
 struct recovery_catalog_order final {
     std::optional<workload_reservation> held;
     seastar::chunked_vector<std::uint32_t> order;
 
-    // The position of the entry of `catalog`, which the order was made of,
-    // that names `segment`, when one does: a binary search of the order.
+    // The position of the entry of `catalog` that names `segment`, when one
+    // does.
     [[nodiscard]] std::optional<std::uint32_t> find(
       std::span<const recovery_catalog_entry> catalog,
       const segment_context& segment) const noexcept;
@@ -1010,30 +919,14 @@ struct recovery_catalog_order final {
 } // namespace detail
 
 // Locates and opens every catalog segment as restart must see it before the
-// merge: on the one device that holds it, under its fixed publication and the
-// pins it carries, each opened owner closed again at once. A segment that is
-// being removed is set aside for whoever owns removals: one whose directory
-// is under its deleting name, whatever is inside it and whatever the catalog
-// says; one whose publication is deleting; and one its owner marks expiring
-// with an authorization that names what the device holds. An expiring
-// segment no device holds is gone, and is reported so. A durable seal decision
-// (from discover_recovery_decisions) that the segment's publication has not
-// carried out supersedes its pins, as it does for the recovered seal: the
-// segment is sealing, its pins are not opened, and the caller resumes that seal
-// first and opens the inventory again. A listed segment found nowhere is an
-// error, never an empty one, unless its owner marks it expiring or names a
-// data device in `set_aside`, one the caller could not read and left out of
-// `devices`: such a segment is unavailable, and nothing of it is read. Up to
-// `jobs` segments are found at once (detail::run_recovery_jobs), each with
-// its own cooperative work, taken in catalog order; once one fails no later
-// one starts. One refused admission beside another find waits for a find to
-// end and is found again; a refusal met alone is its outcome. So the
-// outcome, including which failure is returned, is the one-at-a-time
-// outcome. Each target carries the placement found for it. Reads only.
-// `failed_on`, when given and the call fails, is the device the failing find
-// was reading from: the one its segment's directory was found on, before
-// whatever of the segment it read there failed; nothing when the find failed
-// before it found the directory.
+// merge, closing each opened owner again at once; reads only. A segment being
+// removed is set aside; one with a durable seal decision its publication has
+// not carried out is sealing, and the caller resumes that seal first and opens
+// the inventory again. A listed segment found nowhere is an error, unless its
+// owner marks it expiring (gone) or names a device in `set_aside`
+// (unavailable). Up to `jobs` segments are found at once, with the
+// one-at-a-time outcome. `failed_on`, when given and the call fails, is the
+// device the failing find was reading from.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
   Backend& files,
@@ -1074,16 +967,13 @@ seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
             co_return runtime::failure(
               detail::path_error(errc::invalid_argument));
     }
-    // Each find's outcome, and the device it was reading from.
     struct find_outcome final {
         runtime::result<detail::recovery_found> value;
         std::optional<device_store_id> reading;
     };
     using found_type = std::optional<find_outcome>;
-    // The inventory keeps the charge of its entries and its targets while it
-    // lives. The finds' table is freed when this returns, so its charge is
-    // reserved apart, before the table is made, and goes with it on every
-    // way out.
+    // The finds' table is freed when this returns, so its charge is reserved
+    // apart, before the table is made.
     byte_count total;
     for (const auto element :
          {sizeof(recovery_entry), sizeof(recovery_target)}) {
@@ -1126,10 +1016,6 @@ seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
           job,
           reading);
     };
-    // Each find keeps its own outcome. Segments are taken in catalog order,
-    // and once one fails no later one starts: every earlier one already
-    // did, so the first failure in catalog order is the one a single job
-    // would return.
     auto attempt = [&](
                      this auto, std::size_t index, codec::cooperative_work& job)
       -> seastar::future<runtime::result<void>> {

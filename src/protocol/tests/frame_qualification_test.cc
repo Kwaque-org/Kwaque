@@ -39,8 +39,7 @@ namespace batch_fixture = protocol::testing::batch_frame_fixture;
 using bytes::fragmented_buffer;
 using bytes::fragmented_buffer_parser;
 using fixture::charge;
-// One MiB stays unavailable for native/frame/fixture costs. No retained large
-// source cache is kept alongside these operation-local inputs.
+// One MiB stays unavailable for native/frame/fixture costs.
 constexpr byte_count available{codec::testing::residual};
 constexpr std::size_t maximum_payload = 16_MiB;
 
@@ -138,8 +137,7 @@ auto with_control_progress(const std::string& name, Start start) {
       name + "_largest_gap_ns",
       std::to_string(
         std::chrono::duration_cast<std::chrono::nanoseconds>(gap).count()));
-    // Counts include the observer. They do not measure transient allocator
-    // page use, opaque frame sizes, or establish a latency threshold.
+    // Counts include the observer; they establish no latency threshold.
     return result;
 }
 
@@ -210,7 +208,6 @@ TEST(
             ASSERT_TRUE(emitted.skip(byte_count{fragment.size()}).has_value());
             seastar::thread::maybe_yield();
         }
-        // Drop the validation alias before the independent decode operation.
         emitted = fragmented_buffer_parser{};
         *encoded = fragmented_buffer{};
 
@@ -277,9 +274,8 @@ TEST(
                              fixture::context)
                              .get();
             ASSERT_TRUE(decoded.has_value());
-            // The source parser remains reserved while the consuming encoder
-            // owns the record alias. Its input charges are conservative over
-            // that alias.
+            // The source parser stays reserved while the consuming encoder owns
+            // the record alias.
             auto encoded = model::encode_assigned_batch(
                              std::move(decoded->value),
                              compression::codec_id::lz4,
@@ -529,8 +525,8 @@ struct decoder_state {
     unsigned destroyed{0};
     unsigned results_alive{0};
 };
-// The pointer observes fixture lifetime only; the state outlives the joined
-// call and every result. No borrowed payload is returned by this probe.
+// The pointer observes fixture lifetime only; no borrowed payload is returned
+// by this probe.
 struct tracked_result {
     codec::decode_budget remaining;
     decoder_state* state;

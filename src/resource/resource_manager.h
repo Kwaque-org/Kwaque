@@ -27,8 +27,7 @@ class resource_manager;
 // A component-owned lease for one workload's execution handles. Acquire it
 // during component startup, cache it, drain the component's own work, and
 // destroy it before stopping the resource manager. Holding the lease prevents
-// manager and registry teardown. CPU/SMP handle use adds no per-operation
-// Kwaque bookkeeping; memory admission retains the class budget's accounting.
+// manager and registry teardown.
 class workload_handle final {
 public:
     workload_handle(workload_handle&& other) noexcept;
@@ -38,24 +37,18 @@ public:
     ~workload_handle();
 
     [[nodiscard]] seastar::scheduling_group scheduling_group() const;
-    // A limited SMP slot remains occupied until the submitted future resolves.
-    // Calls using one group must not nest through that group, and nested groups
-    // must form an acyclic dependency graph. Long workflows should return an
-    // owned dispatch result promptly and continue under a component gate after
-    // releasing the limited slot.
-    // This bounds executing remote work, not submission-side waiters. Before
-    // submission, the component must admit task/item and retained-byte costs
-    // against its own bounded capacity, and drain them before releasing this
-    // lease.
+    // A limited SMP slot stays occupied until the submitted future resolves;
+    // calls through one group must not nest through it, and nested groups must
+    // be acyclic. This bounds executing remote work, not submission-side
+    // waiters, which the component admits against its own capacity.
     [[nodiscard]] seastar::smp_service_group smp_service_group() const;
     [[nodiscard]] byte_count hard_budget() const {
         assert_live();
         return hard_budget_;
     }
-    // Cache this native handle during component startup and use Seastar's
-    // try_get_units/get_units directly. This lease must outlive the resulting
-    // semaphore_units and pending waits. Each component must reject requests
-    // above hard_budget() and independently bound the waits it can submit.
+    // Cache this native handle at startup; this lease must outlive the
+    // resulting semaphore_units and pending waits. Each component rejects
+    // requests above hard_budget() and bounds the waits it can submit.
     [[nodiscard]] seastar::semaphore& memory_admission() const;
 
 private:
@@ -92,10 +85,9 @@ enum class resource_manager_state {
     stopped,
 };
 
-// Shard-local resource access. Components cache one workload lease during
-// startup, drain their own gates, release every memory reservation and pending
-// acquisition, then destroy the lease before this manager stops. The lease
-// holds the manager gate for that complete component lifetime.
+// Shard-local resource access. Components release every memory reservation and
+// pending acquisition, then destroy their workload lease, before this manager
+// stops.
 class resource_manager final : public runtime::shard_affine {
 public:
     explicit resource_manager(resource_handle_set handles);

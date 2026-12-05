@@ -20,10 +20,8 @@
 namespace kwaque::storage {
 template<runtime::file_system_backend Backend>
 class local_file_publisher;
-// The temporaries one publication of a generation tries, each under its own
-// attempt number: one an interrupted attempt left is passed over for the
-// next, so a publication whose every attempt was left is refused until a
-// start removes them.
+// Attempts one publication of a generation tries, each under its own temporary;
+// one an interrupted attempt left is passed over.
 inline constexpr std::uint8_t local_publication_attempts = 64;
 enum class local_publication_stage : std::uint8_t {
     none,
@@ -62,19 +60,14 @@ struct local_publication_outcome final {
       local_publication_disposition::untouched};
     runtime::first_failure failure;
     // Explicit pressure at the producer entrance, before starting operations.
-    // The first error alone cannot establish this after native I/O or cleanup.
     bool admission_rejected{false};
     // Refused for want of space or quota before its temporary was written
-    // whole, with no rename attempted, and with the temporary it made
-    // unlinked: nothing of it is visible and the target is untouched, so the
-    // publisher is not fenced, and the same publication asked again once
-    // there is room publishes as though this attempt never was. A temporary
-    // a crash brings back is removed by the next start, as any other.
+    // whole, with the temporary unlinked: nothing is visible, so the publisher
+    // is not fenced and the same publication may be asked again.
     bool space_refused{false};
-    // Publication may have created a temp that survives/reappears after a
-    // crash, including when exclusive open returned an error. A visible unlink
-    // alone does not discharge this debt. Collisions are not owned temps.
-    // Only externally reconciled ownership authorizes later cleanup.
+    // Publication may have created a temp that survives a crash, even when
+    // exclusive open returned an error; only externally reconciled ownership
+    // authorizes cleanup.
     std::optional<runtime::file_name> temporary;
     bool temporary_may_exist{false};
     [[nodiscard]] byte_count charged_bytes() const noexcept {
@@ -133,23 +126,18 @@ struct local_publication_limits final {
     auto path = budget.allocation_charge(
       byte_count{runtime::maximum_file_path_bytes + 1});
     if (!path) return runtime::failure(path.error());
-    // The cold publication path installs a single physical write slot.
-    // Its staging plus short-write recovery can each use one maximum
-    // served allocation, independently of a temporary's native geometry.
+    // One physical write slot: staging plus short-write recovery each use at
+    // most one maximum served allocation.
     const byte_count write_credit{2 * maximum_contiguous_allocation_bytes};
     return byte_count{
       working_bytes.value() + limits.execution_bytes.value()
       + write_credit.value() + 8U * path->value()};
 }
 
-// One externally owned namespace target. The caller supplies already validated
-// encoded bytes and dependencies, and holds its mutable-state serialization
-// from snapshot selection through publish completion/in-memory installation.
-// The parent chain is already durably established under that owner; this
-// helper neither creates ancestors nor establishes mount/lock ownership.
-// This owner rejects overlap without queuing and fences after uncertain
-// effects. Join publish/close in the enclosing operation_scope before stopping
-// Backend; release returned outcomes before stopping their workload owner.
+// One externally owned namespace target. The caller holds its serialization
+// from snapshot selection through publish completion, and the parent chain is
+// already durable. Rejects overlap without queuing and fences after uncertain
+// effects.
 template<runtime::file_system_backend Backend>
 class local_file_publisher final : public runtime::shard_affine {
 public:
@@ -172,32 +160,23 @@ public:
           "publisher destroyed before joined close");
     }
 
-    // What prepare() reserves for `working_bytes` under `limits`, for whoever
-    // holds it ready to fund one: see prepare(workload_reservation, ...).
+    // What prepare() reserves for `working_bytes` under `limits`.
     [[nodiscard]] static runtime::result<byte_count> prepared_charge(
       const workload_budget& budget,
       byte_count working_bytes,
       local_publication_limits limits = {}) {
         return local_publication_charge(budget, working_bytes, limits);
     }
-    // The latch of the target's device that its owner shares with every
-    // owner there (device_latch): from here each write-side step of a
-    // publication that fails the device, the temporary's making, its write,
-    // its sync, the rename, the directory's sync and the temporary's
-    // unlink, is kept there in the step that observes it. The inspections
-    // and the directory's open are reads, and a failed read loses nothing
-    // the device took.
+    // The device's shared latch (device_latch): each write-side step of a
+    // publication that fails the device is kept there; reads are not.
     void share_device_latch(device_latch_ptr latch) noexcept {
         assert_current();
         latch_ = std::move(latch);
     }
 
-    // Reserve before accepting work that must later publish. The namespace
-    // owner keeps this parent stable until joined close. In addition to memory
-    // and handle credits, keep the parent directory open, so its sync after
-    // the rename needs no admission of any kind.
-    // A returned outcome keeps the allowance occupied until it is released;
-    // later publications cannot multiply retained metadata using one grant.
+    // Reserve before accepting work that must later publish. Keeps the parent
+    // directory open, so its sync after the rename needs no admission. A
+    // returned outcome keeps the allowance occupied until released.
     [[nodiscard]] seastar::future<runtime::result<void>>
     prepare(byte_count working_bytes, codec::cooperative_work& admission) {
         assert_current();
@@ -216,10 +195,9 @@ public:
         co_return co_await prepare_funded(
           std::move(*held), working_bytes, admission, false);
     }
-    // The same, funded by `held`: an exclusive grant of this budget of at
-    // least prepared_charge(), holding publication_handles credits, which
-    // whoever funds it reserved before it was needed. The grant stays here
-    // through close, and release_prepared() then gives it back unchanged.
+    // The same, funded by `held`, an exclusive grant of at least
+    // prepared_charge(); release_prepared() gives it back unchanged after
+    // close.
     [[nodiscard]] seastar::future<runtime::result<void>> prepare(
       workload_reservation held,
       byte_count working_bytes,
@@ -239,9 +217,8 @@ public:
         co_return co_await prepare_funded(
           std::move(held), working_bytes, admission, true);
     }
-    // Once closed, the grant a funded prepare() was given, for its funder
-    // to keep; none for one this publisher reserved itself, or while an
-    // outcome still holds a share of it.
+    // Once closed, the grant a funded prepare() was given, for its funder; none
+    // while an outcome still holds a share of it.
     [[nodiscard]] std::optional<workload_reservation>
     release_prepared() noexcept {
         assert_current();
@@ -259,10 +236,9 @@ public:
         return publish(
           request, std::move(payload), admission, immediately_ready{});
     }
-    // As above, but the rename that makes the record current first awaits
-    // `ready`, which runs while the temporary is written and flushed: a
-    // dependency the record must not be visible before. A failed dependency
-    // leaves the target untouched and removes the temporary.
+    // As above, but the rename first awaits `ready`, a dependency the record
+    // must not be visible before; a failed dependency leaves the target
+    // untouched.
     template<typename Ready>
     requires std::same_as<
                std::invoke_result_t<Ready&>,
@@ -310,12 +286,8 @@ public:
           operations_.hold(),
           std::move(ready));
     }
-    // Stream one page of at most 64 KiB per write into a new immutable file.
-    // The writer joins each write; file_bytes is the complete file extent.
-    // The named writer remains alive through the joined call. Its live buffers,
-    // decoder metadata and captures are covered by working_bytes; native
-    // write backing, paths, handles and execution are admitted separately.
-    // Zero length is intentional for an empty page-only retry bundle.
+    // Stream pages of at most 64 KiB per write into a new immutable file of
+    // file_bytes; the writer stays alive through the joined call.
     template<typename Writer>
     requires std::same_as<
                std::invoke_result_t<
@@ -677,8 +649,8 @@ private:
                           detail::path_error(errc::resource_exhausted));
                     break;
                 }
-                // Both the single payload and each streamed page are bounded
-                // by 64 KiB. Total file length is not one write's staging size.
+                // Each write is at most 64 KiB; total file length is not one
+                // write's staging size.
                 if (prepared_) {
                     auto limited = temporary->limit_write_allocation(
                       prepared_write_allocation_);
@@ -816,13 +788,9 @@ private:
                 output.failure.observe(std::current_exception());
             }
         }
-        // A refusal for want of space at the temporary's making or in its
-        // write, before it was written whole and with no rename attempted,
-        // left nothing visible once the temporary is unlinked: no sync was
-        // asked of it and the target was not touched, so there is nothing a
-        // later sync could fail to make good. Any other failure once a
-        // temporary may exist fences, since the target's state is no longer
-        // known here.
+        // A refusal for want of space before the temporary was written whole,
+        // with no rename attempted, left nothing visible once it is unlinked;
+        // any other failure once a temporary may exist fences.
         output.space_refused = started && !rename_attempted && removed_temp
                                && output.stage
                                     < local_publication_stage::written
@@ -833,8 +801,6 @@ private:
             fenced_ = true;
         co_await admission.drain_inline(
           admission.byte_quantum(), admission.item_quantum());
-        // Failures retain their typed error/exception alongside confirmed
-        // stages.
         co_return output;
     }
     Backend& files_;

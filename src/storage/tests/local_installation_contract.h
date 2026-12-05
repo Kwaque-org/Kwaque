@@ -17,8 +17,7 @@ using store_contract::require;
 using store_contract::take;
 using store_contract::write_bytes;
 
-// Own the fixture text across suspension. Fragment geometry matches the
-// synchronous fixture builder; these callers resume as reactor coroutines.
+// Own the fixture text across suspension.
 inline seastar::future<bytes::fragmented_buffer>
 buffer_async(std::string owned, std::size_t width = 67) {
     if (
@@ -368,8 +367,6 @@ seastar::future<> descriptors(
     require(!result, "CRC-valid wrong data header opened");
 }
 
-// Test source retains only fixture names and constructs one bounded page per
-// request. Omitted/extra/corrupted pages exercise the publication cut itself.
 struct fixture_pages final {
     std::span<const std::string_view> names;
     std::size_t next_page{0};
@@ -782,8 +779,6 @@ seastar::future<> maximum_bundle(
                              exact_digest("bounded fixture extent")},
                            alignment(4096))
                            .value();
-    // Every page is independently framed; no production encoder creates its
-    // expected bytes. Only the <=256 references are retained across iteration.
     for (const bool descending : {true, false}) {
         generated_index_pages source{
           context, descending ? 2U : 256U, 0, descending};

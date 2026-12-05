@@ -29,9 +29,8 @@ using namespace kwaque::simulation;
 using namespace kwaque::simulation::testing::local_store_environment;
 using namespace kwaque::storage;
 using namespace kwaque::storage::testing::store_contract;
-// The bytes the fake reads from each object while attached, as asked, and
-// how many writes it is asked for in all; a contract asks them by path and
-// in total.
+// The bytes the fake reads from each object while attached, and how many writes
+// it is asked for in all.
 class counted_io final {
 public:
     explicit counted_io(fake_file_system& files)
@@ -259,7 +258,6 @@ SEASTAR_TEST_CASE(local_recovery_decision_collection_fake) {
 SEASTAR_TEST_CASE(local_recovered_seal_fake) {
     co_await with_store_environment(
       config(), on_one_device(51, [](auto& files, auto&&... shared) {
-          // The reads the fake has applied to a file.
           const auto reads =
             [&files](
               const runtime::file_path& path) -> std::optional<std::uint64_t> {
@@ -389,10 +387,9 @@ SEASTAR_TEST_CASE(local_recovering_publication_fake) {
       }));
 }
 
-// Restart's write-back fails at its first write, and then at its flush:
-// each time the shard stays out of ready with the WAL unchanged, and the
-// next restart publishes. A run with nothing failing finds the data file
-// and how often it was written and flushed before the write-back.
+// Restart's write-back fails at its first write, then at its flush: each time
+// the shard stays out of ready with the WAL unchanged, and the next restart
+// publishes.
 SEASTAR_TEST_CASE(local_recovery_materialization_failure_fake) {
     const auto run =
       [](environment_config chosen, auto ready) -> seastar::future<> {
@@ -460,10 +457,8 @@ SEASTAR_TEST_CASE(local_recovery_materialization_failure_fake) {
       armed);
 }
 
-// The merge's write of the second segment's run meets an admission refusal:
-// a first run finds that file's writes, the second refuses its next one with
-// the descriptor limit, which the pool takes for admission. (A file's own
-// admission cannot be injected.)
+// The merge's write of the second segment's run is refused by the descriptor
+// limit, which the pool takes for admission.
 SEASTAR_TEST_CASE(local_recovery_merge_write_refused_fake) {
     const auto run =
       [](environment_config chosen, auto ready) -> seastar::future<> {
@@ -647,10 +642,8 @@ seastar::future<runtime::result<recovered_publications>> publish_a(
 }
 } // namespace
 
-// Bytes that reached a file survive a crash only once a flush covered them,
-// so restart flushes before it publishes: after the recovering publication
-// the recovered prefix and the publication both survive; without it the
-// prefix is gone and the segment is as it was.
+// Bytes that reached a file survive a crash only once a flush covered them, so
+// restart flushes before it publishes.
 SEASTAR_TEST_CASE(local_recovery_fresh_flush_fake) {
     for (const bool published : {false, true}) {
         co_await with_store_environment(
@@ -694,10 +687,8 @@ SEASTAR_TEST_CASE(local_recovery_fresh_flush_fake) {
     }
 }
 
-// A decision record renamed into place by a publication whose directory
-// sync never ran is visible after a process restart, and a power loss could
-// still remove it. Discovery syncs the directory before returning it, so it
-// survives a crash only when discovery ran.
+// A decision record renamed into place without its directory sync survives a
+// crash only once discovery has synced the directory.
 SEASTAR_TEST_CASE(local_recovery_decision_barrier_fake) {
     for (const bool discovered : {false, true}) {
         co_await with_store_environment(
@@ -761,10 +752,8 @@ SEASTAR_TEST_CASE(local_recovery_decision_barrier_fake) {
     }
 }
 
-// A failed fresh flush publishes nothing: the shard stays out of ready and
-// the segment as it was, and the next restart classifies and publishes it.
-// The first run finds the data file and how often it was flushed; the second
-// fails its next flush.
+// A failed fresh flush publishes nothing: the shard stays out of ready, and the
+// next restart publishes.
 SEASTAR_TEST_CASE(local_recovery_failed_fresh_flush_fake) {
     std::uint64_t object = 0, flushes = 0;
     co_await with_store_environment(
@@ -829,9 +818,7 @@ SEASTAR_TEST_CASE(local_recovery_failed_fresh_flush_fake) {
       });
 }
 
-// A read that fails is unavailability, never an end. The first run counts
-// the reads of the WAL head, then of segment A's data, through one merge; the
-// second fails the last of them, which reaches the file's end.
+// A read that fails is unavailability, never an end.
 SEASTAR_TEST_CASE(local_recovery_failed_read_fake) {
     for (const bool head : {true, false}) {
         std::uint64_t object = 0, reads = 0;
