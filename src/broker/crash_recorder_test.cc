@@ -349,8 +349,7 @@ SEASTAR_TEST_CASE(crash_recorder_prepared_recording_does_not_allocate) {
 #ifndef SEASTAR_DEFAULT_ALLOCATOR
     BOOST_CHECK_EQUAL(before, after);
 #endif
-    // The system allocator still exercises recording and available injection,
-    // but its synthetic native statistics cannot prove an allocation count.
+    // Synthetic system-allocator statistics cannot prove an allocation count.
     BOOST_CHECK_GT(std::filesystem::file_size(recorder.current_report()), 40U);
     co_await recorder.stop();
 }

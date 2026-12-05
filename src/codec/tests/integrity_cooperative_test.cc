@@ -191,7 +191,6 @@ TEST(
             const auto digest = codec::xxh3_128_cooperatively(
                                   std::move(digest_input), work, anchor)
                                   .get();
-            // The buffer move contract guarantees an empty source.
             // NOLINTNEXTLINE(bugprone-use-after-move)
             EXPECT_TRUE(digest_input.empty());
             ASSERT_TRUE(digest.has_value());
@@ -429,9 +428,8 @@ TEST(IntegrityCooperativeTest, WarmedCrcHasNoInjectableAllocationPoints) {
 #if !defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
     GTEST_SKIP() << "allocation failure injection is not enabled";
 #else
-    // Warm native engine initialization before observing the driver. Coroutine
-    // frames use critical allocations, which the injector neither counts nor
-    // fails; this check does not claim that the driver allocates no frames.
+    // Warm native engine initialization first; coroutine frames use critical
+    // allocations, which the injector neither counts nor fails.
     codec::crc32c warmup;
     const std::array<char, 65> warm_bytes{};
     warmup.extend(warm_bytes);

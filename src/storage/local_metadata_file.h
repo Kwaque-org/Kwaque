@@ -13,8 +13,8 @@
 #include <utility>
 
 namespace kwaque::storage {
-// Retain admission with returned bytes. This is read ownership, not a proof of
-// past sync completion or of a referenced WAL/checkpoint history.
+// Retain admission with returned bytes: read ownership, not a proof of past
+// sync completion.
 struct local_metadata_file final {
     workload_reservation reservation;
     bytes::fragmented_buffer bytes;
@@ -442,7 +442,7 @@ load_local_checkpoint_root(
     if (loaded->file_bytes != length.value())
         co_return runtime::failure(detail::path_error(errc::malformed_data));
     // Page hashes, referenced evidence and WAL coverage are later proof-owner
-    // checks. Root framing/existence does not discharge checkpoint obligations.
+    // checks.
     co_return std::move(*loaded);
 }
 } // namespace kwaque::storage

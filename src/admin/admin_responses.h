@@ -43,8 +43,7 @@ struct build_identity final {
 [[nodiscard]] std::string build_info_json(const build_identity& build);
 [[nodiscard]] std::string current_version_json();
 
-// A problem document with the "about:blank" type, whose title is the HTTP
-// status phrase, plus a stable machine-readable "code" extension member.
+// A problem document with the "about:blank" type and a stable "code" member.
 [[nodiscard]] std::string problem_json(
   std::uint16_t status, std::string_view code, std::string_view detail);
 

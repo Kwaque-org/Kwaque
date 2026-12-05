@@ -901,9 +901,8 @@ TEST(CodecSubparserTest, OwningDecodedBytesOutliveEveryParser) {
         const auto result_cost
           = input.next_buffer_allocation_cost(byte_count{5}, test_charge)
               .value();
-        // This callback makes its own owning slice. Reserve its extra
-        // descriptor charge outside decode_exact, and keep that reservation
-        // with the result.
+        // This callback makes its own owning slice: reserve its descriptor
+        // charge outside decode_exact.
         budget.operation_remaining = budget.operation_remaining
                                        .checked_sub(result_cost.descriptors)
                                        .value();

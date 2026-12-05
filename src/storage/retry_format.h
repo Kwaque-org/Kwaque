@@ -9,9 +9,8 @@ class retry_codec;
 }
 inline constexpr byte_count retry_page_fixed_bytes{100};
 
-// Intersects the complete-page byte cap (including actual header and padding),
-// per-object entry policy and the fixed entry width. Allocation/metadata caps
-// are separate and are admitted by each owner before reserve or staging.
+// Intersects the complete-page byte cap, per-object entry policy and the fixed
+// entry width.
 [[nodiscard]] result<std::uint32_t> retry_page_capacity(
   byte_count header_bytes, storage_alignment, const codec::limits&) noexcept;
 
@@ -47,11 +46,8 @@ struct encoded_retry_page final {
     page_ref reference;
 };
 
-// No whole-summary vector. Input is one bounded page, sorted by full BID.
-// Root identity is known before encoding pages; pages never include the root
+// Input is one bounded page, sorted by full BID; pages never include the root
 // digest. Returned reference hashes every encoded byte, including padding.
-// Input span/work remain alive and exclusive; remaining excludes their served
-// storage plus native/frame costs and includes all new staging/output.
 [[nodiscard]] seastar::future<codec::result<encoded_retry_page>>
 encode_retry_page(
   std::span<const completed_retry>,
@@ -64,11 +60,8 @@ encode_retry_page(
   codec::field_context = {});
 
 // Verifies one exact page against its reference in an independently pinned
-// root. This checks only within-page ordering. The summary walker below also
-// checks page order and keys across page edges. Input reservation, returned
-// metadata residual, two free marks and work/lifetime contracts match root
-// decoding. Only retained entry metadata is charged in the returned residual.
-// Both codecs require a 1024-byte / 64-item fixed work quantum.
+// root. This checks only within-page ordering; the summary walker checks page
+// order and keys across page edges.
 [[nodiscard]] seastar::future<codec::result<decoded_retry_page>>
 decode_retry_page(
   bytes::fragmented_buffer_parser&,
@@ -96,13 +89,9 @@ private:
     std::uint32_t count_;
 };
 
-// Borrows one immutable pinned root for the entire lifetime; keep it alive and
-// unmoved. One active call, one returned page at a time. Caller drops that page
-// or reserves its continuing cost before next(). No decoded history is kept.
-// Every entered error/exception/abort closes the walker.
-// next() requires three free parser marks, including its outer rollback.
-// Earlier successful pages remain partial results; only finish() yields
-// whole-summary evidence.
+// Borrows one immutable pinned root for its entire lifetime. One returned page
+// at a time; every entered error/exception/abort closes the walker. Only
+// finish() yields whole-summary evidence.
 class retry_summary_verifier final {
 public:
     retry_summary_verifier(

@@ -207,8 +207,7 @@ seastar::future<> inventory(
             !limited && limited.error().code() == errc::resource_exhausted,
             "chain limit was treated as a complete inventory");
           // A current-state edit invalidates the older anchor even if its WAL
-          // head is unchanged. No visitor may infer a new pin from the
-          // namespace.
+          // head is unchanged.
           auto updated = co_await drive.lifecycle(control.update(
             [](local_shard_control& fields) -> runtime::result<void> {
                 fields.deletion_high
@@ -238,9 +237,8 @@ seastar::future<> inventory(
           require(
             !missing && missing.error().code() == errc::not_found,
             "higher unreferenced header hid a missing predecessor");
-          // Test-supplied cutoff exercises only membership/bounds, not
-          // checkpoint proof. The read-only adapter cannot authorize
-          // reclamation from it.
+          // A test-supplied cutoff exercises only membership and bounds; the
+          // read-only adapter cannot authorize reclamation from it.
           auto cut_inventory = take(
             co_await drive.lifecycle(inspect_wal_inventory(
               files,
@@ -471,9 +469,7 @@ seastar::future<> exceptional_rotation_close(
             writer, budget, spec.owner.cluster(), work);
           auto done = co_await drive.lifecycle(std::move(one.written));
           take(done.failure.outcome());
-          // Cached allocator range: validation #3 is the current head edit,
-          // after durable header preparation and predecessor barrier/checked
-          // close.
+          // Cached allocator range: validation #3 is the current head edit.
           checked.remaining = 3;
           std::exception_ptr observed;
           try {

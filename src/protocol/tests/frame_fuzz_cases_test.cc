@@ -135,7 +135,6 @@ TEST(FrameFuzzCasesTest, CompressionBodyErrorDoesNotRelaxEarlierValidation) {
           errc::truncated_data}) {
         EXPECT_FALSE(damage.batch.matches_error(code));
     }
-    // The nested batch oracle is shared with the raw model fuzzer.
     const auto extended = model::testing::frame(
       batch.substr(header), true, true);
     for (const auto& nested : {batch, extended}) {
@@ -164,7 +163,6 @@ TEST(FrameFuzzCasesTest, CompressionBodyErrorDoesNotRelaxEarlierValidation) {
     EXPECT_FALSE(inner.batch.compression_body_error);
     EXPECT_FALSE(inner.batch.matches_error(errc::malformed_data));
 
-    // Repair the enclosing checksums after corrupting the LZ4 header checksum.
     auto bad_header = batch;
     bad_header[header + 184 + 14] ^= 1;
     model::testing::repair_crc(bad_header);

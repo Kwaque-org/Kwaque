@@ -292,9 +292,6 @@ TEST(
     }
 }
 
-// The latest record time is derived from the records a batch holds, never
-// read from its bytes: the builder, the decoder under either codec,
-// assignment and a sparse rewrite all give the maximum over their records.
 TEST(BatchBuilderTest, MaximumRecordTimeIsDerivedFromTheRecordsHeld) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};

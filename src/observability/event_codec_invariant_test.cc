@@ -70,8 +70,7 @@ TEST(EventCodecInvariantDeathTest, RejectsCorruptValidatedFieldSize) {
 TEST(EventCodecInvariantDeathTest, RejectsCorruptLogByteAccounting) {
     event_log log{identity(), event_log_limits::defaults()};
     ASSERT_TRUE(log.append(make_event({})).has_value());
-    // Each event is valid, but replacing an admitted entry invalidates the
-    // log's owned byte accounting.
+    // Replacing an admitted entry invalidates the log's owned byte accounting.
     const_cast<event&>(log.entries()[0]) = make_event(byte_field);
     EXPECT_DEATH(
       static_cast<void>(log.encode()), "id=KQ-EVENT-LOG-ENCODE-SIZE");

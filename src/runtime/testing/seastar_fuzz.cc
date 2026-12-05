@@ -69,9 +69,8 @@ void unblock_fuzzer_signals() noexcept {
 }
 
 std::string reactor_backend_argument() {
-    // The test macros export the reactor backend selected for this build.
-    // Left to itself the reactor picks linux-aio wherever it works, whatever
-    // the build selected.
+    // The test macros export the build's reactor backend; left to itself the
+    // reactor picks linux-aio wherever it works.
     const char* backend = std::getenv("KWAQUE_REACTOR_BACKEND");
     return std::string{"--reactor-backend="}
            + (backend != nullptr ? backend : "epoll");
@@ -82,8 +81,7 @@ void ensure_runner_started() {
     std::call_once(once, [] {
         save_crash_handlers();
         // A linux-aio shard is bounded as the test macros bound it: a fuzz
-        // input opens no socket, and ten thousand control blocks a process
-        // are a sixth of what a host allows all of its processes together.
+        // input opens no socket.
         static std::array<std::string, 5> arguments{
           "kwaque-fuzz",
           "-c1",
@@ -137,9 +135,8 @@ void run_fuzz_input(std::function<void()> function) {
               completed = true;
           });
       });
-    // Native run_sync returns without invoking its task after startup failure.
-    // Its synchronous exchanger joins every executed task, including this
-    // acknowledgement, before the caller may read or destroy the stack value.
+    // Native run_sync returns without invoking its task after startup failure,
+    // and joins every executed task before the caller may read the stack value.
     if (!completed) {
         fail_bridge("reactor did not execute the input");
     }

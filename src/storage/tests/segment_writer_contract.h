@@ -1,10 +1,16 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/bytes/fragmented_buffer_builder.h"
 #include "src/codec/crc32c.h"
+#include "src/storage/footer_format.h"
 #include "src/storage/segment_writer.h"
 #include "src/storage/tests/local_installation_contract.h"
 #include "src/storage/tests/retry_test_support.h"
+#include "src/storage/tests/seeded_stream.h"
+#include "src/storage/tests/segment_writer_test_access.h"
+
+#include <seastar/coroutine/maybe_yield.hh>
 
 #include <algorithm>
 #include <array>
@@ -21,9 +27,8 @@ using store_contract::require;
 using store_contract::take;
 namespace installation = installation_contract;
 
-// The profile these contracts were written for: a segment's file grows
-// through ordinary writes. The defaults are run by cases of their own
-// (with_defaults()).
+// A segment's file grows through ordinary writes; the defaults run in cases of
+// their own (with_defaults()).
 inline segment_writer_config configuration() {
     segment_writer_config config{
       local_object_sequence::make(45).value(), store_contract::limits()};
@@ -105,12 +110,59 @@ seastar::future<> creation(
       files, owner, spec, resources, work, drive);
     const auto description = descriptor();
     {
-        auto wide = description;
-        wide.alignment = alignment(65536);
+        // An alignment at which a footer could outgrow its cap is refused
+        // before anything is made.
+        auto too_wide = description;
+        too_wide.alignment = alignment(
+          2 * maximum_segment_alignment_bytes.value());
+        auto refused = writer_type::make_new(
+          files,
+          owner,
+          spec,
+          0,
+          too_wide,
+          logical_origin(),
+          resources,
+          configuration());
+        const bool invalid = !refused
+                             && refused.error().code()
+                                  == errc::invalid_argument;
+        if (refused) take(co_await drive.lifecycle((*refused)->close()));
+        require(
+          invalid,
+          "a segment alignment above what every footer can pad to was "
+          "admitted");
+    }
+    {
+        // At the largest segment alignment the empty seal fits the least
+        // operation bytes a writer takes.
+        auto widest = description;
+        widest.alignment = alignment(maximum_segment_alignment_bytes.value());
+        auto least = configuration();
+        least.metadata.operation_bytes = byte_count{64_KiB};
+        auto fits = writer_type::make_new(
+          files, owner, spec, 0, widest, logical_origin(), resources, least);
+        const bool made = fits.has_value();
+        if (fits) take(co_await drive.lifecycle((*fits)->close()));
+        require(
+          made,
+          "the widest segment alignment's empty seal did not fit the least "
+          "operation bytes");
+    }
+    {
+        // An empty seal that cannot fit is one whose metadata bound holds
+        // no page.
         auto narrow = configuration();
-        narrow.metadata.operation_bytes = byte_count{64_KiB};
+        narrow.admission.metadata_bytes = byte_count{1};
         auto unsupported = writer_type::make_new(
-          files, owner, spec, 0, wide, logical_origin(), resources, narrow);
+          files,
+          owner,
+          spec,
+          0,
+          description,
+          logical_origin(),
+          resources,
+          narrow);
         const bool rejected = !unsupported
                               && unsupported.error().code()
                                    == errc::resource_exhausted;
@@ -161,7 +213,8 @@ seastar::future<> creation(
             header,
             resources,
             store_contract::limits(),
-            work));
+            work,
+            {}));
         take(installed.failure.outcome());
         const local_generation_expectation incomplete{
           expected.generation,
@@ -303,7 +356,8 @@ seastar::future<> creation(
             header,
             resources,
             store_contract::limits(),
-            work));
+            work,
+            {}));
         take(installed.failure.outcome());
         const auto selected = take(local_paths::make(spec.root));
         const local_segment_name identity{
@@ -314,8 +368,7 @@ seastar::future<> creation(
           header_wire(header, 4096),
           drive);
         auto publication = local_fixture::read("publication_empty");
-        // Independent fixture: change only SC generation, not publication
-        // sequence.
+        // Change only SC generation, not publication sequence.
         put(publication, 32 + 72 + 64, 3, 8);
         repair(publication);
         co_await store_contract::write_bytes(
@@ -403,12 +456,9 @@ seastar::future<> creation(
       "unknown stored profile became an empty segment");
 }
 
-// What a created segment costs its budget in handle credits, against the
-// budget's own limit. With exactly segment_writer_handles() and
-// segment_creation_handles free a creation succeeds and afterwards holds the
-// first: its seal's publications are a seal slot's, not its own. With only
-// what the open segment holds free it is refused for handle pressure: each
-// publication that makes its files needs credits beyond them.
+// A creation holds segment_writer_handles(); its seal's publications are a seal
+// slot's. With only what the open segment holds free, it is refused for handle
+// pressure.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -457,8 +507,6 @@ seastar::future<> creation_handles(
           resources.snapshot().handles == limit - segment_creation_handles,
           "an open segment does not hold the handle credits it is counted "
           "for");
-        // Left free: what an open segment holds, and nothing for the
-        // publications that make its files.
         const auto spare = limit - resources.snapshot().handles;
         require(
           spare >= each, "the handle budget cannot hold a second segment");
@@ -612,7 +660,8 @@ seastar::future<> reserved_publication(
             installation::segment_head(),
             resources,
             store_contract::limits(),
-            work));
+            work,
+            {}));
         take(installed.failure.outcome());
     }
     // The A image packs both blocks and the footer into 4096..8192; the
@@ -696,11 +745,8 @@ seastar::future<> reserved_publication(
           local_fixture::read("sealed_a"));
         auto sealed = co_await installation::buffer_async(
           local_fixture::read("sealed_a"));
-        // Retained pages keep the cursor admission slot after their native
-        // handles close. Saturate directory admission without consuming the
-        // temporary-file handles needed by publication. A backend refuses the
-        // cursor itself or, when it bounds only those that list, the
-        // cursor's first page.
+        // Saturate directory admission without consuming the temporary-file
+        // handles needed by publication.
         bool saturated = false;
         for (auto& retained : cursor_pressure) {
             auto opened = co_await drive.lifecycle(
@@ -780,6 +826,7 @@ seastar::future<> reserved_publication(
           installation::ready_dependencies{},
           resources,
           work,
+          {},
           &publisher));
         take(published.publication.failure.outcome());
         auto written = take(
@@ -873,7 +920,6 @@ seastar::future<> reserved_publication(
 
 inline seastar::future<encoded_assigned_batch>
 execution_child(std::uint64_t logical, codec::cooperative_work& work) {
-    // Reuse the independent fixture's full-BID/fingerprint construction.
     auto raw = co_await installation::buffer_async(
       data_child(logical, false, true));
     co_return (co_await validate_encoded_assigned_batch(
@@ -1122,9 +1168,8 @@ seastar::future<> execution(
     take(failed.outcome());
 }
 
-// One group may freeze several batches: their blocks are contiguous, one
-// footer after the last block covers all of them, and one barrier makes the
-// whole group durable.
+// One group may freeze several batches: one footer after the last block covers
+// all of them, and one barrier makes the whole group durable.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1250,9 +1295,8 @@ seastar::future<> grouped_execution(
     take(failed.outcome());
 }
 
-// Freezes and encodes one group without submitting it. Returns the group
-// and its exact stored bytes; the running prefix covers every earlier byte
-// and block.
+// Freezes and encodes one group without submitting it. Returns the group and
+// its exact stored bytes.
 template<typename Writer>
 seastar::future<std::pair<segment_frozen_group, std::string>> encoded_group(
   Writer& writer,
@@ -1324,14 +1368,9 @@ seastar::future<std::pair<segment_captured_boundary, std::string>> write_group(
     co_return std::pair{submitted.boundary, std::move(bytes)};
 }
 
-// A reader's pin of a segment that is still written. Readers share one
-// read-only handle, opened when the first asks and apart from the handle the
-// writer writes through. Each is told how far it may read, the durable
-// position as it stood, and reads the exact stored bytes below it: nothing
-// before a barrier, the whole group after it. A bound is a snapshot: a read
-// past it is refused whatever was appended since, and the reader that wants
-// more asks again. A refused read is that read's outcome and fails nothing.
-// A read outlives the pin it was asked through, and close waits for pins.
+// A reader reads only below the durable position it was told: a bound is a
+// snapshot, a read outlives the pin it was asked through, and close waits for
+// pins.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1367,19 +1406,29 @@ seastar::future<> data_pins(
         const auto start = writer->progress()->durable.bytes;
         const auto unit = descriptor().alignment.bytes();
         const auto before = resources.snapshot();
-        // The first reader: the handle is opened for it, at the cost of one
-        // handle and one admission.
+        // A reader that comes while the handle opens joins that open; close and
+        // a seal wait for both.
+        auto opening = writer->pin_data(work);
+        auto joining = writer->pin_data(work);
+        require(
+          segment_writer_test_access::operations(*writer) == 2,
+          "a reader that joined an open in flight waited outside the "
+          "writer's operations");
         std::optional<segment_data_view> first{
-          take(co_await drive.lifecycle(writer->pin_data(work)))};
+          take(co_await drive.lifecycle(std::move(opening)))};
+        std::optional<segment_data_view> joined{
+          take(co_await drive.lifecycle(std::move(joining)))};
         const auto opened = resources.snapshot();
         require(
           first->durable == start
             && first->history.segment == descriptor().segment
-            && first->history.data_start == start
+            && first->history.data_start == start && joined->durable == start
+            && segment_writer_test_access::operations(*writer) == 0
             && opened.handles == before.handles + 1
             && opened.tasks == before.tasks + 1,
           "the first reader was not given the durable position, or its "
           "handle is not one handle");
+        joined.reset();
         {
             // Nothing is durable: nothing is readable.
             const auto unread = co_await drive.lifecycle(
@@ -1401,8 +1450,7 @@ seastar::future<> data_pins(
             && writer->progress()->durable.bytes == start,
           "the group to read was not written, or is durable already");
         {
-            // Written and not durable: a reader that asks now is told the
-            // same position, and reads nothing of the group.
+            // Written and not durable: nothing of the group is readable.
             const auto early = take(
               co_await drive.lifecycle(writer->pin_data(work)));
             const auto unread = co_await drive.lifecycle(
@@ -1431,9 +1479,8 @@ seastar::future<> data_pins(
               "the durable group read through a pin is not what was written");
         }
         {
-            // The first reader's bound is where it stood: it reads no
-            // further, though the bytes are durable now. The pin is the
-            // handle, not the bound: under the newer bound it reads them.
+            // The first reader's bound is where it stood: the pin is the
+            // handle, not the bound.
             const auto bounded = co_await drive.lifecycle(
               first->pin.read(start, length, first->durable));
             const auto asked_again = take(
@@ -1446,8 +1493,6 @@ seastar::future<> data_pins(
               "its segment");
         }
         {
-            // A read outlives the pin it was asked through, and a share of
-            // a pin is another pin.
             auto shared = second->pin.share();
             auto reading = second->pin.read(start, length, second->durable);
             const auto bound = second->durable;
@@ -1461,8 +1506,6 @@ seastar::future<> data_pins(
               flat(whole) == stored && flat(again) == stored,
               "a read did not complete once its pin was let go");
         }
-        // Every pin is let go: close has nothing to wait for, closes the
-        // handle, and gives its credit back.
         take(co_await drive.lifecycle(writer->close()));
         const auto refused = co_await drive.lifecycle(writer->pin_data(work));
         require(
@@ -1480,12 +1523,9 @@ seastar::future<> data_pins(
     take(failed.outcome());
 }
 
-// A zero-written segment. Creation extends the file with durable zeros. A
-// group above the synchronized limit takes an ordinary write and its
-// barrier's flush; a small group inside the zero-written range takes a
-// synchronized write, durable at completion without any barrier (a backend
-// that can crash proves it); a group crossing the range end takes an
-// ordinary write again. Stored bytes stay exact throughout.
+// A small group inside the zero-written range is a synchronized write, durable
+// at completion without a barrier; a larger or crossing group takes an ordinary
+// write.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1569,6 +1609,7 @@ seastar::future<> preallocated_execution(
             take(co_await drive.lifecycle(files.crash()));
             crashed = true;
             static_cast<void>(co_await drive.lifecycle(writer->close()));
+            files.power_on();
             const auto stored = co_await store_contract::read_bytes(
               files, path, drive);
             require(
@@ -1620,13 +1661,8 @@ seastar::future<> preallocated_execution(
     take(failed.outcome());
 }
 
-// At the production defaults creation zero-writes an 8 MiB window past the
-// header, within the data limit, and the segment's credits count the
-// synchronized handle: a group inside the window is a synchronized write,
-// durable at completion without a barrier (a backend that can crash proves
-// it). The range is kept a whole step ahead of the reservations, so the
-// first group extends it by one step, which a crash may lose. Stored bytes
-// stay exact, and the rest of the range zeros.
+// The zero-written range is kept a whole step ahead of the reservations, so the
+// first group extends it by one step, which a crash may lose.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1689,10 +1725,10 @@ seastar::future<> zero_written_by_default(
             && writer->progress()->durable.bytes.value() == start,
           "the group left the window or fabricated durability");
         if constexpr (crashable) {
-            // No barrier: only the synchronized completion makes it durable.
             take(co_await drive.lifecycle(files.crash()));
             crashed = true;
             static_cast<void>(co_await drive.lifecycle(writer->close()));
+            files.power_on();
         } else {
             const auto synced = co_await drive.lifecycle(writer->barrier(cut));
             take(synced.failure.outcome());
@@ -1726,10 +1762,8 @@ seastar::future<> zero_written_by_default(
     take(failed.outcome());
 }
 
-// Small groups in the zero-written range are written without waiting for
-// one another. Completions still arrive in file order, one barrier covers
-// them all, and stored bytes stay exact; a backend that can crash proves the
-// completed writes durable without that barrier.
+// Small groups in the zero-written range are written without waiting for one
+// another; completions still arrive in file order.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1823,6 +1857,7 @@ seastar::future<> concurrent_execution(
             take(co_await drive.lifecycle(files.crash()));
             crashed = true;
             static_cast<void>(co_await drive.lifecycle(writer->close()));
+            files.power_on();
             const auto stored = co_await store_contract::read_all_bytes(
               files, path, drive);
             require(
@@ -1870,10 +1905,8 @@ seastar::future<> concurrent_execution(
     take(failed.outcome());
 }
 
-// The zero-written range keeps moving ahead of the reservations: groups
-// past the creation window wait for the next extension instead of taking an
-// ordinary write, so every one of them is durable at completion (a backend
-// that can crash proves it) and the stored bytes stay exact.
+// Groups past the creation window wait for the next extension instead of taking
+// an ordinary write, so each is durable at completion.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1938,10 +1971,10 @@ seastar::future<> extended_execution(
           last->end().bytes.value() > start + 2 * window,
           "extension test groups stayed inside two windows");
         if constexpr (crashable) {
-            // No barrier: only synchronized completions make them durable.
             take(co_await drive.lifecycle(files.crash()));
             crashed = true;
             static_cast<void>(co_await drive.lifecycle(writer->close()));
+            files.power_on();
             const auto stored = co_await store_contract::read_all_bytes(
               files, path, drive);
             require(
@@ -2068,9 +2101,7 @@ seastar::future<> abandoned_group(
     writer.reset();
     take(failed.outcome());
 }
-// Snapshot ownership is explicit; completed facts are supplied independently
-// of the segment's write outcome. The empty case still creates a page-only
-// file.
+// Completed facts are supplied independently of the segment's write outcome.
 struct completed_source final {
     std::optional<workload_reservation> held;
     std::vector<completed_retry> facts;
@@ -2101,9 +2132,7 @@ struct completed_source final {
     }
 };
 
-// `unused_entry`: the group's batch reserved a seal entry that no fact
-// fills, as when it was never published durable; the seal publishes the
-// facts it is given and nothing for the entry.
+// `unused_entry`: a reserved seal entry that no fact fills gets nothing.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2237,6 +2266,11 @@ seastar::future<> seal_lifecycle(
               !sealed.extent && !sealed.boundary
                 && !writer->seal_progress().root_written,
               "changed completed facts escaped the immutable bundle check");
+            // Nothing the failed seal made keeps a share of its slot's
+            // allowance, which the next seal in the slot takes whole.
+            require(
+              grants.seal && grants.seal->exclusive(),
+              "a failed seal left a share of its slot's allowance behind");
         } else {
             take(sealed.failure.outcome());
             require(
@@ -2322,6 +2356,10 @@ seastar::future<> seal_lifecycle(
           closed.has_value() == !changed_source
             && again.has_value() == closed.has_value(),
           "concurrent close did not join the same result");
+        // A closed owner keeps nothing of its seal's allowance.
+        require(
+          grants.seal && grants.seal->exclusive(),
+          "a closed owner kept a share of its seal slot's allowance");
     } catch (...) {
         failed.observe(std::current_exception());
     }
@@ -2393,7 +2431,8 @@ seastar::future<> immutable_import(
             head,
             resources,
             store_contract::limits(),
-            work));
+            work,
+            {}));
         take(installed.failure.outcome());
     }
     const segment_history_context history{
@@ -2412,8 +2451,6 @@ seastar::future<> immutable_import(
     std::optional<storage::coverage> last;
     std::optional<runtime::wall_time> max_record;
     if (sparse || dense) {
-        // Retain the exact original child; only its current placement
-        // belongs to this store's independently supplied segment context.
         const auto block = block_wire(
           original,
           {segment_write_context::make(
@@ -2542,7 +2579,7 @@ seastar::future<> immutable_import(
         }
         take(co_await drive.lifecycle(opened->evict_read_handle()));
         // A stale pathname cannot resurrect this owner, even if metadata pins
-        // remain valid. This suffix is outside the independently selected EOF.
+        // remain valid.
         co_await store_contract::write_bytes(
           files, data_path, complete + std::string(8192, '\0'), drive);
         auto changed = co_await drive.lifecycle(
@@ -2610,14 +2647,8 @@ inline seastar::future<encoded_assigned_batch> block_child(
     throw std::runtime_error("no child makes a block of that size");
 }
 
-// Appends of every size, where nothing rewrites earlier bytes. Groups of
-// one, two and three blocks whose unpadded span ends one byte short of a
-// boundary, on it and one byte past it, then single blocks across a sweep
-// of sizes. Each group's blocks lie
-// back to back from its aligned start, the footer follows the last block and
-// pads the span to the next boundary, and the next group begins there: k
-// blocks of child size c take ceil((sum of (c + 176) + 248) / A) units. The
-// file holds exactly those blocks and independently built footers.
+// Appends of every size, where nothing rewrites earlier bytes: k blocks of
+// child size c take ceil((sum of (c + 176) + 248) / A) units.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2734,11 +2765,8 @@ seastar::future<runtime::result<segment_frozen_group>> freeze_at(
       std::move(*prepared.prepared), std::move(children), work);
 }
 
-// Append times never go back along a segment, as a time index never does.
-// The writer refuses a batch below the floor its creator gave, below the
-// newest of its accepted groups, or below an earlier member of its own
-// group; equal times are taken. A refused freeze reserves, writes and fails
-// nothing, and the next valid group lies where the refused one would have.
+// Append times never go back along a segment; equal times are taken. A refused
+// freeze reserves, writes and fails nothing.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2788,9 +2816,6 @@ seastar::future<> append_order(
         std::uint64_t logical = 100;
         written_prefix prefix;
         std::string expected;
-        // Refused: below the floor; then a decrease inside one group; then
-        // below the newest accepted time. Accepted: at the floor, then an
-        // equal time and a later one.
         const auto refuse = [&](
                               std::vector<std::int64_t> times,
                               const char* why) -> seastar::future<> {
@@ -2874,9 +2899,7 @@ seastar::future<> append_order(
 }
 
 // Each block states where the segment's durable bytes ended when its group
-// froze: the data start before any barrier, then the end of the newest cut a
-// barrier completed, never a cut still being made durable. The stamps never
-// decrease, and a freeze adds no write or flush.
+// froze, never a cut still being made durable. A freeze adds no write or flush.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2910,8 +2933,6 @@ seastar::future<> certified_stamps(
         take(co_await drive.lifecycle(writer->create_new(work)));
         const auto start = writer->progress()->reserved.bytes;
         std::uint64_t logical = 100;
-        // Freezes, encodes and writes one group; returns its cut and the
-        // stamp its layout and its block carry.
         const auto group =
           [&]() -> seastar::future<
                   std::pair<segment_captured_boundary, std::uint64_t>> {
@@ -2964,10 +2985,8 @@ seastar::future<> certified_stamps(
     take(failed.outcome());
 }
 
-// Packed groups at a 4 KiB alignment, a barrier after every other one, then
-// a crash that keeps or drops unsynced bytes in 512-byte granules: no write
-// after a completed barrier touched a unit it certified, so every byte below
-// the last such barrier survives exactly. Needs a backend that can crash.
+// No write after a completed barrier touched a unit it certified, so every byte
+// below the last such barrier survives a crash exactly.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3026,6 +3045,7 @@ seastar::future<> certified_spans(
     take(co_await drive.lifecycle(files.crash()));
     static_cast<void>(co_await drive.lifecycle(writer->close()));
     writer.reset();
+    files.power_on();
     take(failed.outcome());
     const auto selected = take(local_paths::make(spec.root));
     const auto path = take(selected.segment_file(
@@ -3041,11 +3061,161 @@ seastar::future<> certified_spans(
       "a crash damaged bytes a completed barrier certified");
 }
 
-// What a segment has left is exact: after a first group, a group of one
-// block of exactly that many bytes fits, its footer and the root of its seal
-// ending at most at the segment's size, and a block one byte longer must
-// roll, for its size. (In an empty segment such a block is impossible: no
-// segment of that size could take it.)
+// The request at `logical` whose batch is exactly `bytes` long; none when no
+// value makes exactly that size.
+inline seastar::future<std::optional<encoded_assigned_batch>> sized_child(
+  std::uint64_t logical, std::size_t bytes, codec::cooperative_work& work) {
+    constexpr std::size_t width = 4096;
+    // A child is its record's value and 225 to 229 bytes about it, as its
+    // record's length varints grow.
+    for (std::size_t value = bytes - 240; value <= bytes - 220; ++value) {
+        const auto wire = valued_child(logical, value);
+        if (wire.size() != bytes) continue;
+        const auto count = (wire.size() + width - 1U) / width;
+        bytes::fragmented_buffer_builder builder{
+          {.initial_fragment_bytes = byte_count{width},
+           .max_fragment_bytes = byte_count{width},
+           .max_total_bytes = byte_count{wire.size()},
+           .max_retained_bytes = byte_count{count * width},
+           .max_fragments = count}};
+        take(builder.reserve_fragments(item_count{count}));
+        for (std::string_view rest{wire}; !rest.empty();) {
+            const auto size = std::min(rest.size(), width);
+            take(builder.append(std::span{rest.data(), size}));
+            rest.remove_prefix(size);
+            co_await seastar::coroutine::maybe_yield();
+        }
+        auto batch = co_await validate_encoded_assigned_batch(
+          take(builder.finish()), batch_expected(), budget(), work);
+        require(batch.has_value(), "a sized child was rejected");
+        co_return std::move(*batch);
+    }
+    co_return std::nullopt;
+}
+
+struct empty_segment_policy final {
+    std::uint64_t segment_bytes;
+    std::uint64_t unit;
+    std::uint8_t retry_depth;
+};
+inline constexpr std::array empty_segment_policies{
+  empty_segment_policy{1_MiB, 4096, default_retry_depth},
+  empty_segment_policy{1_MiB, 4096, 1},
+  empty_segment_policy{1_MiB, 4096, 32},
+  empty_segment_policy{1_MiB, 8192, default_retry_depth},
+  empty_segment_policy{1'100'000, 4096, default_retry_depth},
+  empty_segment_policy{32_MiB, 4096, default_retry_depth}};
+
+// What an empty segment admits is exact: one batch of the returned bytes fits
+// and one byte more is impossible. Limits under which an empty segment could
+// not be sealed admit nothing.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver>
+seastar::future<> empty_segment_bound(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& resources,
+  Driver drive,
+  empty_segment_policy policy) {
+    using writer_type = segment_writer<Backend, Owner, Clock>;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation::bootstrap(
+      files, owner, spec, resources, work, drive);
+    // A block's envelope: its header and its fixed body.
+    constexpr std::size_t envelope = codec::envelope_prefix_bytes
+                                     + segment_block_fixed_bytes.value();
+    // The most a block's body holds of its child, under the codec's cap.
+    const auto capped
+      = codec::limits::defaults().config().max_encoded_body_bytes.value()
+        - segment_block_fixed_bytes.value();
+    auto config = configuration();
+    // Room for one group of the largest batch these segments take.
+    config.admission.working_bytes = byte_count{8_MiB};
+    auto description = descriptor();
+    description.alignment = alignment(policy.unit);
+    description.retry_depth = policy.retry_depth;
+    const auto drawn = policy.segment_bytes - policy.segment_bytes / 20;
+    description.maximum_data_bytes = byte_count{
+      drawn / policy.unit * policy.unit};
+    const auto bound
+      = take(
+          writer_type::empty_admits(
+            description, config, spec.identity.metadata_alignment))
+          .value();
+    auto writer = take(
+      writer_type::make_new(
+        files,
+        owner,
+        spec,
+        0,
+        description,
+        logical_origin(),
+        resources,
+        config));
+    runtime::first_failure failed;
+    try {
+        take(co_await drive.lifecycle(writer->create_new(work)));
+        const auto room = take(writer->left()).bytes.value();
+        if (bound == capped) {
+            require(
+              bound + envelope <= room,
+              "a capped batch's block did not fit an empty segment");
+        } else {
+            require(
+              bound + envelope == room,
+              "an empty segment's bound is not its fresh writer's room");
+            const auto planned = [&](std::size_t bytes)
+              -> seastar::future<segment_capacity_decision> {
+                auto child = co_await sized_child(100, bytes, work);
+                require(child.has_value(), "no batch is exactly that long");
+                const std::array group{std::move(*child)};
+                co_return take(writer->prepare_group(group, work)).decision;
+            };
+            require(
+              co_await planned(bound) == segment_capacity_decision::fits,
+              "a batch of exactly the bound did not fit an empty segment");
+            require(
+              co_await planned(bound + 1)
+                == segment_capacity_decision::impossible,
+              "a batch one byte past the bound was not impossible");
+        }
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    try {
+        failed.observe(co_await drive.lifecycle(writer->close()));
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    writer.reset();
+    take(failed.outcome());
+    // Too little metadata for a seal's root: no empty segment could be
+    // sealed, so it admits nothing, and no writer is made.
+    auto starved = config;
+    starved.admission.metadata_bytes = byte_count{256};
+    const auto refused = writer_type::empty_admits(
+      description, starved, spec.identity.metadata_alignment);
+    require(
+      !refused && refused.error().code() == errc::resource_exhausted
+        && !writer_type::make_new(
+          files,
+          owner,
+          spec,
+          0,
+          description,
+          logical_origin(),
+          resources,
+          starved),
+      "an empty segment that could not be sealed admitted a batch");
+}
+
+// What a segment has left is exact: a block of that many bytes fits, and one
+// byte longer must roll.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3120,9 +3290,7 @@ seastar::future<> exact_fit(
     take(failed.outcome());
 }
 
-// What a preparation says its freeze will take is what the frozen group
-// takes: from the reserved end to the end of its footer's padding, for
-// groups of 1, 2 and 64 blocks at this alignment.
+// What a preparation says its freeze will take is what the frozen group takes.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3194,10 +3362,6 @@ seastar::future<> prepared_extent(
     take(failed.outcome());
 }
 
-// One group of one child, frozen to be held up to `hold`, encoded and
-// submitted: its cut, its submission, its block's records, and its bytes
-// with the footer after them when it has one, whose coverage, CRC and times
-// are those of every byte before it.
 struct held_submission final {
     segment_captured_boundary cut;
     segment_submission submitted;
@@ -3260,20 +3424,214 @@ inline std::string closing_wire(
     return footer;
 }
 
-// A run of held groups. With a hold of two units, each 3000-byte block joins
-// the run held open at the reserved end with no footer of its own: it begins
-// where the last one ended, nothing is written, and its write completes with
-// nothing written once its bytes are kept. The sixth takes the run past the
-// hold and ends with one footer covering all six, and the run is then one
-// write from the run's start to that footer's padding: k blocks of b bytes
-// take ceil((k b + 248) / A) units. A barrier refuses a held group's cut,
-// which has no footer. What the owner reports moves the writer's reported
-// position and is told to its observer, never back, and a reader's pin is
-// given the written and reported ends apart. Each group's bytes are handed
-// to whoever reads behind the writer while they are only in memory, and are
-// the bytes the device holds once written: a read before the write and one
-// after it see the same bytes. `run`, when given, receives the run's span,
-// for a caller that sees the device's writes.
+inline bool
+same_plan(const segment_capacity_plan& a, const segment_capacity_plan& b) {
+    return a.decision == b.decision && a.end == b.end && a.closing == b.closing
+           && a.blocks == b.blocks && a.footer == b.footer
+           && a.sealed_root == b.sealed_root
+           && a.staging_bytes == b.staging_bytes
+           && a.retry_pages == b.retry_pages
+           && a.retry_page_entries == b.retry_page_entries
+           && a.disk.data == b.disk.data
+           && a.disk.retry_bundle == b.disk.retry_bundle
+           && a.disk.publication_overlap == b.disk.publication_overlap
+           && a.disk.descriptor == b.disk.descriptor && a.reasons == b.reasons;
+}
+
+// A forming set prepared one batch at a time plans exactly as a preparation of
+// the whole set.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver>
+seastar::future<> incremental_plan(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& resources,
+  Driver drive,
+  std::uint64_t unit,
+  std::uint32_t shapes,
+  std::uint64_t seed) {
+    using writer_type = segment_writer<Backend, Owner, Clock>;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation::bootstrap(
+      files, owner, spec, resources, work, drive);
+    auto description = descriptor();
+    description.alignment = alignment(unit);
+    auto config = configuration();
+    config.admission.working_bytes = byte_count{1_MiB};
+    auto writer = take(
+      writer_type::make_new(
+        files,
+        owner,
+        spec,
+        0,
+        description,
+        logical_origin(),
+        resources,
+        config));
+    seeded_stream drawn{seed};
+    const auto draw = [&drawn] { return drawn.next(); };
+    std::uint64_t admitted = 0;
+    runtime::first_failure failed;
+    try {
+        take(co_await drive.lifecycle(writer->create_new(work)));
+        segment_block_observer observer{
+          [](std::span<const segment_block_layout>) noexcept {},
+          [](runtime::file_position) noexcept {}};
+        observer.admit =
+          [&admitted](std::uint32_t blocks) -> runtime::result<void> {
+            admitted += blocks;
+            return {};
+        };
+        take(writer->observe_blocks(std::move(observer)));
+        written_prefix prefix;
+        std::uint64_t logical = 100;
+        struct formed final {
+            std::optional<segment_prepared_group> kept;
+            std::vector<encoded_assigned_batch> batches;
+        };
+        const auto form = [&](
+                            std::size_t count,
+                            std::size_t closing) -> seastar::future<formed> {
+            formed set;
+            for (std::size_t i = 0; i != count; ++i)
+                set.batches.push_back(
+                  co_await valued_execution_child(
+                    logical + i, 64 + draw() % 3000, work));
+            for (std::size_t i = 0; i != count; ++i) {
+                if (i == closing) take(writer->close_run(false));
+                const auto before = admitted;
+                auto step = take(writer->plan_group_step(
+                  set.kept ? &*set.kept : nullptr,
+                  set.batches[i],
+                  work,
+                  static_cast<std::uint32_t>(i + 1),
+                  Clock::now()));
+                if (step.decision != segment_capacity_decision::fits) {
+                    set.batches.erase(
+                      set.batches.begin() + static_cast<std::ptrdiff_t>(i),
+                      set.batches.end());
+                    break;
+                }
+                // A step planned again is refused once the first is taken, with
+                // nothing changed and nothing admitted.
+                std::optional<segment_group_stepped> again;
+                if (i % 5 == 3) {
+                    const auto planned = set.kept ? set.kept->plan()
+                                                  : segment_capacity_plan{};
+                    again.emplace(take(writer->plan_group_step(
+                      set.kept ? &*set.kept : nullptr,
+                      set.batches[i],
+                      work,
+                      static_cast<std::uint32_t>(i + 1),
+                      Clock::now())));
+                    require(
+                      admitted == before
+                        && (!set.kept || same_plan(set.kept->plan(), planned)),
+                      "a dropped step changed the kept preparation");
+                }
+                take(writer->take_group_step(set.kept, std::move(*step.step)));
+                require(
+                  admitted == before + 1 && set.kept->blocks() == i + 1,
+                  "a step taken admitted other than its one block");
+                if (again && again->step) {
+                    const auto planned = set.kept->plan();
+                    const auto stale = writer->take_group_step(
+                      set.kept, std::move(*again->step));
+                    require(
+                      !stale && stale.error().code() == errc::wrong_context
+                        && admitted == before + 1 && set.kept->blocks() == i + 1
+                        && same_plan(set.kept->plan(), planned),
+                      "a step planned before the kept set grew was taken "
+                      "into it");
+                }
+            }
+            co_return set;
+        };
+        // The group that opens a held run, written once the run closes.
+        std::optional<held_submission> run;
+        for (const bool held : {false, true}) {
+            if (held) {
+                auto opener = co_await valued_execution_child(
+                  logical++, 200, work);
+                run.emplace(
+                  co_await submit_held(
+                    *writer,
+                    std::move(opener),
+                    byte_count{2 * unit},
+                    resources,
+                    work,
+                    prefix));
+                require(
+                  !run->cut.footer() && writer->held().value() != 0,
+                  "the opening group was not held");
+            }
+            for (std::uint32_t shape = 0; shape != shapes; ++shape) {
+                auto set = co_await form(
+                  1 + draw() % maximum_segment_group_blocks,
+                  maximum_segment_group_blocks);
+                if (set.batches.empty()) continue;
+                const auto before = admitted;
+                const auto whole = take(
+                  writer->prepare_group(std::span{set.batches}, work));
+                require(
+                  whole.prepared.has_value()
+                    && same_plan(set.kept->plan(), whole.prepared->plan())
+                    && admitted == before + set.batches.size(),
+                  "a set planned a batch at a time differs from its whole "
+                  "plan");
+            }
+        }
+        // A run closed between two batches: the set freezes by its plan.
+        auto set = co_await form(8, 4);
+        require(
+          set.batches.size() == 8 && writer->held().value() == 0,
+          "a run closed while a set formed was still open");
+        const auto planned = set.kept->plan();
+        std::vector<admitted_wal_batch> children;
+        for (auto& batch : set.batches) {
+            prefix.add(batch);
+            auto backing = take(resources.try_reserve_buffer(batch.bytes()));
+            children.push_back(take(
+              admitted_wal_batch::make(
+                std::move(batch),
+                std::move(backing),
+                child_append_time,
+                charge)));
+        }
+        auto group = take(
+          co_await writer->freeze_group(
+            std::move(*set.kept), std::move(children), work));
+        require(
+          group.layout().boundary().end() == *planned.end,
+          "a set whose run closed while it formed froze off its plan");
+        take(co_await writer->encode_group(group, work));
+        auto submitted = take(writer->submit(std::move(group), work));
+        const auto done = co_await drive.lifecycle(
+          std::move(submitted.written));
+        take(done.failure.outcome());
+        const auto opened = co_await drive.lifecycle(
+          std::move(run->submitted.written));
+        take(opened.failure.outcome());
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    try {
+        failed.observe(co_await drive.lifecycle(writer->close()));
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    writer.reset();
+    take(failed.outcome());
+}
+
+// Held blocks join the run with no footer of their own and nothing written; a
+// footer closes the run as one write. A read before the write and one after it
+// see the same bytes.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3458,14 +3816,8 @@ seastar::future<> held_runs(
     take(failed.outcome());
 }
 
-// A held run that closes while an extension of the zero-written range is
-// still writing its zeros. The run lies inside the range, so it is written
-// through the synchronized handle beside the extension, not after the
-// extension's zeros and their flush: only writes past the extension's start
-// wait for it. The run is written whole, a barrier on its footer makes it
-// durable, and the stored bytes are the run's with zeros after them. `run`,
-// when given, receives the run's span, for a caller that sees the device's
-// writes and the order they were submitted in.
+// A held run inside the zero-written range is written beside an extension still
+// writing its zeros: only writes past the extension's start wait for it.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3479,9 +3831,7 @@ seastar::future<> held_run_beside_extension(
   Driver drive,
   std::optional<model::file_byte_span>* run = nullptr) {
     using writer_type = segment_writer<Backend, Owner, Clock>;
-    // A first window that holds the run, and a step of many writes, so that
-    // the extension the writer starts at once is still writing when the run
-    // closes.
+    // An extension still writing when the run closes.
     constexpr std::uint64_t window = 64_KiB;
     constexpr std::uint64_t step = 4_MiB;
     seastar::abort_source abort;
@@ -3580,13 +3930,9 @@ seastar::future<> held_run_beside_extension(
     take(failed.outcome());
 }
 
-// The ways a held run closes before its hold. A group that wants durability
-// now, behind a held run, is frozen after a footer of the run's own, which
-// its barrier covers with it. close_run() closes the run with a footer a
-// barrier may take, and changes nothing with no run open. Held groups leave
-// the writer's queue once kept, so a bound of two groups in flight never
-// refuses a run of four. The writer's close writes the run it holds, closed
-// by its own footer.
+// A group that wants durability now is frozen after a footer of the held run's
+// own. Held groups leave the writer's queue once kept, so a bound of two groups
+// in flight never refuses a run of four.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3722,8 +4068,6 @@ seastar::future<> held_closes(
               "a closed run was not made durable by its footer, or a close "
               "with nothing held changed something");
         }
-        // Four held groups under a bound of two in flight; the close writes
-        // them with their own footer.
         std::optional<std::pair<segment_captured_boundary, storage::coverage>>
           last;
         for (std::uint64_t logical = 103; logical != 107; ++logical)

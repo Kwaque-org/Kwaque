@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/model/batch_codec.h"
+#include "src/model/batch_envelope.h"
 
 #include <utility>
 
@@ -19,12 +20,9 @@ struct assigned_batch_info final {
     bool operator==(const assigned_batch_info&) const noexcept = default;
 };
 
-// Exactly one validated family-2 envelope. Compression and optional extensions
-// are retained verbatim. Metadata is never independently attached to arbitrary
-// bytes. This is format evidence, not persistence or completed-request
-// evidence. Moves/extraction empty the byte owner; scalar metadata stays
-// readable. Borrows end on move/destruction. Consuming operations reject an
-// extracted owner.
+// Exactly one validated family-2 envelope: format evidence, not persistence or
+// completed-request evidence. Moves and extraction empty the byte owner;
+// borrows end on move or destruction.
 class encoded_assigned_batch final {
 public:
     encoded_assigned_batch(const encoded_assigned_batch&) = delete;
@@ -42,12 +40,14 @@ public:
         return std::exchange(bytes_, kwaque::bytes::fragmented_buffer{});
     }
 
-    // Borrow this owner exclusively through joined completion. memory excludes
-    // its backing/descriptors/promotion and other live/native/frame costs.
-    // Check current expectations and resource bounds every time. Reuse semantic
-    // validation only for no-stricter limits; otherwise decode these exact
-    // bytes under the new policy. Temporary raw records/parser are drained on
-    // all exits.
+    // Whether validate() under `policy` decodes these bytes: they were last
+    // validated under limits looser than it in some member. Without a
+    // decode, validate() uses nothing of its memory but the charge.
+    [[nodiscard]] bool needs_decode(const codec::limits& policy) const noexcept;
+
+    // Borrow this owner exclusively through joined completion. Semantic
+    // validation is reused only under no-stricter limits; otherwise these exact
+    // bytes are decoded under the new policy.
     [[nodiscard]] seastar::future<codec::result<void>> validate(
       model::batch_decode_expectation expected,
       codec::decode_budget memory,
@@ -60,6 +60,27 @@ public:
       codec::decode_budget memory,
       codec::cooperative_work& work,
       codec::field_context context = {});
+
+    // validate() for a batch that needs no decode under `policy`, in one
+    // synchronous step: the same resource and expectation checks, walking
+    // no record. Refused invalid_argument for a batch that would decode.
+    [[nodiscard]] codec::result<void> check(
+      const model::batch_decode_expectation& expected,
+      const codec::limits& policy,
+      kwaque::bytes::allocation_charge_fn charge,
+      codec::field_context context = {}) const;
+    // share() for such a batch, in one synchronous step: check() against
+    // its own facts, then an alias whose descriptors `memory` funds.
+    [[nodiscard]] codec::result<encoded_assigned_batch> share_checked(
+      codec::decode_budget memory,
+      const codec::limits& policy,
+      codec::field_context context = {});
+    // A copy whose bytes are its own, in fragments of at most `fragment`
+    // bytes, each sized to what it holds: what was validated of these bytes
+    // holds of the copy unchanged, so it is never decoded again. Throws
+    // bad_alloc.
+    [[nodiscard]] codec::result<encoded_assigned_batch>
+    copy(byte_count fragment) const;
 
 private:
     friend class detail::encoded_batch_codec;
@@ -75,11 +96,34 @@ private:
     codec::limits validated_;
 };
 
-// Consumes before the first await, including failure/abort. Outer coroutine
-// allocation failure precedes transfer. Input is already reserved exactly once;
-// memory excludes that reservation and verified native/frame/other live costs.
-// The reservation follows the returned exact bytes; temporary expansion dies
-// before the final abort poll/publication. No input-budget refund is implied.
+// What a validation that reserved no decode allowance is handed: it funds no
+// decode, so it suits only a batch whose needs_decode() is false; a decode
+// handed it is refused.
+[[nodiscard]] constexpr codec::decode_budget
+no_decode_allowance(kwaque::bytes::allocation_charge_fn charge) noexcept {
+    return {byte_count{}, byte_count{}, charge};
+}
+
+// Whether a batch validated under `validated` needs no decode under
+// `policy`: no member of `validated` is looser.
+[[nodiscard]] bool validation_holds(
+  const codec::limits& validated, const codec::limits& policy) noexcept;
+
+// Assigns a verified submission at `base` in place, with no decode and no copy
+// of its records. Refused invalid_argument when its limits do not hold under
+// `policy`, wrong_context for another binding, out_of_range past the largest
+// logical end; a refusal or an allocation failure leaves the envelope as it
+// was.
+[[nodiscard]] codec::result<encoded_assigned_batch>
+assign_encoded_batch_in_place(
+  model::verified_submitted_envelope&& envelope,
+  model::range_logical_end base,
+  const model::producer_stream_binding& expected,
+  const codec::limits& policy,
+  codec::field_context context = {});
+
+// Consumes before the first await, including failure/abort. The reservation
+// follows the returned exact bytes.
 [[nodiscard]] seastar::future<codec::result<encoded_assigned_batch>>
 validate_encoded_assigned_batch(
   kwaque::bytes::fragmented_buffer&& input,
@@ -89,11 +133,8 @@ validate_encoded_assigned_batch(
   codec::field_context context = {});
 
 // Encode a checked raw owner without a redundant default-policy decode. A
-// narrower record/header policy requires validation of the resulting bytes.
-// parent_remaining includes the consumed raw owner and all new staging; other
-// live/native/frame reservations are excluded. Work/abort/charge retain the
-// model writer's stable, exclusive lifetime contract. No recompression
-// fallback.
+// narrower record/header policy requires validation of the resulting bytes. No
+// recompression fallback.
 [[nodiscard]] seastar::future<codec::result<encoded_assigned_batch>>
 make_encoded_assigned_batch(
   model::assigned_batch&& input,

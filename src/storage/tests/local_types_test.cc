@@ -154,8 +154,6 @@ TEST(LocalTypesTest, RootAndFooterKindsKeepDifferentPlacementRules) {
       local_footer_reference::make(
         runtime::file_position{4096}, byte_count{4096}, 7, hash));
 }
-// A durable footer follows the blocks of its write wherever they end and
-// pads to the next boundary.
 TEST(LocalTypesTest, FooterReferencesEndOnABoundary) {
     const auto alignment = storage_alignment::make(byte_count{512}).value();
     const codec::immutable_object_digest hash{codec::content_digest{}};
@@ -179,7 +177,6 @@ TEST(LocalTypesTest, LayoutUsesActualHeaderAndIndependentPageEquations) {
         local_metadata_kind::checkpoint_page, byte_count{32}, alignment, policy)
         .value(),
       467U);
-    // Only checkpoint pages are local metadata pages.
     EXPECT_EQ(
       local_metadata_page_capacity(
         local_metadata_kind::deletion_intent, byte_count{32}, alignment, policy)

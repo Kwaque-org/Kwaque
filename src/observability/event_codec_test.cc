@@ -1035,8 +1035,7 @@ SEASTAR_TEST_CASE(event_log_of_readiness_and_refusals_matches_golden_bytes) {
     co_return;
 }
 
-// A sequence writes a suppressed count only when it dropped something, so a
-// decoded count of zero is refused.
+// A sequence writes a suppressed count only when it dropped something.
 SEASTAR_TEST_CASE(a_suppressed_count_decodes_only_when_it_is_not_zero) {
     constexpr std::uint64_t second = 1'000'000'000;
     auto sequence = event_sequence_test_access::make(identity());
@@ -1092,7 +1091,6 @@ SEASTAR_TEST_CASE(object_identities_decode_only_as_sixteen_nonzero_octets) {
     const std::vector<std::uint8_t> original(bytes.begin(), bytes.end());
     BOOST_REQUIRE(decode_event(original).has_value());
 
-    // Find the topic identity: its key, then its name and payload.
     std::size_t offset = 0;
     for (; offset + 1U < original.size(); ++offset) {
         if (
@@ -1107,14 +1105,12 @@ SEASTAR_TEST_CASE(object_identities_decode_only_as_sixteen_nonzero_octets) {
     BOOST_REQUIRE(offset + 1U < original.size());
     const auto payload = offset + 6U + std::string_view{"topic_id"}.size();
 
-    // A nil identity is refused.
     auto nil = original;
     for (std::size_t index = 0; index < 16; ++index) {
         nil[payload + index] = 0;
     }
     BOOST_CHECK(!decode_event(nil).has_value());
 
-    // Any other payload size is refused, longer or shorter.
     for (const std::uint8_t size : {std::uint8_t{15}, std::uint8_t{17}}) {
         auto resized = original;
         resized[offset + 4U] = size;

@@ -69,9 +69,8 @@ static_assert(kwaque::runtime::cross_shard_value<headroom_test_port>);
 #ifndef SEASTAR_DEFAULT_ALLOCATOR
 constexpr auto progress_timeout = std::chrono::seconds{3};
 
-// These clients use fixed buffers and kernel sockets so their protocol stack
-// does not consume the broker shard allocator. Kernel socket memory belongs
-// to the separate host/process accounting, on both sides of the connection.
+// Fixed buffers and kernel sockets: the clients take nothing from the broker
+// shard's allocator.
 class raw_client final {
 public:
     raw_client() = default;
@@ -308,9 +307,7 @@ seastar::future<> saturate_broker(
     bool task_accepted = false;
     {
         seastar::metrics::metric_groups sampler;
-        // Sample while the native exporter owns its collected values, then
-        // sample again during response reads. Fixture allocations remain in
-        // the observation as conservative overhead; none are estimated away.
+        // Fixture allocations stay in the observation as conservative overhead.
         sampler.add_group(
           "zzzz_headroom_test",
           {seastar::metrics::make_gauge(

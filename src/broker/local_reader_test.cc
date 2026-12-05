@@ -16,6 +16,9 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <cstdint>
+#include <optional>
+
 namespace {
 using namespace kwaque;
 using storage::testing::store_contract::take;
@@ -25,8 +28,10 @@ struct native_driver final {
         return operation;
     }
 };
+// Runs `function` over a one-device native store with a metadata budget.
 template<typename Func>
-seastar::future<> with_readers(std::uint8_t device, Func function) {
+seastar::future<>
+with_readers_and_resources(std::uint8_t device, Func function) {
     auto config = resource::resource_config::from_total_memory(
                     byte_count{seastar::memory::stats().total_memory()})
                     .value();
@@ -59,7 +64,7 @@ seastar::future<> with_readers(std::uint8_t device, Func function) {
                   {.tasks = 16, .bytes = byte_count{8_MiB}, .handles = 32},
                   bytes::testing::charge};
                 co_await function(
-                  files, *ownership, spec, budget, native_driver{});
+                  files, *ownership, spec, budget, native_driver{}, manager);
                 BOOST_CHECK_EQUAL(budget.snapshot().tasks, 0U);
                 BOOST_CHECK_EQUAL(budget.snapshot().bytes, 0U);
                 BOOST_CHECK_EQUAL(budget.snapshot().handles, 0U);
@@ -70,6 +75,20 @@ seastar::future<> with_readers(std::uint8_t device, Func function) {
     co_await manager.stop();
     co_await registry.stop();
     if (first) std::rethrow_exception(first);
+}
+template<typename Func>
+seastar::future<> with_readers(std::uint8_t device, Func function) {
+    return with_readers_and_resources(
+      device,
+      [function = std::move(function)](
+        auto& files,
+        auto& owner,
+        const auto& spec,
+        auto& budget,
+        auto drive,
+        resource::resource_manager&) {
+          return function(files, owner, spec, budget, drive);
+      });
 }
 } // namespace
 
@@ -367,6 +386,37 @@ SEASTAR_TEST_CASE(local_recovery_decisions_native) {
             files, owner, spec, budget, drive);
       });
 }
+// A native device cannot crash: its unlinks read back as made.
+SEASTAR_TEST_CASE(local_recovery_decision_collection_native) {
+    co_await with_readers(51, [](auto&&... shared) {
+        return storage::testing::recovery_contract::decision_collection(
+          shared..., [] { return seastar::make_ready_future<bool>(false); });
+    });
+}
+
+// The other budget is maintenance class, which the writer does not draw on.
+SEASTAR_TEST_CASE(local_recovered_write_staging_held_native) {
+    co_await with_readers_and_resources(
+      51,
+      [](
+        auto& files,
+        auto& owner,
+        const auto& spec,
+        auto& budget,
+        auto drive,
+        resource::resource_manager& manager) -> seastar::future<> {
+          storage::workload_budget other{
+            manager.acquire_workload(resource::workload_class::maintenance),
+            {.tasks = 4, .bytes = byte_count{1_MiB}, .handles = 4},
+            bytes::testing::charge};
+          co_await storage::testing::recovery_contract::
+            recovered_write_staging_held<runtime::production::monotonic_clock>(
+              files, owner, spec, budget, drive, other);
+          BOOST_CHECK(
+            other.snapshot().tasks == 0 && other.snapshot().bytes == 0);
+      });
+}
+
 SEASTAR_TEST_CASE(local_recovered_seal_native) {
     co_await with_readers(
       51,
@@ -498,11 +548,57 @@ SEASTAR_TEST_CASE(local_recovery_torn_tails_native) {
             files, owner, spec, budget, drive);
       });
 }
+SEASTAR_TEST_CASE(local_recovery_suspension_pieces_native) {
+    co_await with_readers(
+      51,
+      [](auto& files, auto& owner, const auto& spec, auto& budget, auto drive) {
+          // A native backend cannot tell what its writes reached.
+          const auto unwatched = [](const runtime::file_path&) {
+              return [](std::uint64_t, std::uint64_t) {
+                  return std::optional<bool>{};
+              };
+          };
+          return storage::testing::recovery_contract::suspension_pieces(
+            files, owner, spec, budget, drive, unwatched);
+      });
+}
 SEASTAR_TEST_CASE(local_recovery_bounded_scanning_native) {
     co_await with_readers(
       51,
       [](auto& files, auto& owner, const auto& spec, auto& budget, auto drive) {
           return storage::testing::recovery_contract::bounded_scanning(
+            files, owner, spec, budget, drive);
+      });
+}
+SEASTAR_TEST_CASE(local_recovery_tail_pass_serves_native) {
+    co_await with_readers(
+      51,
+      [](auto& files, auto& owner, const auto& spec, auto& budget, auto drive) {
+          return storage::testing::recovery_contract::tail_pass_serves(
+            files, owner, spec, budget, drive);
+      });
+}
+SEASTAR_TEST_CASE(local_recovery_folded_stop_native) {
+    co_await with_readers(
+      51,
+      [](auto& files, auto& owner, const auto& spec, auto& budget, auto drive) {
+          return storage::testing::recovery_contract::folded_stop(
+            files, owner, spec, budget, drive);
+      });
+}
+SEASTAR_TEST_CASE(local_recovery_sealed_catalog_native) {
+    co_await with_readers(
+      51,
+      [](auto& files, auto& owner, const auto& spec, auto& budget, auto drive) {
+          return storage::testing::recovery_contract::sealed_catalog(
+            files, owner, spec, budget, drive);
+      });
+}
+SEASTAR_TEST_CASE(local_recovery_inventory_charge_native) {
+    co_await with_readers(
+      51,
+      [](auto& files, auto& owner, const auto& spec, auto& budget, auto drive) {
+          return storage::testing::recovery_contract::inventory_charge(
             files, owner, spec, budget, drive);
       });
 }

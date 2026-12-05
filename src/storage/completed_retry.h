@@ -37,16 +37,10 @@ struct retry_prefix final {
     }
 };
 
-// Persisted completed-result representation. A completed fact describes a
-// batch inside a decided boundary of its segment generation: the end a live
-// seal takes once its appends drained, the end a recovered seal's decision
-// fixed, or the reported boundary a failed segment is sealed at. That
-// decision commits every batch inside it, acknowledged or not, so the fact is
-// derived from the batch itself: its identity, original binding, semantic
-// digest and assigned span. While a segment is appended to, a footer or
-// PREPARE alone proves nothing about commitment: facts are made only for the
-// reported prefix, and the seal decides which stand. A segment keeps the last
-// R of each stream; there is no clock and no other eviction.
+// Persisted completed-result representation: a fact describes a batch inside a
+// decided boundary of its segment generation, which commits every batch inside
+// it, acknowledged or not. A segment keeps the last R of each stream; there is
+// no clock and no other eviction.
 class completed_retry final {
 public:
     [[nodiscard]] static result<completed_retry> make(

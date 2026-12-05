@@ -5,12 +5,12 @@
 
 #include <cerrno>
 #include <exception>
+#include <initializer_list>
 #include <system_error>
 
 namespace kwaque::runtime::detail {
 
 // Owning, bounded transport through an exception-only native file interface.
-// This deliberately carries no surrogate errno to be reclassified later.
 class file_operation_exception final : public std::exception {
 public:
     explicit file_operation_exception(operation_error error) noexcept
@@ -41,6 +41,21 @@ native_file_detail(const std::error_code& error) noexcept {
       || error == std::errc::operation_not_permitted)
         return file_failure_detail::permission;
     if (error == std::errc::io_error) return file_failure_detail::device_io;
+    // What the block layer answers a dispatched write or flush when the device
+    // failed it, and what a file system answers when it finds itself damaged
+    // (EFSCORRUPTED, EFSBADCRC). Each is the device's failure as EIO is.
+    for (const int device :
+         {ETIMEDOUT,
+          ENODATA,
+          EREMOTEIO,
+          ENOLINK,
+          EILSEQ,
+          EBADE,
+          ETIME,
+          EUCLEAN,
+          EBADMSG})
+        if (error == std::error_condition{device, std::generic_category()})
+            return file_failure_detail::device_io;
     if (
       error == std::errc::no_such_device
       || error == std::errc::no_such_device_or_address)
@@ -95,10 +110,15 @@ inline errc map_file_system_error(const std::error_code& error) noexcept {
     return errc::io_failure;
 }
 
+// A named detail fixes the code (file_failure_code()), so that one fault is
+// one error on every backend; an errno with no detail keeps its own code.
 inline operation_error
 map_file_operation_error(const std::error_code& error) noexcept {
+    const auto detail = native_file_detail(error);
     return make_file_error(
-      map_file_system_error(error), native_file_detail(error));
+      detail == file_failure_detail::unknown ? map_file_system_error(error)
+                                             : file_failure_code(detail),
+      detail);
 }
 
 } // namespace kwaque::runtime::detail

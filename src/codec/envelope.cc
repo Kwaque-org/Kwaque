@@ -2,6 +2,7 @@
 
 #include "src/base/error.h"
 #include "src/base/invariant.h"
+#include "src/codec/crc32c.h"
 
 #include <seastar/core/byteorder.hh>
 
@@ -35,8 +36,6 @@ result<void> validate_prefix_work(
     return {};
 }
 
-// The fixed prefix is already present/representable. No family lookup or
-// variable input access occurs during this admission calculation.
 result<void> validate_prefix_extents(
   std::uint16_t header_bytes,
   std::uint32_t body_bytes,
@@ -172,7 +171,7 @@ result<encoded_envelope_prefix> encode_envelope_prefix(
         return codec::failure(valid.error());
     }
     // A forged enum value is a caller error, not permission to emit an unknown
-    // family. Read-side compatibility is deliberately absent from this leaf.
+    // family.
     const auto family = static_cast<std::uint16_t>(fields.family);
     const auto descriptor = lookup_format(family);
     if (!descriptor) {
@@ -215,6 +214,13 @@ result<encoded_envelope_prefix> encode_envelope_prefix(
     seastar::write_le(encoded.data() + 24, fields.body_crc32c);
     seastar::write_le(encoded.data() + 28, fields.header_crc32c);
     return encoded;
+}
+
+void complete_envelope_header_crc(encoded_envelope_prefix& prefix) noexcept {
+    seastar::write_le(prefix.data() + 28, std::uint32_t{0});
+    crc32c checksum;
+    checksum.extend(std::span<const char>{prefix});
+    seastar::write_le(prefix.data() + 28, checksum.value());
 }
 
 } // namespace kwaque::codec

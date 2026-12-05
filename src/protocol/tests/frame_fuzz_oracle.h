@@ -27,9 +27,9 @@ struct frame_probe final {
     model::testing::batch_probe batch{};
 };
 
-// Independent fixed-field framing grammar, then the existing independent
-// batch oracle for expected_kind 16/17 (zero means framing only). No production
-// frame parser, descriptor registry, encoder or model factory is used here.
+// Independent fixed-field framing grammar, then the batch oracle for
+// expected_kind 16/17 (zero means framing only). No production frame parser or
+// encoder is used.
 frame_probe probe_frame(
   std::string_view wire,
   unsigned expected_kind = 0,

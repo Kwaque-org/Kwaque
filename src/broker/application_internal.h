@@ -108,8 +108,7 @@ private:
     start_resource_registry(resource::resource_config configuration);
     [[nodiscard]] seastar::future<> start_environments();
     [[nodiscard]] seastar::future<> start_admin(byte_count memory_reservation);
-    // Records a change of the broker's readiness, or of the reasons it holds,
-    // as a state-change event on shard 0.
+    // Recorded as a state-change event on shard 0.
     void emit_readiness_changed(bool ready, readiness_reasons reasons) noexcept;
     [[nodiscard]] seastar::future<>
     check_host(const seastar::app_template::seastar_options* runtime_options);
@@ -170,21 +169,18 @@ seastar::future<> application_state::start_services_with(
                 return broker_resource_config(
                   minimum_shard_memory, configuration_->developer_mode);
             } catch (const std::system_error& error) {
-                // The selected memory and profile cannot run; retrying
-                // without changing them cannot succeed.
+                // Retrying without changing memory or profile cannot succeed.
                 throw configuration_error(error.what());
             }
         }();
         const auto admin_memory = resources.admin_memory_reservation();
         if (runtime_options != nullptr) {
-            // The caller keeps native options alive until this startup
-            // finishes.
+            // The caller keeps native options alive until startup finishes.
             freeze_startup_policy(*runtime_options, resources);
         }
-        // Every stage before admin is short and bounded, so supervisors see
-        // liveness soon after start. A stage whose duration grows with stored
-        // data, such as recovery, must start after admin, so liveness stays
-        // reachable while readiness is withheld.
+        // Stages before admin are short, so liveness is reachable soon after
+        // start; a stage that grows with stored data, such as recovery, starts
+        // after admin.
         checkpoint(0);
         co_await start_data_directory();
         checkpoint(1);

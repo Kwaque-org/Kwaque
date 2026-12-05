@@ -410,8 +410,7 @@ SEASTAR_TEST_CASE(host_checks_do_not_replace_missing_v1_observations_with_v2) {
     fixture.write(
       "/proc/self/cgroup",
       "0::/\n4:cpuset:/broker\n3:memory:/broker\n2:cpu,cpuacct:/broker\n");
-    // Readable files outside each controller's declared v1 hierarchy cannot
-    // certify a controller whose own observation is missing or malformed.
+    // Files outside a controller's v1 hierarchy cannot certify it.
     fixture.write("/sys/fs/cgroup/cpuset.cpus.effective", "0-7\n");
     fixture.write("/sys/fs/cgroup/memory.max", "max\n");
     fixture.write("/sys/fs/cgroup/cpu.max", "max 100000\n");

@@ -4,33 +4,46 @@
 #include "src/bytes/fragmented_buffer_builder.h"
 #include "src/codec/digest.h"
 #include "src/codec/xxh3.h"
+#include "src/runtime/alarm.h"
+#include "src/runtime/deadlines.h"
+#include "src/runtime/testing/contracts/hand_alarm.h"
+#include "src/runtime/waiting.h"
 #include "src/storage/completed_retry.h"
 #include "src/storage/local_append.h"
 #include "src/storage/placement_statistics.h"
 #include "src/storage/retry_summary.h"
 #include "src/storage/tests/footer_test_support.h"
 #include "src/storage/tests/local_append_test_access.h"
+#include "src/storage/tests/seeded_stream.h"
 #include "src/storage/tests/segment_writer_contract.h"
 #include "src/storage/tests/wal_writer_contract.h"
 
 #include <seastar/core/coroutine.hh>
+#include <seastar/core/memory.hh>
 #include <seastar/core/preempt.hh>
 #include <seastar/coroutine/maybe_yield.hh>
 #include <seastar/util/alloc_failure_injector.hh>
 #include <seastar/util/defer.hh>
+#include <seastar/util/later.hh>
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cinttypes>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace kwaque::storage::testing::local_append_contract {
@@ -39,9 +52,18 @@ using store_contract::take;
 namespace installation = installation_contract;
 namespace segment = segment_writer_contract;
 
-// An independent assigned child of `stream` bound to generation: the request
-// sequence and logical base follow logical, and the semantic digest is
-// recomputed over the bound submitted fields, as the footer fixtures do.
+// The detail of the file failure a storage failure was told with: unknown
+// for one that carries none, or none at all.
+inline runtime::file_failure_detail
+told_detail(const local_storage_failure& told) noexcept {
+    const auto& why = told.failure.error();
+    if (!why) return runtime::file_failure_detail::unknown;
+    return runtime::file_detail(*why).value_or(
+      runtime::file_failure_detail::unknown);
+}
+
+// An independent assigned child of `stream` bound to generation; its semantic
+// digest is recomputed as the footer fixtures do.
 inline std::string child_wire(
   std::uint64_t logical,
   std::uint64_t generation = 1,
@@ -118,16 +140,60 @@ seastar::future<local_append_request> request(
       {}};
 }
 
+// A request validated under looser limits than `policy`, so its preparation
+// decodes it again.
+template<typename Budget>
+seastar::future<local_append_request> looser_request(
+  std::string wire, Budget& resources, const codec::limits& policy) {
+    seastar::abort_source never;
+    codec::cooperative_work looser{codec::limits::defaults(), never};
+    auto raw = co_await installation::buffer_async(std::move(wire), 67);
+    auto batch = co_await validate_encoded_assigned_batch(
+      std::move(raw), batch_expected(), budget(), looser);
+    require(
+      batch.has_value() && batch->needs_decode(policy),
+      "a batch validated under looser limits needs no decode");
+    auto backing = take(resources.try_reserve_buffer(batch->bytes()));
+    co_return local_append_request{
+      std::move(*batch),
+      std::move(backing),
+      batch_expected(),
+      routing(),
+      request_time,
+      {}};
+}
+// The value an error names for `key`, if any.
+inline std::optional<std::uint64_t> named(
+  const runtime::operation_error& error, runtime::operation_context_key key) {
+    for (std::size_t i = 0; i != error.context_size(); ++i)
+        if (const auto field = error.context_at(i); field && field->key == key)
+            return field->value;
+    return std::nullopt;
+}
+// Yields until `reached`, a bounded number of times.
+template<typename Condition>
+seastar::future<> yield_until(Condition reached, const char* never) {
+    for (std::uint32_t i = 0; i != 10'000 && !reached(); ++i)
+        co_await seastar::yield();
+    require(reached(), never);
+}
+
+// Limits narrower than the defaults in one member.
+inline codec::limits narrow_limits() {
+    auto config = codec::limits::defaults().config();
+    config.max_record_headers = item_count{
+      config.max_record_headers.value() / 2};
+    return codec::limits::make(config).value();
+}
+
 // The threshold the placement contracts place by: a small request's portion
 // takes less than it, and one large request's more.
 inline constexpr byte_count middle_placement{32_KiB};
 inline constexpr std::size_t large_value = 40'000;
-// Fragments for a large request's child, so its WAL copy stays within the
-// WAL's child metadata.
+// Fragments for a large request's child.
 inline constexpr std::size_t large_width = 4096;
 
-// A request larger than a metadata fixture may be, in fragments of the
-// large width, built as the fixtures' own buffers are.
+// A request larger than a metadata fixture may be, in large-width fragments.
 template<typename Budget>
 seastar::future<local_append_request> large_request(
   std::string wire, Budget& resources, codec::cooperative_work& work) {
@@ -158,9 +224,8 @@ seastar::future<local_append_request> large_request(
       {}};
 }
 
-// Where a contract written for any placement puts its portions, and how
-// long a WAL-placed one is held in its segment. Such a contract offers a
-// large request among its small ones.
+// Where a contract written for any placement puts its portions, and how long a
+// WAL-placed one is held.
 struct placement_profile final {
     byte_count placement{std::numeric_limits<std::uint64_t>::max()};
     byte_count hold{};
@@ -177,42 +242,68 @@ inline constexpr std::array placement_profiles{
     byte_count{std::numeric_limits<std::uint64_t>::max()}, byte_count{64_KiB}},
 };
 
+// What a close of the fixture's owners may fail with when a test means it.
+enum class tolerated_close : std::uint8_t { none, device_io, any };
+[[nodiscard]] inline bool tolerates(
+  tolerated_close tolerated, const runtime::operation_error& why) noexcept {
+    switch (tolerated) {
+    case tolerated_close::none:
+        return false;
+    case tolerated_close::device_io:
+        return runtime::file_detail(why)
+               == runtime::file_failure_detail::device_io;
+    case tolerated_close::any:
+        return true;
+    }
+    return false;
+}
+
 struct options final {
     std::uint32_t outstanding{2};
     std::uint32_t segments{1};
     byte_count wal_capacity{1_MiB};
     // Segments a test fences on purpose: their close may report that failure.
     std::uint32_t fenced{0};
-    // Records each storage failure the owner reports, from a sink that also
-    // reads the owner back.
+    // Records each storage failure the owner reports.
     std::vector<local_storage_failure>* failures{nullptr};
-    // The test fails the WAL or crashes the device on purpose: every owner's
-    // close may report that failure.
-    bool tolerate_close{false};
+    // What the test does on purpose that every owner's close may report.
+    tolerated_close tolerate_close{tolerated_close::none};
     // Bound to the group commit's shutdown, so a test can stop the WAL first.
     seastar::abort_source* wal_shutdown{nullptr};
     // Every segment's alignment, independent of the WAL's 8 KiB.
     std::uint64_t segment_alignment{8192};
-    // The most WAL files the shard may hold; zero does not bound them.
-    std::uint32_t retained_files{0};
-    // Records each rotation the retained limit refused, as the owner
-    // reports it.
+    // By default the most a shard can hold.
+    std::uint32_t retained_files{maximum_retained_wal_files};
+    // Records each rotation the retained limit refused.
     std::vector<local_retention_pressure>* pressure{nullptr};
     // Funds the control owner and its allocator, apart from the appends.
     workload_budget* control_budget{nullptr};
     // Receives the handle credits the segments hold once all are created.
     std::uint64_t* segment_handles{nullptr};
-    // The placement threshold. The contracts written for the WAL's
-    // mechanics place every portion there; the placement contracts choose.
-    byte_count placement{std::numeric_limits<std::uint64_t>::max()};
-    // How long a run of WAL-placed groups is held in its segment. The
-    // contracts written for writes made at once hold nothing; the hold
+    // The WAL-mechanics contracts place every portion there; the placement
     // contracts choose.
+    byte_count placement{std::numeric_limits<std::uint64_t>::max()};
+    // How long a run of WAL-placed groups is held in its segment.
     byte_count hold{};
     // Syncs the owner runs at once.
     std::uint32_t syncs{16};
-    // Every segment's retry depth.
     std::uint8_t retry_depth{default_retry_depth};
+    // The policy the owner, its segments and the body's work run under.
+    std::optional<codec::limits> policy;
+    // The owner's request bound, and its admission family's bytes: none by
+    // default.
+    std::uint32_t requests{64};
+    byte_count admission{};
+    // Every segment's lifetime: the descriptor's by default.
+    std::optional<runtime::monotonic_duration> lifetime;
+    // None is the device that holds the WAL and the control record; any other
+    // is a data device initialized with it.
+    std::array<const local_device_spec*, 2> on{};
+    // Replaces the contracts' WAL profile; capacity and retained limit still
+    // apply.
+    std::optional<wal_writer_config> wal;
+    // How long a space-refused rotation waits before it is tried again.
+    std::optional<runtime::monotonic_duration> space_retry;
 };
 
 // The durable local path: one WAL writer with its group commit, one or two
@@ -240,6 +331,11 @@ seastar::future<> with_local_append(
     using append_type = local_append<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
+    // The body appends under the chosen policy; everything is set up under
+    // the defaults.
+    std::optional<codec::cooperative_work> narrowed;
+    if (chosen.policy) narrowed.emplace(*chosen.policy, abort);
+    auto& appending = narrowed ? *narrowed : work;
     std::unique_ptr<control_type> control;
     std::unique_ptr<allocator_type> ids;
     std::unique_ptr<writer_type> writer;
@@ -248,8 +344,30 @@ seastar::future<> with_local_append(
     std::unique_ptr<append_type> append;
     runtime::first_failure failed;
     try {
-        co_await installation::bootstrap(
-          files, owner, spec, budget, work, drive);
+        if (chosen.on[0] || chosen.on[1]) {
+            // One set of devices, initialized together.
+            std::vector<local_device_spec> devices{spec};
+            for (const auto* device : chosen.on)
+                if (
+                  device
+                  && std::ranges::none_of(
+                    devices, [device](const local_device_spec& listed) {
+                        return listed.root == device->root;
+                    }))
+                    devices.push_back(*device);
+            auto initialized = co_await drive.lifecycle(initialize_local_stores(
+              files,
+              owner,
+              devices,
+              {local_store_intent::create_or_resume, false},
+              budget,
+              store_contract::limits(),
+              work));
+            take(initialized.failure.outcome());
+        } else {
+            co_await installation::bootstrap(
+              files, owner, spec, budget, work, drive);
+        }
         auto& controlling = chosen.control_budget ? *chosen.control_budget
                                                   : budget;
         control = take(
@@ -264,7 +382,8 @@ seastar::future<> with_local_append(
               store_contract::limits(),
               work)));
         ids = take(allocator_type::make(*control, controlling, 4));
-        auto wal = wal_writer_contract::configuration();
+        auto wal = chosen.wal ? *chosen.wal
+                              : wal_writer_contract::configuration();
         wal.capacity_bytes = chosen.wal_capacity;
         wal.retained_files = chosen.retained_files;
         writer = take(
@@ -282,30 +401,6 @@ seastar::future<> with_local_append(
         // every configured segment open at once.
         take(validate_segment_handles(
           budget, segment::configuration(), {.segments = chosen.segments}));
-        const auto handles_before = budget.snapshot().handles;
-        for (std::uint32_t i = 0; i != chosen.segments; ++i) {
-            auto config = segment::configuration();
-            config.retry_object = local_object_sequence::make(45 + i).value();
-            config.admission.working_bytes = byte_count{1_MiB};
-            auto description = segment::descriptor();
-            description.segment = context(i + 1);
-            description.alignment = alignment(chosen.segment_alignment);
-            description.retry_depth = chosen.retry_depth;
-            segments[i] = take(
-              segment_type::make_new(
-                files,
-                owner,
-                spec,
-                0,
-                description,
-                segment_origin(),
-                budget,
-                config));
-            take(co_await drive.lifecycle(segments[i]->create_new(work)));
-        }
-        if (chosen.segment_handles)
-            *chosen.segment_handles = budget.snapshot().handles
-                                      - handles_before;
         local_failure_sink sink;
         if (chosen.failures) {
             chosen.failures->reserve(4);
@@ -326,10 +421,16 @@ seastar::future<> with_local_append(
         local_append_config placed;
         // The bounds these contracts were written for.
         placed.maximum_segments = 64;
-        placed.maximum_requests = 64;
+        placed.maximum_requests = chosen.requests;
+        placed.admission_bytes = chosen.admission;
+        placed.writers.working_bytes = byte_count{1_MiB};
         placed.segment_placement_bytes = chosen.placement;
         placed.held_run_bytes = chosen.hold;
         placed.concurrent_syncs = chosen.syncs;
+        if (chosen.policy) placed.policy = *chosen.policy;
+        if (chosen.space_retry)
+            placed.space_retry_nanoseconds = static_cast<std::uint64_t>(
+              chosen.space_retry->nanoseconds());
         append = take(
           append_type::make(
             budget,
@@ -338,6 +439,38 @@ seastar::future<> with_local_append(
             placed,
             std::move(sink),
             std::move(refused)));
+        append->retry_pressure(runtime::deadlines_handle{timer.deadlines()});
+        const auto handles_before = budget.snapshot().handles;
+        for (std::uint32_t i = 0; i != chosen.segments; ++i) {
+            auto config = segment::configuration();
+            config.retry_object = local_object_sequence::make(45 + i).value();
+            config.admission.working_bytes = byte_count{1_MiB};
+            if (chosen.policy) config.policy = *chosen.policy;
+            auto description = segment::descriptor();
+            description.segment = context(i + 1);
+            description.alignment = alignment(chosen.segment_alignment);
+            description.retry_depth = chosen.retry_depth;
+            if (chosen.lifetime)
+                description.maximum_lifetime = *chosen.lifetime;
+            const auto& on = chosen.on[i] ? *chosen.on[i] : spec;
+            // Made with its device's latch.
+            config.device_latch = take(
+              append->device_latch_of(on.owner.device()));
+            segments[i] = take(
+              segment_type::make_new(
+                files,
+                owner,
+                on,
+                0,
+                description,
+                segment_origin(),
+                budget,
+                config));
+            take(co_await drive.lifecycle(segments[i]->create_new(work)));
+        }
+        if (chosen.segment_handles)
+            *chosen.segment_handles = budget.snapshot().handles
+                                      - handles_before;
         std::array<std::optional<local_append_target>, 2> targets;
         for (std::uint32_t i = 0; i != chosen.segments; ++i)
             targets[i] = take(append->attach(*segments[i]));
@@ -354,7 +487,7 @@ seastar::future<> with_local_append(
             control_type&,
             allocator_type&>)
             co_await body(
-              *append, *writer, segments, targets, work, *control, *ids);
+              *append, *writer, segments, targets, appending, *control, *ids);
         else if constexpr (
           std::invocable<
             Func&,
@@ -364,18 +497,20 @@ seastar::future<> with_local_append(
             decltype(targets)&,
             codec::cooperative_work&,
             control_type&>)
-            co_await body(*append, *writer, segments, targets, work, *control);
+            co_await body(
+              *append, *writer, segments, targets, appending, *control);
         else
-            co_await body(*append, *writer, segments, targets, work);
+            co_await body(*append, *writer, segments, targets, appending);
     } catch (...) {
         failed.observe(std::current_exception());
     }
-    // A tolerated close may report the failure the test injected.
-    const auto close = [&](
-                         auto operation, bool tolerated) -> seastar::future<> {
+    // A tolerated close may report what the test did on purpose, nothing else.
+    const auto close =
+      [&](auto operation, tolerated_close tolerated) -> seastar::future<> {
         try {
             auto closed = co_await drive.lifecycle(std::move(operation));
-            if (!tolerated) failed.observe(closed);
+            if (!closed && !tolerates(tolerated, closed.error()))
+                failed.observe(closed);
         } catch (...) {
             failed.observe(std::current_exception());
         }
@@ -387,7 +522,8 @@ seastar::future<> with_local_append(
         auto& owned = segments[i];
         if (!owned) continue;
         co_await close(
-          owned->close(), tolerated || (chosen.fenced & (1U << i)) != 0);
+          owned->close(),
+          (chosen.fenced & (1U << i)) != 0 ? tolerated_close::any : tolerated);
         owned.reset();
     }
     if (commit) co_await close(commit->close(), tolerated);
@@ -401,12 +537,8 @@ seastar::future<> with_local_append(
     take(failed.outcome());
 }
 
-// What a shard checks before it starts, and the count that check rests on.
-// Two created segments hold exactly the handle credits
-// segment_writer_handles() gives for their configuration, so the count is
-// the code's and not an estimate. The budget is then accepted for every
-// number of segments it can hold beside a reserve and what those in creation
-// need, and refused for one more with its limit and what was expected of it.
+// What a shard checks before it starts: the budget is accepted for every
+// segment count it can hold beside a reserve, and refused for one more.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -497,6 +629,17 @@ durable(const local_append_outcome& outcome) {
     return *outcome.receipt;
 }
 
+// Whether `next` lies exactly where its segment's records ended after
+// `previous`; a hole is where a refused or given-up request kept.
+inline bool follows(
+  const local_append_receipt& previous, const local_append_receipt& next) {
+    return next.boundary == previous.boundary
+             ? next.block.records.bytes().begin()
+                 == previous.block.records.bytes().end()
+             : next.block.records.bytes().begin()
+                 == previous.boundary.end().bytes;
+}
+
 // The completed fact of a durable request, as a seal of its segment keeps it.
 inline completed_retry completed_fact(const local_append_receipt& receipt) {
     const auto original = receipt.batch.context.submitted();
@@ -509,15 +652,42 @@ inline completed_retry completed_fact(const local_append_receipt& receipt) {
       .value();
 }
 
-// A case's caller of one append owner: it builds each independent child,
-// charges it to the budget and submits it, and checks the stages it gets
-// back. Nothing here awaits what the case would not await itself.
+// The request of `stages` was accepted.
+template<typename Stages, typename Driver>
+seastar::future<> require_accepted(Stages& stages, Driver drive) {
+    require(
+      (co_await drive.lifecycle(std::move(stages.accepted))).accepted(),
+      "a request holding units was refused");
+}
+// The accepted request of `stages` became durable.
+template<typename Driver>
+seastar::future<local_append_receipt>
+durable_result(local_append_stages& stages, Driver drive) {
+    co_return durable(co_await drive.lifecycle(std::move(stages.result)));
+}
+// Refused with `code` before acceptance, and nothing written.
+template<typename Driver>
+seastar::future<bool>
+refused_with(local_append_stages stages, Driver drive, errc code) {
+    auto decision = co_await drive.lifecycle(std::move(stages.accepted));
+    auto outcome = co_await drive.lifecycle(std::move(stages.result));
+    co_return !decision.accepted() && decision.failure.error()
+      && decision.failure.error()->code() == code
+      && outcome.status == local_append_status::not_written && !outcome.receipt;
+}
+
+// A case's caller of one append owner: it builds, charges and submits each
+// child, and checks the stages it gets back.
 template<typename Append, typename Driver>
 struct caller final {
     Append& append;
     workload_budget& budget;
     codec::cooperative_work& work;
     Driver drive;
+    // Each request draws on an account of its own; the caller outlives every
+    // request it submits.
+    seastar::abort_source never{};
+    std::deque<codec::cooperative_work> accounts{};
 
     seastar::future<local_append_request>
     request(std::string wire, std::size_t width = 67) {
@@ -526,8 +696,9 @@ struct caller final {
     }
     seastar::future<local_append_stages> submit(
       local_append_target target, std::string wire, std::size_t width = 67) {
-        co_return append.append(
-          target, co_await request(std::move(wire), width), work);
+        auto built = co_await request(std::move(wire), width);
+        auto& account = accounts.emplace_back(work.policy(), never);
+        co_return append.append(target, std::move(built), account);
     }
     // Either kind of stages: with or without a caller's interest.
     template<typename Stages>
@@ -553,18 +724,11 @@ struct caller final {
     }
     // An accepted request's receipt; it must be durable.
     seastar::future<local_append_receipt> durable(local_append_stages& stages) {
-        co_return local_append_contract::durable(
-          co_await drive.lifecycle(std::move(stages.result)));
+        return durable_result(stages, drive);
     }
-    // Refused before acceptance with code, and nothing written.
     seastar::future<> refused(local_append_stages stages, errc code) {
-        auto decision = co_await drive.lifecycle(std::move(stages.accepted));
-        auto outcome = co_await drive.lifecycle(std::move(stages.result));
         require(
-          !decision.accepted() && decision.failure.error()
-            && decision.failure.error()->code() == code
-            && outcome.status == local_append_status::not_written
-            && !outcome.receipt,
+          co_await refused_with(std::move(stages), drive, code),
           "a request that should have been refused was accepted or written");
     }
 };
@@ -603,7 +767,8 @@ inline std::optional<local_reported_boundary> reported_at(
         covered.logical(),
         covered.physical(),
         model::file_byte_span::make(cut.history().data_start, cut.end().bytes)
-          .value()}};
+          .value()},
+      cut.footer()};
 }
 
 // Where a member's final block lies in the segment with this generation.
@@ -620,10 +785,7 @@ inline segment_write_context written_at(
 }
 
 // The expected PREPARE, built independently at a WAL position and naming the
-// member's final block. The WAL is 8-KiB aligned and its header fills its
-// first 8 KiB; a segment's header fills its first alignment unit. Unless
-// given, its stamps are those of the first group of both files: it ends its
-// write, at the request's time, and both data starts certify nothing.
+// member's final block; by default its stamps certify nothing.
 inline std::string prepare_at(
   const std::string& child,
   model::wal_incarnation_id incarnation,
@@ -651,9 +813,8 @@ inline wal_prepare_stamps stamps_of(std::string_view stored) {
       runtime::file_position{get(stored, 32 + 144, 8)},
       runtime::file_position{get(stored, 32 + 152, 8)}};
 }
-// The block made of `child` where its receipt placed it, stamped as its
-// receipt says, or, without stamps, as a first group is: at the request's
-// time, certifying nothing.
+// The block made of `child` where its receipt placed it, stamped as its receipt
+// says.
 inline std::string block_at(
   const std::string& child,
   std::uint64_t generation,
@@ -691,10 +852,40 @@ probe(Driver drive, Timer& timer, runtime::monotonic_time until) {
     take(co_await drive.lifecycle(timer.sleep_until(until, never)));
 }
 
-// A WAL-placed request is published by its WAL barrier, and its segment
-// syncs only when asked. Asks every attachment for a sync, then waits until
-// every group is released and no obligation is open, so every barrier owed
-// has settled.
+// A case's deadline, disarmed when the case leaves its scope.
+struct case_deadline final {
+    case_deadline() = default;
+    case_deadline(const case_deadline&) = delete;
+    case_deadline& operator=(const case_deadline&) = delete;
+    ~case_deadline() { deadline.finish(); }
+    runtime::operation_deadline deadline;
+};
+template<runtime::monotonic_clock Clock>
+class hand_deadlines final {
+public:
+    // The alarm rings only when the case rings it, so a deadline ends a wait at
+    // a point the case chose.
+    using wheel = runtime::basic_deadlines<runtime::testing::hand_alarm, Clock>;
+    [[nodiscard]] wheel& deadlines() noexcept { return deadlines_; }
+    // Runs the environment to each time the wheel asks for, until `deadline`
+    // expires.
+    template<typename Driver, typename Timer>
+    seastar::future<>
+    expire(Driver drive, Timer& timer, runtime::operation_deadline& deadline) {
+        for (unsigned rung = 0; !deadline.source().abort_requested(); ++rung) {
+            const auto at = deadlines_.alarm().armed();
+            require(at.has_value() && rung != 64, "a deadline never came due");
+            co_await probe(drive, timer, *at);
+            deadlines_.alarm().ring();
+        }
+    }
+
+private:
+    wheel deadlines_{wheel::default_touches_per_task};
+};
+
+// Asks every attachment for a sync, then waits until every barrier owed has
+// settled.
 template<
   runtime::monotonic_clock Clock,
   typename Append,
@@ -702,7 +893,8 @@ template<
   typename Timer>
 seastar::future<> covered(Append& append, Driver drive, Timer& timer) {
     constexpr runtime::monotonic_duration poll{10'000'000};
-    for (;;) {
+    for (std::uint32_t polls = 0;; ++polls) {
+        require(polls != 10'000, "the owner's groups never settled");
         local_append_test_access::sync_all(append);
         bool open = append.groups() != 0;
         if (!open)
@@ -714,10 +906,8 @@ seastar::future<> covered(Append& append, Driver drive, Timer& timer) {
         co_await probe(drive, timer, Clock::now().checked_add(poll).value());
     }
 }
-// Settled requests keep charges until background work ends: the append
-// owner's group task releases its members after publishing them, and the
-// segment writer's deferred digest releases a written group's memory. Waits
-// for both, so a charge comparison starts from an idle owner.
+// Waits until background work releases settled requests' charges, so a charge
+// comparison starts from an idle owner.
 template<
   runtime::monotonic_clock Clock,
   typename Append,
@@ -749,11 +939,9 @@ seastar::future<std::string> read_segment(
       files, segment_path(spec, generation), drive);
 }
 
-// One request becomes locally durable: its PREPARE names the frozen block
-// position, the block and footer are written there, and whichever barrier
-// came first published it at its group's cut, where the reported prefix
-// then ends. The segment's alignment is independent of the WAL's; a
-// different one shows each is used where it belongs.
+// One request becomes locally durable, published at its group's cut by
+// whichever barrier came first. The segment's alignment differs from the WAL's
+// to show each is used where it belongs.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -837,8 +1025,7 @@ seastar::future<> durable_append(
 }
 
 // A group forms when the WAL can take it: requests accepted while the only
-// outstanding group is in flight form the next group together, under one
-// footer. deterministic is false where I/O may overtake acceptance.
+// outstanding group is in flight form the next group together.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -866,6 +1053,11 @@ seastar::future<> occupancy_batching(
           caller client{append, budget, work, drive};
           auto first = co_await client.accept(
             *targets[0], child_wire(100), "first request rejected");
+          // Formation may yield before it takes the forming set: the next
+          // requests must find the first group formed.
+          co_await yield_until(
+            [&append] { return append.forming() == 0; },
+            "the first request's group never formed");
           std::vector<local_append_stages> later;
           for (std::uint64_t logical : {101U, 102U})
               later.push_back(
@@ -897,11 +1089,8 @@ seastar::future<> occupancy_batching(
       });
 }
 
-// Members of one group across two segments keep acceptance order in the WAL
-// (A1, B1, A2); each segment freezes its own contiguous blocks and footer.
-// deterministic is false where I/O may overtake acceptance: the requests may
-// then form more than one group, and a segment's two members lie in order
-// with a footer between them.
+// Members of one group across two segments keep each segment's acceptance order
+// in the WAL; each segment freezes its own contiguous blocks and footer.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -933,8 +1122,8 @@ seastar::future<> multi_segment_group(
           const std::array wires{
             child_wire(101), child_wire(100, 2), child_wire(102)};
           const std::array<std::uint32_t, 3> owners{0, 1, 0};
-          // Requests join in call order whatever each one's validation
-          // costs; the WAL order below checks it.
+          // A segment's requests join in call order whatever their validation
+          // costs.
           std::vector<local_append_stages> grouped;
           for (std::size_t i = 0; i != wires.size(); ++i)
               grouped.push_back(
@@ -965,10 +1154,8 @@ seastar::future<> multi_segment_group(
                        == a1.block.records.bytes().end(),
                 "a segment's members did not freeze contiguously under one "
                 "footer");
-          // After the blocker's PREPARE: A1, B1, A2 in acceptance order,
-          // back to back within a group, whose last pads to the boundary.
-          // Each states the certified ends the writers stamped, read back:
-          // which barriers had completed depends on when each froze.
+          // After the blocker's PREPARE: A1, B1 and A2 back to back within a
+          // group, A1 before A2.
           const auto incarnation = writer.prepared_head()->incarnation;
           const auto stored = co_await read_wal(
             files, spec, incarnation, drive);
@@ -978,43 +1165,141 @@ seastar::future<> multi_segment_group(
           const std::array<const local_append_receipt*, 3> ordered{
             &a1, &b1, &a2};
           const std::array<std::uint64_t, 3> generations{1, 2, 1};
-          const std::array<const char*, 3> misplaced{
-            "WAL member A1 is not first after the blocker or lost its target",
-            "WAL member B1 is not second or lost its final target",
-            "WAL member A2 is not third or lost its final target"};
           const std::array data{
             co_await read_segment(files, spec, 1, drive),
             co_await read_segment(files, spec, 2, drive)};
-          for (std::size_t i = 0; i != 3; ++i) {
+          std::array<bool, 3> found{};
+          for (std::size_t place = 0; place != 3; ++place) {
               const auto stamps = stamps_of(
                 std::string_view{stored}.substr(at));
+              std::optional<std::size_t> member;
+              std::size_t size = 0;
+              for (std::size_t i = 0; i != 3 && !member; ++i) {
+                  if (found[i]) continue;
+                  const auto expected = prepare_at(
+                    wires[i],
+                    incarnation,
+                    at,
+                    generations[i],
+                    ordered[i]->block,
+                    8192,
+                    stamps);
+                  if (stored.substr(at, expected.size()) != expected) continue;
+                  member = i;
+                  size = expected.size();
+              }
+              require(
+                member.has_value(),
+                "a WAL member lost its final target or is not the next "
+                "PREPARE after the blocker");
+              const auto i = *member;
               // The block made for it carries the same target stamp.
               const auto block_stamp = get(
                 data[generations[i] - 1],
                 ordered[i]->block.records.bytes().begin().value() + 32 + 128,
                 8);
-              const auto expected = prepare_at(
-                wires[i],
-                incarnation,
-                at,
-                generations[i],
-                ordered[i]->block,
-                8192,
-                stamps);
               require(
-                stored.substr(at, expected.size()) == expected
+                (i != 2 || found[0])
                   && stamps.target_certified_end.value() == block_stamp
                   && stamps.wal_certified_end.value() <= at
-                  && (i != 2 || stamps.ends_write)
-                  && (!deterministic || stamps.ends_write == (i == 2)),
-                misplaced[i]);
-              at += expected.size();
+                  && (place != 2 || stamps.ends_write)
+                  && (!deterministic || stamps.ends_write == (place == 2)),
+                "a segment's WAL members are out of call order or misstate "
+                "their stamps");
+              found[i] = true;
+              at += size;
           }
       });
 }
 
-// Rejections before acceptance leave no PREPARE, segment byte or charge; the
-// next valid request is written where the rejected ones would have been.
+// A segment writer is attached only when made with its device's latch here
+// (local_append::device_latch_of()); any other is refused (wrong_context) and
+// left as it was.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> attach_takes_its_devices_latch(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    using segment_type = segment_writer<Backend, Owner, Clock>;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {},
+      [&](auto& append, auto&, auto&, auto&, auto& work) -> seastar::future<> {
+          const auto device = spec.owner.device();
+          const auto made = [&](
+                              std::uint64_t generation, device_latch_ptr latch)
+            -> seastar::future<std::unique_ptr<segment_type>> {
+              auto config = segment::configuration();
+              config.retry_object
+                = local_object_sequence::make(60 + generation).value();
+              config.admission.working_bytes = byte_count{1_MiB};
+              config.device_latch = std::move(latch);
+              auto description = segment::descriptor();
+              description.segment = context(generation);
+              auto writer = take(
+                segment_type::make_new(
+                  files,
+                  owner,
+                  spec,
+                  0,
+                  description,
+                  segment_origin(),
+                  budget,
+                  config));
+              take(co_await drive.lifecycle(writer->create_new(work)));
+              co_return writer;
+          };
+          const auto own = take(append.device_latch_of(device));
+          const auto other = seastar::make_lw_shared<device_latch>();
+          std::array<std::unique_ptr<segment_type>, 3> writers;
+          runtime::first_failure failed;
+          try {
+              writers[0] = co_await made(2, {});
+              writers[1] = co_await made(3, other);
+              writers[2] = co_await made(4, own);
+              // Each refused is left detached, and one attached is let go.
+              const auto none = append.attach(*writers[0]);
+              if (none) take(append.detach(*none));
+              const auto foreign = append.attach(*writers[1]);
+              if (foreign) take(append.detach(*foreign));
+              require(
+                !none && none.error().code() == errc::wrong_context && !foreign
+                  && foreign.error().code() == errc::wrong_context
+                  && !writers[0]->config().device_latch
+                  && writers[1]->config().device_latch == other,
+                "a segment writer made without its device's latch here was "
+                "attached, or given another latch");
+              const auto target = take(append.attach(*writers[2]));
+              caller client{append, budget, work, drive};
+              const auto outcome = co_await client.settle(
+                target, child_wire(100, 4));
+              static_cast<void>(durable(outcome));
+              co_await covered<Clock>(append, drive, timer);
+              take(append.detach(target));
+          } catch (...) {
+              failed.observe(std::current_exception());
+          }
+          for (auto& writer : writers)
+              if (writer)
+                  failed.observe(co_await drive.lifecycle(writer->close()));
+          take(failed.outcome());
+      });
+}
+
+// Rejections before acceptance leave no PREPARE, segment byte or charge.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1097,9 +1382,8 @@ seastar::future<> rejections_have_no_effect(
 }
 
 // WAL-side pressure after acceptance is found before any segment position
-// freezes: the request completes not_written, the segment is not fenced and
-// the next request is written with no hole. Needs I/O that acceptance cannot
-// overtake.
+// freezes: the request completes not_written and the next is written with no
+// hole.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1126,10 +1410,13 @@ seastar::future<> pressure_before_freeze(
           caller client{append, budget, work, drive};
           auto first = co_await client.accept(
             *targets[0], child_wire(100), "first request rejected");
+          const auto head = co_await client.durable(first);
+          co_await retired<Clock>(append, *segments[0], drive, timer);
+          auto formation = co_await local_append_test_access::hold_formation(
+            append);
           auto waiting = co_await client.accept(
             *targets[0], child_wire(101), "forming request rejected");
-          // Fill the budget in a few reservations. What the in-flight group
-          // returns stays below the WAL writer's validation working set.
+          // Fill the budget below the WAL admission's execution allowance.
           std::vector<workload_reservation> squeeze;
           auto amount = budget.limits().bytes.value();
           while (amount >= 65536 && squeeze.size() != 16) {
@@ -1140,10 +1427,9 @@ seastar::future<> pressure_before_freeze(
                   amount /= 2;
           }
           require(
-            !budget.try_reserve(
-              byte_count{writer.child_limits().working_bytes.value() / 2}),
+            !budget.try_reserve(writer.child_limits().execution_bytes),
             "fixture could not create WAL-side pressure");
-          const auto head = co_await client.durable(first);
+          formation.return_all();
           auto pressured = co_await drive.lifecycle(std::move(waiting.result));
           require(
             pressured.status == local_append_status::not_written
@@ -1161,8 +1447,80 @@ seastar::future<> pressure_before_freeze(
       });
 }
 
-// A group that fits only a fresh WAL file rotates before any position
-// freezes; every request stays durable and no segment is fenced.
+// A decode allowance is reserved only for a batch that decodes: one validated
+// under looser limits is refused at preparation when the room is short.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> decode_allowance_only_for_decodes(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1, .policy = narrow_limits()},
+      [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          caller client{append, budget, work, drive};
+          // The segment group's decode allowance, as the fixture sets it,
+          // and the room left: less than it and the WAL child's.
+          constexpr byte_count segment_decode{1_MiB};
+          constexpr byte_count room{1536_KiB};
+          require(
+            writer.child_limits().working_bytes > room,
+            "the fixture's WAL child decode allowance fits the room");
+          auto fitting = co_await client.request(child_wire(100));
+          auto loose = co_await looser_request(
+            child_wire(101), budget, work.policy());
+          const auto used = budget.snapshot().bytes;
+          const auto overhead = take(budget.reservation_charge(byte_count{}));
+          std::optional<workload_reservation> squeeze{take(budget.try_reserve(
+            byte_count{
+              budget.limits().bytes.value() - used - room.value()
+              - overhead.value()}))};
+          require(
+            !budget.try_reserve(writer.child_limits().working_bytes)
+              && !budget.try_reserve(room),
+            "fixture left room for a decode allowance");
+          auto formation = co_await local_append_test_access::hold_formation(
+            append);
+          const auto before = budget.snapshot().bytes;
+          auto stages = append.append(*targets[0], std::move(fitting), work);
+          co_await client.accepted(
+            stages, "a request that needs no decode took a decode allowance");
+          require(
+            budget.snapshot().bytes - before < segment_decode.value(),
+            "the segment group's preparation took a decode allowance");
+          formation.return_all();
+          const auto first = co_await client.durable(stages);
+          co_await retired<Clock>(append, *segments[0], drive, timer);
+          co_await client.refused(
+            append.append(*targets[0], std::move(loose), work),
+            errc::queue_full);
+          squeeze.reset();
+          auto decoded = co_await looser_request(
+            child_wire(101), budget, work.policy());
+          auto next = co_await settle(
+            append.append(*targets[0], std::move(decoded), work), drive);
+          require(
+            durable(next).block.records.bytes().begin()
+              == first.boundary.end().bytes,
+            "a batch that decodes was not appended after the first");
+      });
+}
+
+// A group that fits only a fresh WAL file rotates before positions freeze.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1211,16 +1569,14 @@ seastar::future<> rotation_before_freeze(
               && !segments[0]->failure().failed()
               && segments[0]->progress()->durable.blocks == 4,
             "a full WAL file did not rotate before freezing");
-          // The file left behind holds no open obligation; the current one is
-          // still being written.
+          // The file left behind holds no open obligation.
           const auto current = writer.progress()->reserved.incarnation();
           require(
             !(current == initial) && append.reclaimable(initial)
               && !append.reclaimable(current),
             "WAL reclamation ignored the file's state");
-          // With every group durable, the discharged prefix and the durable
-          // end are positions in the current file: nothing still names the
-          // rotated file's end.
+          // With every group durable, nothing still names the rotated file's
+          // end.
           const auto snapshot = obligations(append).second;
           require(
             snapshot.obligations == 0
@@ -1240,11 +1596,8 @@ seastar::future<> rotation_before_freeze(
                    == segments[0]->progress()->durable.bytes,
             "the newest durable footer was not the last group's");
 
-          // A rotation that is only refused for pressure is retried, never
-          // latched. Every turn of the control is taken: one edit in flight
-          // and as many waiting as may wait. The request that needs the next
-          // WAL file is then refused with no effect, and the owner stays
-          // healthy.
+          // A rotation refused for pressure is retried, never latched; the
+          // request that needs the next WAL file is refused with no effect.
           seastar::promise<runtime::result<void>> proceed;
           std::array<
             std::optional<seastar::future<local_publication_outcome>>,
@@ -1298,9 +1651,8 @@ seastar::future<> rotation_before_freeze(
               edit.reset();
           }
           take(failed.outcome());
-          // With the control free again the same rotation resumes: the
-          // refused batch is appended after the last durable one, in a new
-          // WAL file.
+          // With the control free again the same rotation resumes in a new WAL
+          // file.
           const auto rotations = writer.statistics().rotations;
           auto resumed = co_await client.settle(
             *targets[0], child_wire(logical - 1));
@@ -1313,9 +1665,8 @@ seastar::future<> rotation_before_freeze(
       });
 }
 
-// Close stops acceptance, publishes accepted requests and makes every one
-// durable in its segment: it runs the barriers they are owed and syncs what
-// only the WAL holds, a held run written first.
+// Close stops acceptance and makes every accepted request durable in its
+// segment.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1366,13 +1717,9 @@ seastar::future<> close_drains_accepted(
       });
 }
 
-// One attachment's admission closes while its requests are in flight. The
-// wait ends only when what was accepted is published and a barrier of its
-// segment covers it, and the attachment detaches at once; a request that
-// arrives after is rejected as closed and reserves nothing; the other
-// attachment's requests are accepted and durable meanwhile and afterwards; a
-// second wait ends with the first, and a wait for the detached attachment is
-// refused.
+// One attachment's admission closes while its requests are in flight: the wait
+// ends once what was accepted is durable in its segment, and later requests are
+// rejected as closed.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1444,10 +1791,8 @@ seastar::future<> quiesce_drains_one_attachment(
       });
 }
 
-// Groups submitted while a segment's barrier runs are covered together by
-// its next barrier: one receipt, while each group keeps its own footer.
-// Segment-placed, so each is published by its segment's barrier. Needs I/O
-// that acceptance cannot overtake.
+// Groups submitted while a segment's barrier runs are covered together by its
+// next barrier, each keeping its own footer.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1504,12 +1849,10 @@ seastar::future<> barrier_coalescing(
       });
 }
 
-// One WAL group across two segments whose second segment's barrier flush
-// fails: the first segment's members stay durable; the failed one's member
-// is durable by its WAL barrier alone, its segment is fenced, and later
-// requests there are refused. The failure is reported once, classified, and
-// that obligation stays pinned in the WAL file, which alone holds the
-// member. The caller's environment fails that segment's next flush.
+// One WAL group across two segments whose second segment's barrier flush fails:
+// the first segment's members stay durable, the failed one's is durable by its
+// WAL barrier alone and its obligation stays pinned. One device's failure ends
+// no receipt on another.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1522,7 +1865,8 @@ seastar::future<> independent_segment_outcomes(
   const local_device_spec& spec,
   workload_budget& budget,
   Driver drive,
-  Timer& timer) {
+  Timer& timer,
+  const local_device_spec& data) {
     std::vector<local_storage_failure> failures;
     co_await with_local_append<Clock>(
       files,
@@ -1531,7 +1875,11 @@ seastar::future<> independent_segment_outcomes(
       budget,
       drive,
       timer,
-      {.outstanding = 1, .segments = 2, .fenced = 2, .failures = &failures},
+      {.outstanding = 1,
+       .segments = 2,
+       .fenced = 2,
+       .failures = &failures,
+       .on = {nullptr, &data}},
       [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -1572,27 +1920,25 @@ seastar::future<> independent_segment_outcomes(
             !decision.accepted()
               && outcome.status == local_append_status::not_written,
             "the fenced segment accepted a later request");
-          // The failed segment holds the fact of what it published, and its
-          // reported prefix ends there.
+          // The failed segment's reported prefix ends at what it published.
           const auto* published = take(append.completed_retries(*targets[1]));
           require(
             published->facts() == 1
               && published->find(completed_fact(b).id()) == completed_fact(b)
               && take(append.reported(*targets[1]))
-                   == reported_at(spec, b.boundary),
+                   == reported_at(data, b.boundary),
             "a failed segment's facts do not end at its reported prefix");
           const auto& failed = append.storage_failure();
           require(
             failures.size() == 1 && failed
               && failures[0].path == local_storage_path::segment
               && failures[0].segment == context(2)
-              && failures[0].detail == runtime::file_failure_detail::device_io
+              && told_detail(failures[0])
+                   == runtime::file_failure_detail::device_io
               && failed->failure.error()
               && failed->failure.error()->code() == errc::io_failure,
             "the segment failure was not reported once and classified");
-          // Only the failed segment group keeps the WAL file obligated: the
-          // discharged prefix stops where that group's PREPAREs begin, the
-          // unit after the blocker's.
+          // Only the failed segment group keeps the WAL file obligated.
           co_await covered<Clock>(append, drive, timer);
           const auto [open, obligated] = obligations(append);
           const auto file = writer.progress()->reserved.incarnation();
@@ -1610,10 +1956,8 @@ seastar::future<> independent_segment_outcomes(
       });
 }
 
-// Ending the caller's interest only detaches it. Before acceptance an ended
-// interest rejects with no effect; after it, the result reports aborted and
-// the append continues, as it does when the result is dropped. deterministic
-// is false where I/O may overtake the abort.
+// Ending the caller's interest only detaches it: before acceptance an ended
+// source refuses with no effect; after it the append continues.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1638,8 +1982,8 @@ seastar::future<> interest_ends_without_cancelling(
       {.outstanding = 1},
       [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
-          using interest = local_append_interest<Timer>;
           caller client{append, budget, work, drive};
+          hand_deadlines<Clock> wheel;
           const auto empty = segments[0]->progress()->reserved;
           const auto charged = budget.snapshot();
           const auto rejected = [&](
@@ -1662,17 +2006,19 @@ seastar::future<> interest_ends_without_cancelling(
                   *targets[0],
                   co_await client.request(child_wire(100)),
                   work,
-                  interest{timer, gone, std::nullopt}),
+                  gone),
                 errc::aborted);
           }
           {
-              seastar::abort_source waiting;
+              case_deadline passed;
+              passed.deadline.arm(wheel.deadlines(), Clock::now());
+              co_await wheel.expire(drive, timer, passed.deadline);
               co_await rejected(
                 append.append(
                   *targets[0],
                   co_await client.request(child_wire(100)),
                   work,
-                  interest{timer, waiting, Clock::now()}),
+                  passed.deadline.source()),
                 errc::timed_out);
           }
           require(
@@ -1684,7 +2030,7 @@ seastar::future<> interest_ends_without_cancelling(
             *targets[0],
             co_await client.request(child_wire(100)),
             work,
-            interest{timer, waiting, std::nullopt});
+            waiting);
           co_await client.accepted(watched, "watched request rejected");
           waiting.request_abort();
           const auto ended = co_await drive.lifecycle(
@@ -1712,9 +2058,8 @@ seastar::future<> interest_ends_without_cancelling(
       });
 }
 
-// A deadline reached while the request is in flight ends the caller's
-// interest with timed_out; the append still becomes durable. Needs I/O that
-// cannot complete before the deadline.
+// A deadline expired after acceptance ends the caller's interest with
+// timed_out; the append still becomes durable.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1739,40 +2084,358 @@ seastar::future<> deadline_detaches_waiter(
       [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
-          auto blocker = co_await client.accept(
-            *targets[0], child_wire(100), "blocking request rejected");
-          seastar::abort_source waiting;
-          const auto deadline = Clock::now().checked_add(
-            runtime::monotonic_duration{1});
-          require(deadline.has_value(), "deadline overflow");
-          auto timed = append.append(
-            *targets[0],
-            co_await client.request(child_wire(101)),
-            work,
-            local_append_interest<Timer>{timer, waiting, *deadline});
-          co_await client.accepted(timed, "timed request rejected");
-          const auto ended = co_await drive.lifecycle(std::move(timed.result));
-          require(
-            !ended && ended.error().code() == errc::timed_out,
-            "the deadline did not end the caller's interest");
-          const auto head = co_await client.durable(blocker);
+          hand_deadlines<Clock> wheel;
+          case_deadline armed;
+          {
+              const auto held
+                = co_await local_append_test_access::hold_formation(append);
+              armed.deadline.arm(
+                wheel.deadlines(),
+                Clock::now()
+                  .checked_add(runtime::monotonic_duration{1'000'000})
+                  .value());
+              auto timed = append.append(
+                *targets[0],
+                co_await client.request(child_wire(100)),
+                work,
+                armed.deadline.source());
+              co_await client.accepted(timed, "timed request rejected");
+              co_await wheel.expire(drive, timer, armed.deadline);
+              const auto ended = co_await drive.lifecycle(
+                std::move(timed.result));
+              require(
+                !ended && ended.error().code() == errc::timed_out,
+                "the deadline did not end the caller's interest");
+          }
           const auto next = co_await client.settle(
-            *targets[0], child_wire(102));
+            *targets[0], child_wire(101));
           co_await covered<Clock>(append, drive, timer);
           require(
-            durable(next).block.records.bytes().begin()
-                > head.boundary.end().bytes
-              && segments[0]->progress()->durable.blocks == 3,
+            durable(next).batch.context.logical_span().begin()
+                == model::range_logical_end{101}
+              && segments[0]->progress()->durable.blocks == 2,
             "a timed-out waiter cancelled its append");
       });
 }
 
-// Completed facts are derived, never supplied: each batch published durable
-// becomes its stream's newest fact with its original digest, span and
-// binding, a stream keeps its last R, and its later batches open no prefix
-// and reserve no seal entry past R. Detaching hands the facts and the newest
-// durable footer to the segment's seal, which takes them in batch identity
-// order.
+// The caller's source ends every wait before the request joins: a request
+// waiting for its segment's order, its freeze or room in its forming set is
+// refused at once with no effect.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> abort_ends_freeze_and_room_waits(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1, .wal_capacity = byte_count{64_KiB}},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          caller client{append, budget, work, drive};
+          hand_deadlines<Clock> wheel;
+          const auto waiting = [&] {
+              return local_append_test_access::frozen_waiters(
+                       append, *targets[0])
+                     == 1;
+          };
+          const auto refused = [&](
+                                 local_append_interest_stages& stages,
+                                 errc code) -> seastar::future<> {
+              co_await yield_until(
+                [&] { return stages.accepted.available(); },
+                "an ended wait was not refused at once");
+              auto decision = co_await std::move(stages.accepted);
+              auto outcome = co_await drive.lifecycle(std::move(stages.result));
+              require(
+                !decision.accepted() && decision.failure.error()
+                  && decision.failure.error()->code() == code && outcome
+                  && outcome->status == local_append_status::not_written
+                  && !outcome->receipt,
+                "an ended wait was not refused with its source's end");
+          };
+          const auto empty = segments[0]->progress()->reserved;
+          // While it waits for its segment's order.
+          {
+              const auto charged = budget.snapshot();
+              const auto order = co_await local_append_test_access::hold_order(
+                append, *targets[0]);
+              case_deadline armed;
+              armed.deadline.arm(
+                wheel.deadlines(),
+                Clock::now()
+                  .checked_add(runtime::monotonic_duration{1'000'000})
+                  .value());
+              auto stages = append.append(
+                *targets[0],
+                co_await client.request(child_wire(100)),
+                work,
+                armed.deadline.source());
+              co_await yield_until(
+                [&] {
+                    return local_append_test_access::order_waiters(
+                             append, *targets[0])
+                           == 1;
+                },
+                "a request did not wait for its segment's order");
+              co_await wheel.expire(drive, timer, armed.deadline);
+              co_await refused(stages, errc::timed_out);
+              require(
+                uncharged(budget, charged)
+                  && local_append_test_access::order_waiters(
+                       append, *targets[0])
+                       == 0,
+                "a request refused in its order left a charge or a waiter");
+          }
+          // While the segment freezes: a deadline, then a plain abort.
+          {
+              auto frozen = local_append_test_access::hold_freeze(
+                append, *targets[0]);
+              {
+                  const auto charged = budget.snapshot();
+                  case_deadline armed;
+                  armed.deadline.arm(
+                    wheel.deadlines(),
+                    Clock::now()
+                      .checked_add(runtime::monotonic_duration{1'000'000})
+                      .value());
+                  auto stages = append.append(
+                    *targets[0],
+                    co_await client.request(child_wire(100)),
+                    work,
+                    armed.deadline.source());
+                  co_await yield_until(
+                    waiting, "a request did not wait for its segment's freeze");
+                  co_await wheel.expire(drive, timer, armed.deadline);
+                  co_await refused(stages, errc::timed_out);
+                  require(
+                    uncharged(budget, charged)
+                      && local_append_test_access::frozen_waiters(
+                           append, *targets[0])
+                           == 0,
+                    "a request refused in a freeze left a charge or a "
+                    "waiter");
+              }
+              {
+                  seastar::abort_source stopped;
+                  auto stages = append.append(
+                    *targets[0],
+                    co_await client.request(child_wire(100)),
+                    work,
+                    stopped);
+                  co_await yield_until(
+                    waiting, "a request did not wait for its segment's freeze");
+                  stopped.request_abort();
+                  co_await refused(stages, errc::aborted);
+              }
+          }
+          require(
+            segments[0]->progress()->reserved == empty,
+            "a request refused in a freeze moved its segment's end");
+          // While its forming set has no room.
+          std::vector<local_append_stages> offered;
+          {
+              const auto held
+                = co_await local_append_test_access::hold_formation(append);
+              for (std::uint64_t logical = 100; logical != 107; ++logical) {
+                  offered.push_back(
+                    co_await client.submit(
+                      *targets[0], valued_wire(logical, 7'000), large_width));
+                  co_await client.accepted(
+                    offered.back(), "a request of the first group was refused");
+              }
+              const auto charged = budget.snapshot();
+              case_deadline armed;
+              armed.deadline.arm(
+                wheel.deadlines(),
+                Clock::now()
+                  .checked_add(runtime::monotonic_duration{1'000'000})
+                  .value());
+              auto stages = append.append(
+                *targets[0],
+                co_await client.request(valued_wire(107, 7'000), large_width),
+                work,
+                armed.deadline.source());
+              co_await yield_until(
+                waiting, "a request did not wait for room in its group");
+              co_await wheel.expire(drive, timer, armed.deadline);
+              co_await refused(stages, errc::timed_out);
+              require(
+                uncharged(budget, charged)
+                  && segments[0]->progress()->reserved == empty,
+                "a request refused for room left a charge or moved its end");
+          }
+          offered.push_back(
+            co_await client.submit(
+              *targets[0], valued_wire(107, 7'000), large_width));
+          co_await client.accepted(
+            offered.back(), "the request after a refused one was refused");
+          std::vector<local_append_receipt> receipts;
+          for (auto& stages : offered)
+              receipts.push_back(co_await client.durable(stages));
+          for (std::size_t i = 0; i != receipts.size(); ++i)
+              require(
+                receipts[i].batch.context.logical_span().begin()
+                    == model::range_logical_end{100 + i}
+                  && (i == 0 || follows(receipts[i - 1], receipts[i])),
+                "a refused request took a place");
+          require(
+            !(receipts[7].boundary == receipts[6].boundary),
+            "the request after a refused one joined the full group");
+      });
+}
+
+// Nothing is armed per append under a caller's source: once warm an observed
+// acceptance allocates what an unobserved one does.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> observed_wait_allocates_nothing(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1, .segments = 2},
+      [&](auto& append, auto&, auto&, auto& targets, auto& work)
+        -> seastar::future<> {
+          caller client{append, budget, work, drive};
+          hand_deadlines<Clock> wheel;
+          constexpr std::size_t rounds = 9;
+          std::array<case_deadline, rounds> deadlines;
+          std::vector<local_append_request> plain_requests, observed_requests;
+          for (std::uint64_t logical = 100; logical != 100 + rounds;
+               ++logical) {
+              plain_requests.push_back(
+                co_await client.request(child_wire(logical, 1)));
+              observed_requests.push_back(
+                co_await client.request(child_wire(logical, 2)));
+          }
+          std::vector<local_append_stages> plain;
+          std::vector<local_append_interest_stages> observed;
+          plain.reserve(rounds);
+          observed.reserve(rounds);
+          std::array<std::uint64_t, rounds> plain_counts{}, observed_counts{};
+          const auto sleeps = [&] {
+              if constexpr (requires { timer.statistics(); })
+                  return timer.statistics().accepted;
+              else
+                  return timer.pending_waits();
+          };
+          // Only Seastar's allocator counts allocations.
+          constexpr bool counted =
+#if !defined(SEASTAR_DEFAULT_ALLOCATOR)
+            true;
+#else
+            false;
+#endif
+          const auto mallocs = [] {
+#if !defined(SEASTAR_DEFAULT_ALLOCATOR)
+              return seastar::memory::stats().mallocs();
+#else
+              return std::uint64_t{0};
+#endif
+          };
+          {
+              const auto held
+                = co_await local_append_test_access::hold_formation(append);
+              const auto slept = sleeps();
+              for (std::size_t round = 0; round != rounds; ++round) {
+                  deadlines[round].deadline.arm(
+                    wheel.deadlines(),
+                    Clock::now()
+                      .checked_add(
+                        runtime::monotonic_duration{
+                          round + 1 == rounds
+                            ? std::uint64_t{1'000'000}
+                            : std::uint64_t{3'600'000'000'000}})
+                      .value());
+                  auto before = mallocs();
+                  plain.push_back(append.append(
+                    *targets[0], std::move(plain_requests[round]), work));
+                  const auto unobserved = co_await std::move(
+                    plain.back().accepted);
+                  plain_counts[round] = mallocs() - before;
+                  before = mallocs();
+                  observed.push_back(append.append(
+                    *targets[1],
+                    std::move(observed_requests[round]),
+                    work,
+                    deadlines[round].deadline.source()));
+                  const auto watched = co_await std::move(
+                    observed.back().accepted);
+                  observed_counts[round] = mallocs() - before;
+                  require(
+                    unobserved.accepted() && watched.accepted(),
+                    "an append under a held formation was refused");
+              }
+              require(
+                sleeps() == slept,
+                "an observed append started a timer-service sleep");
+              // The first round warms the path; the fewest of each kind is what
+              // an acceptance itself allocates.
+              const auto fewest = [](const auto& counts) {
+                  return *std::min_element(counts.begin() + 1, counts.end());
+              };
+              require(
+                !counted || fewest(observed_counts) == fewest(plain_counts),
+                "an observed append's wait allocated");
+              // The last deadline expires while the formation is held.
+              auto& last = deadlines[rounds - 1].deadline;
+              for (unsigned rung = 0; !last.source().abort_requested();
+                   ++rung) {
+                  const auto due = wheel.deadlines().alarm().armed();
+                  require(
+                    due.has_value() && rung != 64, "no deadline came due");
+                  co_await probe(drive, timer, *due);
+                  // The expiry ends the wait within the ring.
+                  const auto before = mallocs();
+                  wheel.deadlines().alarm().ring();
+                  const auto rung_allocations = mallocs() - before;
+                  if (!last.source().abort_requested()) continue;
+                  const auto ended = co_await std::move(observed.back().result);
+                  require(
+                    (!counted || rung_allocations == 0) && !ended
+                      && ended.error().code() == errc::timed_out,
+                    "the end of an observed append's wait allocated");
+              }
+          }
+          for (auto& stages : plain)
+              static_cast<void>(co_await client.durable(stages));
+          for (std::size_t round = 0; round + 1 != rounds; ++round) {
+              auto outcome = co_await drive.lifecycle(
+                std::move(observed[round].result));
+              require(outcome.has_value(), "an observed append failed");
+              static_cast<void>(durable(*outcome));
+          }
+      });
+}
+
+// Completed facts are derived, never supplied: each durable batch becomes its
+// stream's newest fact, and a stream keeps its last R.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1857,10 +2520,8 @@ seastar::future<> completed_retry_facts(
       });
 }
 
-// A segment holds as many streams as its retry depth allows, ⌊65,536 / R⌋:
-// 2,048 at R = 32. The next new stream is refused before anything of it is
-// written or charged, its segment's owner is told to roll it for its retry
-// state, and the streams it holds still append.
+// A segment holds ⌊65,536 / R⌋ streams; the next new stream is refused before
+// anything is written or charged, and its segment is told to roll.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1899,8 +2560,8 @@ seastar::future<> stream_limit_rolls(
                 }}));
           caller client{append, budget, work, drive};
           const auto limit = retry_summary_builder::prefix_limit(depth);
-          // Each request a stream of its own, submitted in bursts that the
-          // WAL takes as few groups.
+          // Each request a stream of its own, in bursts the WAL takes as few
+          // groups.
           constexpr std::uint32_t burst = 16;
           std::vector<local_append_stages> staged;
           staged.reserve(burst);
@@ -1945,8 +2606,7 @@ seastar::future<> stream_limit_rolls(
               && take(append.completed_retries(*targets[0]))->prefixes()
                    == limit,
             "a refused stream left positions, charges or a prefix behind");
-          // Its logical position is still free for a stream the segment
-          // holds.
+          // Its logical position is still free for a held stream.
           const auto kept = co_await client.settle(
             *targets[0], child_wire(100 + limit, 1, 1));
           const auto* after = take(append.completed_retries(*targets[0]));
@@ -1958,12 +2618,8 @@ seastar::future<> stream_limit_rolls(
       });
 }
 
-// Each WAL file's open obligations toward each segment, and the discharged
-// prefix: open while a group's segment barrier is pending, gone once every
-// group is segment-durable. What is open while a group is in flight is
-// looked at only with `ordered`, where no I/O overtakes an acceptance and no
-// acceptance overtakes the group it formed; what is left once every group is
-// segment-durable is looked at everywhere.
+// Each WAL file's open obligations toward each segment: open while a group's
+// segment barrier is pending, gone once every group is segment-durable.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2014,8 +2670,7 @@ seastar::future<> obligations_track_segments(
             !append.reclaimable(file), "the WAL's head file was called free");
           for (auto* stages : {&blocker, &a1, &b1})
               static_cast<void>(co_await client.durable(*stages));
-          // Published by a WAL barrier, a group is still open until a
-          // barrier of its segment covers it.
+          // Published by a WAL barrier, a group stays open until its segment's.
           co_await covered<Clock>(append, drive, timer);
           const auto [late, after] = obligations(append);
           require(
@@ -2100,13 +2755,8 @@ auto uninterrupted(Func operation) {
     return operation();
 }
 
-// Each placement waits for one barrier. A WAL-placed request is published
-// by its WAL barrier; its segment's is not on its path and runs only when a
-// sync asks, so its obligation stays open until then. A segment-placed one
-// is published by its segment's barrier and writes nothing to the WAL. The
-// caller's environment delays by a second the flush the placement does not
-// wait for: the segment's for a WAL-placed request, the WAL's for a
-// segment-placed one.
+// Each placement waits for one barrier: a WAL-placed request for its WAL
+// barrier, a segment-placed one for its segment's, writing nothing to the WAL.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2174,10 +2824,7 @@ seastar::future<> barrier_order(
       });
 }
 
-// A slow segment does not hold back another segment's request: completions
-// arrive out of call order. Segment-placed, so each request waits for its
-// own segment's barrier. The caller's environment delays segment A's first
-// append flush.
+// A slow segment does not hold back another segment's request.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2216,11 +2863,10 @@ seastar::future<> reordered_completions(
       });
 }
 
-// The WAL flush fails after the request's PREPARE took effect: its failure
-// asks the segment for a sync before it is reported, and the segment
-// barrier rescues the request, held or not; its obligation is discharged
-// because the segment holds it; the failure is reported once; later work is
-// refused. The caller's environment fails the request's WAL flush.
+// The WAL flush fails after the request's PREPARE took effect. With the segment
+// on its own device the segment barrier rescues the request; on the WAL's
+// device one device is one failure domain, so the request is uncertain and its
+// obligation kept.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2234,7 +2880,8 @@ seastar::future<> wal_failure_after_segment(
   workload_budget& budget,
   Driver drive,
   Timer& timer,
-  byte_count hold = {}) {
+  byte_count hold = {},
+  const local_device_spec* data = nullptr) {
     std::vector<local_storage_failure> failures;
     co_await with_local_append<Clock>(
       files,
@@ -2245,8 +2892,9 @@ seastar::future<> wal_failure_after_segment(
       timer,
       {.outstanding = 1,
        .failures = &failures,
-       .tolerate_close = true,
-       .hold = hold},
+       .tolerate_close = tolerated_close::device_io,
+       .hold = hold,
+       .on = {data, data}},
       [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -2256,16 +2904,37 @@ seastar::future<> wal_failure_after_segment(
             std::move(stages.result));
           co_await covered<Clock>(append, drive, timer);
           const auto open = obligations(append).first;
-          const auto& receipt = durable(outcome);
           require(
-            receipt.segment && !receipt.wal
-              && segments[0]->progress()->durable.blocks == 1 && open.empty(),
-            "the segment barrier did not rescue a request whose WAL flush "
-            "failed, or kept its obligation");
-          require(
-            failures.size() == 1 && failures[0].path == local_storage_path::wal
-              && failures[0].detail == runtime::file_failure_detail::device_io,
-            "the WAL failure was not reported once and classified");
+            !failures.empty() && failures[0].path == local_storage_path::wal
+              && told_detail(failures[0])
+                   == runtime::file_failure_detail::device_io,
+            "the WAL failure was not reported first and classified");
+          if (data) {
+              const auto& receipt = durable(outcome);
+              require(
+                receipt.segment && !receipt.wal
+                  && segments[0]->progress()->durable.blocks == 1
+                  && open.empty(),
+                "the segment barrier did not rescue a request whose WAL "
+                "flush failed, or kept its obligation");
+              require(
+                failures.size() == 1, "the WAL failure was not reported once");
+          } else {
+              require(
+                outcome.status == local_append_status::uncertain
+                  && segments[0]->failure().failed() && !open.empty(),
+                "a segment on the device whose WAL flush failed stood in for "
+                "the WAL, or let go of the request's obligation");
+              require(
+                failures.size() == 2
+                  && failures[1].path == local_storage_path::segment
+                  && failures[1].segment == context(1)
+                  && failures[1].device == spec.owner.device()
+                  && told_detail(failures[1])
+                       == runtime::file_failure_detail::device_io,
+                "a segment failed with its device's WAL was not reported "
+                "once, with the WAL's cause");
+          }
           const auto later = co_await drive.lifecycle(
             (co_await client.submit(*targets[0], child_wire(101))).result);
           require(
@@ -2275,12 +2944,423 @@ seastar::future<> wal_failure_after_segment(
       });
 }
 
-// A segment's barrier flush fails, and then the WAL's: each failure is
-// reported, though the owner had already reported one. The first reported
-// stays the owner's. Each request still has one durable place: the first
-// its WAL barrier, the second its segment's, whose sync the WAL's failure
-// asked for before it was reported. The caller's environment fails the
-// second segment's next flush and the WAL's second.
+// A WAL window extension fails for the device after a segment write on the same
+// device was issued: that segment's later barrier gives no receipt, since one
+// device is one failure domain.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Found>
+seastar::future<> segment_receipt_after_wal_failure(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  Found found) {
+    std::vector<local_storage_failure> failures;
+    auto wal = wal_writer_contract::configuration();
+    wal.preallocation_bytes = byte_count{128_KiB};
+    wal.preallocation_extension_bytes = byte_count{64_KiB};
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1,
+       .segments = 2,
+       .failures = &failures,
+       .tolerate_close = tolerated_close::device_io,
+       .placement = middle_placement,
+       .wal = wal},
+      [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          caller client{append, budget, work, drive};
+          const auto head = writer.prepared_head();
+          require(head.has_value(), "the WAL has no head");
+          static_cast<void>(found(segment_path(spec, 2)));
+          auto later = co_await client.submit(
+            *targets[1], valued_wire(100, large_value, 2), large_width);
+          co_await client.accepted(
+            later, "the second segment's request was rejected");
+          for (std::uint64_t logical = 100;; ++logical) {
+              const auto placed = co_await client.settle(
+                *targets[0], valued_wire(logical, 16'000), large_width);
+              require(
+                placed.status == local_append_status::durable && placed.receipt
+                  && placed.receipt->placement == local_append_placement::wal,
+                "a request below the threshold was not placed in the WAL");
+              // The extension runs to its end before the next request.
+              co_await probe(
+                drive, timer, Clock::now().checked_add(half_second).value());
+              if (
+                writer.failure().failed()
+                || writer.statistics().extensions != 0)
+                  break;
+              require(logical != 116, "the WAL never extended its window");
+          }
+          if (!found(wal_path(spec, head->incarnation))) co_return;
+          require(
+            writer.failure().failed() && !append.failure().failed()
+              && !later.result.available(),
+            "the WAL's extension did not fail while no group waited on it "
+            "and the second segment's request was in flight");
+          const auto told = failures.size();
+          const auto settled = co_await drive.lifecycle(
+            std::move(later.result));
+          require(
+            settled.status != local_append_status::durable && !settled.receipt,
+            "a segment on the device whose WAL failed gave a receipt after "
+            "the failure");
+          require(
+            segments[1]->failure().failed() && failures.size() == told + 1
+              && failures.back().path == local_storage_path::segment
+              && failures.back().segment == context(2)
+              && failures.back().device == spec.owner.device()
+              && told_detail(failures.back())
+                   == runtime::file_failure_detail::device_io,
+            "a segment whose receipt was withheld was not told failed with "
+            "the device's cause");
+      });
+}
+
+// A seal's directory sync fails for the device: a later barrier of another
+// segment on that device gives no receipt.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Found>
+seastar::future<> segment_receipt_after_publication_failure(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  Found found) {
+    std::vector<local_storage_failure> failures;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1,
+       .segments = 2,
+       .fenced = 1,
+       .failures = &failures,
+       .tolerate_close = tolerated_close::device_io,
+       .placement = middle_placement},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          caller client{append, budget, work, drive};
+          auto first = co_await client.accept(
+            *targets[0],
+            valued_wire(100, large_value),
+            "the first segment's request was rejected",
+            large_width);
+          static_cast<void>(co_await client.durable(first));
+          co_await covered<Clock>(append, drive, timer);
+          auto detached = take(append.detach(*targets[0]));
+          auto summary = take(
+            co_await drive.lifecycle(
+              retry_summary_builder::seal(std::move(detached.retry), work)));
+          const auto completed = summary.completed();
+          const auto directory = take(
+            take(local_paths::make(spec.root))
+              .segment(
+                0,
+                {installation::segment().segment(),
+                 model::segment_generation::make(1).value()}));
+          const bool failing = found(directory);
+          const auto sealed = co_await drive.lifecycle(
+            segments[0]->seal(std::move(summary), completed, work));
+          if (!failing) {
+              require(
+                !sealed.failure.failed() && sealed.retry,
+                "the first segment did not seal");
+              co_return;
+          }
+          const auto& why = sealed.failure.error();
+          require(
+            why
+              && runtime::file_detail(*why)
+                   == runtime::file_failure_detail::device_io,
+            "a seal whose publication's sync failed for its device did not "
+            "fail with its cause");
+          const auto told = failures.size();
+          const auto later = co_await client.settle(
+            *targets[1], valued_wire(100, large_value, 2), large_width);
+          require(
+            later.status != local_append_status::durable && !later.receipt,
+            "a segment barrier gave a receipt on the device whose "
+            "publication's sync failed");
+          require(
+            segments[1]->failure().failed() && failures.size() == told + 1
+              && failures.back().path == local_storage_path::segment
+              && failures.back().segment == context(2)
+              && told_detail(failures.back())
+                   == runtime::file_failure_detail::device_io,
+            "a segment whose receipt was withheld was not told failed with "
+            "the device's cause");
+      });
+}
+
+// Where a seal first meets its device's latch: before its retry bundle, or
+// before its sealed publication's rename.
+enum class latched_seal_step : std::uint8_t { bundle, publication };
+// A segment seals while its device's latch holds a failure: the seal fails with
+// the latch's failure and leaves the segment as published before. `step`
+// chooses whether the latch is met before the retry bundle or before the sealed
+// publication's rename.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Found>
+seastar::future<> seal_withheld_on_latched_device(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  latched_seal_step step,
+  Found found) {
+    std::vector<local_storage_failure> failures;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1,
+       .segments = 1,
+       .fenced = 1,
+       .failures = &failures,
+       .tolerate_close = tolerated_close::device_io},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          caller client{append, budget, work, drive};
+          auto& segment = *segments[0];
+          const auto logged = co_await client.settle(
+            *targets[0], child_wire(100));
+          require(
+            logged.status == local_append_status::durable && logged.receipt
+              && logged.receipt->wal,
+            "a request placed in the WAL was not durable by it");
+          co_await covered<Clock>(append, drive, timer);
+          const auto durable = segment.progress()->durable.bytes;
+          const auto generation = segment.publication_generation();
+          auto detached = take(append.detach(*targets[0]));
+          auto summary = take(
+            co_await drive.lifecycle(
+              retry_summary_builder::seal(std::move(detached.retry), work)));
+          const auto completed = summary.completed();
+          const bool latching = found(segment_path(spec, 1));
+          const auto failure = runtime::make_file_error(
+            errc::io_failure, runtime::file_failure_detail::device_io);
+          const auto latch = take(append.device_latch_of(spec.owner.device()));
+          if (latching && step != latched_seal_step::publication)
+              latch->observe(failure);
+          auto sealing = segment.seal(std::move(summary), completed, work);
+          if (latching && step == latched_seal_step::publication) {
+              // Inside the sealed publication's delayed write.
+              co_await probe(
+                drive,
+                timer,
+                Clock::now()
+                  .checked_add(runtime::monotonic_duration{15'000'000'000})
+                  .value());
+              require(
+                !sealing.available(),
+                "the seal did not wait in its sealed publication's write");
+              latch->observe(failure);
+          }
+          const auto sealed = co_await drive.lifecycle(std::move(sealing));
+          if (!latching) {
+              require(
+                !sealed.failure.failed() && sealed.retry,
+                "the segment did not seal");
+              co_return;
+          }
+          const auto& why = sealed.failure.error();
+          require(
+            why
+              && runtime::file_detail(*why)
+                   == runtime::file_failure_detail::device_io
+              && !sealed.retry && !sealed.extent && segment.failure().failed()
+              && segment.publication_generation() == generation,
+            "a seal on a device whose latch holds a failure gave a sealed "
+            "outcome or publication");
+          const auto bundle = take(
+            take(local_paths::make(spec.root))
+              .object(
+                0,
+                {installation::segment().segment(),
+                 model::segment_generation::make(1).value()},
+                local_object_sequence::make(45).value()));
+          const bool bundled = take(
+            co_await drive.lifecycle(files.exists(bundle)));
+          require(
+            segment.progress()->durable.bytes == durable,
+            "a seal on a latched device moved what is durable");
+          switch (step) {
+          case latched_seal_step::bundle:
+              require(
+                !bundled, "a seal on a latched device published its bundle");
+              break;
+          case latched_seal_step::publication:
+              require(
+                bundled,
+                "a seal whose latch was set after its bundle did not publish "
+                "the bundle");
+              break;
+          }
+      });
+}
+
+// After a segment barrier fails on the WAL's device, a WAL barrier there proves
+// nothing; a request placed in the WAL for a segment on another device is
+// durable by that segment's barrier.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Found>
+seastar::future<> wal_receipt_after_segment_failure(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  const local_device_spec& data,
+  Found found) {
+    std::vector<local_storage_failure> failures;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1,
+       .segments = 2,
+       .failures = &failures,
+       .tolerate_close = tolerated_close::device_io,
+       .placement = middle_placement,
+       .on = {nullptr, &data}},
+      [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          caller client{append, budget, work, drive};
+          if (!found(segment_path(spec, 1))) co_return;
+          const auto lost = co_await client.settle(
+            *targets[0], valued_wire(100, large_value), large_width);
+          require(
+            lost.status != local_append_status::durable
+              && segments[0]->failure().failed(),
+            "a segment whose barrier flush failed for its device was "
+            "acknowledged");
+          const auto later = co_await client.settle(
+            *targets[1], child_wire(100, 2));
+          require(
+            !later.receipt || !later.receipt->wal,
+            "the WAL gave a receipt on the device whose segment flush "
+            "failed");
+          require(
+            later.status == local_append_status::durable && later.receipt
+              && later.receipt->segment,
+            "a request placed in the WAL for a segment on a device of its "
+            "own was not made durable by that segment's barrier once the "
+            "WAL's device failed");
+          const auto& why = writer.failure().error();
+          require(
+            why
+              && runtime::file_detail(*why)
+                   == runtime::file_failure_detail::device_io,
+            "the WAL on the device whose segment flush failed did not fail "
+            "with the device's cause");
+      });
+}
+
+// A segment barrier failure on a data device ends nothing on the WAL's device.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Found>
+seastar::future<> device_failure_kept_to_its_device(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  const local_device_spec& data,
+  Found found) {
+    std::vector<local_storage_failure> failures;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1,
+       .segments = 2,
+       .failures = &failures,
+       .tolerate_close = tolerated_close::device_io,
+       .placement = middle_placement,
+       .on = {nullptr, &data}},
+      [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          caller client{append, budget, work, drive};
+          if (!found(segment_path(data, 2))) co_return;
+          const auto lost = co_await client.settle(
+            *targets[1], valued_wire(100, large_value, 2), large_width);
+          require(
+            lost.status != local_append_status::durable
+              && segments[1]->failure().failed(),
+            "a segment whose barrier flush failed for its device was "
+            "acknowledged");
+          const auto logged = co_await client.settle(
+            *targets[0], child_wire(100));
+          require(
+            logged.status == local_append_status::durable && logged.receipt
+              && logged.receipt->wal && !writer.failure().failed(),
+            "a device failure on a data device withheld the WAL's receipt "
+            "on another device");
+          const auto placed = co_await client.settle(
+            *targets[0], valued_wire(101, large_value), large_width);
+          require(
+            placed.status == local_append_status::durable && placed.receipt
+              && placed.receipt->placement == local_append_placement::segment
+              && placed.receipt->segment && !segments[0]->failure().failed(),
+            "a device failure on a data device withheld a segment's receipt "
+            "on another device");
+      });
+}
+
+// A segment's barrier flush fails, then the WAL's: each failure is reported,
+// the first stays the owner's, and each request keeps one durable place.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2293,7 +3373,9 @@ seastar::future<> every_failure_reported(
   const local_device_spec& spec,
   workload_budget& budget,
   Driver drive,
-  Timer& timer) {
+  Timer& timer,
+  const local_device_spec& data,
+  const local_device_spec& second) {
     std::vector<local_storage_failure> failures;
     co_await with_local_append<Clock>(
       files,
@@ -2305,7 +3387,8 @@ seastar::future<> every_failure_reported(
       {.outstanding = 1,
        .segments = 2,
        .failures = &failures,
-       .tolerate_close = true},
+       .tolerate_close = tolerated_close::device_io,
+       .on = {&data, &second}},
       [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -2319,12 +3402,12 @@ seastar::future<> every_failure_reported(
               && failures[0].path == local_storage_path::segment
               && failures[0].segment == context(2),
             "the segment failure was not reported");
-          // Its sync failed after the request was published: only the WAL
-          // holds what was reported, and the report says how far.
+          // Its sync failed after publication: only the WAL holds what was
+          // reported.
           require(
             failures[0].reported
               && *failures[0].reported
-                   == reported_at(spec, durable(first).boundary)
+                   == reported_at(second, durable(first).boundary)
               && newest_footers(append).size() == 0,
             "a failed sync's report did not carry the reported prefix past "
             "the durable footer");
@@ -2338,7 +3421,8 @@ seastar::future<> every_failure_reported(
             durable(second).segment && !durable(second).wal
               && failures.size() == 2
               && failures[1].path == local_storage_path::wal
-              && failures[1].detail == runtime::file_failure_detail::device_io
+              && told_detail(failures[1])
+                   == runtime::file_failure_detail::device_io
               && append.storage_failure()
               && append.storage_failure()->path == local_storage_path::segment,
             "a WAL failure after a segment failure was not reported");
@@ -2354,20 +3438,13 @@ enum class survival_history : std::uint8_t {
     // The WAL flush takes effect but its completion is lost.
     lost_wal_completion,
 };
-// Where the history's request is placed: in the WAL and written to its
-// segment at once; in the WAL and held in its segment's run, which only a
-// sync writes; or in its segment alone, with nothing in the WAL.
+// In the WAL, written at once or held in its segment's run, or in its segment
+// alone.
 enum class survival_placement : std::uint8_t { wal, held, segment };
 
-// One request and a crash: the surviving bytes follow which flushes took
-// effect. Its segment is asked to cover it at once, as a seal asks, so every
-// barrier it can have runs: a held run is written first. Its first barrier
-// to complete publishes it durable, so it keeps that copy: its WAL barrier,
-// unless it has no PREPARE, or its segment's. With none complete it is not
-// published, and surviving bytes never make it successful. A second crash
-// changes nothing durable. The caller's environment delays (or drops) the
-// flushes the history names; a WAL flush a request with no PREPARE does not
-// wait for changes nothing of it.
+// One request and a crash: its first barrier to complete publishes it durable,
+// and with none complete it is not published; surviving bytes never make it
+// successful. A second crash changes nothing durable.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2393,7 +3470,7 @@ seastar::future<> crash_history(
       timer,
       {.outstanding = 1,
        .fenced = 1,
-       .tolerate_close = true,
+       .tolerate_close = tolerated_close::any,
        .placement = logged
                       ? byte_count{std::numeric_limits<std::uint64_t>::max()}
                       : byte_count{0},
@@ -2445,6 +3522,8 @@ seastar::future<> crash_history(
           if (!outcome)
               outcome.emplace(
                 co_await drive.lifecycle(std::move(stages.result)));
+          // The device is read as a start would find it.
+          files.power_on();
           const auto wal_image = co_await read_wal(
             files, spec, incarnation, drive);
           const auto data_image = co_await read_segment(files, spec, 1, drive);
@@ -2482,6 +3561,7 @@ seastar::future<> crash_history(
               == (published ? 1U : 0U),
             "a request that was not published durable left a fact");
           take(co_await drive.lifecycle(files.crash()));
+          files.power_on();
           require(
             co_await read_wal(files, spec, incarnation, drive) == wal_image
               && co_await read_segment(files, spec, 1, drive) == data_image,
@@ -2491,11 +3571,8 @@ seastar::future<> crash_history(
       });
 }
 
-// Many concurrent requests across two segments, with a window of them
-// outstanding: every one becomes durable, and each segment's blocks, cuts and
-// WAL receipts follow call order. Acceptance rejects under budget pressure
-// rather than waiting, so the caller bounds what is outstanding to what the
-// fixture's budget admits.
+// Many concurrent requests across two segments: every one becomes durable, and
+// each segment's blocks, cuts and receipts follow call order.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2532,7 +3609,6 @@ seastar::future<> concurrent_pipeline(
                   outcomes.push_back(
                     co_await settle(std::move(staged[i - window]), drive));
               const auto logical = std::uint64_t{100} + i / 2;
-              // Every fifth one is large.
               staged.push_back(
                 co_await client.submit(
                   *targets[i % 2],
@@ -2568,9 +3644,8 @@ seastar::future<> concurrent_pipeline(
       });
 }
 
-// Close while accepted requests wait for a slow WAL flush: close waits for
-// them, every one becomes durable and close succeeds. The caller's
-// environment delays the first WAL flush.
+// Close waits for accepted requests behind a slow WAL flush, and every one
+// becomes durable.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2612,9 +3687,8 @@ seastar::future<> close_during_slow_flush(
 
 #if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION) && !defined(SEASTAR_DEBUG)
 // One allocation failure at the at-th allocation of a request's synchronous
-// path: acceptance, then formation up to the group's task. A rejected request
-// has no effect; an accepted one settles; the owner continues. Returns whether
-// the cut was reached.
+// path: a rejected request has no effect, an accepted one settles. Returns
+// whether the cut was reached.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2690,11 +3764,8 @@ seastar::future<bool> acceptance_allocation_cut(
 }
 #endif
 
-// The environment's stop reaches the WAL owner after a group's positions are
-// admitted but before the WAL accepts it: the group's frozen segment group is
-// dropped unwritten, its requests are not_written with no PREPARE, the
-// segment is fenced as dropped frozen groups require, and the owner refuses
-// later work.
+// Stop after a group's positions are admitted but before the WAL accepts it:
+// the frozen group is dropped unwritten and the segment fenced.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2709,8 +3780,7 @@ seastar::future<> wal_stops_before_acceptance(
   Driver drive,
   Timer& timer) {
 #if !defined(SEASTAR_DEBUG)
-    // Native debug mode preempts at every await, so the synchronous window
-    // this case targets does not exist there.
+    // Native debug mode preempts at every await: no synchronous window there.
     seastar::abort_source wal_stop;
     co_await with_local_append<Clock>(
       files,
@@ -2721,7 +3791,7 @@ seastar::future<> wal_stops_before_acceptance(
       timer,
       {.outstanding = 1,
        .fenced = 1,
-       .tolerate_close = true,
+       .tolerate_close = tolerated_close::any,
        .wal_shutdown = &wal_stop},
       [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
@@ -2765,10 +3835,8 @@ seastar::future<> wal_stops_before_acceptance(
 }
 
 #if !defined(SEASTAR_DEBUG)
-// Close right after a request forms its group, before the group's task has
-// frozen anything: close publishes it and runs the barrier it is owed. Debug
-// mode preempts at every await, so this synchronous window does not exist
-// there.
+// Close right after a request forms its group, before its task froze anything,
+// publishes it and runs its barrier.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2810,9 +3878,8 @@ seastar::future<> close_before_group_runs(
 }
 #endif
 
-// A normal append keeps the exact original identity and rejects sparse,
-// relocated and wrongly routed children with no effect, while the requests
-// around them stay contiguous.
+// A normal append rejects sparse, relocated and wrongly routed children with no
+// effect.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2838,7 +3905,8 @@ seastar::future<> identity_and_rejections(
         -> seastar::future<> {
           caller client{append, budget, work, drive};
           auto input = co_await client.request(child_wire(100));
-          const auto identity = input.batch.info();
+          const auto identity
+            = std::get<encoded_assigned_batch>(input.batch).info();
           const auto first = co_await settle(
             append.append(*targets[0], std::move(input), work), drive);
           const auto& head = durable(first);
@@ -2877,11 +3945,8 @@ seastar::future<> identity_and_rejections(
       });
 }
 
-// A request that would take its segment's forming members past one WAL
-// group waits until a formation takes them, then starts the next group:
-// nothing is refused, and call order holds. A 64-KiB WAL file holds seven
-// of these PREPAREs after its header, and ten are offered while formation
-// is held.
+// A request that would take its segment's forming members past one WAL group
+// waits for a formation; nothing is refused, and call order holds.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2914,17 +3979,22 @@ seastar::future<> full_group_starts_next(
                   offered.push_back(
                     co_await client.submit(
                       *targets[0], valued_wire(logical, 7'000), large_width));
+              // An acceptance may yield before it joins: seven are seen forming
+              // first.
+              for (std::size_t i = 0; i != 7; ++i)
+                  co_await client.accepted(
+                    offered[i], "a request beside a full group was refused");
           }
           std::vector<local_append_receipt> receipts;
-          for (auto& stages : offered) {
-              co_await client.accepted(
-                stages, "a request beside a full group was refused");
-              receipts.push_back(co_await client.durable(stages));
+          for (std::size_t i = 0; i != offered.size(); ++i) {
+              if (i >= 7)
+                  co_await client.accepted(
+                    offered[i], "a request beside a full group was refused");
+              receipts.push_back(co_await client.durable(offered[i]));
           }
           for (std::size_t i = 1; i != receipts.size(); ++i)
               require(
-                receipts[i].block.records.bytes().begin()
-                  >= receipts[i - 1].block.records.bytes().end(),
+                follows(receipts[i - 1], receipts[i]),
                 "requests of consecutive groups lost call order");
           require(
             receipts[6].boundary == receipts[0].boundary
@@ -2933,13 +4003,410 @@ seastar::future<> full_group_starts_next(
       });
 }
 
-// Each segment's portion of a group is placed whole, by its size: a mixed
-// group offers the WAL exactly its small portion's members, in acceptance
-// order, and nothing of its large one, which its segment's barrier alone
-// publishes; a group of large portions writes nothing to the WAL; and a
-// portion holding a large batch with a small one is placed in its segment
-// whole. deterministic is false where I/O may overtake acceptance: then the
-// requests may form more than one group.
+// Acceptance order is per segment: one segment's waiting request does not hold
+// back another's.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> segment_orders_independent(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1, .segments = 2, .wal_capacity = byte_count{64_KiB}},
+      [&](auto& append, auto&, auto&, auto& targets, auto& work)
+        -> seastar::future<> {
+          caller client{append, budget, work, drive};
+          std::vector<local_append_stages> first;
+          std::optional<local_append_stages> other;
+          {
+              const auto held
+                = co_await local_append_test_access::hold_formation(append);
+              // Seven fill the forming set; the eighth waits, holding the
+              // order.
+              for (std::uint64_t logical = 100; logical != 108; ++logical)
+                  first.push_back(
+                    co_await client.submit(
+                      *targets[0], valued_wire(logical, 7'000), large_width));
+              other.emplace(
+                co_await client.submit(*targets[1], child_wire(100, 2)));
+              co_await client.accepted(
+                *other,
+                "a request waited for another segment's acceptance order");
+              require(
+                !first.back().accepted.available(),
+                "a request beside a full forming set was accepted before a "
+                "formation took the set");
+          }
+          std::vector<local_append_receipt> receipts;
+          for (auto& stages : first) {
+              co_await client.accepted(
+                stages, "a request beside a full group was refused");
+              receipts.push_back(co_await client.durable(stages));
+          }
+          static_cast<void>(co_await client.durable(*other));
+          for (std::size_t i = 1; i != receipts.size(); ++i)
+              require(
+                follows(receipts[i - 1], receipts[i]),
+                "a segment's requests lost call order");
+      });
+}
+
+// A slot is not attached again while a request of its detached attachment still
+// holds its order.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> detached_order_holder(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          caller client{append, budget, work, drive};
+          const auto stale = *targets[0];
+          const auto slot = access::slot_of(stale);
+          auto head = co_await access::hold_order(append, stale);
+          take(append.detach(stale));
+          constexpr runtime::monotonic_duration poll{10'000'000};
+          for (std::uint32_t i = 0;
+               i != 1000 && !access::loop_returned(append, slot);
+               ++i)
+              co_await probe(
+                drive, timer, Clock::now().checked_add(poll).value());
+          require(
+            access::loop_returned(append, slot),
+            "a detached attachment's barrier loop did not return");
+          require(
+            !access::slot_free(append, slot),
+            "a slot whose order is held was free for an attach");
+          targets[0] = take(append.attach(*segments[0]));
+          require(
+            access::slot_of(*targets[0]) != slot,
+            "an attach remade the order a detached request still holds");
+          static_cast<void>(
+            durable(co_await client.settle(*targets[0], child_wire(100))));
+          head.reset();
+          require(
+            access::slot_free(append, slot),
+            "a slot stayed taken after its last order holder left");
+          require(
+            access::order_units(append, access::slot_of(*targets[0])) == 1,
+            "an attachment's order has other than one unit when idle");
+      });
+}
+
+// Admission units are taken in arrival order from the owner's queues, never
+// from a budget; an aborted wait leaves every unit free.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> admission_units_in_order(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    constexpr std::uint32_t requests = 4;
+    constexpr byte_count family{4_MiB};
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.requests = requests, .admission = family},
+      [&](auto& append, auto&, auto&, auto&, auto&) -> seastar::future<> {
+          using access = local_append_test_access;
+          seastar::abort_source never;
+          const auto above = co_await drive.lifecycle(
+            append.admit(byte_count{family.value() + 1}, never));
+          require(
+            !above && above.error().code() == errc::resource_exhausted,
+            "a charge above the family was not refused at once");
+          std::optional<append_units> first{
+            take(co_await drive.lifecycle(append.admit(family, never)))};
+          // Each wait queued before the next is made.
+          const auto queued = [&append](std::size_t count) {
+              return yield_until(
+                [&append, count] {
+                    return access::admission_waiters(append) == count;
+                },
+                "an admission never queued for bytes");
+          };
+          auto second = append.admit(family, never);
+          co_await queued(1);
+          auto third = append.admit(byte_count{1}, never);
+          co_await queued(2);
+          seastar::abort_source given_up;
+          auto fourth = append.admit(byte_count{1}, given_up);
+          co_await queued(3);
+          require(
+            !second.available() && !third.available() && !fourth.available(),
+            "a request took units the family did not have");
+          // Nothing waits on the budget's semaphores.
+          require(
+            budget.try_reserve(byte_count{4_KiB}).has_value(),
+            "an admission waiter kept the budget from admitting");
+          given_up.request_abort();
+          const auto aborted = co_await drive.lifecycle(std::move(fourth));
+          require(
+            !aborted && aborted.error().code() == errc::aborted,
+            "an aborted admission did not end");
+          first.reset();
+          std::optional<append_units> granted{
+            take(co_await drive.lifecycle(std::move(second)))};
+          require(
+            access::admission_free(append)
+              == std::pair<std::size_t, std::size_t>{requests - 2, 0},
+            "units were not granted in arrival order");
+          granted.reset();
+          static_cast<void>(take(co_await drive.lifecycle(std::move(third))));
+          require(
+            access::admission_free(append)
+              == std::pair<std::size_t, std::size_t>{requests, family.value()},
+            "an aborted or completed admission kept units");
+          std::vector<append_units> each;
+          for (std::uint32_t i = 0; i != requests; ++i)
+              each.push_back(take(
+                co_await drive.lifecycle(append.admit(byte_count{1}, never))));
+          auto beyond = append.admit(byte_count{1}, never);
+          for (std::uint32_t i = 0; i != 100; ++i)
+              co_await seastar::yield();
+          require(
+            !beyond.available(),
+            "a request was admitted beyond the request bound");
+          each.pop_back();
+          static_cast<void>(take(co_await drive.lifecycle(std::move(beyond))));
+      });
+}
+
+// A request's units are returned when the last share of its backing is dropped,
+// or at once when it is refused.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> admission_units_follow_backing(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    constexpr std::uint32_t requests = 4;
+    constexpr byte_count family{4_MiB};
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.requests = requests, .admission = family},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          caller client{append, budget, work, drive};
+          seastar::abort_source never;
+          const auto all_free = std::pair<std::size_t, std::size_t>{
+            requests, family.value()};
+          auto short_of = co_await client.request(child_wire(100));
+          const auto charge = take(
+            append.request_charge(*targets[0], short_of));
+          require(
+            charge.value() > short_of.backing.bytes().value(),
+            "a request charges no more than its backing");
+          short_of.units = take(
+            co_await drive.lifecycle(
+              append.admit(byte_count{charge.value() - 1}, never)));
+          co_await client.refused(
+            append.append(*targets[0], std::move(short_of), work),
+            errc::invalid_argument);
+          require(
+            access::admission_free(append) == all_free,
+            "a refused request kept its units");
+          auto held = co_await client.request(child_wire(100));
+          held.units = take(
+            co_await drive.lifecycle(append.admit(charge, never)));
+          std::optional<workload_reservation> share{held.backing.share()};
+          static_cast<void>(durable(
+            co_await settle(
+              append.append(*targets[0], std::move(held), work), drive)));
+          co_await retired<Clock>(append, *segments[0], drive, timer);
+          require(
+            access::admission_free(append)
+              == std::pair<
+                std::size_t,
+                std::size_t>{requests - 1, family.value() - charge.value()},
+            "units were returned while a share of the backing lived");
+          share.reset();
+          constexpr runtime::monotonic_duration poll{10'000'000};
+          for (std::uint32_t i = 0;
+               i != 100 && access::admission_free(append) != all_free;
+               ++i)
+              co_await probe(
+                drive, timer, Clock::now().checked_add(poll).value());
+          require(
+            access::admission_free(append) == all_free,
+            "units outlived the last share of the backing");
+      });
+}
+
+// A start refuses an admission family the budget cannot hold beside every
+// role's reservations, summed, naming the limit and what it would need.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> admission_start_checked(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {},
+      [&](
+        auto& append, auto& writer, auto&, auto&, auto&) -> seastar::future<> {
+          using append_type = std::remove_reference_t<decltype(append)>;
+          auto& commit = local_append_test_access::commit(append);
+          const auto limit = budget.limits().bytes.value();
+          local_append_config config;
+          config.maximum_segments = 4;
+          config.maximum_requests = 2;
+          config.writers.working_bytes = byte_count{1_MiB};
+          const auto made = [&](std::uint64_t family) {
+              config.admission_bytes = byte_count{family};
+              return append_type::make(budget, commit, writer, config);
+          };
+          const auto closed = [&](auto owner) -> seastar::future<> {
+              take(co_await drive.lifecycle(owner->close()));
+          };
+          const auto used = budget.snapshot().bytes;
+          const auto refused = made(limit);
+          require(
+            !refused && refused.error().code() == errc::resource_exhausted,
+            "a family above the budget was not refused");
+          const auto need = named(
+            refused.error(), runtime::operation_context_key::actual);
+          require(
+            named(refused.error(), runtime::operation_context_key::limit)
+                == limit
+              && need && *need > limit,
+            "a refused family did not name the budget's limit and its need");
+          const auto base = *need - limit;
+          const auto largest = limit - base;
+          auto held = made(largest);
+          require(
+            held.has_value(),
+            "the largest family the budget holds was refused");
+          co_await closed(std::move(*held));
+          const auto over = made(largest + 1);
+          require(
+            !over && over.error().code() == errc::resource_exhausted,
+            "a family one byte above what the budget holds was accepted");
+          // Two requests more add one group charge of each role: a role left
+          // out of the sum, or not counted per group, is seen.
+          const auto writers = take(
+            append_type::segment_type::group_charge(budget, config.writers));
+          const auto wal = take(writer.group_charge());
+          const auto committed = take(commit.group_charge());
+          require(
+            writers.value() != 0 && wal.value() != 0 && committed.value() != 0,
+            "a role draws nothing for a group");
+          const auto per_group = writers.value() + wal.value()
+                                 + committed.value();
+          require(
+            base - used >= config.maximum_requests * per_group,
+            "a start's need left out a role's group charges");
+          const auto need_for = [&](std::uint32_t requests) {
+              config.maximum_requests = requests;
+              const auto refusal = made(limit);
+              require(
+                !refusal && refusal.error().code() == errc::resource_exhausted,
+                "a family above the budget was not refused");
+              const auto named_need = named(
+                refusal.error(), runtime::operation_context_key::actual);
+              require(named_need.has_value(), "a refusal named no need");
+              return *named_need;
+          };
+          const auto two = need_for(2);
+          const auto four = need_for(4);
+          const auto added = four - two;
+          std::printf(
+            "two requests more add %" PRIu64 " bytes to a start's need; "
+            "two groups of every role are %" PRIu64 " (writers %" PRIu64
+            ", WAL %" PRIu64 ", commit %" PRIu64 ")\n",
+            added,
+            2 * per_group,
+            writers.value(),
+            wal.value(),
+            committed.value());
+          require(
+            four > two && added >= 2 * per_group,
+            "two requests more did not add two groups of every role's "
+            "charges");
+          for (const auto role : {writers, wal, committed})
+              require(
+                added - 2 * per_group < 2 * role.value(),
+                "two requests more added as much as a role's two groups "
+                "beside the roles' charges");
+          config.maximum_requests = 32;
+          const auto tasks = made(1_MiB);
+          require(
+            !tasks && tasks.error().code() == errc::resource_exhausted
+              && named(tasks.error(), runtime::operation_context_key::limit)
+                   == budget.limits().tasks,
+            "a start whose budget lacks the task units was not refused");
+      });
+}
+
+// Each segment's portion of a group is placed whole, by its size: the WAL is
+// offered only small portions' members.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2966,9 +4433,15 @@ seastar::future<> placement_by_size(
         -> seastar::future<> {
           caller client{append, budget, work, drive};
           const auto other = segments[1]->progress()->reserved;
+          const auto unfrozen = segments[0]->progress()->reserved;
           // A blocker holds the WAL, so the next three form one group.
           auto blocker = co_await client.accept(
             *targets[0], child_wire(100), "blocking request rejected");
+          co_await yield_until(
+            [&segments, &unfrozen] {
+                return !(segments[0]->progress()->reserved == unfrozen);
+            },
+            "the blocking request's group never froze");
           const std::array wires{
             child_wire(101), valued_wire(100, large_value, 2), child_wire(102)};
           const std::array<std::uint32_t, 3> owners{0, 1, 0};
@@ -2996,8 +4469,8 @@ seastar::future<> placement_by_size(
               && b1.segment->boundary().end().bytes >= b1.boundary.end().bytes,
             "a group's portions were not placed by their size");
           co_await covered<Clock>(append, drive, timer);
-          // After the blocker's PREPARE only A1 and A2, back to back, and
-          // nothing names segment 2.
+          // After the blocker's PREPARE only A1 and A2; nothing names segment
+          // 2.
           const auto incarnation = writer.prepared_head()->incarnation;
           const auto stored = co_await read_wal(
             files, spec, incarnation, drive);
@@ -3041,8 +4514,7 @@ seastar::future<> placement_by_size(
               && writer.progress()->reserved == reserved,
             "a group of large portions reached the WAL");
 
-          // A small batch and a large one in one forming set, held behind
-          // a blocker: its portion is placed in its segment whole.
+          // A mixed portion in one forming set is placed in its segment whole.
           auto holding = co_await client.accept(
             *targets[0], child_wire(103), "blocking request rejected");
           auto small = co_await client.submit(*targets[1], child_wire(102, 2));
@@ -3064,10 +4536,7 @@ seastar::future<> placement_by_size(
       });
 }
 
-// What one threshold made of the same requests: each result's placement,
-// each segment's reported prefix, both segments' bytes, and the WAL groups
-// accepted; what the owner counted, and the flushes of both segments' data
-// files while the requests ran, where the backend counts them.
+// What one threshold made of the same requests.
 struct placement_trace final {
     std::vector<local_append_placement> placements;
     std::array<std::optional<local_reported_boundary>, 2> reported;
@@ -3084,10 +4553,8 @@ struct uncounted_flushes final {
     }
 };
 
-// The same requests at a threshold: small and large ones in both segments,
-// each waited for until every barrier it is owed has run. Results, reported
-// prefixes and segment bytes must not depend on the threshold, which only
-// chooses each portion's place.
+// Results, reported prefixes and segment bytes must not depend on the
+// threshold.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3150,12 +4617,8 @@ seastar::future<placement_trace> placement_run(
     co_return trace;
 }
 
-// Runs one of placement_run's requests at three thresholds, each through
-// run(threshold): every portion in its segment, by size, every one in the
-// WAL. They agree on everything but placement, and only the WAL-placed
-// portions reach the WAL. With nothing held they agree on every byte too;
-// with a hold, the held portions share footers, so they agree on the
-// records each reported prefix covers.
+// Runs placement_run's requests at three thresholds: they agree on everything
+// but placement.
 template<typename Run>
 seastar::future<> placement_ends(Run run, bool held = false) {
     const auto segment = co_await run(byte_count{0});
@@ -3189,10 +4652,8 @@ seastar::future<> placement_ends(Run run, bool held = false) {
       segment.wal_groups == 0 && !segment.wal_written && middle.wal_groups == 3
         && logged.wal_groups == 6,
       "a portion placed in its segment reached the WAL");
-    // Each portion became durable in its segment by one barrier: the one its
-    // result waited for when it was placed there, a sync when it was placed
-    // in the WAL. So every threshold flushes the segments as often, and none
-    // but zero runs a barrier its result waits for.
+    // Each portion became durable in its segment by one barrier, so every
+    // threshold flushes the segments as often.
     constexpr auto wal = static_cast<std::size_t>(local_append_placement::wal);
     constexpr auto in_segment = static_cast<std::size_t>(
       local_append_placement::segment);
@@ -3217,16 +4678,8 @@ seastar::future<> placement_ends(Run run, bool held = false) {
     }
 }
 
-// Results publish in their segment's file order, whichever barrier makes
-// each durable. S1 (small), L (large) and S2 (small) are each their own
-// group in one segment. With the WAL slow, L's segment barrier also covers
-// S1 and publishes it while S1's WAL barrier is still pending; S2, which
-// waits for the WAL, is not published. With the segment slow, S1 is
-// published by its WAL barrier, and S2 waits behind L although its own WAL
-// barrier has passed. The caller's environment delays the slow file's
-// first flush by a second. With a hold, S1 is held in its segment, and L is
-// frozen after a footer of S1's run's own, which L's write and barrier
-// carry.
+// Results publish in their segment's file order, whichever barrier makes each
+// durable.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3359,16 +4812,9 @@ seastar::future<> file_order_publication(
                       });
 }
 
-// WAL-placed groups held in their segment. Each request is published by its
-// WAL barrier while its segment writes and syncs nothing: the reported
-// prefix advances, readers are told so, and the newest durable footer
-// stays. A sync asked of the attachment closes the run with one footer,
-// writes it and syncs it once: that footer then covers every reported
-// request, whose blocks lie back to back from the data start, and the
-// obligations close. Requests held again lie back to back from that
-// footer's end, are synced by a quiesce, and the attachment detaches with a
-// footer covering everything reported.
-// `flushes` counts a file's flushes where the backend can.
+// WAL-placed groups held in their segment: each is published by its WAL
+// barrier, and a sync closes the run with one footer that covers every reported
+// request.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3401,7 +4847,6 @@ seastar::future<> held_until_synced(
           const auto before = flushes(path);
           std::vector<std::string> wires;
           std::vector<local_append_receipt> receipts;
-          // Where the next held block begins, once a block was held.
           std::optional<runtime::file_position> follows;
           const auto held = [&](std::uint64_t logical) -> seastar::future<> {
               wires.push_back(child_wire(logical));
@@ -3431,8 +4876,7 @@ seastar::future<> held_until_synced(
                   && open.size() == 1 && open[0].pending == 4,
                 "a held run was written, synced or discharged with no sync "
                 "asked for");
-              // One run holds the four, reported past every durable footer
-              // and kept in the head alone.
+              // One run holds the four, reported past every durable footer.
               const auto counted = append.statistics();
               require(
                 counted.held_portions == 4 && counted.held_runs == 1
@@ -3493,11 +4937,8 @@ seastar::future<> held_until_synced(
       });
 }
 
-// The WAL moving to a new file syncs exactly the segments whose WAL-placed
-// groups the file left behind still holds, once each; one that only wrote
-// into the new head is not synced.
-// Two PREPAREs fill a file here. `flushes` counts a file's flushes where the
-// backend can.
+// The WAL moving to a new file syncs exactly the segments whose groups the file
+// left behind still holds, once each.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3531,7 +4972,6 @@ seastar::future<> rotation_syncs(
                        ? std::nullopt
                        : std::optional{*flushes(paths[i]) - *before[i]};
           };
-          // Settles until every sync asked for has run.
           const auto settled = [&]() -> seastar::future<> {
               constexpr runtime::monotonic_duration poll{10'000'000};
               for (int i = 0; i != 100; ++i)
@@ -3559,8 +4999,7 @@ seastar::future<> rotation_syncs(
                   && open[0].segment == context(2) && open[0].wal == second,
                 "a rotation did not sync exactly the segment the closed file "
                 "held, once");
-              // One round asked one sync, and the barrier it ran was that
-              // sync: no result waited for a barrier.
+              // One round asked one sync; no result waited for a barrier.
               const auto counted = append.statistics();
               require(
                 counted.sync_rounds == 1 && counted.round_syncs == 1
@@ -3570,32 +5009,33 @@ seastar::future<> rotation_syncs(
           // Both segments write into the second file; the third syncs both.
           const auto a3 = durable(
             co_await client.settle(*targets[0], child_wire(102)));
-          static_cast<void>(
-            durable(co_await client.settle(*targets[1], child_wire(101, 2))));
+          const auto b3 = durable(
+            co_await client.settle(*targets[1], child_wire(101, 2)));
           co_await settled();
+          // The sync asked of B covers its group in the closed file, and maybe
+          // its head group too.
+          const auto reached = segments[1]->progress()->durable;
+          const bool past = reached == b3.boundary.end();
           require(
             writer.statistics().rotations == 2
               && segments[0]->progress()->durable == a3.boundary.end()
-              && segments[1]->progress()->durable == b.boundary.end()
+              && (reached == b.boundary.end() || past)
               && (!synced(0) || *synced(0) == 2)
               && (!synced(1) || *synced(1) == 1) && append.reclaimable(second),
             "a rotation did not sync each segment the closed file held once");
-          // B's last group went to the head, which no rotation has left:
-          // it alone keeps a WAL file, the head.
+          // Unless the sync reached B's head group, the head alone keeps a WAL
+          // file.
           const auto counted = append.statistics();
           require(
             counted.sync_rounds == 2 && counted.round_syncs == 3
               && counted.syncs == 3 && counted.barriers == 0
-              && counted.unsynced_files == 1,
+              && counted.unsynced_files == (past ? 0U : 1U),
             "the owner's counts disagree with the rotations' syncs");
       });
 }
 
-// Held runs give their memory back under pressure instead of refusing for
-// good. A request refused for memory while a run is held has the held runs
-// written, a sync then settles through the footer that closed them, and the
-// next one finds the memory; with nothing held the refusal stands. The run
-// holds up to 4 MiB, which its opening reserves.
+// Held runs give their memory back under pressure: a request refused for memory
+// has the held runs written, and the next finds the memory.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3625,8 +5065,7 @@ seastar::future<> pressure_releases_holds(
             durable(co_await client.settle(*targets[0], child_wire(100))));
           require(
             segment.held().value() != 0, "the first request was not held");
-          // The children of the next requests are charged before memory is
-          // squeezed.
+          // Children are charged before memory is squeezed.
           std::vector<local_append_request> requests;
           for (std::uint64_t logical : {101U, 101U, 102U, 102U})
               requests.push_back(co_await client.request(child_wire(logical)));
@@ -3679,8 +5118,7 @@ seastar::future<> pressure_releases_holds(
             co_await settle(
               append.append(*targets[0], std::move(requests[1]), work),
               drive)));
-          // Nothing left to release: the memory is taken again and the
-          // refusal stands.
+          // Nothing left to release: the refusal stands.
           take(co_await drive.lifecycle(append.sync(*targets[0])));
           take(co_await drive.lifecycle(segment.digest_caught_up()));
           squeezed();
@@ -3692,14 +5130,7 @@ seastar::future<> pressure_releases_holds(
       });
 }
 
-// A rotation syncs as many segments at once as the owner lets. Both
-// segments wrote into the first file; the second request of the first
-// segment moves the WAL on, which asks both for a sync. The caller's
-// environment delays each segment's first flush by a second, so half a
-// second later exactly as many syncs have started as the owner lets and
-// none has finished, whichever segment took the first turn; a sync that
-// waited for its turn runs after. Two PREPAREs fill a file. `flushes`
-// counts a file's flushes.
+// A rotation syncs as many segments at once as the owner lets.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3730,7 +5161,6 @@ seastar::future<> sync_limit(
       [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
-          // The flushes both segments have started.
           const auto started = [&] {
               return flushes(segment_path(spec, 1)).value()
                      + flushes(segment_path(spec, 2)).value();
@@ -3757,5 +5187,1853 @@ seastar::future<> sync_limit(
             "a sync that waited for its turn did not run");
       });
 }
+
+// The fixture child of `logical` assigned at `base` instead: its span moved,
+// its checksums repaired; its digest does not cover the span.
+inline std::string
+child_assigned_at(std::uint64_t logical, std::uint64_t base) {
+    auto child = child_wire(logical);
+    put(child, 32 + 168, base, 8);
+    put(child, 32 + 176, base + 1, 8);
+    repair(child);
+    return child;
+}
+
+// The submission of an assigned fixture child, verified whole, as a range
+// hands storage a batch for it to assign.
+inline seastar::future<model::verified_submitted_envelope> verified_submission(
+  const std::string& assigned,
+  codec::cooperative_work& work,
+  std::size_t width = 67) {
+    auto raw = co_await installation::buffer_async(
+      submitted_of(assigned), width);
+    auto verified = co_await model::verify_submitted_envelope(
+      std::move(raw), batch_expected(), budget(), work);
+    require(verified.has_value(), "a fixture submission was not verified");
+    co_return std::move(*verified);
+}
+// What acceptance makes of the submission of `assigned` where the child
+// begins: the child, assigned in place.
+inline seastar::future<encoded_assigned_batch> assigned_twin(
+  const std::string& assigned,
+  codec::cooperative_work& work,
+  std::size_t width = 67) {
+    auto made = assign_encoded_batch_in_place(
+      co_await verified_submission(assigned, work, width),
+      model::range_logical_end{get(assigned, 32 + 168, 8)},
+      child_binding(get(assigned, 32 + 96, 8)),
+      work.policy());
+    require(made.has_value(), "a fixture submission was not assigned");
+    co_return std::move(*made);
+}
+// A request of the submission of `assigned`, whose backing covers the
+// assigned form its twin shows.
+template<typename Budget>
+seastar::future<local_append_request> submission(
+  std::string assigned,
+  Budget& resources,
+  codec::cooperative_work& work,
+  std::size_t width = 67) {
+    const auto twin = co_await assigned_twin(assigned, work, width);
+    auto backing = take(resources.try_reserve_buffer(twin.bytes()));
+    co_return local_append_request{
+      local_append_submission{
+        co_await verified_submission(assigned, work, width),
+        child_binding(get(assigned, 32 + 96, 8))},
+      std::move(backing),
+      batch_expected(),
+      routing(),
+      request_time,
+      {}};
+}
+// What the submission of `assigned` charges when appended to `target`: its
+// twin's charge.
+template<typename Append, typename Budget>
+seastar::future<byte_count> submission_charge(
+  Append& append,
+  local_append_target target,
+  std::string assigned,
+  Budget& resources,
+  codec::cooperative_work& work,
+  std::size_t width = 67) {
+    auto twin = co_await assigned_twin(assigned, work, width);
+    auto backing = take(resources.try_reserve_buffer(twin.bytes()));
+    const local_append_request priced{
+      std::move(twin),
+      std::move(backing),
+      batch_expected(),
+      routing(),
+      request_time,
+      {}};
+    co_return take(append.request_charge(target, priced));
+}
+// A case's caller of requests holding units, each costing `charge`.
+template<typename Append, typename Driver>
+struct holder final {
+    Append& append;
+    workload_budget& budget;
+    codec::cooperative_work& work;
+    Driver drive;
+    byte_count charge;
+
+    seastar::future<local_append_request>
+    request(std::string assigned, std::size_t width = 67) {
+        seastar::abort_source never;
+        auto made = co_await submission(
+          std::move(assigned), budget, work, width);
+        made.units = take(
+          co_await drive.lifecycle(append.admit(charge, never)));
+        co_return made;
+    }
+    // Submitted, accepted and settled durable.
+    seastar::future<local_append_receipt>
+    settle(local_append_target target, std::string assigned) {
+        co_return local_append_contract::durable(
+          co_await local_append_contract::settle(
+            append.append(target, co_await request(std::move(assigned)), work),
+            drive));
+    }
+};
+// The units a case's requests take, and the family that holds `count` of them.
+template<typename Append, typename Budget>
+seastar::future<byte_count> holder_charge(
+  Append& append,
+  local_append_target target,
+  Budget& resources,
+  codec::cooperative_work& work,
+  std::uint32_t count,
+  byte_count family) {
+    const auto charge = co_await submission_charge(
+      append, target, child_wire(100), resources, work);
+    if (count * charge.value() > family.value())
+        throw std::runtime_error(
+          "the admission family of " + std::to_string(family.value())
+          + " bytes holds fewer than " + std::to_string(count) + " requests of "
+          + std::to_string(charge.value()));
+    co_return charge;
+}
+
+// Storage assigns: queued submissions are each assigned where the segment's
+// records end, in call order and with no gap; one aborted while it waits moves
+// nothing.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> submissions_assigned_in_order(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  std::uint32_t count,
+  std::uint32_t aborted,
+  byte_count family) {
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.requests = count, .admission = family},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, count, family)};
+          std::vector<local_append_request> requests;
+          for (std::uint32_t i = 0; i != count; ++i)
+              requests.push_back(co_await client.request(child_wire(100 + i)));
+          const auto empty = segments[0]->progress()->reserved;
+          seastar::abort_source never, given_up;
+          // One account per request in flight.
+          std::vector<std::unique_ptr<codec::cooperative_work>> accounts;
+          std::vector<local_append_interest_stages> offered;
+          {
+              const auto head = co_await access::hold_order(
+                append, *targets[0]);
+              for (std::uint32_t i = 0; i != count; ++i) {
+                  accounts.push_back(
+                    std::make_unique<codec::cooperative_work>(
+                      work.policy(), never));
+                  offered.push_back(append.append(
+                    *targets[0],
+                    std::move(requests[i]),
+                    *accounts.back(),
+                    i == aborted ? given_up : never));
+              }
+              co_await yield_until(
+                [&] {
+                    return access::order_waiters(append, *targets[0]) == count;
+                },
+                "the requests did not wait for their segment's order");
+              given_up.request_abort();
+              co_await yield_until(
+                [&] { return offered[aborted].accepted.available(); },
+                "an aborted request was not refused at once");
+              require(
+                segments[0]->progress()->reserved == empty
+                  && access::order_waiters(append, *targets[0]) == count - 1,
+                "an aborted request moved its segment's end or another's "
+                "turn");
+          }
+          std::uint64_t next = 100;
+          std::vector<local_append_receipt> receipts;
+          for (std::uint32_t i = 0; i != count; ++i) {
+              auto decision = co_await drive.lifecycle(
+                std::move(offered[i].accepted));
+              auto outcome = co_await drive.lifecycle(
+                std::move(offered[i].result));
+              if (i == aborted) {
+                  require(
+                    !decision.accepted() && decision.failure.error()
+                      && decision.failure.error()->code() == errc::aborted
+                      && outcome
+                      && outcome->status == local_append_status::not_written,
+                    "a request aborted in its order was not refused");
+                  continue;
+              }
+              require(
+                decision.accepted() && outcome.has_value(),
+                "a submission holding units was refused");
+              receipts.push_back(durable(*outcome));
+              const auto& span = receipts.back().batch.context.logical_span();
+              require(
+                decision.span == span
+                  && span.begin() == model::range_logical_end{next}
+                  && span.end() == model::range_logical_end{next + 1}
+                  && receipts.back()
+                         .batch.context.submitted()
+                         .id()
+                         .sequence()
+                         .value()
+                       == i + 1,
+                "submissions were not assigned in call order with no gap");
+              ++next;
+          }
+          require(
+            segments[0]->progress()->reserved.logical
+              == model::range_logical_end{next},
+            "the segment's end is not where its last submission ends");
+          // Each stored block is its child assigned at its place, byte for
+          // byte.
+          co_await covered<Clock>(append, drive, timer);
+          const auto data = co_await read_segment(files, spec, 1, drive);
+          for (const auto& receipt : receipts) {
+              const auto at = receipt.block.records.bytes().begin().value();
+              const auto expected = block_at(
+                child_assigned_at(
+                  99
+                    + receipt.batch.context.submitted().id().sequence().value(),
+                  receipt.batch.context.logical_span().begin().value()),
+                1,
+                receipt.block,
+                8192,
+                receipt.stamps);
+              require(
+                data.substr(at, expected.size()) == expected,
+                "a stored block is not its child assigned at its place");
+          }
+      });
+}
+
+// One submission holding units is stored byte for byte as its child assigned
+// where its segment's records end.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> submission_stored_as_its_child(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    constexpr byte_count family{4_MiB};
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.requests = 4, .admission = family},
+      [&](auto& append, auto& writer, auto&, auto& targets, auto& work)
+        -> seastar::future<> {
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, 1, family)};
+          const auto wal_start = writer.progress()->reserved;
+          const auto wire = child_wire(100);
+          const auto receipt = co_await client.settle(*targets[0], wire);
+          co_await covered<Clock>(append, drive, timer);
+          const auto incarnation = writer.prepared_head()->incarnation;
+          const auto stored = co_await read_wal(
+            files, spec, incarnation, drive);
+          const auto expected = prepare_at(
+            wire, incarnation, wal_start.position().value(), 1, receipt.block);
+          require(
+            stored.substr(wal_start.position().value(), expected.size())
+              == expected,
+            "a submission's PREPARE is not its child's at its place");
+          const auto data = co_await read_segment(files, spec, 1, drive);
+          const auto placed = block_at(wire, 1, receipt.block);
+          require(
+            data.substr(
+              receipt.block.records.bytes().begin().value(), placed.size())
+              == placed,
+            "a submission's block is not its child's at its place");
+      });
+}
+
+// Requests holding units wait in arrival order for a forming place and are
+// never refused for one; one that gives up leaves everything free.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> holders_wait_for_places(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  byte_count family) {
+    constexpr std::uint32_t places = maximum_wal_group_members;
+    constexpr std::uint32_t count = places + 3;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.segments = 2, .requests = count, .admission = family},
+      [&](auto& append, auto&, auto&, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, count, family)};
+          seastar::abort_source never, given_up;
+          std::vector<local_append_stages> first;
+          auto formation = co_await access::hold_formation(append);
+          for (std::uint32_t i = 0; i != places; ++i) {
+              first.push_back(append.append(
+                *targets[0],
+                co_await client.request(child_wire(100 + i)),
+                work));
+              co_await require_accepted(first.back(), drive);
+          }
+          require(
+            access::places(append) == std::pair<std::size_t, std::size_t>{0, 0},
+            "the forming members did not hold every place");
+          // A request of the second segment waits for a place, and the next
+          // of that segment for its order behind it; one of the first then
+          // waits for a place after it.
+          codec::cooperative_work second_work{work.policy(), never};
+          codec::cooperative_work third_work{work.policy(), never};
+          codec::cooperative_work fourth_work{work.policy(), never};
+          auto gives_up = append.append(
+            *targets[1],
+            co_await client.request(child_wire(100, 2)),
+            second_work,
+            given_up);
+          co_await yield_until(
+            [&] { return access::places(append).second == 1; },
+            "a request without a place did not wait for one");
+          auto later = append.append(
+            *targets[1],
+            co_await client.request(child_wire(101, 2)),
+            third_work,
+            never);
+          auto next = append.append(
+            *targets[0],
+            co_await client.request(child_wire(100 + places)),
+            fourth_work,
+            never);
+          co_await yield_until(
+            [&] {
+                return access::places(append).second == 2
+                       && access::order_waiters(append, *targets[1]) == 1;
+            },
+            "requests without a place or their order did not wait");
+          const auto taken = access::admission_free(append);
+          given_up.request_abort();
+          const auto refused = co_await drive.lifecycle(
+            std::move(gives_up.accepted));
+          require(
+            !refused.accepted() && refused.failure.error()
+              && refused.failure.error()->code() == errc::aborted,
+            "a request that gave up waiting for a place was not refused");
+          static_cast<void>(
+            co_await drive.lifecycle(std::move(gives_up.result)));
+          co_await yield_until(
+            [&] { return access::places(append).second == 2; },
+            "a request that gave up stayed in the places' queue");
+          require(
+            access::places(append).first == 0
+              && access::admission_free(append).first == taken.first + 1,
+            "a request that gave up kept a place or its units");
+          formation.return_all();
+          for (auto& stages : first)
+              static_cast<void>(co_await durable_result(stages, drive));
+          for (auto* stages : {&later, &next}) {
+              const auto decision = co_await drive.lifecycle(
+                std::move(stages->accepted));
+              require(
+                decision.accepted(),
+                "a request that waited for a place was refused");
+          }
+          auto outcome = co_await drive.lifecycle(std::move(later.result));
+          require(
+            outcome
+              && durable(*outcome).batch.context.logical_span().begin()
+                   == model::range_logical_end{100},
+            "the second segment's request did not take its first place");
+          outcome = co_await drive.lifecycle(std::move(next.result));
+          require(
+            outcome
+              && durable(*outcome).batch.context.logical_span().begin()
+                   == model::range_logical_end{100 + places},
+            "the first segment's request did not follow its forming members");
+      });
+}
+
+// A forming set holding a request with units fails before its group freezes:
+// the attachment refuses every later request with that failure.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> unfrozen_failure_latches(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    constexpr byte_count family{4_MiB};
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.requests = 6, .admission = family},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, 3, family)};
+          auto first = co_await client.request(child_wire(100));
+          first.append_time = runtime::wall_time{10};
+          static_cast<void>(durable(
+            co_await settle(
+              append.append(*targets[0], std::move(first), work), drive)));
+          const auto end = segments[0]->progress()->reserved;
+          const auto prefix = take(append.reported(*targets[0]));
+          auto formation = co_await access::hold_formation(append);
+          auto late = co_await client.request(child_wire(101));
+          late.append_time = runtime::wall_time{5};
+          auto failing = append.append(*targets[0], std::move(late), work);
+          static_cast<void>(
+            co_await drive.lifecycle(std::move(failing.accepted)));
+          auto waiting = [&]() -> seastar::future<local_append_stages> {
+              const auto head = co_await access::hold_order(
+                append, *targets[0]);
+              auto stages = append.append(
+                *targets[0], co_await client.request(child_wire(102)), work);
+              co_await yield_until(
+                [&] { return access::order_waiters(append, *targets[0]) == 1; },
+                "a request did not wait for its segment's order");
+              formation.return_all();
+              const auto failed = co_await drive.lifecycle(
+                std::move(failing.result));
+              require(
+                failed.status == local_append_status::not_written
+                  && failed.failure.error()
+                  && failed.failure.error()->code() == errc::invalid_argument
+                  && access::latched(append, *targets[0]),
+                "a failed forming set did not latch its attachment");
+              co_return stages;
+          };
+          constexpr auto latched = errc::invalid_argument;
+          require(
+            co_await refused_with(co_await waiting(), drive, latched),
+            "the request waiting behind a failed set was not refused with "
+            "its failure");
+          require(
+            co_await refused_with(
+              append.append(
+                *targets[0], co_await client.request(child_wire(102)), work),
+              drive,
+              latched),
+            "a later request holding units was accepted after the latch");
+          caller plain{append, budget, work, drive};
+          require(
+            co_await refused_with(
+              co_await plain.submit(*targets[0], child_wire(101)),
+              drive,
+              latched),
+            "a later request without units was accepted after the latch");
+          co_await covered<Clock>(append, drive, timer);
+          require(
+            segments[0]->progress()->reserved == end
+              && take(append.reported(*targets[0])) == prefix,
+            "a latched attachment assigned or reported more");
+      });
+}
+
+// Pressure with nothing in flight leaves a set of requests holding units
+// forming; formation is retried from the shard's deadlines and the request
+// becomes durable.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> pressure_keeps_holders_forming(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    constexpr byte_count family{4_MiB};
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1, .requests = 4, .admission = family},
+      [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, 3, family)};
+          const auto head = co_await client.settle(
+            *targets[0], child_wire(100));
+          co_await retired<Clock>(append, *segments[0], drive, timer);
+          auto formation = co_await local_append_test_access::hold_formation(
+            append);
+          auto waiting = append.append(
+            *targets[0], co_await client.request(child_wire(101)), work);
+          co_await require_accepted(waiting, drive);
+          // The budget's room left below what the WAL admission's execution
+          // allowance takes.
+          const auto used = budget.snapshot().bytes;
+          const auto overhead = take(budget.reservation_charge(byte_count{}));
+          std::optional<workload_reservation> squeeze{take(budget.try_reserve(
+            byte_count{
+              budget.limits().bytes.value() - used - 16_KiB
+              - overhead.value()}))};
+          require(
+            !budget.try_reserve(writer.child_limits().execution_bytes),
+            "fixture could not create WAL-side pressure");
+          formation.return_all();
+          constexpr runtime::monotonic_duration poll{10'000'000};
+          for (std::uint32_t i = 0; i != 20; ++i)
+              co_await probe(
+                drive, timer, Clock::now().checked_add(poll).value());
+          require(
+            !waiting.result.available() && append.forming() == 1
+              && segments[0]->progress()->reserved == head.boundary.end()
+              && !segments[0]->failure().failed(),
+            "pressure failed or froze a request holding units");
+          // Nothing this owner sees frees the room: formation reruns from
+          // deadlines.
+          squeeze.reset();
+          for (std::uint32_t i = 0; i != 100 && !waiting.result.available();
+               ++i)
+              co_await probe(
+                drive, timer, Clock::now().checked_add(poll).value());
+          require(
+            waiting.result.available(),
+            "a request kept forming by pressure waited for a new acceptance "
+            "once the pressure was released");
+          const auto kept = durable(
+            co_await drive.lifecycle(std::move(waiting.result)));
+          const auto next = co_await client.settle(
+            *targets[0], child_wire(102));
+          require(
+            kept.block.records.bytes().begin() == head.boundary.end().bytes
+              && kept.batch.context.logical_span().begin()
+                   == model::range_logical_end{101}
+              && next.batch.context.logical_span().begin()
+                   == model::range_logical_end{102},
+            "a request kept forming under pressure left a hole");
+      });
+}
+
+// A rotation at the retained limit whose relief is refused for want of space
+// keeps the requests forming, and formation runs again once the space period
+// has passed.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> relief_refused_for_space(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  workload_budget& reserve,
+  Driver drive,
+  Timer& timer) {
+    constexpr byte_count family{4_MiB};
+    // Short, so that a run on real time waits little for it.
+    constexpr runtime::monotonic_duration period{50'000'000};
+    constexpr runtime::monotonic_duration poll{10'000'000};
+    std::vector<local_retention_pressure> reports;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1,
+       .wal_capacity = byte_count{24_KiB},
+       .retained_files = 2,
+       .pressure = &reports,
+       .requests = 4,
+       .admission = family,
+       .space_retry = period},
+      [&](auto& append, auto& writer, auto&, auto& targets, auto& work)
+        -> seastar::future<> {
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, 3, family)};
+          std::uint32_t asked = 0;
+          bool room = false;
+          take(append.bind_checkpointer(
+            local_checkpointer{
+              [](const local_durable_boundary&) noexcept
+                -> runtime::result<void> { return {}; },
+              [](const local_recovery_decision&, bool) noexcept
+                -> runtime::result<void> { return {}; },
+              {&reserve, &reserve},
+              []() noexcept {},
+              [&append, &asked, &room]() noexcept
+                -> seastar::future<runtime::result<void>> {
+                  ++asked;
+                  if (!room)
+                      return seastar::make_ready_future<runtime::result<void>>(
+                        runtime::failure(
+                          runtime::make_file_error(
+                            errc::resource_exhausted,
+                            runtime::file_failure_detail::no_space)));
+                  append.wal_released();
+                  return seastar::make_ready_future<runtime::result<void>>(
+                    runtime::result<void>{});
+              },
+              []() noexcept {}}));
+          const auto unbound = seastar::defer(
+            [&append] noexcept { append.unbind_checkpointer(); });
+          take(append.start_reclaiming());
+          // Requests until one needs the rotation the limit holds; it stays
+          // forming.
+          std::optional<local_append_stages> kept;
+          for (std::uint64_t logical = 100; !kept && logical != 116;
+               ++logical) {
+              auto stages = append.append(
+                *targets[0],
+                co_await client.request(child_wire(logical)),
+                work);
+              co_await require_accepted(stages, drive);
+              for (std::uint32_t i = 0;
+                   i != 100 && !stages.result.available() && reports.empty();
+                   ++i)
+                  co_await probe(
+                    drive, timer, Clock::now().checked_add(poll).value());
+              if (!reports.empty()) {
+                  kept.emplace(std::move(stages));
+                  break;
+              }
+              static_cast<void>(co_await durable_result(stages, drive));
+              co_await covered<Clock>(append, drive, timer);
+          }
+          require(
+            kept && reports.size() == 1 && asked == 1
+              && reports[0].retained == 2 && reports[0].limit == 2
+              && !reports[0].segment && reports[0].reclaim
+              && runtime::file_detail(*reports[0].reclaim)
+                   == runtime::file_failure_detail::no_space
+              && append.forming() == 1 && !kept->result.available(),
+            "no request holding units was left forming by a relief at the "
+            "retained limit refused for want of space");
+          // Not asked again within the period, whatever runs meanwhile.
+          co_await probe(
+            drive,
+            timer,
+            Clock::now()
+              .checked_add(
+                runtime::monotonic_duration{period.nanoseconds() / 2})
+              .value());
+          require(
+            asked == 1 && !kept->result.available(),
+            "a relief refused for want of space was asked again before the "
+            "space period had passed");
+          // Asked again once it has, and again a period after that.
+          for (std::uint32_t i = 0; i != 100 && asked < 2; ++i)
+              co_await probe(
+                drive, timer, Clock::now().checked_add(poll).value());
+          require(
+            asked == 2 && !kept->result.available() && append.forming() == 1,
+            "a request holding units that a relief refused for want of "
+            "space left forming was not formed again once the space period "
+            "had passed");
+          room = true;
+          for (std::uint32_t i = 0; i != 100 && !kept->result.available(); ++i)
+              co_await probe(
+                drive, timer, Clock::now().checked_add(poll).value());
+          require(
+            asked == 3 && kept->result.available(),
+            "a request holding units was not formed once a relief refused "
+            "for want of space found room again");
+          static_cast<void>(co_await durable_result(*kept, drive));
+          require(
+            writer.statistics().rotations == 2
+              && append.retention() == wal_retention{2, 2},
+            "the relief that found room did not let the rotation go on");
+      });
+}
+
+// Age is judged when a request heads its segment's order: one that reaches the
+// head after the lifetime ends is refused roll-required.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> aged_at_the_head(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    constexpr byte_count family{4_MiB};
+    constexpr runtime::monotonic_duration lifetime{300'000'000};
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1,
+       .requests = 4,
+       .admission = family,
+       .lifetime = lifetime},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          std::optional<runtime::monotonic_time> ends;
+          std::uint32_t refusals = 0;
+          segment_roll_reasons reasons;
+          take(
+            segments[0]->observe_roll(
+              segment_roll_observer{
+                [&ends](runtime::monotonic_time at) noexcept { ends = at; },
+                [&](segment_roll_reasons why) noexcept {
+                    ++refusals;
+                    reasons = why;
+                }}));
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, 3, family)};
+          // The first group starts the lifetime.
+          const auto head = co_await client.settle(
+            *targets[0], child_wire(100));
+          require(ends.has_value(), "the first group started no lifetime");
+          // Accepted within the lifetime, and kept from forming past it.
+          auto formation = co_await access::hold_formation(append);
+          auto early = append.append(
+            *targets[0], co_await client.request(child_wire(101)), work);
+          co_await require_accepted(early, drive);
+          require(
+            Clock::now() < *ends,
+            "the fixture accepted its request after the lifetime ended");
+          co_await probe(
+            drive,
+            timer,
+            ends->checked_add(runtime::monotonic_duration{1'000'000}).value());
+          formation.return_all();
+          const auto kept = co_await durable_result(early, drive);
+          require(
+            kept.batch.context.logical_span().begin()
+                == model::range_logical_end{101}
+              && kept.block.records.bytes().begin() == head.boundary.end().bytes
+              && refusals == 0,
+            "a request accepted within the lifetime was not appended after "
+            "it ended");
+          // Past the end, the next request is refused at the head.
+          const auto reserved = segments[0]->progress()->reserved;
+          auto late = append.append(
+            *targets[0], co_await client.request(child_wire(102)), work);
+          const auto decision = co_await drive.lifecycle(
+            std::move(late.accepted));
+          const auto outcome = co_await drive.lifecycle(std::move(late.result));
+          require(
+            !decision.accepted() && !decision.failure.failed()
+              && decision.capacity == segment_capacity_decision::roll_required
+              && outcome.status == local_append_status::not_written
+              && !outcome.receipt && refusals == 1
+              && reasons == segment_roll_reasons{segment_roll_reason::age},
+            "a request that reached its head after the lifetime ended was "
+            "not refused for age");
+          require(
+            segments[0]->progress()->reserved == reserved
+              && access::admission_free(append)
+                   == std::pair<std::size_t, std::size_t>{4, family.value()},
+            "a request refused for age was assigned or kept its units");
+      });
+}
+
+// A quiesce while requests holding units wait for their segment's order
+// refuses them closed, with nothing assigned.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> quiesce_refuses_waiting_holders(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    constexpr byte_count family{4_MiB};
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.requests = 4, .admission = family},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, 2, family)};
+          const auto empty = segments[0]->progress()->reserved;
+          auto first = co_await client.request(child_wire(100));
+          auto second = co_await client.request(child_wire(101));
+          seastar::abort_source never;
+          codec::cooperative_work first_work{work.policy(), never};
+          codec::cooperative_work second_work{work.policy(), never};
+          std::optional<seastar::future<runtime::result<void>>> quiesced;
+          std::vector<local_append_stages> waiting;
+          {
+              const auto head = co_await access::hold_order(
+                append, *targets[0]);
+              waiting.push_back(
+                append.append(*targets[0], std::move(first), first_work));
+              waiting.push_back(
+                append.append(*targets[0], std::move(second), second_work));
+              co_await yield_until(
+                [&] { return access::order_waiters(append, *targets[0]) == 2; },
+                "the requests did not wait for their order");
+              quiesced.emplace(append.quiesce(*targets[0]));
+          }
+          for (auto& stages : waiting)
+              require(
+                co_await refused_with(std::move(stages), drive, errc::closed),
+                "a request waiting for its order was not refused closed at "
+                "the quiesce");
+          take(co_await drive.lifecycle(std::move(*quiesced)));
+          require(
+            segments[0]->progress()->reserved == empty
+              && access::admission_free(append)
+                   == std::pair<std::size_t, std::size_t>{4, family.value()},
+            "a quiesce left a waiting request assigned or holding units");
+      });
+}
+
+// How a case ends the acceptance of requests waiting in an owner.
+enum class waiters_ended_by : std::uint8_t { shutdown, close, detach };
+
+// Requests wait in each of the owner's queues; stop or close refuses each of
+// them closed at once with nothing assigned, and a detach refuses the one
+// waiting for its segment's order.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> waiters_refused_at_stop(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  waiters_ended_by end) {
+    constexpr byte_count family{4_MiB};
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.segments = 2, .requests = 4, .admission = family},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, 3, family)};
+          seastar::abort_source environment, never;
+          if (end == waiters_ended_by::shutdown)
+              take(append.bind_shutdown(environment));
+          const std::array empty{
+            segments[0]->progress()->reserved,
+            segments[1]->progress()->reserved};
+          auto placing = co_await client.request(child_wire(100));
+          auto ordering = co_await client.request(child_wire(100, 2));
+          // Every byte of the family is taken: the next admission waits.
+          std::optional<append_units> rest{take(
+            co_await drive.lifecycle(append.admit(
+              byte_count{access::admission_free(append).second}, never)))};
+          auto admitting = append.admit(client.charge, never);
+          codec::cooperative_work placing_work{work.policy(), never};
+          codec::cooperative_work ordering_work{work.policy(), never};
+          std::optional<local_append_stages> waiting_place, waiting_order;
+          std::optional<seastar::future<runtime::result<void>>> closing;
+          {
+              auto places = access::hold_places(append);
+              const auto head = co_await access::hold_order(
+                append, *targets[1]);
+              waiting_place.emplace(
+                append.append(*targets[0], std::move(placing), placing_work));
+              waiting_order.emplace(
+                append.append(*targets[1], std::move(ordering), ordering_work));
+              co_await yield_until(
+                [&] {
+                    return access::places(append).second == 1
+                           && access::order_waiters(append, *targets[1]) == 1
+                           && access::admission_waiters(append) == 1;
+                },
+                "requests did not wait for a place, their order and their "
+                "units");
+              switch (end) {
+              case waiters_ended_by::shutdown:
+                  environment.request_abort();
+                  break;
+              case waiters_ended_by::close:
+                  closing.emplace(append.close());
+                  break;
+              case waiters_ended_by::detach:
+                  static_cast<void>(take(append.detach(*targets[1])));
+                  break;
+              }
+              if (end == waiters_ended_by::detach)
+                  co_await yield_until(
+                    [&] { return waiting_order->accepted.available(); },
+                    "a detach left a request waiting for its order");
+              else
+                  co_await yield_until(
+                    [&] {
+                        return waiting_place->accepted.available()
+                               && waiting_order->accepted.available()
+                               && admitting.available();
+                    },
+                    "a stop left a request waiting for a place, for its "
+                    "order or for its units");
+          }
+          require(
+            co_await refused_with(
+              std::move(*waiting_order), drive, errc::closed),
+            "a request waiting for its order was not refused closed");
+          require(
+            segments[1]->progress()->reserved == empty[1],
+            "a request refused while it waited for its order was assigned");
+          if (end == waiters_ended_by::detach) {
+              rest.reset();
+              static_cast<void>(
+                take(co_await drive.lifecycle(std::move(admitting))));
+              static_cast<void>(co_await durable_result(*waiting_place, drive));
+              co_return;
+          }
+          require(
+            co_await refused_with(
+              std::move(*waiting_place), drive, errc::closed),
+            "a request waiting for a place was not refused closed");
+          const auto units = co_await drive.lifecycle(std::move(admitting));
+          require(
+            !units && units.error().code() == errc::closed,
+            "an admission waiting for its family's bytes was not refused "
+            "closed");
+          if (closing) take(co_await drive.lifecycle(std::move(*closing)));
+          require(
+            segments[0]->progress()->reserved == empty[0],
+            "a request refused while it waited for a place was assigned");
+      });
+}
+
+// The WAL fails while a set of requests holding units forms: the set is not
+// written, its attachment refuses every later request, and the failure is
+// reported once.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Found>
+seastar::future<> wal_failure_while_holders_form(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const local_device_spec& data,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  Found found) {
+    constexpr byte_count family{4_MiB};
+    std::vector<local_storage_failure> failures;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1,
+       .failures = &failures,
+       .tolerate_close = tolerated_close::device_io,
+       .requests = 4,
+       .admission = family,
+       .on = {&data, &data}},
+      [&](auto& append, auto& writer, auto&, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, 3, family)};
+          caller plain{append, budget, work, drive};
+          const auto head = writer.prepared_head();
+          require(head.has_value(), "the WAL has no head");
+          const bool armed = found(wal_path(spec, head->incarnation));
+          auto first = co_await plain.accept(
+            *targets[0], child_wire(100), "the first request was rejected");
+          co_await yield_until(
+            [&] { return append.forming() == 0; },
+            "the first request's group did not form");
+          auto formation = co_await drive.lifecycle(
+            access::hold_formation(append));
+          auto forming = append.append(
+            *targets[0], co_await client.request(child_wire(101)), work);
+          co_await require_accepted(forming, drive);
+          if (!armed) {
+              formation.return_all();
+              static_cast<void>(co_await plain.durable(first));
+              static_cast<void>(co_await durable_result(forming, drive));
+              co_return;
+          }
+          constexpr runtime::monotonic_duration poll{1'000'000'000};
+          for (std::uint32_t i = 0; i != 64 && failures.empty(); ++i)
+              co_await probe(
+                drive, timer, Clock::now().checked_add(poll).value());
+          require(
+            failures.size() == 1 && failures[0].path == local_storage_path::wal
+              && told_detail(failures[0])
+                   == runtime::file_failure_detail::device_io
+              && append.forming() == 1,
+            "the WAL's flush did not fail while a set holding units formed");
+          formation.return_all();
+          for (std::uint32_t i = 0; i != 100 && !forming.result.available();
+               ++i)
+              co_await probe(
+                drive,
+                timer,
+                Clock::now()
+                  .checked_add(runtime::monotonic_duration{10'000'000})
+                  .value());
+          require(
+            forming.result.available(),
+            "a set of requests holding units stayed forming once the WAL "
+            "failed");
+          const auto refused = co_await drive.lifecycle(
+            std::move(forming.result));
+          require(
+            refused.status == local_append_status::not_written
+              && !refused.receipt && refused.failure.failed()
+              && access::latched(append, *targets[0]),
+            "a set of requests holding units that the failed WAL could not "
+            "take was written, or left its attachment unlatched");
+          require(
+            co_await refused_with(
+              append.append(
+                *targets[0], co_await client.request(child_wire(102)), work),
+              drive,
+              errc::closed),
+            "a request holding units was accepted after the WAL failed");
+          static_cast<void>(co_await drive.lifecycle(std::move(first.result)));
+          require(
+            failures.size() == 1, "the WAL's failure was not reported once");
+      });
+}
+
+// The group commit stops while a set holding units forms: the set fails
+// unwritten and the owner refuses later work.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> wal_stopped_while_holders_form(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    constexpr byte_count family{4_MiB};
+    seastar::abort_source wal_stop;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1,
+       .tolerate_close = tolerated_close::any,
+       .wal_shutdown = &wal_stop,
+       .requests = 4,
+       .admission = family},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, 3, family)};
+          const auto empty = segments[0]->progress()->reserved;
+          auto formation = co_await access::hold_formation(append);
+          auto forming = append.append(
+            *targets[0], co_await client.request(child_wire(100)), work);
+          co_await require_accepted(forming, drive);
+          wal_stop.request_abort();
+          formation.return_all();
+          constexpr runtime::monotonic_duration poll{10'000'000};
+          for (std::uint32_t i = 0; i != 100 && !forming.result.available();
+               ++i)
+              co_await probe(
+                drive, timer, Clock::now().checked_add(poll).value());
+          require(
+            forming.result.available(),
+            "a set of requests holding units stayed forming once the WAL "
+            "stopped");
+          const auto refused = co_await drive.lifecycle(
+            std::move(forming.result));
+          require(
+            refused.status == local_append_status::not_written
+              && !refused.receipt && refused.failure.failed()
+              && access::latched(append, *targets[0])
+              && segments[0]->progress()->reserved == empty,
+            "a set of requests holding units the stopped WAL refused was "
+            "written, or left its attachment unlatched");
+          require(
+            co_await refused_with(
+              append.append(
+                *targets[0], co_await client.request(child_wire(101)), work),
+              drive,
+              errc::closed),
+            "a request holding units was accepted after the WAL stopped");
+      });
+}
+
+// One WAL group with a request on each of two devices, and the WAL's flush
+// fails: each member settles by its own device.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> wal_group_failure_across_devices(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const local_device_spec& data,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    std::vector<local_storage_failure> failures;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1,
+       .segments = 2,
+       .failures = &failures,
+       .tolerate_close = tolerated_close::device_io,
+       .on = {nullptr, &data}},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          caller client{append, budget, work, drive};
+          std::optional<local_append_stages> shared, apart;
+          {
+              auto formation = co_await access::hold_formation(append);
+              shared.emplace(
+                co_await client.accept(
+                  *targets[0], child_wire(100), "request rejected"));
+              apart.emplace(
+                co_await client.accept(
+                  *targets[1], child_wire(100, 2), "request rejected"));
+          }
+          const auto first = co_await drive.lifecycle(
+            std::move(shared->result));
+          const auto second = co_await drive.lifecycle(
+            std::move(apart->result));
+          co_await covered<Clock>(append, drive, timer);
+          require(
+            !failures.empty() && failures[0].path == local_storage_path::wal
+              && told_detail(failures[0])
+                   == runtime::file_failure_detail::device_io,
+            "the WAL's failure was not reported first and classified");
+          const auto& rescued = durable(second);
+          require(
+            rescued.segment && !rescued.wal
+              && segments[1]->progress()->durable.blocks == 1
+              && !segments[1]->failure().failed(),
+            "the member on a data device of its own was not made durable by "
+            "its segment's barrier");
+          require(
+            first.status == local_append_status::uncertain && !first.receipt
+              && segments[0]->failure().failed(),
+            "the member on the WAL's device was not uncertain, or its "
+            "segment stood in for the WAL");
+          require(
+            std::ranges::count_if(
+              failures,
+              [](const local_storage_failure& told) {
+                  return told.path == local_storage_path::wal;
+              })
+              == 1,
+            "the WAL's failure was not reported once");
+      });
+}
+
+// A request granted its order during a freeze is assigned at the end the freeze
+// moved to; a stale end is refused wrong_context.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> freeze_moves_the_assigned_end(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    constexpr byte_count family{4_MiB};
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.requests = 4, .admission = family},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, 3, family)};
+          seastar::abort_source never;
+          auto formation = co_await access::hold_formation(append);
+          auto first = append.append(
+            *targets[0], co_await client.request(child_wire(100)), work);
+          co_await require_accepted(first, drive);
+          std::optional<local_append_stages> thawed;
+          {
+              auto frozen = access::hold_freeze(append, *targets[0]);
+              thawed.emplace(append.append(
+                *targets[0], co_await client.request(child_wire(101)), work));
+              co_await yield_until(
+                [&] {
+                    return access::frozen_waiters(append, *targets[0]) == 1;
+                },
+                "a request did not wait for its segment's freeze");
+              // The formation freezes the set, which tells the waiting request.
+              formation.return_all();
+              co_await require_accepted(*thawed, drive);
+              const auto kept = co_await durable_result(first, drive);
+              const auto after = co_await durable_result(*thawed, drive);
+              require(
+                kept.boundary.end().logical == model::range_logical_end{101}
+                  && after.batch.context.logical_span().begin()
+                       == model::range_logical_end{101}
+                  && follows(kept, after),
+                "a request granted its order during a freeze was assigned "
+                "before the end the freeze moved to");
+          }
+          // The stream's next batch, at an end the segment has passed.
+          const auto end = segments[0]->progress()->reserved;
+          auto stale = co_await local_append_contract::request(
+            child_assigned_at(103, 101), budget, work);
+          stale.units = take(
+            co_await drive.lifecycle(append.admit(
+              take(append.request_charge(*targets[0], stale)), never)));
+          require(
+            co_await refused_with(
+              append.append(*targets[0], std::move(stale), work),
+              drive,
+              errc::wrong_context),
+            "a batch assigned at a stale end was not refused wrong_context");
+          require(
+            segments[0]->progress()->reserved == end,
+            "a batch assigned at a stale end moved its segment");
+      });
+}
+
+// Seeded concurrent requests holding units, to two segments: none is refused
+// but those given up, and each segment's accepted requests are assigned
+// consecutively.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> overlapping_submissions(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  std::uint64_t seed,
+  std::uint32_t rounds) {
+    constexpr byte_count family{4_MiB};
+    constexpr std::uint32_t in_flight = 4;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.segments = 2, .requests = in_flight, .admission = family},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, in_flight, family)};
+          require(
+            co_await submission_charge(
+              append, *targets[1], child_wire(100, 2), budget, work)
+              == client.charge,
+            "the two segments price a request differently");
+          seeded_stream drawn{seed};
+          const auto draw = [&drawn] { return drawn.next(); };
+          std::array<std::uint64_t, 2> submitted{0, 0}, accepted{0, 0};
+          seastar::abort_source never;
+          for (std::uint32_t round = 0; round != rounds; ++round) {
+              const auto count = 1 + draw() % in_flight;
+              const bool hold = draw() % 2 == 0;
+              struct offer final {
+                  std::uint32_t segment{0};
+                  std::unique_ptr<codec::cooperative_work> account;
+                  std::unique_ptr<seastar::abort_source> source;
+                  std::optional<local_append_interest_stages> stages;
+                  bool given_up{false};
+              };
+              std::vector<offer> offers(count);
+              for (auto& each : offers) {
+                  each.segment = static_cast<std::uint32_t>(draw() % 2);
+                  each.given_up = draw() % 4 == 0;
+              }
+              std::vector<local_append_request> requests;
+              for (auto& each : offers) {
+                  const auto k = each.segment;
+                  requests.push_back(
+                    co_await client.request(
+                      child_wire(100 + submitted[k]++, k + 1)));
+              }
+              {
+                  std::unique_ptr<local_append_test_access::held_order> head;
+                  if (hold)
+                      head = co_await access::hold_order(append, *targets[0]);
+                  for (std::size_t i = 0; i != count; ++i) {
+                      auto& each = offers[i];
+                      each.account = std::make_unique<codec::cooperative_work>(
+                        work.policy(), never);
+                      each.source = std::make_unique<seastar::abort_source>();
+                      each.stages.emplace(append.append(
+                        *targets[each.segment],
+                        std::move(requests[i]),
+                        *each.account,
+                        *each.source));
+                      if (each.given_up) each.source->request_abort();
+                  }
+              }
+              for (auto& each : offers) {
+                  const auto k = each.segment;
+                  auto decision = co_await drive.lifecycle(
+                    std::move(each.stages->accepted));
+                  auto outcome = co_await drive.lifecycle(
+                    std::move(each.stages->result));
+                  if (!decision.accepted()) {
+                      require(
+                        each.given_up && decision.failure.error()
+                          && decision.failure.error()->code() == errc::aborted,
+                        "a request holding units was refused, or refused "
+                        "other than for giving up");
+                      continue;
+                  }
+                  ++accepted[k];
+                  // A caller that gave up after acceptance learns nothing.
+                  if (!outcome) {
+                      require(
+                        each.given_up
+                          && outcome.error().code() == errc::aborted,
+                        "an accepted request's result failed");
+                      continue;
+                  }
+                  const auto& receipt = durable(*outcome);
+                  const auto begin
+                    = receipt.batch.context.logical_span().begin().value();
+                  require(
+                    begin == 100 + accepted[k] - 1,
+                    "a segment's requests were not assigned consecutively "
+                    "in the order it took them");
+              }
+              // A given-up request may still be forming: wait for every
+              // formation first.
+              constexpr runtime::monotonic_duration poll{10'000'000};
+              for (std::uint32_t i = 0; i != 1000 && append.forming() != 0; ++i)
+                  co_await probe(
+                    drive, timer, Clock::now().checked_add(poll).value());
+              require(append.forming() == 0, "accepted requests never formed");
+              co_await covered<Clock>(append, drive, timer);
+              for (std::uint32_t k = 0; k != 2; ++k) {
+                  const auto end
+                    = segments[k]->progress()->reserved.logical.value();
+                  if (end != 100 + accepted[k])
+                      throw std::runtime_error(
+                        "segment " + std::to_string(k) + " ends at "
+                        + std::to_string(end) + " after "
+                        + std::to_string(accepted[k])
+                        + " accepted requests in round "
+                        + std::to_string(round));
+              }
+          }
+      });
+}
+
+// An assignment the caller gave up while waiting burns no offset: the next
+// request is assigned the same offsets.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> room_wait_burns_nothing(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    constexpr byte_count family{8_MiB};
+    constexpr std::size_t value = 20'000;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1,
+       .wal_capacity = byte_count{64_KiB},
+       .requests = 4,
+       .admission = family},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          const auto charge = co_await submission_charge(
+            append,
+            *targets[0],
+            valued_wire(100, value),
+            budget,
+            work,
+            large_width);
+          require(
+            4 * charge.value() <= family.value(),
+            "the admission family holds fewer requests than the case makes");
+          holder client{append, budget, work, drive, charge};
+          seastar::abort_source never, given_up;
+          codec::cooperative_work waiting_work{work.policy(), never};
+          codec::cooperative_work next_work{work.policy(), never};
+          std::vector<local_append_stages> first;
+          std::optional<local_append_interest_stages> next;
+          {
+              auto formation = co_await access::hold_formation(append);
+              for (std::uint64_t logical = 100; logical != 102; ++logical) {
+                  first.push_back(append.append(
+                    *targets[0],
+                    co_await client.request(
+                      valued_wire(logical, value), large_width),
+                    work));
+                  co_await require_accepted(first.back(), drive);
+              }
+              const auto empty = segments[0]->progress()->reserved;
+              const auto waiting = [&] {
+                  return access::frozen_waiters(append, *targets[0]) == 1;
+              };
+              auto gives_up = append.append(
+                *targets[0],
+                co_await client.request(valued_wire(102, value), large_width),
+                waiting_work,
+                given_up);
+              co_await yield_until(
+                waiting, "a request with no room in its set did not wait");
+              require(
+                append.forming() == 2, "a request with no room joined its set");
+              given_up.request_abort();
+              co_await yield_until(
+                [&] { return gives_up.accepted.available(); },
+                "a request given up waiting for room was not refused at once");
+              const auto refused = co_await std::move(gives_up.accepted);
+              const auto outcome = co_await drive.lifecycle(
+                std::move(gives_up.result));
+              require(
+                !refused.accepted() && refused.failure.error()
+                  && refused.failure.error()->code() == errc::aborted && outcome
+                  && outcome->status == local_append_status::not_written
+                  && access::frozen_waiters(append, *targets[0]) == 0
+                  && segments[0]->progress()->reserved == empty,
+                "a request given up waiting for room left a trace");
+              next.emplace(append.append(
+                *targets[0],
+                co_await client.request(valued_wire(102, value), large_width),
+                next_work,
+                never));
+              co_await yield_until(
+                waiting, "the next request did not wait for room");
+          }
+          for (auto& stages : first)
+              static_cast<void>(co_await durable_result(stages, drive));
+          const auto decision = co_await drive.lifecycle(
+            std::move(next->accepted));
+          const auto outcome = co_await drive.lifecycle(
+            std::move(next->result));
+          require(
+            decision.accepted() && outcome
+              && durable(*outcome).batch.context.logical_span().begin()
+                   == model::range_logical_end{102},
+            "the request after a given-up one did not take its offsets");
+      });
+}
+
+#if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION) && !defined(SEASTAR_DEBUG)
+// One allocation failure on the synchronous path of a submission holding units
+// that joins a forming member: a refusal has no effect, and no failure is
+// swallowed with the request accepted. Returns whether the cut was reached.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<bool> submission_allocation_cut(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  std::size_t at) {
+    constexpr byte_count family{4_MiB};
+    bool injected = false;
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.outstanding = 1, .requests = 4, .admission = family},
+      [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, 3, family)};
+          const auto empty = segments[0]->progress()->reserved;
+          auto formation = co_await access::hold_formation(append);
+          auto first = append.append(
+            *targets[0], co_await client.request(child_wire(100)), work);
+          co_await require_accepted(first, drive);
+          auto input = co_await client.request(child_wire(101));
+          auto& injector = seastar::memory::local_failure_injector();
+          auto cancel = seastar::defer(
+            [&injector] noexcept { injector.cancel(); });
+          auto stages = uninterrupted([&] {
+              injector.fail_after(at);
+              auto output = append.append(*targets[0], std::move(input), work);
+              injected = injector.failed();
+              injector.cancel();
+              return output;
+          });
+          const auto decision = co_await drive.lifecycle(
+            std::move(stages.accepted));
+          formation.return_all();
+          const auto kept = co_await drive.lifecycle(std::move(first.result));
+          const auto outcome = co_await drive.lifecycle(
+            std::move(stages.result));
+          require(
+            !injected || !decision.accepted(),
+            "an allocation failure in a submission's acceptance was "
+            "swallowed and the request accepted");
+          if (!decision.accepted()) {
+              require(
+                outcome.status == local_append_status::not_written
+                  && durable(kept).block.records.bytes().begin() == empty.bytes,
+                "a refused join failed or moved the forming member");
+              const auto next = co_await client.settle(
+                *targets[0], child_wire(101));
+              require(
+                next.batch.context.logical_span().begin()
+                    == model::range_logical_end{101}
+                  && follows(durable(kept), next),
+                "an allocation failure in acceptance left a hole");
+              co_return;
+          }
+          require(
+            outcome.status == local_append_status::durable
+              && kept.status == local_append_status::durable,
+            "a request accepted with no allocation failing was not durable "
+            "with the member before it");
+          const auto next = co_await client.settle(
+            *targets[0], child_wire(102));
+          require(
+            next.batch.context.logical_span().begin()
+              == model::range_logical_end{102},
+            "the request after two durable ones was misplaced");
+      });
+    co_return injected;
+}
+#endif
+
+#if !defined(SEASTAR_DEFAULT_ALLOCATOR)
+// The allocations of one warm acceptance of a submission holding units: every
+// later member of a set counts at most `joining`, whatever the set's size.
+// Counted by Seastar's allocator, which only its builds have.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> acceptance_allocations(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  std::uint32_t members,
+  std::uint32_t segments,
+  byte_count family,
+  std::uint64_t first,
+  std::uint64_t joining) {
+    co_await with_local_append<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      {.segments = segments, .requests = members, .admission = family},
+      [&](auto& append, auto&, auto&, auto& targets, auto& work)
+        -> seastar::future<> {
+          using access = local_append_test_access;
+          holder client{
+            append,
+            budget,
+            work,
+            drive,
+            co_await holder_charge(
+              append, *targets[0], budget, work, members, family)};
+          // Warm: streams open, and pools have served these sizes.
+          std::array<std::uint64_t, 2> next{100, 100};
+          for (std::uint32_t round = 0; round != 2; ++round)
+              for (std::uint32_t k = 0; k != segments; ++k)
+                  static_cast<void>(co_await client.settle(
+                    *targets[k], child_wire(next[k]++, k + 1)));
+          co_await covered<Clock>(append, drive, timer);
+          std::vector<local_append_request> requests;
+          for (std::uint32_t i = 0; i != members; ++i) {
+              const auto k = i % segments;
+              requests.push_back(
+                co_await client.request(child_wire(next[k]++, k + 1)));
+          }
+          std::vector<local_append_stages> offered;
+          offered.reserve(members);
+          std::vector<std::uint64_t> counted;
+          std::vector<std::int64_t> reserved;
+          counted.reserve(members);
+          reserved.reserve(members);
+          seastar::abort_source never;
+          std::deque<codec::cooperative_work> accounts;
+          {
+              auto formation = co_await access::hold_formation(append);
+              for (std::uint32_t i = 0; i != members; ++i) {
+                  const auto k = i % segments;
+                  auto& account = accounts.emplace_back(work.policy(), never);
+                  const auto taken = budget.snapshot().accepted;
+                  const auto before = seastar::memory::stats().mallocs();
+                  offered.push_back(uninterrupted([&] {
+                      return append.append(
+                        *targets[k], std::move(requests[i]), account);
+                  }));
+                  counted.push_back(
+                    seastar::memory::stats().mallocs() - before);
+                  // The reservations it took, kept or adopted into another.
+                  reserved.push_back(
+                    static_cast<std::int64_t>(budget.snapshot().accepted)
+                    - static_cast<std::int64_t>(taken));
+                  require(
+                    offered.back().accepted.available(),
+                    "an acceptance with nothing to wait for suspended");
+                  co_await require_accepted(offered.back(), drive);
+              }
+          }
+          for (auto& stages : offered)
+              static_cast<void>(co_await durable_result(stages, drive));
+          for (std::size_t i = 0; i != counted.size(); ++i)
+              std::printf(
+                "acceptance %zu of %" PRIu32 " in %" PRIu32
+                " segments: %" PRIu64 " allocations, %" PRId64
+                " reservations\n",
+                i,
+                members,
+                segments,
+                counted[i],
+                reserved[i]);
+          // Every joining member allocates the same, whatever the set's size.
+          const auto beside = [&](std::size_t i) {
+              return static_cast<std::int64_t>(counted[i]) - reserved[i];
+          };
+          for (std::size_t i = segments + 1; i < counted.size(); ++i)
+              if (beside(i) != beside(segments))
+                  throw std::runtime_error(
+                    "acceptance " + std::to_string(i) + " allocated "
+                    + std::to_string(beside(i))
+                    + " times beside its reservations, where the first join "
+                      "allocated "
+                    + std::to_string(beside(segments)));
+          for (std::size_t i = 0; i != counted.size(); ++i) {
+              const bool opens = i < segments;
+              const auto pinned = opens ? first : joining;
+              if (counted[i] > pinned)
+                  throw std::runtime_error(
+                    "acceptance " + std::to_string(i) + " allocated "
+                    + std::to_string(counted[i]) + " times, pinned at "
+                    + std::to_string(pinned));
+          }
+      });
+}
+#endif
 
 } // namespace kwaque::storage::testing::local_append_contract

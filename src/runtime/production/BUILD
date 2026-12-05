@@ -7,6 +7,7 @@ kwaque_cc_library(
     hdrs = ["clocks.h"],
     visibility = [
         "//src/broker:__pkg__",
+        "//src/runtime/testing/contracts:__pkg__",
         "//src/runtime/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
@@ -35,7 +36,9 @@ kwaque_cc_library(
     hdrs = ["alarm.h"],
     visibility = [
         "//src/broker:__pkg__",
+        "//src/runtime/testing/contracts:__pkg__",
         "//src/runtime/tests:__pkg__",
+        "//src/storage/tests:__pkg__",
     ],
     deps = [
         "//src/runtime:alarm",
@@ -50,12 +53,14 @@ kwaque_cc_library(
     hdrs = ["timer.h"],
     visibility = [
         "//src/broker:__pkg__",
+        "//src/runtime/testing/contracts:__pkg__",
         "//src/runtime/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
     deps = [
         ":clocks",
         "//src/base:invariant",
+        "//src/runtime:abort_subscription",
         "//src/runtime:error",
         "//src/runtime:operation_statistics",
         "//src/runtime:shard_affinity",
@@ -127,6 +132,7 @@ kwaque_cc_library(
     deps = [
         "//src/base",
         "//src/base:invariant",
+        "//src/runtime:abort_subscription",
         "//src/runtime:error",
         "//src/runtime:fragmented_buffer_internal",
         "//src/runtime:network",

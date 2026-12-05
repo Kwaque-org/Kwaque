@@ -550,6 +550,7 @@ python3 tools/check_dependency_inventory.py
 python3 tools/check_package_licenses.py
 python3 tools/check_bazel_package_cycles.py
 python3 tools/check_cross_shard_usage.py
+python3 tools/check_abort_subscriptions.py
 python3 -m tools.check_runtime_boundaries
 python3 tools/check_determinism.py
 ```

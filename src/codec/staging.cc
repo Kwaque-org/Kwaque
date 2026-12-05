@@ -124,8 +124,7 @@ result<bytes::fragmented_buffer> assemble_buffer(
     }
 
     // A verified monotone charge bound lets a ceiling bound every smaller
-    // request the existing builder's growth policy can make. Reduce it when
-    // served rounding or the live aggregate would exceed an allowance.
+    // request the existing builder's growth policy can make.
     auto ceiling = std::min(
       {total->value(),
        config.max_allocation_bytes.value(),

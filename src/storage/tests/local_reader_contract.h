@@ -131,7 +131,8 @@ seastar::future<> seed_segment(
           segment_head(),
           budget,
           limits(),
-          work));
+          work,
+          {}));
         take(result.failure.outcome());
     }
     const auto paths = take(local_paths::make(spec.root));
@@ -946,8 +947,6 @@ seastar::future<> discovery_cleanup(
         runtime::file_name::make("store.meta").value(),
         local_publication_generation::make(1).value(),
         7))));
-    // Match this independently configured data identity, retaining valid
-    // framing.
     auto marker = local_fixture::read("store");
     marker.replace(68, 16, 16, static_cast<char>(0x44));
     repair(marker);
@@ -1163,7 +1162,8 @@ seastar::future<> cold_resolution(
             segment_head(),
             budget,
             limits(),
-            work));
+            work,
+            {}));
         take(published.failure.outcome());
         const auto paths = take(local_paths::make(specs[device].root));
         co_await write_bytes(

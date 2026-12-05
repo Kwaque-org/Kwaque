@@ -109,8 +109,7 @@ seastar::future<codec::result<fragmented_buffer>> encode_body(
           context,
           context.origin);
         if (!admitted) co_return codec::failure(admitted.error());
-        // Raw source coordinates are internal; only the actual encoded extent
-        // must fit the caller's wire origin. No raw offset is a wire offset.
+        // Raw source coordinates are internal; no raw offset is a wire offset.
         auto encoded = co_await compression::compress_lz4(
           std::move(records),
           *encoded_cap,
@@ -127,8 +126,7 @@ seastar::future<codec::result<fragmented_buffer>> encode_body(
                 static_cast<std::uint16_t>(batch_field::records),
                 context.origin + overhead});
         records = std::move(encoded->value);
-        // Assembly charges the new owner itself. The old reservation is kept
-        // separate until return, including when external aliases retain it.
+        // Assembly charges the new owner itself.
         remaining = admitted->operation_remaining;
     }
     const auto total = records.size().checked_add(fixed_bytes);
@@ -146,7 +144,7 @@ seastar::future<codec::result<fragmented_buffer>> encode_body(
     if (auto ready = work.poll(anchor); !ready)
         co_return codec::failure(ready.error());
     // Existing backing is already owned. This preflight gates only the new
-    // fixed prefix allocations; cooperative assembly admits all overlap next.
+    // fixed prefix allocations.
     const auto input = records.allocation_cost(charge);
     if (!input)
         co_return codec::failure(

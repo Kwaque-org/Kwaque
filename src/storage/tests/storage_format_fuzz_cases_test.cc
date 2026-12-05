@@ -18,9 +18,8 @@ TEST(StorageFuzzCasesTest, FamiliesMutationsAndCompatibleNestedProfiles) {
         }
     }
 }
-// A PREPARE before the last of its write carries no padding: whole, it is
-// accepted, and every mutation of the matrix is refused as for the last, at
-// each header length and alignment.
+// A PREPARE before the last of its write carries no padding, and every mutation
+// is refused as for the last.
 TEST(StorageFuzzCasesTest, AWriteMemberBeforeItsLastIsUnpadded) {
     for (std::uint8_t mutation = 0; mutation < 9; ++mutation)
         for (const auto variant : std::array<std::uint8_t, 4>{0, 1, 2, 255}) {
@@ -66,12 +65,9 @@ TEST(StorageFuzzCasesTest, MetadataObjectsRepairChecksumsAndIndependentPins) {
         }
     }
 }
-// An index root gives each page the anchor it begins with. A root whose
-// anchor was changed to another one inside the covered extent, with its
-// checksums repaired and its digest pinned again, is another valid root: it
-// is decoded, and what was decoded is the root that was read. One changed to
-// an anchor outside the extent is refused. Every bit of the first page's
-// anchor, at each header length; first the two inputs a campaign found.
+// A root whose anchor was changed inside the covered extent, with its checksums
+// and digest repaired, is another valid root; one changed to an anchor outside
+// the extent is refused.
 TEST(StorageFuzzCasesTest, AnIndexRootIsRebuiltWithTheAnchorsItCarries) {
     exercise_storage_case(
       std::array<std::uint8_t, 14>{7, 2, 64, 3, 0, 7, 0, 7, 2, 64, 3, 0, 7, 0});
@@ -145,9 +141,9 @@ TEST(StorageFuzzCasesTest, MalformedPaddingRejectsAcrossFragmentLayouts) {
                     EXPECT_EQ(seen.error->code(), errc::malformed_data);
                     EXPECT_EQ(seen.error->family(), is_manifest ? 9U : 8U);
                     EXPECT_EQ(seen.consumed.value(), 0U);
-                    // The observer uses origin 71 and a one-byte prefix.
                     // A padding check points into its failing chunk, between
-                    // the padding start and the deliberately corrupted byte.
+                    // the padding start and the corrupted byte (origin 71, a
+                    // one-byte prefix).
                     EXPECT_GE(seen.error->byte_offset(), 72U + padding_begin);
                     EXPECT_LE(seen.error->byte_offset(), 72U + bad);
                 }
@@ -269,8 +265,8 @@ TEST(
                                          refs, fixture.index_context, 41))
                                 : page;
             const auto canonical = index::digest_of(wire);
-            // A one-byte optional extension is legal. Its opaque contents do
-            // not change the decoded body or its independent reconstruction.
+            // A one-byte optional extension is legal and changes nothing
+            // decoded.
             wire[40] = 'x';
             repair(wire);
             if (!is_root) refs[0] = fixture.reference(wire, 0);

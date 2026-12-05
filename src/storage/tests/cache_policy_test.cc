@@ -146,7 +146,7 @@ TEST_F(CachePolicyTest, HookCopy) {
     EXPECT_TRUE(e1.hook.evicted());
 
     // What was expected of an entry is not what is expected of the one that
-    // replaces it: its owner says that anew.
+    // replaces it.
     entry e2;
     e2.hook.expect(4);
     entry e3{.hook = e2.hook};
@@ -175,7 +175,6 @@ TEST_F(CachePolicyTest, Insert) {
 }
 
 // An entry with uses still expected waits for them in the main queue.
-// Nothing was remembered of it, and nothing is when it leaves.
 TEST_F(CachePolicyTest, InsertIntoMainWhenUsesAreExpected) {
     entry e0;
     e0.hook.expect(1);
@@ -185,7 +184,6 @@ TEST_F(CachePolicyTest, InsertIntoMainWhenUsesAreExpected) {
     EXPECT_FALSE(cache->ghost_queue_contains(e0));
     EXPECT_FALSE(e0.hook.evicted());
 
-    // The use it waited for comes, and it leaves at its turn.
     touch(e0, 1);
     EXPECT_TRUE(evict_one());
     EXPECT_EQ(e0.evicted_from, cache_queue::main);
@@ -195,8 +193,7 @@ TEST_F(CachePolicyTest, InsertIntoMainWhenUsesAreExpected) {
     cleanup(e0);
 }
 
-// A use that was expected is taken off what is expected and earns nothing.
-// A use nobody announced is counted, as for any entry.
+// A use that was expected earns nothing; one nobody announced is counted.
 TEST_F(CachePolicyTest, ExpectedUsesEarnNoFurtherTurn) {
     entry announced;
     entry surprised;
@@ -213,16 +210,13 @@ TEST_F(CachePolicyTest, ExpectedUsesEarnNoFurtherTurn) {
     EXPECT_EQ(access::expected(surprised.hook), 0);
     EXPECT_EQ(access::freq(surprised.hook), 2);
 
-    // Both its uses came: it leaves at its first turn.
     EXPECT_TRUE(evict_one());
     EXPECT_TRUE(announced.evicted);
-    // Two more came than were expected: two further turns. The entry behind
-    // it leaves first.
+    // Two more came than were expected: two further turns.
     EXPECT_TRUE(evict_one());
     EXPECT_TRUE(behind.evicted);
     EXPECT_FALSE(surprised.evicted);
     EXPECT_EQ(access::freq(surprised.hook), 1);
-    // Alone now, it has its second turn in a request that frees nothing.
     EXPECT_FALSE(evict_one());
     EXPECT_FALSE(surprised.evicted);
     EXPECT_TRUE(evict_one());
@@ -231,8 +225,7 @@ TEST_F(CachePolicyTest, ExpectedUsesEarnNoFurtherTurn) {
     cleanup(announced, surprised, behind);
 }
 
-// Of three entries, the one nobody used or waits for leaves first, the one
-// that was used leaves next, and the one still waited for leaves last.
+// The unused entry leaves first, the used one next, and the awaited one last.
 TEST_F(CachePolicyTest, EntriesAwaitedLeaveLast) {
     entry used;
     entry awaited;
@@ -253,15 +246,12 @@ TEST_F(CachePolicyTest, EntriesAwaitedLeaveLast) {
     EXPECT_TRUE(used.evicted);
     EXPECT_FALSE(awaited.evicted);
 
-    // Alone, it has one turn a request, as a lone entry that was used has.
     for (int turn = 2; turn <= policy_type::default_expected_turns; ++turn) {
         policy_type::effort spent;
         EXPECT_FALSE(cache->evict(spent));
         EXPECT_EQ(access::turns(awaited.hook), turn);
         EXPECT_EQ(spent.main_turns, 1U);
     }
-    // For as long as room is needed: when its turns are spent it leaves,
-    // still waited for.
     policy_type::effort spent;
     EXPECT_TRUE(cache->evict(spent));
     EXPECT_TRUE(awaited.evicted);
@@ -271,16 +261,13 @@ TEST_F(CachePolicyTest, EntriesAwaitedLeaveLast) {
     cleanup(used, awaited, plain);
 }
 
-// An insert evicts nothing: the policy has no size of its own to hold, and
-// its owner evicts for room before an entry exists.
+// An insert evicts nothing: its owner evicts for room before an entry exists.
 TEST_F(CachePolicyTest, InsertEvictsNothing) {
-    // fill main queue to capacity
     std::vector<entry> mains(main_size);
     for (auto& e : mains) {
         cache_insert_main(e);
     }
 
-    // fill small queue to capacity
     std::vector<entry> smalls(small_size);
     for (auto& e : smalls) {
         cache->insert(e);
@@ -339,7 +326,6 @@ TEST_F(CachePolicyTest, EvictMain) {
     EXPECT_EQ(main_queue_size(), 2U);
     EXPECT_EQ(small_queue_size(), 0U);
 
-    // e0 is first evicted
     EXPECT_TRUE(evict_one());
     EXPECT_TRUE(e0.evicted);
     EXPECT_EQ(e0.evicted_from, cache_queue::main);
@@ -348,7 +334,6 @@ TEST_F(CachePolicyTest, EvictMain) {
     EXPECT_EQ(main_queue_size(), 1U);
     EXPECT_EQ(small_queue_size(), 0U);
 
-    // then e1
     EXPECT_TRUE(evict_one());
     EXPECT_TRUE(e0.evicted);
     EXPECT_TRUE(e1.evicted);
@@ -380,7 +365,6 @@ TEST_F(CachePolicyTest, EvictMainPinned) {
     EXPECT_FALSE(e0.evicted);
     EXPECT_FALSE(e1.evicted);
     EXPECT_FALSE(e2.evicted);
-    // An entry that refused is in its queue as before.
     EXPECT_FALSE(e0.hook.evicted());
 
     e1.may_evict = true;
@@ -393,8 +377,7 @@ TEST_F(CachePolicyTest, EvictMainPinned) {
     EXPECT_TRUE(e1.evicted);
     EXPECT_FALSE(e2.evicted);
 
-    // Short of a request's bound an entry that refused keeps its place:
-    // e0 is still ahead of e2.
+    // Short of a request's bound an entry that refused keeps its place.
     e0.may_evict = true;
     e2.may_evict = true;
     EXPECT_TRUE(evict_one());
@@ -424,9 +407,7 @@ TEST_F(CachePolicyTest, EvictMainReinsert) {
     EXPECT_EQ(main_queue_size(), 2U);
     EXPECT_EQ(small_queue_size(), 0U);
 
-    // e0 is reinserted instead of evicted
-    // and e1 is actually evicted
-    touch(e0, 2); // freq = 2
+    touch(e0, 2);
     EXPECT_TRUE(evict_one());
     EXPECT_FALSE(e0.evicted);
     EXPECT_TRUE(e1.evicted);
@@ -450,7 +431,6 @@ TEST_F(CachePolicyTest, EvictMainSingleHotEntry) {
     EXPECT_EQ(main_queue_size(), 1U);
     EXPECT_EQ(small_queue_size(), 0U);
 
-    // e0 is reinserted instead of evicted
     touch(e0, 1);
     EXPECT_FALSE(evict_one());
     EXPECT_FALSE(e0.evicted);
@@ -466,7 +446,6 @@ TEST_F(CachePolicyTest, EvictMainSingleHotEntry) {
     EXPECT_EQ(main_queue_size(), 1U);
     EXPECT_EQ(small_queue_size(), 0U);
 
-    // became cold and evicted
     EXPECT_TRUE(evict_one());
     EXPECT_TRUE(e0.evicted);
     EXPECT_EQ(main_queue_size(), 0U);
@@ -492,7 +471,6 @@ TEST_F(CachePolicyTest, EvictSmall) {
     EXPECT_FALSE(cache->ghost_queue_contains(e2));
     EXPECT_FALSE(cache->ghost_queue_contains(e3));
 
-    // e0 is first evicted
     EXPECT_TRUE(evict_one());
     EXPECT_TRUE(e0.evicted);
     EXPECT_EQ(e0.evicted_from, cache_queue::small);
@@ -504,7 +482,6 @@ TEST_F(CachePolicyTest, EvictSmall) {
     EXPECT_EQ(main_queue_size(), 0U);
     EXPECT_EQ(cache->size().ghost_queue_entries, 1U);
 
-    // then e1
     EXPECT_TRUE(evict_one());
     EXPECT_TRUE(e0.evicted);
     EXPECT_TRUE(cache->ghost_queue_contains(e0));
@@ -660,14 +637,12 @@ TEST_F(CachePolicyTest, EvictSmallHot) {
 }
 
 TEST_F(CachePolicyTest, EvictSmallToFullMain) {
-    // fill main queue to capacity
     std::vector<entry> mains(main_size);
     for (auto& e : mains) {
         cache_insert_main(e);
     }
     EXPECT_EQ(main_queue_size(), main_size);
 
-    // fill small queue right past capacity
     std::vector<entry> smalls(small_size + 1);
     for (auto& e : smalls) {
         cache->insert(e);
@@ -701,7 +676,6 @@ TEST_F(CachePolicyTest, EvictSmallToFullMain) {
  * so we'll fall back to evicting from the small queue.
  */
 TEST_F(CachePolicyTest, EvictSmallToFullMainPinned) {
-    // fill main queue to capacity
     std::vector<entry> mains(main_size);
     for (auto& e : mains) {
         cache_insert_main(e);
@@ -709,15 +683,12 @@ TEST_F(CachePolicyTest, EvictSmallToFullMainPinned) {
     }
     EXPECT_EQ(main_queue_size(), main_size);
 
-    // fill small queue right past capacity
     std::vector<entry> smalls(small_size + 1);
     for (auto& e : smalls) {
         cache->insert(e);
     }
     EXPECT_EQ(small_queue_size(), small_size + 1);
 
-    // the small queue is over capacity, so it will be evicted, but since it is
-    // a hot item we'll evict it to the main queue.
     touch(smalls[0], 2);
     smalls[0].may_evict = false;
     EXPECT_TRUE(evict_one());
@@ -741,7 +712,6 @@ TEST_F(CachePolicyTest, EvictSmallToFullMainPinned) {
 }
 
 TEST_F(CachePolicyTest, NoEvictable) {
-    // fill main queue to capacity
     std::vector<entry> mains(main_size);
     for (auto& e : mains) {
         cache_insert_main(e);
@@ -753,7 +723,6 @@ TEST_F(CachePolicyTest, NoEvictable) {
 
     EXPECT_FALSE(evict_one());
 
-    // fill small queue to capacity
     std::vector<entry> smalls(small_size + 1);
     for (auto& e : smalls) {
         cache->insert(e);
@@ -825,7 +794,6 @@ TEST_F(CachePolicyTest, GhostQueueRemembersForAMainQueueOfEvictions) {
     }
     EXPECT_EQ(cache->size().ghost_queue_entries, main_size - 1);
     {
-        // Nothing has expired yet, so nothing is forgotten.
         policy_type::effort spent;
         cache->forget_expired(spent);
         EXPECT_EQ(spent.forgotten, 0U);
@@ -889,7 +857,6 @@ TEST_F(CachePolicyTest, RemoveFromTheGhostQueue) {
     EXPECT_TRUE(evict_one());
     EXPECT_TRUE(evict_one());
     EXPECT_EQ(cache->size().ghost_queue_entries, 3U);
-    // From the middle: the others keep their order.
     cache->remove(smalls[1]);
     EXPECT_EQ(cache->size().ghost_queue_entries, 2U);
     EXPECT_TRUE(smalls[1].hook.evicted());
@@ -991,10 +958,8 @@ TEST(CachePolicyCustomTest, CustomCost) {
     EXPECT_EQ(cache.size().ghost_queue_entries, 0U);
 }
 
-// With every entry of the main queue used since its last turn, a request
-// still frees one: it gives a bounded number of further turns and then takes
-// the oldest entry whatever uses it has left. No request walks the queue
-// three times, and none is refused because what is cached was used.
+// With every main-queue entry used since its last turn, a request still frees
+// one after a bounded number of further turns.
 TEST(CachePolicyEffortTest, UsedMainQueueStillMakesRoom) {
     constexpr std::size_t entries = 100;
     constexpr auto cap = policy_type::default_effort_cap;
@@ -1022,8 +987,7 @@ TEST(CachePolicyEffortTest, UsedMainQueueStillMakesRoom) {
         cache.remove(e);
 }
 
-// The same when every entry is still waited for: the turns a request gives
-// are bounded, and then the oldest goes although its uses have yet to come.
+// The same when every entry is still waited for.
 TEST(CachePolicyEffortTest, AwaitedMainQueueStillMakesRoom) {
     constexpr std::size_t entries = 100;
     constexpr auto cap = policy_type::default_effort_cap;
@@ -1047,10 +1011,8 @@ TEST(CachePolicyEffortTest, AwaitedMainQueueStillMakesRoom) {
         cache.remove(e);
 }
 
-// An entry is given another turn while uses of it are expected, a bounded
-// number of times.
+// An awaited entry gets another turn a bounded number of times.
 TEST(CachePolicyExpectedTest, AwaitedEntryGetsABoundedNumberOfTurns) {
-    // One further turn for an entry that still has expected uses.
     policy_type cache(
       policy_type::config{
         .cache_size = 10, .small_size = 2, .expected_turns = 1});
@@ -1081,8 +1043,8 @@ TEST(CachePolicyExpectedTest, AwaitedEntryGetsABoundedNumberOfTurns) {
     cache.remove(plain);
 }
 
-// With no further turn allowed, what is expected of an entry still puts it
-// in the main queue and still earns its expected uses nothing.
+// With no further turn allowed, an expected entry still goes to the main queue
+// and earns nothing.
 TEST(CachePolicyExpectedTest, NoTurnsWhenNoneAreAllowed) {
     policy_type cache(
       policy_type::config{
@@ -1134,8 +1096,8 @@ TEST(CachePolicyEffortTest, EffortGrowsWithWhatARequestFrees) {
         cache.remove(e);
 }
 
-// Entries in use ahead of one that is not: a request that gives up hands
-// its place on, so the next reaches what the first did not.
+// A request that gives up hands its place on, so the next reaches what the
+// first did not.
 TEST(CachePolicyEffortTest, EntriesInUseDoNotHoldTheQueue) {
     constexpr auto cap = policy_type::default_effort_cap;
     for (const auto queue : {cache_queue::main, cache_queue::small}) {
@@ -1209,7 +1171,6 @@ TEST(CachePolicyEffortTest, ForgettingIsBoundedARequest) {
         cache.forget_expired(spent);
         EXPECT_EQ(spent.forgotten, cap);
         EXPECT_EQ(forgotten(), cap);
-        // Its share is spent for the oldest too.
         EXPECT_FALSE(cache.forget_oldest(spent));
     }
     {
@@ -1227,7 +1188,6 @@ TEST(CachePolicyEffortTest, ForgettingIsBoundedARequest) {
         EXPECT_FALSE(cache.ghost_queue_contains(smalls[entries - 2]));
         EXPECT_FALSE(smalls[entries - 1].forgotten);
         EXPECT_EQ(cache.size().ghost_queue_entries, 1U);
-        // It goes when asked, expired or not.
         EXPECT_TRUE(cache.forget_oldest(spent));
         EXPECT_TRUE(smalls[entries - 1].forgotten);
         EXPECT_FALSE(cache.forget_oldest(spent));

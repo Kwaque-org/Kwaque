@@ -266,7 +266,6 @@ seastar::future<> formation(
                       budget, spec.owner.cluster(), work, records);
                     auto direct = co_await writer.submit(
                       std::move(offered), work);
-                    // Join even an incorrectly accepted write before asserting.
                     if (direct) {
                         auto completed = co_await drive.lifecycle(
                           std::move(direct->written));
@@ -364,7 +363,6 @@ seastar::future<> formation(
                     require(
                       !rejected && rejected.error().code() == errc::queue_full,
                       "retained tickets bypassed group capacity");
-                    // Local admission rejection preserves the offered group.
                     // NOLINTBEGIN(bugprone-use-after-move)
                     require(
                       extra.size() == 1,
@@ -402,7 +400,6 @@ seastar::future<> formation(
           auto direct = take(co_await writer.submit(std::move(offered), work));
           auto completed = co_await drive.lifecycle(std::move(direct.written));
           take(completed.failure.outcome());
-          // An accepted direct submission transfers its offer.
           // NOLINTBEGIN(bugprone-use-after-move)
           require(
             offered.size() == 0 && direct.members == 1
@@ -977,7 +974,6 @@ seastar::future<> accepted_encoding_failure(
                         seastar::abort_source caller_abort;
                         codec::cooperative_work caller{
                           work.policy(), caller_abort};
-                        // The writer schedules encoding in its metadata group.
                         // Hold only this synchronous admission checkpoint;
                         // ordinary queued encoding allocations remain
                         // injectable.
@@ -1084,11 +1080,8 @@ seastar::future<> accepted_encoding_failure(
     co_return;
 }
 
-// A group admitted with three PREPAREs that end exactly on a boundary, and
-// submitted without the middle one, as when its segment did not freeze: the
-// last now pads 3,425 bytes, which its admission kept room for. The
-// submission is accepted at the admitted start, packs the two PREPAREs and
-// pads them to the same boundary.
+// A group admitted with three PREPAREs is submitted without the middle one: the
+// last now pads to the same boundary, which its admission kept room for.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,

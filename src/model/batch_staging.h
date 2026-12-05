@@ -19,9 +19,7 @@ struct batch_staging_shape final {
   codec::error anchor);
 
 // Counts all live staging. Publication transfers the reserved descriptors.
-// Return the parent remainder with that entire reservation removed. This is a
-// snapshot, not an extra reservation per append; old input/owners are excluded
-// by the caller before entry. Native/frame/opaque costs stay with their owner.
+// Return the parent remainder with that entire reservation removed.
 [[nodiscard]] codec::result<byte_count> admit_batch_staging(
   batch_staging_shape shape,
   byte_count total,

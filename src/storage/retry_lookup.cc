@@ -4,33 +4,74 @@
 
 namespace kwaque::storage {
 
-runtime::result<retry_page_directory>
-retry_page_directory::make(workload_budget& budget, std::uint32_t pages) {
+runtime::result<byte_count> retry_page_directory::charge(
+  const workload_budget& budget, std::uint32_t pages) noexcept {
     if (pages > maximum_object_pages)
         return runtime::failure(detail::path_error(errc::invalid_argument));
-    // An empty root still holds one span's worth.
-    const auto charge = budget.allocation_charge(
-      byte_count{std::max<std::size_t>(pages, 1) * sizeof(retry_page_span)});
-    if (!charge) return runtime::failure(charge.error());
-    auto held = budget.try_reserve(*charge);
+    return budget.allocation_charge(bytes(pages));
+}
+
+runtime::result<retry_page_directory>
+retry_page_directory::make(workload_budget& budget, std::uint32_t pages) {
+    const auto charged = charge(budget, pages);
+    if (!charged) return runtime::failure(charged.error());
+    auto held = budget.try_reserve(*charged);
     if (!held) return runtime::failure(held.error());
     retry_page_directory output{std::move(*held), pages};
     output.spans_.reserve(pages);
     return output;
 }
 
+runtime::result<retry_page_directory> retry_page_directory::make(
+  const workload_budget& budget,
+  workload_reservation held,
+  std::uint32_t pages) {
+    const auto charged = charge(budget, pages);
+    if (!charged) return runtime::failure(charged.error());
+    if (held.retained_bytes() < *charged)
+        return runtime::failure(detail::path_error(errc::resource_exhausted));
+    retry_page_directory output{std::move(held), pages};
+    try {
+        output.spans_.reserve(pages);
+    } catch (const std::bad_alloc&) {
+        return runtime::failure(detail::path_error(errc::resource_exhausted));
+    }
+    return output;
+}
+
+runtime::result<retry_page_directory>
+retry_page_directory::make(std::uint32_t pages) {
+    if (pages > maximum_object_pages)
+        return runtime::failure(detail::path_error(errc::invalid_argument));
+    retry_page_directory output{std::nullopt, pages};
+    try {
+        output.spans_.reserve(pages);
+    } catch (const std::bad_alloc&) {
+        return runtime::failure(detail::path_error(errc::resource_exhausted));
+    }
+    return output;
+}
+
 runtime::result<void>
 retry_page_directory::add(std::span<const completed_retry> entries) {
-    if (complete() || entries.empty())
+    if (entries.empty())
         return runtime::failure(detail::path_error(errc::malformed_data));
-    const auto first = entries.front().id();
-    const auto last = entries.back().id();
+    return add(
+      retry_page_span{
+        entries.front().id(),
+        entries.back().id(),
+        static_cast<std::uint32_t>(entries.size())});
+}
+
+runtime::result<void> retry_page_directory::add(const retry_page_span& page) {
+    if (complete() || page.entries == 0)
+        return runtime::failure(detail::path_error(errc::malformed_data));
     // Pages continue one another: a later page never reaches back.
-    if (!spans_.empty() && !spans_.back().last.canonical_less(first))
+    if (!spans_.empty() && !spans_.back().last.canonical_less(page.first))
         return runtime::failure(detail::path_error(errc::malformed_data));
-    if (last.canonical_less(first))
+    if (page.last.canonical_less(page.first))
         return runtime::failure(detail::path_error(errc::malformed_data));
-    spans_.push_back({first, last});
+    spans_.push_back(page);
     return {};
 }
 

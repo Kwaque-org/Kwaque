@@ -14,32 +14,13 @@
 #include <string_view>
 #include <utility>
 
-// Allocation failure swept through the owners a shard's engine runs, one
-// step of a history at a time: its start on a store never used, after a
-// stop and after a crash; a creation; a reader of a segment that is written
-// and of a sealed one; a seal, with the completed facts it derives; a
-// checkpoint; a removal of a sealed segment and of a recovered one; and the
-// stop.
-//
-// A round runs the history over a store of its own on the simulated file
-// system, with one allocation of that one step failing, as the allocator's
-// injector fails one and disarms. A step may answer the failure itself, and
-// then the history goes on. A life in which an allocation failed may also
-// end there, as a process that cannot allocate ends: the device crashes
-// where it stands, and the next life starts on what it holds, reads back
-// everything the ledger was told is durable and stops. Either way the
-// ledger holds, the store leaves no budget charged and no file open, and
-// the round leaves no more objects live than it found.
-//
-// One failure a round, not every allocation after the first: a process that
-// cannot allocate ends at its first failure, and past it the exceptions that
-// Seastar and the C++ runtime raise (a broken condition variable's, an abort
-// source's) would have to come from the runtime's few hundred bytes of
-// emergency memory, which a sweep cannot keep enough of.
-//
-// Not swept here: a roll, which no history asks for; and whatever the
-// device, the scheduler and the driver themselves allocate inside a step is
-// failed with the owners', since one reactor runs them all.
+// Allocation failure swept through the owners a shard's engine runs, one step
+// of a history at a time, one failure a round. A life in which an allocation
+// failed may end there as a crash; either way the ledger holds, the store
+// leaves no budget charged and no file open, and the round leaves no more
+// objects live than it found. One failure a round: past a process's first
+// failure, the exceptions Seastar and the C++ runtime raise would need more
+// emergency memory than a sweep can keep.
 namespace {
 using namespace kwaque;
 namespace fixture = simulation::testing::engine_history_fixture;
@@ -108,7 +89,6 @@ void sweep(
       static_cast<unsigned long long>(swept.rounds),
       static_cast<unsigned long long>(swept.failed));
     std::fflush(stdout);
-    // The step allocates, and some round met a failure.
     EXPECT_GT(swept.points, 0U);
     EXPECT_GT(swept.failed, 0U);
     EXPECT_EQ(swept.leaks, 0U);
@@ -137,8 +117,6 @@ engine_history crashed_after_appends() {
 }
 } // namespace
 
-// A build that can fail an allocation also counts what is live: the sweeps
-// below look for both.
 TEST(EngineAllocationTest, ABuildThatFailsAllocationsCountsLiveObjects) {
     EXPECT_TRUE(
       !runtime::testing::allocation_failures_available

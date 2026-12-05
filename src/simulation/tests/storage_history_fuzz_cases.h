@@ -8,14 +8,10 @@
 
 namespace kwaque::simulation::testing {
 
-// A header and sixty-four operations. A history may hold four times as many;
-// a fuzz input is kept to what a run finishes well inside the simulation's
-// own budget, whatever the operations are: the costliest found, a segment
-// and a crash for every other operation, runs a third of the events the
-// scheduler may.
+// A header and sixty-four operations: a fuzz input is kept to what a run
+// finishes well inside the simulation's own budget.
 inline constexpr std::size_t storage_history_fuzz_max_input = 8 + 4 * 64;
 
-// How one input's run ended.
 enum class history_case_end : std::uint8_t {
     // Everything the ledger was told held.
     held,
@@ -34,14 +30,11 @@ struct history_case_result final {
     // One word for it: `holds`, the verdict's own, `threw` or `exhausted`.
     std::string word{"holds"};
     std::string about;
-    // The shard's lives.
     std::uint32_t lives{0};
 };
 
-// Runs one input as a history of one shard's storage over a store of its own
-// on the simulated file system, with a ledger of what the driver did and was
-// told. Every input is a history: what is short of a whole operation is not
-// read. Called on a Seastar thread.
+// Runs one input as a history of one shard's storage over a store of its own;
+// what is short of a whole operation is not read. Called on a Seastar thread.
 [[nodiscard]] history_case_result
 exercise_history_case(std::span<const std::uint8_t> input);
 

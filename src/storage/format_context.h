@@ -14,8 +14,7 @@ namespace kwaque::storage {
 enum class storage_profile : std::uint16_t { v1 = 1 };
 enum class replay_profile : std::uint16_t { v1 = 1 };
 
-// Zero is invalid; an unknown nonzero profile is unsupported. These identify
-// formats only and do not establish device capabilities or replay authority.
+// Zero is invalid; an unknown nonzero profile is unsupported.
 [[nodiscard]] result<storage_profile>
 parse_storage_profile(std::uint16_t value) noexcept;
 [[nodiscard]] result<replay_profile>
@@ -45,8 +44,7 @@ private:
 };
 
 // Current immutable physical object/layout identity. The original producer
-// binding stays on the batch; relocation cannot overwrite that binding with
-// this context. IDs/generation are checked values, not allocations or leases.
+// binding stays on the batch; relocation cannot overwrite that binding.
 class segment_context final {
 public:
     [[nodiscard]] static result<segment_context> make(
@@ -107,9 +105,7 @@ private:
 };
 
 // Expected location of a segment object. physical_begin is a retained-record
-// boundary, including a representable terminal boundary; a later nonempty
-// append must separately check its physical end. The position need not be
-// aligned: only a write's start is. No write is performed here.
+// boundary; a later nonempty append must separately check its physical end.
 class segment_write_context final {
 public:
     [[nodiscard]] static result<segment_write_context> make(
@@ -149,7 +145,6 @@ private:
 
 // WAL file lifetime and expected byte position. Reopening the same file keeps
 // its incarnation; recycling needs a new ID supplied by the lifecycle owner.
-// WAL alignment/position are independent of the target segment's context.
 class wal_write_context final {
 public:
     [[nodiscard]] static result<wal_write_context> make(
@@ -182,10 +177,8 @@ private:
     runtime::file_position position_;
 };
 
-// Three already checked, independent half-open spans. Empty physical/byte
-// coverage can coexist with nonempty original logical coverage. This value
-// does not prove complete batches, retained content, or a durable boundary;
-// enclosing formats validate those relationships against supplied evidence.
+// Three already checked, independent half-open spans. This value does not
+// prove complete batches, retained content, or a durable boundary.
 class coverage final {
 public:
     explicit coverage(

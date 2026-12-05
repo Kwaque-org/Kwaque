@@ -14,13 +14,10 @@ inline constexpr std::size_t storage_recovery_fuzz_max_input = 8 + 4096;
 // The one thing done to the store image before the shard is started on it.
 enum class image_damage : std::uint8_t {
     none,
-    // A run of bytes zeroed.
     zeros,
     // A run of bytes overwritten with the script's, or with a pattern.
     junk,
-    // One bit flipped.
     bit,
-    // The file cut short.
     cut,
     // The tail of one sector of 4096 bytes lost from a multiple of 512: a
     // write that was torn.
@@ -35,13 +32,9 @@ enum class image_damage : std::uint8_t {
     // Bytes that are no record after the file's end: an append that was
     // never finished.
     appended,
-    // The file gone.
     removed,
-    // Segment A's blocks lost by a crash before anything synced them, as a
-    // crash leaves blocks reported by their PREPAREs' WAL barrier alone:
-    // its data file back to its header and its publication the one it was
-    // made with. The WAL still holds their PREPAREs. The file the control
-    // names is not what this damages.
+    // Segment A's blocks lost by a crash before anything synced them; the WAL
+    // still holds their PREPAREs.
     dropped,
 };
 inline constexpr std::uint8_t image_damage_count = 12;
@@ -69,7 +62,6 @@ struct recovery_seen final {
     // The damage changed a byte, and on which of the three devices.
     bool changed{false};
     std::size_t device{0};
-    // The start left the shard ready.
     bool ready{false};
     bool restarted{false};
     std::uint32_t recovered{0};

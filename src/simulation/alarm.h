@@ -7,9 +7,8 @@
 
 namespace kwaque::simulation {
 
-// One scheduler event at a time: arming cancels the pending event and
-// schedules another, so the alarm rings in the scheduler's deterministic
-// order. A time already past rings at the scheduler's present.
+// One scheduler event at a time, so the alarm rings in the scheduler's
+// deterministic order. A time already past rings at the scheduler's present.
 class alarm final {
 public:
     alarm(runtime::alarm_callback callback, scheduler& events) noexcept;

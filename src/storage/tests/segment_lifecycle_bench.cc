@@ -5,7 +5,6 @@
 #include "src/resource/resource_manager.h"
 #include "src/runtime/file.h"
 #include "src/runtime/first_failure.h"
-#include "src/runtime/production/timer.h"
 #include "src/runtime/testing/test_directory.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_engine.h"
@@ -59,11 +58,8 @@
 #include <utility>
 #include <vector>
 
-// One segment's lifecycle operations on the engine and on a segment's
-// writer, each timed alone over native files: a seal with and without the
-// index it fed, the gap a roll leaves between two segments' appends, one
-// removal against the extents its data file holds, and one creation. Every
-// case builds what it needs before its timed region and prints one row.
+// One segment's lifecycle operations, each timed alone over native files;
+// each case builds what it needs before its timed region.
 namespace kwaque::storage::testing::segment_lifecycle_bench_support {
 namespace {
 using bytes::testing::charge;
@@ -83,19 +79,13 @@ namespace fixture = segment_bench_support;
 using segment_type
   = segment_writer<measured::file_system, support::owner_type, support::clock>;
 
-// What a run may change. Every case runs once at these sizes in the smoke
-// tests of every build, so the defaults keep the cases short.
+// What a run may change; the defaults keep the smoke tests short.
 struct settings final {
-    // Blocks of a sealed segment, each an anchor of the index it fed: more
-    // than one index page of 1,024. About two pages is what a full 64-MiB
-    // segment holds at the table's default stride of 32 KiB.
+    // Blocks, each an index anchor: more than one 1,024-entry page.
     std::uint32_t seal_blocks{2048};
-    // Data bytes the segment a roll leaves may hold: room for a few dozen
-    // requests of 8-KiB blocks.
+    // Room for a few dozen 8-KiB requests.
     std::uint64_t roll_bytes{256_KiB};
-    // Requests of the segment a removal takes away. Each is an 8-KiB block,
-    // so its data region holds two 4-KiB file system blocks for each of
-    // 1,024 extents, with room to spare.
+    // Each an 8-KiB block: two file system blocks for each of 1,024 extents.
     std::uint32_t removal_requests{1152};
 };
 std::uint64_t chosen_value(
@@ -134,7 +124,6 @@ settings read_settings() {
     return out;
 }
 
-// The shard's and the observer's counts at one instant.
 struct instant final {
     std::uint64_t at{0}, allocations{0}, tasks{0};
     seastar::thread_cputime_clock::time_point cpu;
@@ -142,7 +131,6 @@ struct instant final {
     measured::io_sample io;
     fixture::work_sample work;
 };
-// What one timed region took, and the native work it did by file kind.
 struct region final {
     std::uint64_t elapsed{0}, cpu{0}, allocations{0}, tasks{0};
     reactor_io reactor;
@@ -165,10 +153,8 @@ kind_sample between(const kind_sample& then, const kind_sample& now) {
     return out;
 }
 
-// One case's timed region: the observer's counts, the hashed bytes and the
-// harness's timer run from begin() to finish(). restart() moves the
-// region's beginning to now, for a case that learns only later which of
-// its instants began the region; whatever came before is not counted.
+// One case's timed region; restart() moves its beginning to now, for a case
+// that learns only later where the region began.
 class timed_region final {
 public:
     explicit timed_region(measured::file_system& files) noexcept
@@ -267,9 +253,7 @@ void print_kind(const char* name, const kind_sample& kind) {
       kind.unlink_ns,
       kind.unlink_longest_ns);
 }
-// One row: what every case records, then `fields()` for its own. A
-// lifecycle operation's durable steps are publications, data flushes and
-// directory syncs, counted as they are; no barrier name describes them.
+// One row; durable steps are counted as publications, flushes and syncs.
 template<typename Fields>
 void print_row(
   const char* name,
@@ -315,9 +299,8 @@ void print_row(
     std::puts("]}");
 }
 
-// The engine under the tests' profile, for two segments written at once.
-// The sampler's part is played once, after the start, and its share is
-// trusted for an hour, so that no timed region waits for it again.
+// The sampler runs once and its share is trusted for an hour, so no region
+// waits for it.
 local_engine_config configured() {
     auto config = support::configuration(2);
     config.placement.stale_nanoseconds = 3'600'000'000'000;
@@ -341,17 +324,12 @@ bool durable(const local_append_outcome& outcome) {
     return outcome.status == local_append_status::durable
            && outcome.receipt.has_value() && !outcome.failure.failed();
 }
-// A request's acceptance and its outcome.
 struct offered final {
     local_append_acceptance decided;
     local_append_outcome outcome;
 };
-// The block of each request the roll and removal cases make, in bytes: their
-// settings count blocks of this size, which no group or held run it shares
-// changes.
+// Each request's block size, which no shared group or run changes.
 constexpr std::size_t request_block = 8_KiB;
-// One request of `generation` at `logical` whose block is `block` bytes
-// long, or the smallest request when `block` is zero.
 seastar::future<local_append_request> request_of(
   support::bench_store& store,
   std::uint64_t logical,
@@ -367,9 +345,6 @@ seastar::future<local_append_request> request_of(
       work,
       appends::large_width);
 }
-// One request of `generation` at `logical` with a block of request_block
-// bytes, offered and joined, with a work account of its own: the shared
-// fixture's append, keeping the acceptance.
 seastar::future<offered> offer(
   support::bench_store& store,
   local_append_target target,
@@ -388,9 +363,7 @@ seastar::future<offered> offer(
     co_return out;
 }
 
-// Joins both stages of one offered request, the result also after an
-// acceptance that failed; true when it became durable. A failure is kept in
-// `failed`.
+// Joins both stages; true when durable. A failure is kept in `failed`.
 seastar::future<bool>
 settled(local_append_stages& stages, runtime::first_failure& failed) {
     bool accepted = false;
@@ -413,12 +386,7 @@ settled(local_append_stages& stages, runtime::first_failure& failed) {
 // append owner accepts.
 constexpr std::uint32_t fill_window = 32;
 
-// Appends `count` one-record requests of `generation` to `target` from the
-// segment's logical origin, before any timed region, each with a block of
-// `block` bytes, or the smallest when it is zero. Each window's requests
-// are made first and offered in one step, so they take that order, then
-// joined; each has a work account of its own, kept until its result. Every
-// one must be durable.
+// Appends `count` requests before any timed region; every one must be durable.
 seastar::future<> fill(
   support::bench_store& store,
   local_append_target target,
@@ -459,8 +427,6 @@ seastar::future<> fill(
       made_durable == count, "a request filling a segment was not durable");
 }
 
-// A segment of `generation` whose data may hold no more than `data_bytes`,
-// created through the table as the shared fixture creates one.
 seastar::future<runtime::result<local_append_target>> create_bounded(
   support::bench_store& store,
   std::uint64_t generation,
@@ -473,8 +439,6 @@ seastar::future<runtime::result<local_append_target>> create_bounded(
     co_return co_await table.create(std::move(made), work);
 }
 
-// A seal's facts: its blocks, the index and retry bundles it published,
-// each through the end of its root, and the data file it left.
 void print_seal(
   std::uint32_t blocks,
   std::uint64_t alignment,
@@ -499,18 +463,14 @@ void print_seal(
 // thousand blocks has one of more than one page.
 constexpr sparse_index_stride every_block{byte_count{0}, 0};
 
-// A segment written through its own writer, and the index it fed.
 struct written final {
     // Declared first: the writer refers to it, and goes first.
     std::unique_ptr<active_sparse_index> index;
     std::unique_ptr<segment_type> writer;
 };
 
-// Writes `blocks` 4-KiB blocks through a new segment's writer, 64 to a
-// group and eight groups to a barrier, and feeds an index that takes every
-// block as an anchor. Every block is a batch of its own producer sequence.
-// Everything written is durable, and hashed into the extent's digest, when
-// this returns.
+// Writes `blocks` 4-KiB blocks, 64 a group and eight groups a barrier, all
+// durable and hashed on return.
 seastar::future<> write_blocks(
   support::bench_store& store,
   written& out,
@@ -639,12 +599,8 @@ seastar::future<> write_blocks(
     take(failed.outcome());
 }
 
-// A seal through the segment's own writer, of a segment written the same
-// way whichever it is: with the index it fed published in the same step, or
-// with none. Only the seal is timed: the retry bundle, the sealed root and
-// its flush, the index bundle when there is one, and the sealed
-// publication. The writer is not asked what to retain: nothing completed,
-// every block unresolved.
+// A seal through the segment's own writer, with or without its index; only
+// the seal is timed.
 seastar::future<> writer_seal(
   support::bench_store& store,
   const settings& chosen,
@@ -707,11 +663,7 @@ seastar::future<> writer_seal(
     take(failed.outcome());
 }
 
-// The product's whole seal: the table's, from the call to its answer. Its
-// cuts end, the segment's admission closes and drains, it detaches, its
-// writer seals with the index it fed, the publication covers the
-// checkpoint's entries, and its writer closes. The table's stride takes
-// every block as an anchor, so that the index has more than one page.
+// The product's whole seal through the table, from call to answer.
 seastar::future<> table_seal(
   support::bench_store& store,
   const settings& chosen,
@@ -741,16 +693,9 @@ seastar::future<> table_seal(
     });
 }
 
-// The time from the last durable result on a segment to the first on its
-// successor, requests made one at a time. The first segment fills by its
-// own bound. Its successor is either created through the table before the
-// first takes its last request, and the next request goes to it once the
-// first's room, read after each append as whoever owns the segments reads
-// it, holds no more blocks of the size it took; or created only when the
-// first refuses a request as needing a roll, and then offered the next one.
-// The region begins anew at each durable result on the first segment, so
-// it begins at its last; the time between the last two of them is the
-// row's baseline. Making each request is the driver's work, in both.
+// The gap from the last durable result on a segment to the first on its
+// successor, made either before the first fills or only when it refuses a
+// request for a roll.
 seastar::future<> roll(
   support::bench_store& store,
   const settings& chosen,
@@ -819,23 +764,16 @@ seastar::future<> roll(
     });
 }
 
-// What a data file was made to hold: holes punched to separate its runs,
-// the extents the file system then maps, its size and what it allocates.
 struct shaped_file final {
     std::uint32_t target{0}, holes{0};
     // The file system refused to punch: the file is measured as written.
     bool punch_refused{false};
-    // The file system mapped its extents.
     bool extents_known{false};
     std::uint64_t extents{0}, size{0}, allocated{0}, block{0};
 };
 
-// The extents FS_IOC_FIEMAP maps over the whole file, asked a page at a
-// time until one carries FIEMAP_EXTENT_LAST, or until none is mapped past
-// the last asked for. None when the file system maps no extents. The
-// request is written into a byte buffer and the answer read out of it with
-// memcpy; the ioctl fills it on the syscall thread, and it stays in place
-// until the ioctl returns.
+// Extents FS_IOC_FIEMAP maps over the whole file, a page at a time; the
+// buffer stays in place until the ioctl returns.
 seastar::future<std::optional<std::uint64_t>>
 count_extents(seastar::file& file) {
     constexpr std::uint32_t page = 64;
@@ -875,13 +813,8 @@ count_extents(seastar::file& file) {
     }
 }
 
-// Makes the data file at `path` hold at least `target` extents by punching
-// `target - 1` holes of one file system block each, spread evenly through
-// the data region `data` and never at its first or last block, so neither
-// the header before it nor the sealed root after it is touched and every
-// run between two holes keeps at least one block. With
-// FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE (seastar::file::discard) the
-// size stays and whole blocks are freed. Then the extents are counted.
+// Punches `target - 1` one-block holes evenly through `data`, never at its
+// ends, so the file holds at least `target` extents; then counts them.
 seastar::future<shaped_file> shape_extents(
   const runtime::file_path& path,
   model::file_byte_span data,
@@ -927,12 +860,8 @@ seastar::future<shaped_file> shape_extents(
     co_return out;
 }
 
-// One sealed segment's removal through the table, authorized with its
-// sealed extent as its owner of segments authorizes it, timed whole: its
-// deleting name and the sync above it, its files one call at a time, and
-// its directory with one more sync. A checkpoint after the seal has let go
-// of the segment, so the removal asks for none. Its data file was made to
-// hold `target` extents first; the observer times that file's unlink alone.
+// One sealed segment's removal through the table, timed whole; its data file
+// was first shaped to `target` extents.
 seastar::future<> removal(
   support::bench_store& store,
   const settings& chosen,
@@ -984,12 +913,8 @@ seastar::future<> removal(
     });
 }
 
-// One segment created through the table, from the call to its target: its
-// directories, each with a sync of the one above, its descriptor, its data
-// file's header and its first published pointer. The store's first creation
-// came before it, untimed: it took the first identity, which refills the
-// control record's block of them, and made the bucket every generation of
-// the segment shares.
+// One segment created through the table, timed from call to target; the
+// store's first creation, untimed, refilled the identity block.
 seastar::future<> creation(
   support::bench_store& store,
   const settings&,
@@ -1004,8 +929,6 @@ seastar::future<> creation(
     print_row("creation", took, affinity, [] {});
 }
 
-// The group's cases. Each runs over a fresh store under the test directory,
-// with the shard's resource owners started for it alone.
 struct segment_lifecycle {
     segment_lifecycle() {
         static const bool reported = [] {
@@ -1023,7 +946,7 @@ struct segment_lifecycle {
         co_await support::with_bench_resources(
           [&](
             resource::resource_manager& manager,
-            runtime::production::timer& timer) -> seastar::future<> {
+            support::native_timer& timer) -> seastar::future<> {
               co_await seastar::tmp_dir::do_with(
                 runtime::testing::test_directory_template(),
                 seastar::coroutine::lambda(

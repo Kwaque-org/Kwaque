@@ -70,8 +70,7 @@ production_event_identity(std::uint64_t run_nonce) noexcept {
 
 seastar::future<byte_count> application_state::observe_minimum_shard_memory() {
     log::broker().info("build {}", build_info::version_line());
-    // Native I/O behavior, such as NOWAIT and io_uring support, depends on the
-    // running kernel.
+    // NOWAIT and io_uring support depend on the running kernel.
     struct ::utsname host{};
     if (::uname(&host) == 0) {
         log::broker().info(
@@ -263,8 +262,7 @@ void application_state::emit_readiness_changed(
     using observability::event_field_key;
     using observability::event_field_value;
     using observability::event_public_text;
-    // Building the event fails only if the event schema changed under it;
-    // either way the event is not recorded and readiness is unaffected.
+    // Fails only if the event schema changed; readiness is unaffected.
     const auto not_recorded =
       [](const runtime::operation_error& error) noexcept {
           try {

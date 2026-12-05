@@ -24,10 +24,8 @@ using bytes::fragmented_buffer_parser;
 namespace mi = testing::manifest;
 namespace ix = testing::index;
 
-// All sequential children spend the same operation reservation. Reserve one
-// MiB for hash state, frames and fixed owners before admitting any input.
-// Fixture strings are payload; fixture/decoded vectors are metadata. No input
-// backing is charged again as an alias, and no full-object entry vector exists.
+// All sequential children spend the same operation reservation, after one MiB
+// for hash state, frames and fixed owners.
 codec::decode_budget memory_for(
   const fragmented_buffer_parser& input,
   codec::cooperative_work& work,

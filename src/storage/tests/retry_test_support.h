@@ -23,8 +23,6 @@ inline completed_retry retry(
     put(assigned, 32 + 16, epoch, 8);
     put(assigned, 32 + 24, stream, 8);
     put(assigned, 32 + 32, sequence, 8);
-    // Independently assemble the original semantic projection, so distinct
-    // requests in the large fixture also have consistent retained digests.
     codec::xxh3_128_hasher hash;
     hash.update(
       codec::semantic_batch_domain.data(), codec::semantic_batch_domain.size());

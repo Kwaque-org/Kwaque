@@ -24,8 +24,7 @@ inline codec::error checkpoint_error(
       code, context.family, context.field, context.origin + offset};
 }
 
-// Counts are checked before arithmetic, native allocation or narrowing. Value
-// construction uses the minimum header; framing checks its actual header too.
+// Counts are checked before arithmetic, native allocation or narrowing.
 inline codec::result<byte_count> checkpoint_body_size(
   std::uint64_t count,
   const codec::limits& policy,

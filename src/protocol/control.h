@@ -94,11 +94,9 @@ namespace detail {
 struct control_access;
 }
 
-// Validated, generated-free, owning observation. It grants no connection,
-// routing, membership or negotiation authority. Future advertisement values
-// remain data; optional presence survives conversion, unknown fields do not.
-// Views returned by data() borrow this unmoved owner. A moved-from owner may
-// only be destroyed or assigned; it is not an accepted control value.
+// Validated, generated-free, owning observation; it grants no connection,
+// routing or negotiation authority. Optional presence survives conversion,
+// unknown fields do not. A moved-from owner may only be destroyed or assigned.
 class control final {
 public:
     control(control&&) noexcept = default;

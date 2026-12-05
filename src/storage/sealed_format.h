@@ -12,10 +12,8 @@ class sealed_codec;
 }
 inline constexpr byte_count sealed_footer_fixed_bytes{256};
 
-// One structurally valid footer, verified against an externally supplied exact
-// root digest. It has not verified the named extent or supplied retry pages.
-// At most 256 PageRefs are retained; copying is disabled to keep reservation
-// and lifetime explicit. A moved-from root has no usable page collection.
+// One footer verified against an independently supplied root digest; its
+// extent and retry pages are not. At most 256 PageRefs.
 class sealed_footer final {
 public:
     sealed_footer(sealed_footer&&) noexcept = default;
@@ -34,7 +32,6 @@ public:
     [[nodiscard]] std::optional<storage::coverage> last_block() const noexcept {
         return boundary_.last_block;
     }
-    // The segment's times, as its last durable footer would carry them.
     [[nodiscard]] boundary_times times() const noexcept {
         return boundary_.times;
     }
@@ -97,14 +94,9 @@ struct encoded_sealed_footer final {
 [[nodiscard]] codec::result<void> validate_sealed_footer(
   const sealed_footer&, const verified_extent&, codec::field_context = {});
 
-// Supplied refs have contiguous ordinals and entry indices. Their count, sum
-// and capacity are checked; their named pages are not supplied to this call.
-// Only the summary verifier establishes those pages' contents and cross-page
-// ordering. No entry is evicted to make a root fit. The completed-request owner
-// reserves summary capacity before accepting work. References and work stay
-// alive and exclusive across this call. parent_remaining excludes their served
-// storage and native/frame costs, and includes all new staging/output
-// allocations.
+// Supplied refs have contiguous ordinals and entry indices; their pages are
+// verified elsewhere. No entry is evicted to make a root fit. References and
+// work stay alive and exclusive across the call.
 [[nodiscard]] seastar::future<codec::result<encoded_sealed_footer>>
 encode_sealed_footer(
   verified_extent,
@@ -116,13 +108,8 @@ encode_sealed_footer(
   bytes::allocation_charge_fn,
   codec::field_context = {});
 
-// Reserve the input once before entry. memory excludes that reservation and
-// other live/native/frame costs. The returned residual charges only retained
-// root metadata; temporary alias charges end before publication. Two free
-// parent marks are required. Failure restores cursor/marks
-// and drains staging. expected_digest must be independently pinned; deriving
-// it from this untrusted input establishes no identity. No I/O or ACK proof.
-// Fixed validation requires a 1024-byte / 64-item work quantum.
+// Reserve the input once before entry. expected_digest must be pinned
+// independently. Failure restores cursor and marks. No I/O or ACK proof.
 [[nodiscard]] seastar::future<codec::result<decoded_sealed_footer>>
 decode_sealed_footer(
   bytes::fragmented_buffer_parser&,

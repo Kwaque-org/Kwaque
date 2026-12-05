@@ -247,7 +247,6 @@ TEST(CollectionTest, DuplicateKeysInDifferentSingleEntryRunsReject) {
     EXPECT_EQ(result.error().code(), errc::malformed_data);
     EXPECT_EQ(result.error().family(), context.family);
     EXPECT_EQ(result.error().field(), context.field);
-    // Duplicate rejection follows ownership transfer, which empties source.
     // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_TRUE(source.empty());
 }
@@ -269,7 +268,6 @@ TEST(CollectionTest, ParentAndMetadataResidualsCannotBeReplacedByDefaults) {
                         .get();
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code(), errc::resource_exhausted);
-        // Budget rejection follows ownership transfer, which empties source.
         // NOLINTNEXTLINE(bugprone-use-after-move)
         EXPECT_TRUE(source.empty());
     }
@@ -287,7 +285,6 @@ TEST(CollectionTest, NarrowCountCeilingRejectsInsteadOfTruncating) {
           .get();
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error().code(), errc::resource_exhausted);
-    // Count rejection follows ownership transfer, which empties source.
     // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_TRUE(source.empty());
 }
@@ -449,8 +446,8 @@ TEST(CollectionTest, AllocationFailuresFireAndDestroyPrivateEntries) {
             if (threw) {
                 EXPECT_TRUE(injected);
                 EXPECT_FALSE(result.has_value());
-                // Inspect the transfer contract: source is either emptied or
-                // untouched, depending on whether ownership was acquired.
+                // The source is either emptied or untouched, depending on
+                // whether ownership was acquired.
                 // NOLINTBEGIN(bugprone-use-after-move)
                 if (source.empty()) {
                     observed_owned_failure = true;
@@ -499,7 +496,6 @@ TEST(
         });
         auto source = tracked_source(65'536);
         // The observer cannot become runnable before an entry is destroyed.
-        // Its storage is already allocated when the noexcept destructor fires.
         counts.first_destruction = &cleanup_started;
         abort.request_abort_ex(
           std::make_exception_ptr(std::runtime_error("stop")));
@@ -533,7 +529,6 @@ TEST(
         EXPECT_EQ(result->error().code(), errc::aborted);
         EXPECT_EQ(result->error().family(), context.family);
         EXPECT_EQ(result->error().field(), context.field);
-        // Cancellation follows ownership transfer, which empties source.
         // NOLINTNEXTLINE(bugprone-use-after-move)
         EXPECT_TRUE(source.empty());
         EXPECT_EQ(counts.live, 0);

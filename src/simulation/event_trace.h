@@ -184,7 +184,6 @@ enum class trace_action : std::uint8_t {
     buggify_evaluated = 30,
 };
 
-// The keyed domain of BUGGIFY activation words.
 inline constexpr std::uint32_t buggify_activation_trace_domain{6};
 
 // A site is active for the run with probability 1/4: exactly when the top two
@@ -359,9 +358,8 @@ struct trace_entry final {
     bool operator==(const trace_entry&) const = default;
 };
 
-// Fixed-capacity chunked storage for the hot trace-append path. Construction
-// allocates every bounded slot; appending an accepted entry is then noexcept
-// and cannot discover allocator pressure after a simulated effect was admitted.
+// Fixed-capacity chunked storage: construction allocates every slot, so
+// appending an accepted entry is noexcept.
 class trace_entry_log final {
 public:
     class const_iterator final {

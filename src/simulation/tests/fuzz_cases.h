@@ -21,10 +21,9 @@ namespace kwaque::simulation::testing {
 
 namespace fuzz_case_detail {
 
-// Called only from a Seastar thread. A native file/socket continuation can
-// still own progress after its last deterministic event has completed. The
-// shared driver's external watchdog bounds that wait without making host time
-// part of the simulated clock, ordering, or reproduction artifacts.
+// Called only from a Seastar thread. A native continuation can still own
+// progress after its last deterministic event; the driver's external watchdog
+// bounds that wait without making host time part of the simulation.
 template<typename T>
 T wait_for(scheduler& events, seastar::future<T> waiting) {
     try {
@@ -51,10 +50,9 @@ T wait_for(scheduler& events, seastar::future<T> waiting) {
     }
 }
 
-// Both callbacks execute on the caller's Seastar-thread stack, so cleanup may
-// drive and await owners before they are destroyed. Retain both failures with
-// native finally() ordering when cleanup also fails; cleanup-only errors
-// propagate.
+// Both callbacks run on the caller's Seastar-thread stack, so cleanup may drive
+// and await owners before they are destroyed. Both failures are kept, in
+// finally() order, when cleanup also fails.
 template<typename Func, typename Cleanup>
 auto with_cleanup(Func function, Cleanup cleanup) {
     std::optional<std::invoke_result_t<Func&>> value;

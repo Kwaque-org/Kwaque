@@ -35,8 +35,7 @@ runtime::result<void> validate_sparse_index_pages(
       anchors > policy.config().max_object_entries.value()
       || pages > policy.config().max_object_pages.value())
         return runtime::failure(index_error(errc::resource_exhausted));
-    // The largest page such an index has: a full one, or all of its anchors
-    // when they are fewer. An index without an anchor has no page.
+    // An index without an anchor has no page.
     const auto page = std::min(anchors, sparse_index_page_entries);
     if (page == 0) return {};
     const auto encoded = sparse_index_page_capacity(
@@ -122,9 +121,8 @@ sparse_index_scrub::block(const complete_block_descriptor& block) noexcept {
     const auto& anchor = run_.front();
     const auto begin = block.coverage().bytes().begin();
     if (begin < anchor.block_position()) {
-        // A block between two anchors. Before the first anchor there is
-        // none that holds a record: a lookup below the first anchor answers
-        // that nothing precedes it.
+        // Before the first anchor there is none that holds a record: a lookup
+        // below the first anchor answers that nothing precedes it.
         if (matched_ == 0 && !block.coverage().logical().empty())
             return runtime::failure(detail::path_error(errc::malformed_data));
         return {};
@@ -151,7 +149,7 @@ sparse_index_scrub::finish(std::uint32_t anchors) const noexcept {
 sparse_index_rebuild_limit::~sparse_index_rebuild_limit() {
     KWAQUE_INVARIANT(
       invariant_id{"KQ-INDEX-REBUILD-JOINED"},
-      running_ == 0,
+      running_ == 0 && units_.waiters() == 0,
       "index rebuild limit destroyed before its rebuilds were joined");
 }
 
@@ -255,9 +253,8 @@ runtime::result<byte_count> active_sparse_index::admission(
     if (capacity == 0 || capacity > maximum_object_entries)
         return runtime::failure(index_error(errc::invalid_argument));
     const auto chunks = (capacity + chunk_entries - 1) / chunk_entries;
-    // The list of chunks, then the first chunk at its exact size. A chunk is
-    // one page of the sealed form's own entries at most, so the pages stay
-    // contiguous and no chunk is smaller than the rest.
+    // A chunk is one page of the sealed form's own entries at most, so the
+    // pages stay contiguous and no chunk is smaller than the rest.
     const auto list = budget.allocation_charge(
       byte_count{chunks * sizeof(std::vector<sparse_index_entry>)});
     if (!list) return runtime::failure(list.error());
@@ -325,8 +322,7 @@ active_sparse_index::operator[](std::uint32_t anchor) const noexcept {
 
 std::uint32_t
 active_sparse_index::upto(model::range_logical_offset target) const noexcept {
-    // The same search over a table kept in chunks: the first anchor after
-    // the offset.
+    // The same search over a table kept in chunks.
     const auto anchors = std::views::iota(std::uint32_t{0}, anchors_);
     return static_cast<std::uint32_t>(
       std::ranges::upper_bound(
@@ -342,7 +338,6 @@ active_sparse_index::upto(model::range_logical_offset target) const noexcept {
 std::optional<sparse_index_position> active_sparse_index::find(
   model::range_logical_offset target,
   runtime::file_position end) const noexcept {
-    // The first anchor after the offset, then the one before it.
     const auto before = upto(target);
     if (before == 0) return std::nullopt;
     return sparse_index_position{

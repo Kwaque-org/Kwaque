@@ -16,30 +16,23 @@ namespace kwaque::bytes {
 // make a decoder retain unbounded rollback state.
 inline constexpr std::size_t max_parser_checkpoints = 8;
 
-// Parser primitives deliberately support only protocol-sized unsigned values.
-// Excluding bool and implementation-specific extended integers keeps the wire
-// width explicit and makes every supported operation covered by golden tests.
+// Only protocol-sized unsigned values: bool and extended integers are excluded
+// so the wire width stays explicit.
 template<typename T>
 concept fixed_width_unsigned_integer = std::same_as<T, std::uint8_t>
                                        || std::same_as<T, std::uint16_t>
                                        || std::same_as<T, std::uint32_t>
                                        || std::same_as<T, std::uint64_t>;
 
-// A read-only bounded cursor over one owned buffer.
-//
-// The parser owns its fragments, so every sub-buffer it produces stays valid
-// after the parser and the buffer it was constructed from are both gone. Pass a
-// share() of a buffer to keep reading the original elsewhere.
-//
-// Failure leaves the cursor exactly where it was: a read either consumes all of
-// its bytes or none of them.
+// A read-only bounded cursor over one owned buffer: every sub-buffer it
+// produces stays valid after the parser and its source are gone. A failed read
+// consumes nothing.
 class fragmented_buffer_parser final {
 public:
     fragmented_buffer_parser() noexcept = default;
     explicit fragmented_buffer_parser(fragmented_buffer buffer) noexcept;
-    // Moves reset the source. A memberwise move would leave the source's cached
-    // bounds pointing into the fragments the destination now owns, so touching
-    // the source after the destination died would read freed memory.
+    // Moves reset the source: its cached bounds would otherwise point into
+    // fragments the destination owns.
     fragmented_buffer_parser(fragmented_buffer_parser&& other) noexcept;
     fragmented_buffer_parser&
     operator=(fragmented_buffer_parser&& other) noexcept;
@@ -71,12 +64,9 @@ public:
 
     // Copies out without advancing.
     [[nodiscard]] result<void> peek_to(std::span<char> destination) const;
-    // Copies out and advances.
     [[nodiscard]] result<void> read_to(std::span<char> destination);
 
-    // Zero-copy owning slice of the next `bytes` bytes. read_buffer advances,
-    // peek_buffer does not. Neither is const: taking a share converts fragment
-    // ownership to a counted form.
+    // Zero-copy owning slice; read_buffer advances, peek_buffer does not.
     [[nodiscard]] result<fragmented_buffer> read_buffer(byte_count bytes);
     [[nodiscard]] result<fragmented_buffer> peek_buffer(byte_count bytes);
 
@@ -84,9 +74,7 @@ public:
     // Empty at the end of input. Valid only while this parser is alive.
     [[nodiscard]] fragment_view peek_current_fragment() const noexcept;
 
-    // Fixed-width reads with an explicit byte order. No host-endian assumption
-    // and no record-format policy: these are the primitives a later codec
-    // composes.
+    // Fixed-width reads with an explicit byte order.
     template<fixed_width_unsigned_integer T>
     [[nodiscard]] result<T> read_le() {
         std::array<char, sizeof(T)> raw{};
@@ -136,13 +124,12 @@ private:
     [[nodiscard]] result<void>
     copy_out(std::span<char> destination, const position& from) const;
     void normalize() noexcept;
-    // Reloads the cached bounds after the cursor moves to another fragment.
     void refresh_cache() noexcept;
 
     fragmented_buffer buffer_;
     position at_;
-    // Bounds of the fragment the cursor sits in, reloaded only when it crosses
-    // a boundary. A read that stays inside one fragment consults no accessor.
+    // Bounds of the cursor's fragment, reloaded only when it crosses a
+    // boundary.
     const char* cache_begin_{nullptr};
     const char* cache_end_{nullptr};
     std::array<position, max_parser_checkpoints> checkpoints_{};

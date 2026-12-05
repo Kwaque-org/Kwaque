@@ -336,8 +336,7 @@ void raw_operation(std::string_view name) {
     }();
     expected.fingerprint = *fingerprint;
     {
-        // Preserve the independently built exact bytes until optional encoding
-        // completes. Temporary model/parser owners end before observation.
+        // Preserve the exact bytes until optional encoding completes.
         fragmented_buffer_parser input{inner.share()};
         const auto budget
           = codec::reserve_decode_input(
@@ -493,9 +492,8 @@ void raw_operation(std::string_view name) {
                  == (sparse ? model::batch_fingerprint_verification::carried : model::batch_fingerprint_verification::recomputed),
           "assigned frame changed logical coverage or fingerprint status");
     }
-    // Equal-work direct decoding of the identical inner fragment layout checks
-    // that the frame refunds only its temporary payload-parser descriptors.
-    // This verification occurs after the measured owning result was retained.
+    // Equal-work direct decoding checks that the frame refunds only its
+    // temporary payload-parser descriptors.
     input.rollback().value();
     input.skip(byte_count{48}).value();
     const auto alias

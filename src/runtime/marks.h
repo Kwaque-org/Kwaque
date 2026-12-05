@@ -32,8 +32,7 @@ enum class coverage_mark : std::uint16_t {};
 
 inline constexpr std::array<coverage_mark_descriptor, 0> coverage_marks{};
 
-// Names become report lines, so they are lowercase words. The `buggify_`
-// prefix belongs to the reports of BUGGIFY sites.
+// Names become report lines, so they are lowercase words.
 [[nodiscard]] constexpr bool
 coverage_mark_name_is_valid(std::string_view name) noexcept {
     return !name.starts_with("buggify_")
@@ -80,8 +79,7 @@ concept marks_backend_contract
         } noexcept -> std::same_as<typename Backend::mark_counters_type&>;
     });
 
-// Records that this path ran. Marks never change behaviour. A backend without
-// marks discards the call, so its build names no catalog and no counter.
+// Records that this path ran. Marks never change behaviour.
 template<typename Backend>
 void mark(Backend& backend, coverage_mark which) noexcept {
     if constexpr (!Backend::marks_enabled) {

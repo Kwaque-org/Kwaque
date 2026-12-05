@@ -40,7 +40,6 @@ void error(const codec::result<T>& value, errc code) {
     ASSERT_FALSE(value.has_value());
     EXPECT_EQ(value.error().code(), code);
 }
-// The next 512-byte boundary at or after `at`.
 std::uint64_t up(std::uint64_t at) { return (at + 511U) / 512U * 512U; }
 // Where a footer that starts at `at` ends: it pads to the next boundary.
 std::uint64_t footer_end(std::uint64_t at) { return up(at + 248U); }
@@ -465,7 +464,6 @@ TEST(
 TEST(SparseIndexFormatTest, ExtentEvidenceChecksBytesSeparatelyFromMetadata) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
-    // A block and the footer that closes it: an extent ends on a boundary.
     const auto block = data_block();
     const auto at = 512U + block.size();
     auto verifier = extent_verifier::make(
@@ -535,8 +533,7 @@ TEST(
     EXPECT_TRUE(validate_sparse_index_anchor(
       context, entry(100, 1024), block->value.descriptor()));
 
-    // A rewritten extent ends with a footer too: its one sparse block, then
-    // the footer that closes it.
+    // A rewritten extent ends with a footer too.
     const auto sparse = data_block(100, 0, 512, true);
     fragmented_buffer_parser sparse_input{buffer(sparse)};
     const auto decoded = decode_segment_block(

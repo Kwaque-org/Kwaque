@@ -31,10 +31,8 @@ std::uint64_t retained(const fragmented_buffer& value) {
            + cost.share_controls.value();
 }
 
-// A native-kernel benchmark has no immutable output publication or admission
-// scope. Its context and destination are already warm on every invocation.
-// Native calls, checksums, bounded offers and cooperative checkpoints remain.
-// Whole owning operations are measured separately below.
+// A native-kernel benchmark: context and destination are already warm. Whole
+// owning operations are measured separately below.
 seastar::future<std::size_t> kernel(
   detail::lz4_context& owner,
   lz4_direction direction,
@@ -246,7 +244,6 @@ public:
           = detail::admit_lz4(
               Direction, byte_count{size_}, byte_count{16_MiB}, work, budget())
               .value();
-        // Operation-local warmup and teardown are outside this kernel scope.
         detail::lz4_context native{plan};
         native.memory().status().value();
         seastar::temporary_buffer<char> bounce{

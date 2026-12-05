@@ -82,4 +82,22 @@ seastar::future<runtime::result<void>> zero_fill(
     }
     co_return runtime::result<void>{};
 }
+
+seastar::future<runtime::result<void>> zero_range(
+  runtime::file& file,
+  bytes::fragmented_buffer& chunk,
+  std::uint64_t begin,
+  std::uint64_t end,
+  runtime::file::metadata_reservation& metadata,
+  codec::cooperative_work& work) {
+    if (
+      auto reserved = co_await file.allocate(
+        runtime::file_position{begin}, byte_count{end - begin});
+      !reserved)
+        co_return reserved;
+    if (
+      auto zeroed = co_await zero_fill(file, chunk, begin, end, work); !zeroed)
+        co_return zeroed;
+    co_return co_await file.flush(metadata);
+}
 } // namespace kwaque::storage::detail

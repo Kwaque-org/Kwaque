@@ -336,8 +336,5 @@ TEST(
     RecordProperty("maximum_decode_control_ticks", std::to_string(ticks));
     RecordProperty(
       "maximum_decode_known_backing_bytes", std::to_string(observed_backing));
-    // Observed backing and capacity equations are independent of
-    // task/allocation counters. None is a measurement of transient process RSS
-    // or frame peaks.
 }
 } // namespace

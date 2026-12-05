@@ -120,8 +120,7 @@ inline std::string extended(std::string wire, std::size_t header) {
 }
 
 // Fixed-offset reference grammar and complete fixtures. No checkpoint or
-// envelope encoder/decoder is called. Inputs/owners stay bounded to 4097
-// cursors and 128 KiB; callers bracket large setup outside measured work.
+// envelope encoder/decoder is called.
 struct probe_result final {
     errc error{errc::success};
     std::size_t used{0};

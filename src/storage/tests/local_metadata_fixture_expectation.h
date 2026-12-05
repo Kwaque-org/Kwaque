@@ -12,8 +12,7 @@
 #include <string_view>
 
 // What a caller supplies to decode one checked-in local metadata record: the
-// owner, the scope and the pin its table row names. The fixture test and the
-// fuzz cases decode under the same expectation.
+// owner, the scope and the pin its table row names.
 namespace kwaque::storage::testing::local_fixture {
 template<typename Id>
 inline Id literal_id(std::string_view s) {

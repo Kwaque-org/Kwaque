@@ -1,8 +1,12 @@
 #pragma once
 
+#include "src/base/units.h"
 #include "src/codec/digest.h"
+#include "src/codec/envelope.h"
+#include "src/storage/format_context.h"
 #include "src/storage/segment_format.h"
 
+#include <cstdint>
 #include <optional>
 #include <utility>
 
@@ -13,6 +17,43 @@ class footer_codec;
 }
 
 inline constexpr byte_count durable_footer_fixed_bytes{216};
+// A footer's body and its whole encoding are each at most 64 KiB, whatever the
+// policy's page bound: what the writer plans and what it encodes take the same.
+inline constexpr codec::envelope_extent_limits durable_footer_limits{
+  byte_count{64_KiB}, byte_count{64_KiB}};
+
+namespace detail {
+// Whether every footer fits at `alignment`: one that ends a byte past a
+// boundary pads alignment - 1 bytes to the next.
+[[nodiscard]] constexpr bool footer_fits(std::uint64_t alignment) noexcept {
+    const auto body = durable_footer_fixed_bytes.value() + alignment - 1;
+    return body <= durable_footer_limits.max_body_bytes.value()
+           && codec::envelope_prefix_bytes + body
+                <= durable_footer_limits.max_encoded_bytes.value();
+}
+[[nodiscard]] constexpr std::uint64_t largest_footer_alignment() noexcept {
+    std::uint64_t alignment = minimum_storage_alignment_bytes;
+    while (footer_fits(alignment * 2))
+        alignment *= 2;
+    return alignment;
+}
+} // namespace detail
+
+// The largest alignment a segment may have: at any larger power of two, a
+// footer that pads to the next boundary can outgrow its cap, and the group it
+// closes could be written but never footed.
+inline constexpr byte_count maximum_segment_alignment_bytes{
+  detail::largest_footer_alignment()};
+static_assert(maximum_segment_alignment_bytes.value() == 32_KiB);
+static_assert(detail::footer_fits(maximum_segment_alignment_bytes.value()));
+static_assert(
+  !detail::footer_fits(2 * maximum_segment_alignment_bytes.value()));
+// Whether a segment may have `alignment`: every footer then fits its cap. A
+// narrower policy body bound refuses more.
+[[nodiscard]] constexpr bool
+segment_alignment_fits(storage_alignment alignment) noexcept {
+    return alignment.bytes() <= maximum_segment_alignment_bytes;
+}
 
 // Independently supplied file namespace, layout and original empty boundary.
 // data_start is the checked end of the segment header, not a diagnostic origin.
@@ -30,15 +71,11 @@ struct footer_expectation final {
     runtime::file_position position;
 };
 
-// Over the blocks a boundary covers, from the segment's origin; all zero
-// when it covers none. A restart that resumes after a pinned footer takes
-// them from it instead of reading the prefix again.
+// Over the blocks a boundary covers; all zero when it covers none.
 struct boundary_times final {
-    // The first block's append time.
     runtime::wall_time first_append;
     // The latest append time: the last block's, since it never decreases.
     runtime::wall_time max_append;
-    // The latest record time over the blocks.
     runtime::wall_time max_record;
     bool operator==(const boundary_times&) const noexcept = default;
 };
@@ -83,9 +120,7 @@ private:
     std::optional<codec::extent_digest> digest_;
 };
 
-// Parsed representation only. Its referenced data history has not been proved
-// by decoding this envelope; use validate_durable_footer with supplied
-// evidence.
+// Parsed only: its referenced history is unproved (validate_durable_footer).
 class durable_footer final {
 public:
     [[nodiscard]] footer_expectation location() const noexcept {
@@ -112,10 +147,8 @@ private:
     model::file_byte_span extent_;
 };
 
-// Immutable encoder-owned bytes and the descriptor that produced them. A
-// verifier can reuse their validation under the same policy and placement;
-// arbitrary bytes still enter through the complete decoder.
-// Extraction empties the byte owner; remaining scalar fields are diagnostic.
+// Encoder-owned bytes and their descriptor, whose validation a verifier may
+// reuse under the same policy and placement.
 class encoded_durable_footer final {
 public:
     encoded_durable_footer(const encoded_durable_footer&) = delete;
@@ -177,14 +210,9 @@ enum class footer_field : std::uint16_t {
   const verified_extent& evidence,
   codec::field_context context = {});
 
-// Encode from accumulated evidence rather than an unchecked count/last/CRC
-// tuple. A footer may follow the named byte end; bytes outside that span are
-// outside its claim. It ends its write: its padding takes its end to the next
-// alignment boundary, wherever it starts. parent_remaining excludes all other
-// live/native/frame reservations and includes new fixed/padding/envelope
-// staging. Work/abort and the verified allocator profile stay alive and
-// exclusive until joined return. Fixed scalar validation requires a 1024-byte /
-// 64-item work quantum.
+// Encodes from accumulated evidence. The footer ends its write, padding to the
+// next alignment boundary. Work/abort stay alive and exclusive until joined;
+// fixed scalar validation needs a 1024-byte / 64-item work quantum.
 [[nodiscard]] seastar::future<codec::result<encoded_durable_footer>>
 encode_durable_footer(
   verified_extent evidence,
@@ -194,12 +222,8 @@ encode_durable_footer(
   bytes::allocation_charge_fn charge,
   codec::field_context context = {});
 
-// One envelope transaction; integrity, independent context, structural bounds
-// and counted zero padding precede publication. Reserve the input once before
-// entry; memory excludes that backing/metadata and other live/native/frame
-// costs. No new persistent allocation is returned. Input/work/abort remain
-// alive, unmoved and exclusive; failure restores the original cursor/marks.
-// Fixed scalar validation uses the same minimum work quantum as the writer.
+// One envelope transaction. Reserve the input once before entry; inputs stay
+// alive, unmoved and exclusive; failure restores the cursor and marks.
 [[nodiscard]] seastar::future<codec::result<durable_footer>>
 decode_durable_footer(
   bytes::fragmented_buffer_parser& input,

@@ -21,8 +21,8 @@ wal_group::make(workload_budget& budget, std::uint32_t capacity) {
       <= maximum_contiguous_allocation_bytes);
     if (capacity == 0 || capacity > maximum_wal_group_members)
         return runtime::failure(group_error(errc::invalid_argument));
-    // The native vector reserves one bounded member fragment plus its outer
-    // vector entry. No growth or migration is needed while filling this offer.
+    // One bounded member fragment plus its outer vector entry; no growth while
+    // filling.
     auto members = budget.allocation_charge(
       byte_count{capacity * sizeof(detail::wal_group_member)});
     auto outer = budget.allocation_charge(byte_count{64});

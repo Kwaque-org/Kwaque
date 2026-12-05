@@ -29,9 +29,8 @@ void require(bool condition) {
     }
 }
 
-// Pulls bounded operands out of the fuzzer input and reports exhaustion instead
-// of wrapping, so a short input ends the operation script rather than repeating
-// it.
+// Reports exhaustion instead of wrapping, so a short input ends the operation
+// script.
 class script final {
 public:
     script(const std::uint8_t* data, std::size_t size) noexcept
@@ -84,8 +83,6 @@ std::string contents(const fragmented_buffer& buffer) {
     return out;
 }
 
-// Drives the builder and keeps an exact contiguous oracle of what it should
-// hold.
 fragmented_buffer build(script& input, std::string& oracle) {
     fragmented_buffer_builder_config config;
     config.initial_fragment_bytes = byte_count{

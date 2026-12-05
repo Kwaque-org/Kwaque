@@ -19,8 +19,7 @@ using namespace kwaque::simulation;
 using namespace kwaque::simulation::testing::local_store_environment;
 using namespace kwaque::storage;
 using namespace kwaque::storage::testing::store_contract;
-// The writes the fake is asked for while attached, in order: a count of
-// them, after which the rest are dropped and the record is full.
+// The writes the fake is asked for while attached, in order, up to a count.
 class recorded_writes final {
 public:
     struct write final {
@@ -42,7 +41,6 @@ public:
     recorded_writes(const recorded_writes&) = delete;
     recorded_writes& operator=(const recorded_writes&) = delete;
     ~recorded_writes() { stop(); }
-    // Stops recording and gives the writes kept.
     const std::vector<write>& stop() {
         fake_file_test_access::observe_writes(files_, {});
         return writes_;
@@ -238,8 +236,8 @@ SEASTAR_TEST_CASE(segment_writer_fake_packed_spans) {
       64);
 }
 
-// A run of held groups reaches the device as one write, from the run's start
-// to its footer's padding, and nothing of it before.
+// A run of held groups reaches the device as one write, and nothing of it
+// before.
 SEASTAR_TEST_CASE(segment_writer_fake_held_runs) {
     co_await with_store_environment(
       config(),
@@ -280,8 +278,7 @@ SEASTAR_TEST_CASE(segment_writer_fake_held_runs) {
       64);
 }
 
-// The run closes while the extension the writer started is writing its
-// zeros: its one write is submitted before the extension's last.
+// The run's one write is submitted before the extension's last.
 SEASTAR_TEST_CASE(segment_writer_fake_held_run_beside_extension) {
     co_await with_store_environment(
       config(),
@@ -368,6 +365,23 @@ SEASTAR_TEST_CASE(segment_writer_fake_certified_stamps) {
       64);
 }
 
+SEASTAR_TEST_CASE(segment_writer_fake_empty_segment_bound) {
+    for (const auto policy :
+         storage::testing::segment_writer_contract::empty_segment_policies)
+        co_await with_store_environment(
+          config(),
+          on_one_device(
+            68,
+            [policy](auto&&... shared) {
+                return storage::testing::segment_writer_contract::
+                  empty_segment_bound<simulation::monotonic_clock>(
+                    shared..., policy);
+            }),
+          byte_count{18_MiB},
+          resource::workload_class::foreground_protocol,
+          64);
+}
+
 SEASTAR_TEST_CASE(segment_writer_fake_exact_fit) {
     co_await with_store_environment(
       config(),
@@ -382,8 +396,7 @@ SEASTAR_TEST_CASE(segment_writer_fake_exact_fit) {
       64);
 }
 
-// Each alignment in a store of its own. A 64-block group holds a reservation
-// per child: two tasks per block.
+// A 64-block group holds a reservation per child: two tasks per block.
 SEASTAR_TEST_CASE(segment_writer_fake_prepared_extent) {
     for (const std::uint64_t unit : {4096U, 8192U})
         co_await with_store_environment(
@@ -405,6 +418,29 @@ SEASTAR_TEST_CASE(segment_writer_fake_prepared_extent) {
           128);
 }
 
+// A forming set planned a batch at a time plans as a whole, over a thousand
+// seeded shapes.
+SEASTAR_TEST_CASE(segment_writer_fake_incremental_plan) {
+    for (const std::uint64_t unit : {4096U, 8192U, 16384U, 32768U})
+        co_await with_store_environment(
+          config(),
+          [unit](auto& env, auto& budget, auto drive) -> seastar::future<> {
+              auto& files = env.file_system();
+              const auto root = take(runtime::file_path::make("/kwaque/store"));
+              take(co_await drive.lifecycle(files.create_directories(root)));
+              stabilize(files, take(runtime::file_path::make("/kwaque")));
+              const auto spec = specification(root, {1, 1}, 68);
+              const std::array specs{spec};
+              ownership_input owner{specs};
+              co_await storage::testing::segment_writer_contract::
+                incremental_plan<simulation::monotonic_clock>(
+                  files, owner, spec, budget, drive, unit, 125, unit);
+          },
+          byte_count{18_MiB},
+          resource::workload_class::foreground_protocol,
+          128);
+}
+
 // Unsynced bytes kept or dropped in 512-byte granules under a 4 KiB
 // alignment: nothing a completed barrier certified changes.
 SEASTAR_TEST_CASE(segment_writer_fake_certified_spans_survive_crashes) {
@@ -415,7 +451,7 @@ SEASTAR_TEST_CASE(segment_writer_fake_certified_spans_survive_crashes) {
               .eof_percent = static_cast<std::uint8_t>(kept),
               .granule_bytes = 512};
             co_await with_store_environment(
-              config({}, runtime::fault_action::error, 1, {}, survival),
+              config({.crash = survival}),
               [](auto& env, auto& budget, auto drive) -> seastar::future<> {
                   auto& files = env.file_system();
                   const auto root = take(

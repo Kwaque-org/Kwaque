@@ -7,10 +7,9 @@
 #include <string_view>
 
 namespace kwaque::storage::testing {
-// Bounded external observations. No engine cursor or replay decoder supplies
-// these expected bytes. A failed/unfinished whole gather can leave complete
-// members, partial bytes or zero-filled native extension after the protected
-// prefix. None of those candidates is an acknowledgement.
+// Bounded external observations, never an engine cursor. A failed/unfinished
+// gather can leave complete members, partial bytes or zeros after the protected
+// prefix; none of those is an acknowledgement.
 class wal_survival_oracle final {
 public:
     explicit wal_survival_oracle(std::string header)
@@ -78,9 +77,8 @@ public:
           cohort < cohorts_used_, "unknown oracle cohort");
         return ends_[cohorts_[cohort].last + 1];
     }
-    // Effect is observed at the filesystem boundary, independently of the
-    // caller's result. An applied flush can persist bytes and still fail or
-    // lose its notification. Neither outcome is successful certification.
+    // An applied flush can persist bytes and still fail or lose its
+    // notification; neither is successful certification.
     void flush_effect(std::size_t cohort) {
         synced(cut(cohort));
         cohorts_[cohort].effect = true;

@@ -8,6 +8,8 @@
 #include "src/storage/local_metadata_layout.h"
 #include "src/storage/local_types.h"
 
+#include <array>
+#include <cstddef>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -128,7 +130,6 @@ struct local_segment_descriptor final {
     bool operator==(const local_segment_descriptor&) const = default;
 };
 inline constexpr std::uint8_t maximum_retry_depth = 32;
-// What a segment's owner gives a new segment unless it chooses otherwise.
 inline constexpr std::uint8_t default_retry_depth = 8;
 struct local_object_publication final {
     segment_context segment;
@@ -226,10 +227,8 @@ using local_metadata_payload = std::variant<
   local_recovery_decision,
   local_boundary_evidence>;
 
-// Expected context comes from configuration/path/publication, never copied
-// from the input being authenticated. Pinned roots/pages/evidence and WAL
-// headers require digest+encoded length; pages additionally require PageRef.
-// SC-bearing records require segment context and independent data alignment.
+// Expected context comes from configuration, path or publication, never from
+// the input being authenticated.
 struct local_metadata_expectation final {
     local_metadata_header header;
     storage_alignment alignment;
@@ -304,10 +303,8 @@ struct local_metadata_encoding final {
     std::optional<storage_alignment> segment_alignment;
 };
 
-// Inputs/work stay alive, unmoved and exclusive until joined completion.
-// remaining excludes their backing and all caller/native/control costs.
-// Writers emit version 1 with an
-// extension-free 32-byte header; readers retain compatible envelope semantics.
+// Inputs and work stay alive, unmoved and exclusive until joined. Writers emit
+// version 1 with an extension-free 32-byte header.
 [[nodiscard]] seastar::future<codec::result<encoded_local_metadata>>
 encode_local_metadata(
   local_metadata_encoding,
@@ -316,10 +313,8 @@ encode_local_metadata(
   byte_count remaining,
   bytes::allocation_charge_fn,
   codec::field_context = {});
-// Reserve parser input once. Failure restores cursor/marks; residuals charge
-// only returned owning metadata. Pin verification needs two free parent marks.
-// Consumes one envelope. File owners separately require exact EOF or the
-// expected following bundle/WAL extents; decoding is not persistence proof.
+// Reserve parser input once; failure restores cursor and marks. Decoding is
+// not persistence proof.
 [[nodiscard]] seastar::future<codec::result<decoded_local_metadata>>
 decode_local_metadata(
   bytes::fragmented_buffer_parser&,
@@ -328,11 +323,8 @@ decode_local_metadata(
   codec::cooperative_work&,
   codec::field_context = {},
   codec::input_boundary = codec::input_boundary::open);
-// Load the current mutable control selected by its fixed final pathname under
-// exclusive namespace ownership. Owner/scope are supplied independently; the
-// positive generation is learned from this selected record, not guessed from
-// siblings or presented as an independently expected generation. No pin or
-// recovery/append authority is minted by this operation.
+// Loads the mutable control at its fixed pathname under exclusive namespace
+// ownership. Mints no pin or recovery/append authority.
 [[nodiscard]] seastar::future<codec::result<decoded_local_metadata>>
 decode_selected_shard_control(
   bytes::fragmented_buffer_parser&,
@@ -355,11 +347,9 @@ decode_selected_object_publication(
   codec::cooperative_work&,
   codec::field_context = {},
   codec::input_boundary = codec::input_boundary::open);
-// The independently selected head supplies its exact header digest; a
-// predecessor cursor supplies identity/position but no digest. Neither stores a
-// separate alignment: learn it from the integrity-checked descriptor and verify
-// its complete layout. Owner/incarnation remain independent expectations.
-// No PREPARE coverage, device compatibility or checkpoint proof is established.
+// The selected head supplies its exact header digest; a predecessor cursor
+// only identity and position. Establishes no PREPARE coverage or checkpoint
+// proof.
 [[nodiscard]] seastar::future<codec::result<decoded_local_metadata>>
 decode_local_wal_descriptor(
   bytes::fragmented_buffer_parser&,
@@ -370,9 +360,7 @@ decode_local_wal_descriptor(
   codec::cooperative_work&,
   codec::field_context = {},
   codec::input_boundary = codec::input_boundary::open);
-// Uses the same bounded body/scalar/integrity checks, discards all decoded
-// arrays, and returns no contextual validation or persistence authority. The
-// supplied alignment applies to metadata; WAL descriptors carry their own.
+// Integrity-checked claims only: no contextual validation or authority.
 [[nodiscard]] seastar::future<codec::result<local_metadata_claims>>
 probe_local_metadata(
   bytes::fragmented_buffer_parser&,
@@ -381,4 +369,29 @@ probe_local_metadata(
   codec::cooperative_work&,
   codec::field_context = {},
   codec::input_boundary = codec::input_boundary::open);
+
+namespace detail {
+// Members of these records, for whatever else keeps one: each read checks
+// what the record's reader checks of that member.
+inline constexpr std::size_t local_descriptor_payload_bytes{120};
+void write_local_descriptor(
+  std::array<char, local_descriptor_payload_bytes>&,
+  const local_segment_descriptor&) noexcept;
+[[nodiscard]] codec::result<local_segment_descriptor> read_local_descriptor(
+  const std::array<char, local_descriptor_payload_bytes>&,
+  codec::field_context);
+// `segment_alignment`, when given, is the one the descriptor must have.
+[[nodiscard]] codec::result<void> validate_local_descriptor(
+  const local_segment_descriptor&,
+  std::optional<storage_alignment> segment_alignment,
+  codec::field_context);
+void write_local_footer_reference(
+  std::array<char, 48>&, const local_footer_reference&) noexcept;
+[[nodiscard]] codec::result<local_footer_reference>
+read_local_footer_reference(const std::array<char, 48>&, codec::field_context);
+[[nodiscard]] codec::result<local_root_reference>
+read_local_root(const std::array<char, 60>&, codec::field_context);
+void write_local_root(
+  std::array<char, 60>&, const local_root_reference&) noexcept;
+} // namespace detail
 } // namespace kwaque::storage

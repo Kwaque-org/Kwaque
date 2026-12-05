@@ -25,9 +25,8 @@ enum class frame_payload_kind : std::uint8_t {
     assigned_batch,
 };
 
-// Describes framing policy only. It neither validates a payload nor activates
-// a protocol operation. Connection-control kinds use stream zero, raw kinds
-// use nonzero streams. Every currently defined kind has flags zero.
+// Framing policy only; it neither validates a payload nor activates an
+// operation. Connection-control kinds use stream zero, raw kinds nonzero ones.
 struct frame_descriptor final {
     frame_kind kind;
     frame_payload_kind payload;
@@ -73,9 +72,8 @@ static_assert([] {
         anchor.byte_offset()});
 }
 
-// Plain scalar values, checked when written/read. Correlation and sequence
-// retain their complete u64 domains. Matching/progression requires the
-// connection owner's state, independently of producer stream identity.
+// Plain scalar values. Correlation and sequence keep their complete u64
+// domains.
 struct frame_metadata final {
     frame_kind kind;
     model::transport_stream_id stream;

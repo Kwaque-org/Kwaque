@@ -6,9 +6,6 @@
 
 namespace kwaque::storage::testing {
 // Independent fixed-offset fixtures shared by corruption cases and benchmarks.
-// At most four encoded pages are retained by a caller; decoded walks retain
-// only their root and current page. Entry arrays are generated one page at a
-// time. No production writer constructs the expected bytes.
 struct metadata_fixture final {
     metadata_fixture(
       bool manifest,
@@ -37,13 +34,8 @@ struct metadata_fixture final {
     [[nodiscard]] std::string root_wire(std::span<const page_ref>) const;
 };
 
-// Independent pins are passed separately from the candidate bytes. Test-thread
-// only, joins and destroys owners before returning. Error categories/fields
-// agree across layouts, except that admission can differ with fragment count.
-// Fragment-local malformed-data offsets are bounded independently. Decoded
-// values must independently reproduce the supplied body bytes. Observations
-// include their canonical digest, published cursor
-// and scalar facts; optional envelope extensions retain their separate rules.
+// Error categories/fields agree across layouts, except that admission can
+// differ with fragment count.
 [[nodiscard]] storage_observation observe_metadata(
   const metadata_fixture&,
   bool root,

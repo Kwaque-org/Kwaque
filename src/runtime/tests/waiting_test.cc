@@ -45,7 +45,6 @@ public:
       : callback_(std::move(callback)) {}
     void arm(monotonic_time at) noexcept { armed_at = at; }
     void cancel() noexcept { armed_at.reset(); }
-    // Rings every time it is armed for until `until`, as the reactor would.
     void ring_until(monotonic_time until) noexcept {
         while (armed_at && *armed_at <= until) {
             current = std::max(current, *armed_at);
@@ -54,7 +53,6 @@ public:
         }
         current = std::max(current, until);
     }
-    // Rings once, as the reactor does when the armed time comes.
     void ring() noexcept {
         armed_at.reset();
         callback_();
@@ -111,8 +109,6 @@ errc expected_code(event first) {
     return errc::success;
 }
 
-// Every order of the four ways a wait can end, within one task and with a
-// task switch between each: exactly one outcome, the first teller's.
 TEST(WaitingTest, AWaiterIsToldOnceByWhoeverTellsFirst) {
     std::array order{event::data, event::deadline, event::abort, event::close};
     std::sort(order.begin(), order.end());
@@ -211,8 +207,6 @@ TEST(WaitingTest, DataReachingADueWaiterBeforeItsDeadlineRunsWins) {
           monotonic_time{5 * millisecond}));
     }
     current = monotonic_time{5 * millisecond};
-    // One ring: one waiter ends, three are collected but not yet told, and
-    // the alarm is armed for now to resume them.
     ASSERT_TRUE(deadlines.alarm().armed_at);
     deadlines.alarm().ring();
     std::size_t ended = 0;
@@ -221,7 +215,6 @@ TEST(WaitingTest, DataReachingADueWaiterBeforeItsDeadlineRunsWins) {
     }
     EXPECT_EQ(ended, 1U);
     EXPECT_EQ(deadlines.alarm().armed_at, current);
-    // Data reaches whoever is still waiting first.
     for (auto& one : waiting) {
         if (one.waiting()) {
             EXPECT_TRUE(one.tell(9));
@@ -346,9 +339,7 @@ TEST(UnitQueueTest, TryWaitFailsWhileAnyoneIsQueued) {
     EXPECT_EQ(queue.available_units(), 0U);
 }
 
-// A smaller wait that would fit stays behind the one queued before it. The
-// grants are read from the queue after each signal: the continuations of two
-// waits granted by one signal may run in either order, as the debug and
+// The grants are read from the queue after each signal, as the debug and
 // sanitizer builds shuffle the reactor's task queue.
 TEST(UnitQueueTest, GrantsGoInArrivalOrder) {
     unit_queue queue{0};
@@ -409,8 +400,6 @@ TEST(UnitQueueTest, ABrokenQueueFailsEveryWaitAndIgnoresSignals) {
     EXPECT_FALSE(queue.try_wait(1));
 }
 
-// A queued wait costs nothing beyond its caller's frame: a call that waits
-// allocates exactly what a call granted at once does.
 TEST(UnitQueueTest, WaitingAllocatesNothingBeyondTheCallersFrame) {
 #if !defined(SEASTAR_DEFAULT_ALLOCATOR)
     current = monotonic_time{0};
@@ -435,7 +424,6 @@ TEST(UnitQueueTest, WaitingAllocatesNothingBeyondTheCallersFrame) {
     EXPECT_TRUE(queued.get().has_value());
     EXPECT_EQ(queued_cost, granted_cost);
 
-    // A deadline ending a queued wait allocates nothing either.
     const auto expiry_before = seastar::memory::stats().mallocs();
     auto expiring = take(queue, 1, &operation.source());
     const auto started = seastar::memory::stats().mallocs() - expiry_before;

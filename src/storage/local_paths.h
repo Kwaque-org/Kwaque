@@ -31,9 +31,9 @@ enum class local_sequence_file : std::uint8_t {
     deletion
 };
 enum class local_bucket_kind : std::uint8_t { wal, segment };
-// What a shard's spare directory on a device keeps: bodies of WAL files, on
-// the control device, or data files of segments, on a data device. Each is
-// a file a removal gave back to be made into a later one.
+// What a shard's spare directory on a device keeps: bodies of WAL files, or
+// data files of segments, each a file a removal gave back to be made into a
+// later one.
 enum class local_spare_kind : std::uint8_t { wal, segment };
 struct local_segment_name final {
     model::segment_id segment;
@@ -50,16 +50,14 @@ parse_local_wal_name(std::string_view, std::uint8_t bucket);
 [[nodiscard]] runtime::result<local_segment_name>
 parse_local_segment_name(std::string_view, std::uint8_t bucket);
 // The name a segment's directory takes when its removal begins: its own with
-// the separator changed, so nothing but a segment's directory is ever taken
-// for one. A directory under it is being removed whatever it holds, and is
-// told so by its name alone.
+// the separator changed. A directory under it is being removed whatever it
+// holds.
 [[nodiscard]] runtime::result<local_segment_name>
 parse_local_deleting_name(std::string_view, std::uint8_t bucket);
 [[nodiscard]] runtime::result<std::uint64_t>
 parse_local_sequence_name(std::string_view, bool metadata);
-// A spare's name: the identity its file had last, then ".spare". No spare's
-// name is a WAL file's or a segment directory's, so nothing that walks the
-// buckets ever takes one for either.
+// A spare's name: the identity its file had last, then ".spare"; no spare's
+// name is a WAL file's or a segment directory's.
 [[nodiscard]] runtime::result<model::wal_incarnation_id>
   parse_local_wal_spare(std::string_view);
 [[nodiscard]] runtime::result<local_segment_name>
@@ -70,6 +68,12 @@ parse_local_sequence_name(std::string_view, bool metadata);
 validate_local_path(const runtime::file_path&);
 [[nodiscard]] runtime::result<runtime::file_path>
 local_child_path(const runtime::file_path&, const runtime::file_name&);
+[[nodiscard]] inline runtime::file_path
+local_parent_path(const runtime::file_path& path) {
+    return runtime::file_path::make(
+             path.value().substr(0, path.value().rfind('/')))
+      .value();
+}
 [[nodiscard]] runtime::result<runtime::file_name> local_temporary_name(
   const runtime::file_name&,
   local_publication_generation,
@@ -99,7 +103,6 @@ public:
     wal(std::uint32_t shard, model::wal_incarnation_id) const;
     [[nodiscard]] runtime::result<runtime::file_path>
     segment(std::uint32_t shard, local_segment_name) const;
-    // The directory that holds a segment's directory under either name.
     [[nodiscard]] runtime::result<runtime::file_path>
     segment_bucket(std::uint32_t shard, model::segment_id) const;
     // Where a segment's directory is while it is being removed.
@@ -119,6 +122,10 @@ public:
     spare(std::uint32_t shard, model::wal_incarnation_id) const;
     [[nodiscard]] runtime::result<runtime::file_path>
     spare(std::uint32_t shard, local_segment_name) const;
+    // A shard's reserve on the device that holds its control record: bytes held
+    // for its control and decision publications on a device with no room left.
+    [[nodiscard]] runtime::result<runtime::file_path>
+    reserve(std::uint32_t shard) const;
 
 private:
     explicit local_paths(runtime::file_path root) noexcept
@@ -133,10 +140,8 @@ namespace detail {
 inline runtime::operation_error path_error(errc code) noexcept {
     return runtime::operation_error{code, runtime::operation_kind::file};
 }
-// The code of an exception from a family an operation expects: an
-// allocation that failed, a wait that was aborted or cancelled, work turned
-// away because its owner closed, a deadline. Nothing for any other, which
-// is no operational failure and leaves as itself wherever it can.
+// The code of an exception from a family an operation expects; nothing for any
+// other, which leaves as itself.
 inline std::optional<runtime::operation_error>
 recognized(const std::exception_ptr& kept) noexcept {
     try {
@@ -178,10 +183,8 @@ answer_thrown(runtime::first_failure& keep) noexcept {
     return path_error(errc::invariant_violation);
 }
 // What a kept first failure answers with where an answer is owed and nothing
-// may be thrown, and whoever joined the attempt is told: a recognized
-// exception as its code, and any other as an internal failure, never as an
-// I/O failure its device did not have. The exception itself stays with
-// whoever kept it.
+// may be thrown: a recognized exception as its code, any other as an internal
+// failure, never as an I/O failure its device did not have.
 inline runtime::result<void>
 settled(const runtime::first_failure& kept) noexcept {
     if (const auto& error = kept.error()) return runtime::failure(*error);
@@ -199,13 +202,43 @@ path_checkpoint(codec::cooperative_work& work) {
     if (!ready) co_return runtime::failure(path_error(ready.error().code()));
     co_return runtime::result<void>{};
 }
+// Unlinks the file at `path` with no directory sync: one a crash brings back is
+// removed again by whoever lists its directory next. Succeeds when it is gone,
+// or was already. A write-side step: an owner that shares its device's latch
+// keeps the failure there.
+template<runtime::file_system_backend Backend>
+seastar::future<runtime::result<void>>
+unlink_file(Backend& files, runtime::file_path path) {
+    runtime::result<void> removed{};
+    try {
+        removed = co_await files.remove_file(path);
+    } catch (...) {
+        removed = runtime::failure(recognized_or_rethrown());
+    }
+    if (!removed && removed.error().code() == errc::not_found)
+        co_return runtime::result<void>{};
+    co_return removed;
+}
+// Unlinks one file of a shard's sequence directory of `kind` under `root`,
+// as unlink_file() does.
+template<runtime::file_system_backend Backend>
+seastar::future<runtime::result<void>> unlink_sequence_file(
+  Backend& files,
+  runtime::file_path root,
+  std::uint32_t shard,
+  local_sequence_file kind,
+  std::uint64_t sequence) {
+    const auto paths = local_paths::make(std::move(root));
+    if (!paths) co_return runtime::failure(paths.error());
+    auto path = paths->sequence_file(shard, kind, sequence);
+    if (!path) co_return runtime::failure(path.error());
+    co_return co_await unlink_file(files, std::move(*path));
+}
 } // namespace detail
 
 // The caller holds exclusive namespace/mount ownership across inspection and
-// use. Path-based APIs cannot protect against a hostile concurrent ancestor
-// swap. Checks the supplied owned namespace root and every descendant ancestor.
-// Host ancestors/mount identity outside that root remain the namespace owner's
-// responsibility. No creation or repair.
+// use. Checks the supplied owned namespace root and every descendant ancestor;
+// no creation or repair.
 template<runtime::file_system_backend Backend>
 seastar::future<runtime::result<void>> inspect_local_path(
   Backend& files,
@@ -365,9 +398,7 @@ seastar::future<runtime::result<void>> walk_local_buckets(
                         }
                         child_end = entries->end();
                         for (const auto& entry : entries->entries()) {
-                            // A segment being removed is no segment to
-                            // visit: what its directory holds may be in any
-                            // state.
+                            // A segment being removed is no segment to visit.
                             if (
                               kind == local_bucket_kind::segment
                               && entry.kind == runtime::file_kind::directory

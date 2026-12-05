@@ -80,17 +80,8 @@ private:
 
 // An independently owned record, not a batch or an encoded record. Construction
 // validates the record grammar's size limits without copying/sharing payloads.
-// Nullable presence is stored once; encoded sizes are derived from these
-// fields, never supplied independently or cached across moves.
-//
-// Access is read-only and shard-local. Existing aliases to donated metadata may
-// not mutate it. Borrowed references end when their owning value is moved,
-// replaced or destroyed. Moved-from values may be destroyed or reassigned;
-// their original contents are no longer promised. Owners bound destruction of
-// their payloads and any opaque deleters, including on move assignment.
-// Rvalue extraction transfers one component without allocation; reservations
-// follow the extracted owners until freed. The consumed component becomes
-// null/empty and its previous borrowed references are no longer usable.
+// Access is read-only and shard-local. Borrowed references end when their
+// owning value is moved, replaced or destroyed.
 class record final {
 public:
     record(const record&) = delete;
@@ -140,8 +131,7 @@ public:
         return std::exchange(headers_, std::vector<record_header>{});
     }
 
-    // Allocated element capacity, including unused slots. The enclosing
-    // record's own inline storage is accounted by its caller, not this vector.
+    // Allocated element capacity, including unused slots.
     [[nodiscard]] item_count header_capacity() const noexcept {
         return item_count{headers_.capacity()};
     }

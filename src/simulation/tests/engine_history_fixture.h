@@ -28,7 +28,6 @@
 namespace kwaque::simulation::testing::engine_history_fixture {
 namespace histories = kwaque::storage::testing::engine_history_contract;
 
-// The crash policy a history's header asks of the device.
 inline std::optional<fake_crash_policy>
 survival(const storage::testing::history_header& header) {
     using storage::testing::history_survival;
@@ -42,6 +41,12 @@ survival(const storage::testing::history_header& header) {
         return fake_crash_policy{.data_percent = 50, .eof_percent = 50};
     case history_survival::names:
         return fake_crash_policy{.namespace_survivors = header.names};
+    case history_survival::damaged:
+        return fake_crash_policy{
+          .data_percent = 100,
+          .namespace_percent = 100,
+          .eof_percent = 100,
+          .corrupt_percent = 100};
     }
     return std::nullopt;
 }
@@ -116,9 +121,8 @@ inline std::vector<stored_file> stored_files(fake_file_system& files) {
     return stored;
 }
 
-// What a caller looks at or does around a run, each with the device as it
-// stands: as a crash is about to be taken; before a start that follows a
-// crash, once the device is back; and when the run is over.
+// What a caller looks at or does around a run: before a crash, before the start
+// after one, and when the run is over.
 struct around final {
     std::function<void(fake_file_system&, std::uint32_t)> crashing;
     std::function<void(
@@ -131,10 +135,9 @@ struct around final {
     std::function<bool(const histories::history_step&, bool)> ended;
 };
 
-// One run of a history over a store of its own. The device is down from
-// each crash to the start after it: what the crash left running is stopped
-// and changes nothing. A run whose length its caller did not choose is a
-// `long_run`.
+// One run of a history over a store of its own. The device is down from each
+// crash to the start after it, and each such start checks that the stop joined
+// what the crash left running.
 inline seastar::future<histories::history_report> run(
   const storage::testing::engine_history& history,
   histories::history_cuts cuts,
@@ -160,15 +163,22 @@ inline seastar::future<histories::history_report> run(
               if (looked.crashing) looked.crashing(files, life);
               return seastar::make_ready_future<>();
           };
-          hooks.after_crash = [&files](std::uint32_t) {
-              fake_file_test_access::set_down(files, true);
+          bool crashed = false;
+          hooks.after_crash = [&crashed](std::uint32_t) {
+              crashed = true;
               return seastar::make_ready_future<>();
           };
-          hooks.before_start = [&files, &spec, &looked](std::uint32_t life) {
-              fake_file_test_access::set_down(files, false);
-              if (looked.starting) looked.starting(files, spec, life);
-              return seastar::make_ready_future<>();
-          };
+          hooks.before_start =
+            [&files, &spec, &looked, &crashed](std::uint32_t life) {
+                if (std::exchange(crashed, false))
+                    storage::testing::store_contract::require(
+                      fake_file_test_access::open_handles(files) == 0
+                        && files.pending_operations() == 0,
+                      "what a crashed shard ran still held a file or an "
+                      "operation once its stop returned");
+                if (looked.starting) looked.starting(files, spec, life);
+                return seastar::make_ready_future<>();
+            };
           hooks.asking = looked.asking;
           hooks.ended = looked.ended;
           report = co_await histories::run_history<simulation::monotonic_clock>(
@@ -186,8 +196,7 @@ inline seastar::future<histories::history_report> run(
             settings);
           if (looked.over) looked.over(files);
       },
-      survival(history.header),
-      long_run);
+      {.crash = survival(history.header), .long_run = long_run});
     co_return report;
 }
 

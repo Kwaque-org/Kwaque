@@ -22,11 +22,9 @@ enum class lz4_direction { compress, decompress };
 [[nodiscard]] LZ4F_preferences_t
 writer_preferences(byte_count expanded) noexcept;
 
-// Admission precedes native entry. Input and enclosing frame/opaque owners are
-// already reserved in memory. Output descriptors are decoded metadata, so a
-// child cannot bypass its parent's metadata remainder. Scratch is temporary;
-// returned output must be reconciled using its actual allocation_cost(), never
-// by subtracting unused descriptor slots or unfilled tail bytes.
+// Admission precedes native entry. Scratch is temporary; returned output must
+// be reconciled using its actual allocation_cost(), never by subtracting
+// unused descriptor slots or unfilled tail bytes.
 struct lz4_plan final {
     lz4_direction direction;
     codec::limits policy;
@@ -52,9 +50,7 @@ struct lz4_plan final {
   codec::field_context context = {});
 
 // Allocation/free callbacks never suspend, throw, or grow bookkeeping. The
-// state is immovable once its address is handed to the C API. Only the
-// requested native allocation uses malloc; failure is translated after
-// returning from C.
+// state is immovable once its address is handed to the C API.
 class lz4_memory final {
 public:
     struct allocation final {
@@ -124,9 +120,7 @@ public:
     [[nodiscard]] const lz4_memory& memory() const noexcept { return memory_; }
 
     // One complete header on a fresh decoder, before any payload call. All
-    // later attempts return closed, including after rejection. This bounded
-    // synchronous leaf consumes exactly header.size() bytes on success and
-    // creates no payload scratch. The caller brackets it with work checkpoints.
+    // later attempts return closed, including after rejection.
     [[nodiscard]] codec::result<void> read_header(
       std::span<const char> header,
       byte_count expanded,
@@ -155,11 +149,8 @@ private:
 
 // Construct only after admission, and after header acceptance when decoding.
 // Keep this and the context reachable in the outer operation until joined
-// cleanup, including when construction of a subsequent owner fails. Mutable
-// bounce storage is copied into output, never donated. No input bounce is
-// needed: bounded fragment windows can be offered directly to the native API.
-// Enforce plan.output_limit before each append, including the zero-output case:
-// the empty builder's structural configuration still has a one-byte minimum.
+// cleanup. Enforce plan.output_limit before each append, including the
+// zero-output case.
 struct lz4_staging final {
     explicit lz4_staging(const lz4_plan& plan);
     seastar::temporary_buffer<char> bounce;

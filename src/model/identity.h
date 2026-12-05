@@ -84,7 +84,6 @@ struct wal_incarnation_id_tag;
 
 // Registries own global uniqueness and non-reuse. An opaque ID never proves
 // membership in the caller's cluster, tenant, topic or storage context.
-// A cluster identity belongs to one cluster lifetime.
 using cluster_id = detail::object_id<detail::cluster_id_tag>;
 // Registrations belong to a cluster. Broker restart retains its registration;
 // retirement and recreation require a new identity.

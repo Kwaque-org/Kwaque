@@ -12,13 +12,10 @@
 
 namespace kwaque::runtime {
 
-// A shard's deadlines: its wheel and the one alarm that drives it. The alarm
-// is armed for the wheel's next bucket, moved only when an insert lands
-// earlier, and stopped when the wheel empties. When it rings, the wheel ends
-// or re-places at most `touches_per_task` entries; if collected entries are
-// left, the alarm is armed for now, so other work runs before the rest,
-// allocating nothing. The rest is handled in a later task, never in a loop
-// that keeps other work waiting.
+// A shard's deadlines: its wheel and the one alarm that drives it. When it
+// rings, the wheel ends or re-places at most `touches_per_task` entries; the
+// rest is handled in a later task, never in a loop that keeps other work
+// waiting.
 template<alarm_service Alarm, monotonic_clock Clock>
 class basic_deadlines final : public shard_affine {
 public:
@@ -41,8 +38,7 @@ public:
           "a deadline wheel needs a positive touch budget");
         wheel_.on_emptied(&disarm_wheel, this);
         // The shard's exceptions exist before any deadline fires or any
-        // operation aborts: an abort source builds its default exception
-        // even when it is given one.
+        // operation aborts.
         static_cast<void>(deadline_exceeded());
         static_cast<void>(operation_aborted());
     }
@@ -121,6 +117,49 @@ private:
     Alarm alarm_;
     std::size_t touches_per_task_;
     std::optional<monotonic_time> armed_;
+};
+
+// A shard's deadlines as an owner keeps them without naming their alarm's and
+// clock's types. It refers to the deadlines, which outlive every entry armed
+// through it.
+class deadlines_handle final {
+public:
+    template<alarm_service Alarm, monotonic_clock Clock>
+    explicit deadlines_handle(basic_deadlines<Alarm, Clock>& deadlines) noexcept
+      : deadlines_(&deadlines)
+      , arm_(&arm_on<Alarm, Clock>)
+      , now_(&now_of<Clock>) {}
+
+    // As basic_deadlines::arm.
+    [[nodiscard]] deadline_wheel::insertion arm(
+      wheel_entry& entry,
+      monotonic_time deadline,
+      deadline_wheel::precision kind) const noexcept {
+        return arm_(deadlines_, entry, deadline, kind);
+    }
+    [[nodiscard]] monotonic_time now() const noexcept { return now_(); }
+
+private:
+    using arm_fn = deadline_wheel::insertion (*)(
+      void*, wheel_entry&, monotonic_time, deadline_wheel::precision) noexcept;
+
+    template<alarm_service Alarm, monotonic_clock Clock>
+    static deadline_wheel::insertion arm_on(
+      void* deadlines,
+      wheel_entry& entry,
+      monotonic_time deadline,
+      deadline_wheel::precision kind) noexcept {
+        return static_cast<basic_deadlines<Alarm, Clock>*>(deadlines)->arm(
+          entry, deadline, kind);
+    }
+    template<monotonic_clock Clock>
+    static monotonic_time now_of() noexcept {
+        return Clock::now();
+    }
+
+    void* deadlines_;
+    arm_fn arm_;
+    monotonic_time (*now_)() noexcept;
 };
 
 } // namespace kwaque::runtime

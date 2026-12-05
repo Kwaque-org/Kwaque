@@ -26,13 +26,7 @@
 namespace kwaque::storage::testing::index_bench_support {
 
 // The other way to keep a segment's index: all of it in memory for as long
-// as its segment is known, in three columns of one entry per anchor. An entry
-// is a 32-bit distance from the segment's first offset, a 32-bit time
-// distance and a 64-bit file position, sixteen bytes in all. It is written as
-// one checksummed file and read back whole when its segment is opened; a
-// lookup then touches no device. The paged index is measured against it:
-// what this one spends in memory for every segment, the paged one spends in
-// reads.
+// as its segment is known. The paged index is measured against it.
 class resident_index final {
     static_assert(std::endian::native == std::endian::little);
     static constexpr std::uint64_t chunk_bytes = 64_KiB;
@@ -47,8 +41,6 @@ public:
         bool operator==(const entry&) const noexcept = default;
     };
 
-    // What an index of `capacity` entries holds: each column's list of
-    // chunks, then every chunk at its exact size.
     [[nodiscard]] static runtime::result<byte_count>
     admission(std::uint32_t capacity, const workload_budget& budget) noexcept {
         if (capacity == 0)
@@ -79,7 +71,6 @@ public:
         return total;
     }
 
-    // An empty index of the segment whose first offset is `base`.
     [[nodiscard]] static runtime::result<resident_index> make(
       model::range_logical_offset base,
       std::uint32_t capacity,
@@ -120,10 +111,8 @@ public:
         positions_.push_back(position.value());
         return true;
     }
-    // The last offset of the segment's last batch.
     void cover(model::range_logical_offset last) noexcept { last_ = last; }
 
-    // The nearest entry at or before an offset.
     [[nodiscard]] std::optional<entry>
     find_nearest(model::range_logical_offset target) const noexcept {
         if (target < base_ || empty()) return std::nullopt;
@@ -156,7 +145,6 @@ public:
     }
     [[nodiscard]] runtime::result<bytes::fragmented_buffer> encode() const {
         const auto total = encoded_bytes(size());
-        // A fragment is never larger than the whole image.
         const byte_count fragment{
           std::min<std::uint64_t>(chunk_bytes, total.value())};
         bytes::fragmented_buffer_builder output{
@@ -249,8 +237,7 @@ private:
     column<std::uint64_t> positions_;
 };
 
-// Reads an index back from its file's bytes, given in file order and in
-// pieces of any size. Nothing is an index until the checksum has matched.
+// Nothing is an index until the checksum has matched.
 class resident_index_decoder final {
 public:
     explicit resident_index_decoder(workload_budget& budget) noexcept

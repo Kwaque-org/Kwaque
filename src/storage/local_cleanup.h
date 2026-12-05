@@ -10,9 +10,8 @@ enum class local_reference_status : std::uint8_t {
     absent
 };
 struct local_cleanup_references final {
-    // absent requires a complete, independently owned scan of all persisted
-    // publication/checkpoint/evidence/decision references, including retired
-    // generations. It cannot be inferred from zero process readers.
+    // absent requires a complete, independently owned scan of every persisted
+    // reference, including retired generations.
     local_reference_status persisted{local_reference_status::unknown};
     bool live_pins{false};
     bool recovery_candidate{false};

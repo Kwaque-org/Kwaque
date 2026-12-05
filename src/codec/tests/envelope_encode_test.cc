@@ -62,9 +62,8 @@ constexpr codec::envelope_extent_limits owner_limits{
   .max_body_bytes = byte_count{16_MiB},
   .max_encoded_bytes = byte_count{32_MiB}};
 
-// The other half of the operation allowance remains unavailable to these
-// fixtures for native CRC/frame/opaque owners. These tests inspect byte-owner
-// accounting, not compiler-frame size, allocator page use or total shard RSS.
+// The other half of the operation allowance is left for native CRC/frame/opaque
+// owners.
 byte_count charge(byte_count request) noexcept {
     if (request.value() > (std::uint64_t{1} << 62U)) {
         return byte_count{std::numeric_limits<std::uint64_t>::max()};
@@ -580,9 +579,8 @@ TEST(EnvelopeEncodeTest, ObservedAllocationFailuresNeverPublishPartialOutput) {
     GTEST_SKIP() << "allocation failure injection is disabled";
 #else
     static_cast<void>(kwaque::error_category());
-    // Native CRC initialization is qualified separately in isolated processes;
-    // this sweep reaches writer-owned allocations after that initialization.
-    // Coroutine critical allocations are not counted by this injector.
+    // Native CRC initialization is qualified separately; this sweep reaches
+    // writer-owned allocations after it.
     codec::crc32c warm;
     const std::array<char, 65> warm_bytes{};
     warm.extend(std::span<const char>{warm_bytes});

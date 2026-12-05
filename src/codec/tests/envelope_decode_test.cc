@@ -351,9 +351,8 @@ codec::result<codec::decode_budget> admitted_input(
   const codec::limits& policy,
   codec::field_context origin = context,
   codec::input_boundary boundary = codec::input_boundary::open) {
-    // The unclaimed half of the operation budget remains reserved for fixture
-    // native-engine/coroutine/callback storage, independently of input sharing.
-    // This generous fixture reserve does not measure native/frame peak usage.
+    // The unclaimed half of the operation budget stays reserved for
+    // native/frame/callback storage.
     auto budget = generous_budget();
     budget.operation_remaining = byte_count{32_MiB};
     return codec::reserve_decode_input(input, policy, budget, origin, boundary);
@@ -1273,8 +1272,8 @@ TEST(EnvelopeDecodeTest, OwningResultTransfersOrReleasesBeforeFailureReturns) {
             ASSERT_TRUE(input.rollback().has_value());
             input = fragmented_buffer_parser{};
             if (value) {
-                // Successful publication keeps the result alive independently
-                // of both parsers; disposal is now the caller's responsibility.
+                // Publication keeps the result alive independently of both
+                // parsers.
                 EXPECT_EQ(**value, 'r');
                 value->reset();
             }
@@ -1337,10 +1336,8 @@ TEST(
             seastar::abort_source abort;
             codec::cooperative_work work{codec::limits::defaults(), abort};
             auto memory = admitted_input(input, work.policy()).value();
-            // Query the established alias-cost contract before any sharing.
-            // Parent backing/share controls are reserved once; only one
-            // header, body-CRC or semantic-child alias is live at a time.
-            // These costs test ownership accounting, not measured native peaks.
+            // Parent backing/share controls are reserved once; one alias is
+            // live at a time.
             const auto allowance
               = one_short ? required.checked_sub(byte_count{1}).value()
                           : required;
@@ -1425,8 +1422,7 @@ TEST(EnvelopeDecodeTest, QueuedAbortStopsPendingHeaderWorkBeforeBodyDispatch) {
     codec::cooperative_work work{codec::limits::make(config).value(), abort};
     const auto memory = admitted_input(input, work.policy()).value();
     decoder_state state;
-    // Establish the public native quota signal before queueing cancellation.
-    // This watchdog is independent of the bytes and parser's semantic result.
+    // Establish the native quota signal before queueing cancellation.
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::seconds(2);
     while (!seastar::need_preempt()

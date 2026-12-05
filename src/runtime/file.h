@@ -62,16 +62,13 @@ inline constexpr byte_count maximum_file_write_buffer_bytes{
 
 struct file_io_limits final {
     // Reads allocate independently, so both their count and requested bytes are
-    // bounded before native dispatch. One active write is bounded by
-    // maximum_file_io_bytes; queued_write_bytes/queued_writes bound contenders
-    // retained behind the native serializer.
+    // bounded before native dispatch.
     byte_count pending_read_bytes{maximum_file_io_bytes};
     std::uint32_t pending_reads{64};
     std::uint32_t pending_metadata_operations{64};
     byte_count queued_write_bytes{maximum_file_io_bytes};
     std::uint32_t queued_writes{64};
-    // Physical requests within one logically serialized write. Buffer capacity
-    // covers both aligned staging and simultaneous short-write recovery.
+    // Physical requests within one logically serialized write.
     std::uint32_t write_concurrency{4};
     byte_count write_buffer_bytes{8 * maximum_contiguous_allocation_bytes};
 
@@ -87,7 +84,6 @@ struct file_write_buffer_layout final {
 
 // An owning snapshot of an open file's DMA requirements. Native maximum
 // lengths are recommendations; the runtime operation/allocation caps are hard.
-// A snapshot carries no handle, lifetime lease or permission to perform I/O.
 class file_geometry final {
 public:
     [[nodiscard]] byte_count memory_alignment() const noexcept {
@@ -117,7 +113,6 @@ public:
         return write_buffer_limit_;
     }
     // Conservative scratch layout, excluding input backing and control frames.
-    // Charge every allocation separately through the caller's allocator policy.
     [[nodiscard]] file_write_buffer_layout
     write_buffers(file_position position, byte_count length) const noexcept;
     [[nodiscard]] static constexpr byte_count allocation_limit() noexcept {
@@ -161,23 +156,32 @@ private:
 };
 
 // Advisory filesystem-wide sample; neither a reservation nor write permission.
+// Inodes are statvfs f_files and f_favail; zero when it does not say.
 class file_system_space final {
 public:
     [[nodiscard]] static result<file_system_space> make(
       byte_count capacity,
       byte_count free,
       byte_count available,
-      bool read_only) noexcept;
+      bool read_only,
+      std::uint64_t inodes,
+      std::uint64_t free_inodes) noexcept;
     [[nodiscard]] static result<file_system_space> from_blocks(
       std::uint64_t fragment_bytes,
       std::uint64_t blocks,
       std::uint64_t free_blocks,
       std::uint64_t available_blocks,
-      bool read_only) noexcept;
+      bool read_only,
+      std::uint64_t inodes,
+      std::uint64_t free_inodes) noexcept;
     [[nodiscard]] byte_count capacity() const noexcept { return capacity_; }
     [[nodiscard]] byte_count free() const noexcept { return free_; }
     [[nodiscard]] byte_count available() const noexcept { return available_; }
     [[nodiscard]] bool read_only() const noexcept { return read_only_; }
+    [[nodiscard]] std::uint64_t inodes() const noexcept { return inodes_; }
+    [[nodiscard]] std::uint64_t free_inodes() const noexcept {
+        return free_inodes_;
+    }
     bool operator==(const file_system_space&) const = default;
 
 private:
@@ -185,13 +189,18 @@ private:
       byte_count capacity,
       byte_count free,
       byte_count available,
-      bool read_only) noexcept
+      bool read_only,
+      std::uint64_t inodes,
+      std::uint64_t free_inodes) noexcept
       : capacity_(capacity)
       , free_(free)
       , available_(available)
-      , read_only_(read_only) {}
+      , read_only_(read_only)
+      , inodes_(inodes)
+      , free_inodes_(free_inodes) {}
     byte_count capacity_, free_, available_;
     bool read_only_;
+    std::uint64_t inodes_, free_inodes_;
 };
 
 struct directory_listing_limits final {
@@ -204,9 +213,7 @@ struct directory_listing_limits final {
 };
 
 // One outstanding page per cursor. Returned pages retain admission until they
-// are destroyed, including after cursor close. Exhaustion is explicit: a full
-// page need not be the last page. Entries have no ordering/snapshot guarantee.
-// An empty page without end may have advanced through deleted entries.
+// are destroyed. Entries have no ordering/snapshot guarantee.
 struct directory_page_limits final {
     item_count maximum_entries{128};
     byte_count maximum_name_bytes{32_KiB};
@@ -267,8 +274,7 @@ struct directory_entry final {
 
 class directory_listing final {
 public:
-    // Validate before allocating fresh descriptor storage. Incoming spare
-    // capacity is not retained; allocation failures remain exceptional.
+    // Incoming spare capacity is not retained.
     [[nodiscard]] static result<directory_listing> make(
       seastar::chunked_vector<directory_entry> entries,
       directory_listing_limits limits);
@@ -352,9 +358,7 @@ struct file_open_options final {
     bool truncate{false};
     std::uint16_t permissions{0600U};
     // Each completed write is durable, with the metadata needed to read it
-    // back; flush has nothing left to do. Writes that allocate blocks or grow
-    // the file pay for that metadata on every write, so pair this with space
-    // that was already written.
+    // back; flush has nothing left to do.
     bool synchronous{false};
 
     [[nodiscard]] result<void> validate() const noexcept;
@@ -373,7 +377,6 @@ enum class file_state : std::uint8_t {
 enum class write_zeroes_outcome : std::uint8_t {
     // The range reads as zeros, and the file's size reaches its end.
     written,
-    // The file system or device does not offer the primitive.
     unsupported,
 };
 
@@ -439,18 +442,13 @@ private:
     return {};
 }
 
-// Owns one native file on one shard. The type removes seastar::file's copyable
-// shared ownership and adds explicit drain/close state, while all file
-// operations still dispatch through the native Seastar implementation.
-// A failed write/flush/truncate/allocate fences further mutations, unless it
-// was refused before anything was dispatched. Reads can still inspect the
-// file. The native file must support checked close.
+// Owns one native file on one shard. A failed write/flush/truncate/allocate
+// fences further mutations, unless it was refused before anything was
+// dispatched.
 class file final {
 public:
     // Holds a real metadata-admission unit for a later barrier. The file must
     // outlive the reservation; release it before closing or moving the file.
-    // A reservation admits at most one flush at a time and cannot be moved or
-    // released until that flush completes.
     class metadata_reservation final {
     public:
         metadata_reservation(metadata_reservation&&) noexcept;
@@ -487,8 +485,7 @@ public:
     flush(metadata_reservation& reservation);
     // Cancellation is owner-scoped: request_abort() rejects new work and
     // cancels every accepted native read/write request through this file's
-    // io_intent. Reads and writes therefore need no second per-operation
-    // cancellation mechanism or adapter object.
+    // io_intent.
     [[nodiscard, gnu::always_inline]] seastar::future<result<file_read_result>>
     read(file_position position, byte_count maximum_bytes) {
         owner_.assert_current();
@@ -543,53 +540,36 @@ public:
     [[nodiscard]] seastar::future<result<void>> flush();
     [[nodiscard]] seastar::future<result<void>> truncate(std::uint64_t size);
     // Layout hint for [position, position + length) beyond the current end,
-    // without changing the file size, so later writes there land in
-    // contiguous extents. The native primitive zeroes any overlapped content,
-    // so a range starting before the current end is rejected; writes on this
-    // handle are serialized, and other handles must not be extending the file.
-    // Success is not reserved space: a filesystem or device without the
-    // primitive does nothing and still succeeds. Other failures are mutation
-    // failures, as for truncate.
+    // without changing the file size. The native primitive zeroes any
+    // overlapped content, so a range starting before the current end is
+    // rejected. Success is not reserved space.
     [[nodiscard]] seastar::future<result<void>>
     allocate(file_position position, byte_count length);
     // Zeros [position, position + length) at or past the current end and
-    // extends the file to its end, without transferring data, through
-    // fallocate(FALLOC_FL_WRITE_ZEROES): later writes there are pure
-    // overwrites. A range starting before the current end is rejected before
-    // dispatch, so no content is zeroed. Writes on this handle are
-    // serialized; other handles keep their own view of the size. Unlike
-    // allocate(), a file system or device without the primitive answers
-    // `unsupported` and changes nothing. Other failures are mutation
-    // failures, as for truncate.
+    // extends the file to its end, without transferring data. A range starting
+    // before the current end is rejected before dispatch. A file system or
+    // device without the primitive answers `unsupported` and changes nothing.
     [[nodiscard]] seastar::future<result<write_zeroes_outcome>>
     write_zeroes(file_position position, byte_count length);
     [[nodiscard]] seastar::future<result<std::uint64_t>> size();
-    // Drains accepted work, cancelling nothing (request_abort() first to
-    // cancel), then releases the native file once, even when its close fails;
-    // a failed close is never retried. Answers the first mutation failure,
-    // else the native close's. There is one closing caller: a close while
-    // closing is refused with queue_full. Afterwards it answers the cached
-    // outcome without I/O. Close implies no flush.
+    // Drains accepted work, cancelling nothing, then releases the native file
+    // once, even when its close fails. Answers the first mutation failure, else
+    // the native close's. Close implies no flush.
     [[nodiscard]] seastar::future<result<void>> close();
 
     [[nodiscard]] file_state state() const;
     [[nodiscard]] result<file_geometry> geometry() const noexcept;
     // Tighten write staging/recovery allocations before acquiring operation or
-    // metadata reservations. The power-of-two bound must fit every DMA
-    // alignment. It never enlarges the native chunk or changes read limits.
+    // metadata reservations.
     [[nodiscard]] result<void>
     limit_write_allocation(byte_count maximum) noexcept;
-    // Narrow the existing physical write window while idle. This never raises
-    // concurrency or changes read/metadata admission.
+    // Narrow the existing physical write window while idle.
     [[nodiscard]] result<void>
     limit_write_concurrency(std::uint32_t maximum) noexcept;
     // Let up to `maximum` writes run at once when each is one aligned native
-    // request no longer than the append chunk: such a write never reads the
-    // size or rewrites neighbouring bytes. Any other write, truncate, allocate
-    // and close still runs alone, after the writes in flight, in arrival
-    // order. Concurrent writes must not overlap. Together they never exceed
-    // the physical window or its buffer bytes. Only while idle; narrowing the
-    // window later narrows this too.
+    // request no longer than the append chunk. Any other write, truncate,
+    // allocate and close still runs alone, after the writes in flight, in
+    // arrival order. Concurrent writes must not overlap.
     [[nodiscard]] result<void>
     allow_concurrent_writes(std::uint32_t maximum) noexcept;
     [[nodiscard]] bool abort_requested() const;
@@ -680,7 +660,6 @@ private:
       file_operation metric);
     [[nodiscard]] seastar::future<result<void>> close_once();
 
-    // An admitted operation: counted, and in its device's order.
     [[nodiscard]] file_operation admit() noexcept {
         return file_operation{*statistics_, flight_.get()};
     }
@@ -714,9 +693,8 @@ private:
     bool moved_from_{false};
 };
 
-// remove_file unlinks a non-directory entry, including a symlink.
-// remove_directory requires an empty directory. A kind mismatch rejects
-// without removing the target; durability still requires directory sync.
+// A kind mismatch rejects without removing the target; durability still
+// requires directory sync.
 template<typename FileSystem>
 concept file_system_backend
   = requires { typename FileSystem::directory_cursor_type; }
@@ -766,10 +744,8 @@ concept file_system_backend
            } -> std::same_as<seastar::future<result<void>>>;
        };
 
-// A file system that remembers the directories it found to be real
-// directories, not symbolic links, and has not removed or renamed since.
 // Only a caller with exclusive ownership of the namespace below a path may
-// skip checking a remembered directory again: nothing else changes it.
+// skip checking a remembered directory again.
 template<typename FileSystem>
 concept verified_directory_memo = requires(
   FileSystem& file_system, std::string_view path) {

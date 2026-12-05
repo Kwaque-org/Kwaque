@@ -45,6 +45,7 @@ def measurement(timing=False):
         fdatasync="aio",
         window_bytes=131072,
         read_ahead=2,
+        write_bytes=1048576,
         requests=16,
         segments=2,
         child_bytes=4096,
@@ -171,12 +172,43 @@ class StorageRecoveryBenchReportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "timing-only"):
             report.validate(row)
 
+    def test_retries_are_counted_and_bounded(self):
+        row = measurement()
+        row.update(inventory_retried=4, publications_retried=3, restart_rejected=7)
+        report.validate(row)
+        for key in report.RETRIES:
+            row = measurement()
+            row[key] = -1
+            with self.assertRaisesRegex(ValueError, key):
+                report.validate(row)
+            row = measurement()
+            del row[key]
+            with self.assertRaises(KeyError):
+                report.validate(row)
+        row = measurement()
+        row["inventory_retried"] = 2 * row["segments"] + 1
+        with self.assertRaisesRegex(ValueError, "more than twice"):
+            report.validate(row)
+        row = measurement()
+        row["publications_retried"] = 2 * row["classification"]["published"] + 1
+        with self.assertRaisesRegex(ValueError, "more than twice"):
+            report.validate(row)
+
     def test_summary_requires_one_classification(self):
         first, second = measurement(), measurement()
         second["elapsed_ns"] = 9000
+        # Retries follow the run, not the store: they may differ.
+        first.update(publications_retried=1, restart_rejected=2)
+        second.update(publications_retried=5, restart_rejected=4)
         summary = report.summarize([first, second])
         self.assertEqual(summary["runs"], 2)
         self.assertEqual(summary["time_to_ready_ns"]["median"], 8000)
+        self.assertEqual(
+            summary["retries"]["publications_retried"],
+            {"median": 3, "minimum": 1, "maximum": 5},
+        )
+        self.assertEqual(summary["retries"]["restart_rejected"]["median"], 3)
+        self.assertEqual(summary["retries"]["inventory_retried"]["maximum"], 0)
         self.assertEqual(summary["read_amplification"]["wal"], 4 * 131072 / (1 << 20))
         self.assertEqual(summary["hashed_bytes"]["crc32c_bulk"], 8192)
         changed = copy.deepcopy(second)

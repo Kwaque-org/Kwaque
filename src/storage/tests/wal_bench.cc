@@ -67,11 +67,8 @@ struct native_driver final {
     }
 };
 
-// Every pair starts with the same checked child and independent target, and
-// ends at exact native write completion or one successful WAL flush. The
-// codec/runtime control retains validation, layout, immutable encoding and the
-// same file owner, omitting only the writer's admission/descriptor machinery.
-// These are single-group costs; no segment barrier or producer ACK is measured.
+// Each pair starts from the same child and ends at native write completion or
+// one WAL flush; single-group costs only.
 struct wal_bench {
     wal_bench() { wal_bench_support::initialize(); }
     template<
@@ -183,9 +180,7 @@ struct wal_bench {
                                  runtime::maximum_file_io_bytes})
                                 .value();
                           const auto encoded_bytes = layout.encoded_bytes();
-                          // Independently owned comparison output is outside
-                          // the timed/observed interval and remains separately
-                          // charged.
+                          // Comparison output is outside the observed interval.
                           auto alias = (co_await child.share(
                                           {byte_count{32_MiB},
                                            byte_count{1_MiB},
@@ -344,11 +339,9 @@ struct wal_bench {
                                         "rotation allocation qualification "
                                         "requires the native allocator");
 #else
-                                      // Directory creation may format an
-                                      // expected ENOENT through libc, outside
-                                      // linker wraps. Native counters cover
-                                      // that allocation too; this check cannot
-                                      // supply a byte peak.
+                                      // Directory creation may format an ENOENT
+                                      // through libc, outside linker wraps: no
+                                      // byte peak.
                                       allocation_threshold.emplace(
                                         allocation_warning_threshold);
                                       rotation_memory_before.emplace(

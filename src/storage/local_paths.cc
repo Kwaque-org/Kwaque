@@ -224,6 +224,12 @@ local_paths::control(std::uint32_t n) const {
     return append(*base, "control");
 }
 runtime::result<runtime::file_path>
+local_paths::reserve(std::uint32_t n) const {
+    auto base = shard(n);
+    if (!base) return runtime::failure(base.error());
+    return append(*base, "reserve");
+}
+runtime::result<runtime::file_path>
 local_paths::buckets(std::uint32_t n, local_bucket_kind kind) const {
     if (kind != local_bucket_kind::wal && kind != local_bucket_kind::segment)
         return runtime::failure(detail::path_error(errc::invalid_argument));

@@ -14,8 +14,7 @@ namespace kwaque::runtime {
 class deadline_wheel;
 
 // A deadline's place in its shard's wheel, kept in the frame that waits: the
-// wheel links and unlinks it but never allocates for it. When the deadline
-// passes, the wheel unlinks the entry and calls `on_expiry` with it.
+// wheel links and unlinks it but never allocates for it.
 class wheel_entry {
 public:
     using expiry = void (*)(wheel_entry&) noexcept;
@@ -58,16 +57,9 @@ private:
 
 // One shard's deadlines: a non-cascading timer wheel of five levels of 64
 // slots, each level eight times coarser (1 ms ticks: 1, 8, 64, 512 and
-// 4,096 ms, about 262 s), every bucket rounded down to its first tick. An
-// exact deadline whose bucket ends before it is placed again on a finer
-// level, so it ends no earlier than its deadline and at most one tick after
-// it, and moves at most once per level on the way; a deadline that
-// may end early ends at its bucket. One beyond the top level is parked in the
-// farthest top-level bucket and placed again from there.
-//
-// Work is proportional to the entries that end: a cancel is constant time,
-// and expiry first moves every due bucket to a collected chain, then ends or
-// re-places at most a budget of entries. Nothing allocates.
+// 4,096 ms, about 262 s). An exact deadline ends no earlier than its deadline
+// and at most one tick after it; a deadline that may end early ends at its
+// bucket. Nothing allocates.
 class deadline_wheel final : public shard_affine {
 public:
     static constexpr std::uint64_t tick_nanoseconds{1'000'000};
@@ -79,10 +71,9 @@ public:
     enum class precision : std::uint8_t {
         // Ends at or after its deadline.
         exact,
-        // A consume stream's maximum wait: ends at its bucket, up to an
-        // eighth of the wait early while the driver keeps up (one that has
-        // fallen behind places it against an older clock, so earlier), and
-        // is never placed again.
+        // A consume stream's maximum wait: ends at its bucket, up to an eighth
+        // of the
+        // wait early, and is never placed again.
         may_end_early,
     };
 
@@ -106,10 +97,8 @@ public:
     // Unlinks `entry` wherever it is; false if it was not linked.
     bool cancel(wheel_entry& entry) noexcept;
 
-    // Moves every bucket due at `now` to a collected chain, then ends or
-    // re-places collected entries until `budget` have been touched. Returns
-    // how many were touched; collected entries left over stay for the next
-    // call.
+    // Ends or re-places collected entries until `budget` have been touched;
+    // returns how many were touched.
     std::size_t expire(monotonic_time now, std::size_t budget) noexcept;
 
     // When the next expiry call has work: now, while collected entries are

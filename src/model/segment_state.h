@@ -137,8 +137,6 @@ replica_state_from_raw(std::uint64_t raw) noexcept {
 
 // An observation supplied by the metadata owner. Unknown is a valid
 // observation, but neither unknown nor incomplete establishes completed work.
-// These values are validation inputs, not a persisted status code or an
-// authority token.
 enum class completion_state : std::uint8_t {
     unknown = 0,
     incomplete = 1,
@@ -156,8 +154,7 @@ enum class completion_state : std::uint8_t {
 }
 
 // All facts must describe the same segment/generation/object context as the
-// supplied axes. Cleanup covers the full tracked obligation, including partial
-// uploads; one lost or removed replica is not aggregate cleanup evidence.
+// supplied axes.
 struct segment_completion_facts final {
     // Historical verified data/index upload and committed remote manifest.
     completion_state offload_commit{completion_state::unknown};
@@ -170,8 +167,7 @@ struct segment_completion_facts final {
 
 // Checks current-state assertions and the required supplied completion facts.
 // Success does not authenticate evidence, prove transition history, or
-// authorize a proposed commit, deletion or read. The owner verifies context and
-// authority.
+// authorize a proposed commit, deletion or read.
 [[nodiscard]] inline result<void> validate_segment_state(
   append_state append,
   retention_state retention,

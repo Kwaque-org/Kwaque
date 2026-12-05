@@ -27,9 +27,7 @@ inline std::uint64_t measurement_time() noexcept {
 }
 // What the shard itself issued: flushes of a durable handle that is not opened
 // for synchronized writes, native write requests, and the bytes those requests
-// asked to write. The counts are the shard's, so they cover every file it
-// touched in the interval, and a flush the file layer skipped is not in them.
-// Native reads and the bytes they asked for are counted when submitted.
+// asked to write.
 struct reactor_io final {
     std::uint64_t flushes{0}, writes{0}, write_bytes{0}, reads{0},
       read_bytes{0};
@@ -52,9 +50,7 @@ struct reactor_io final {
     }
 };
 // Which barrier a timed region took. A flush that reaches no device is not a
-// barrier. A flush covers blocks written before, a first write into
-// preallocated space, or a write that extended the file. A zero-written run
-// whose writes were all synchronized by their handle takes no flush at all.
+// barrier.
 enum class barrier_kind {
     none,
     overwrite,
@@ -120,10 +116,8 @@ struct io_sample final {
     std::size_t writes_recorded{0};
     bool write_times_overflowed{false};
 };
-// The decorator observes the actual native boundary. Namespace, header reads,
-// default native geometry and checked close remain the real file
-// implementation. CPU-only cases discard appends/flushes explicitly; they
-// cannot certify disk durability. Both compared owners use this same decorator.
+// The decorator observes the actual native boundary. CPU-only cases discard
+// appends/flushes explicitly; they cannot certify disk durability.
 class observed_file final : public seastar::file_impl {
 public:
     observed_file(
@@ -278,9 +272,8 @@ public:
         co_await native_.flush();
     }
     // Seastar creates a scheduling group's I/O class, and registers its
-    // metrics, on that group's first read or write. The writer writes from
-    // its workload group, so create that class before an interval starts:
-    // the one-time registration is setup, not measured work.
+    // metrics, on that group's first read or write: the one-time registration
+    // is setup, not measured work.
     seastar::future<> register_io_class(const workload_budget& budget) {
         return seastar::with_scheduling_group(
           budget.scheduling_group(), [this] {
@@ -293,7 +286,6 @@ public:
     seastar::future<runtime::result<runtime::file>>
     open(runtime::file_path path, runtime::file_open_options options) {
         // Only the writer's existing-file, read/write reopen is observed.
-        // All temporary publication and reader opens use the production owner.
         if (
           options.access != runtime::file_access::read_write || options.create
           || options.truncate)

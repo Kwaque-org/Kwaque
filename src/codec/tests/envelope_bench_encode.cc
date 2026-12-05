@@ -35,9 +35,8 @@ result<void> admit_usage(
     return {};
 }
 
-// A slice does not allocate its backing again. Gate the same conservative
-// descriptor request used by slice_allocation_cost, plus native promotion;
-// its aggregate descriptor peak is charged separately to operation usage.
+// A slice does not allocate its backing again: gate the descriptor request
+// slice_allocation_cost uses, plus native promotion.
 result<byte_count> admit_alias_allocations(
   const bytes::buffer_allocation_cost& cost,
   const limits& policy,
@@ -131,8 +130,7 @@ seastar::future<result<bytes::buffer_allocation_cost>> body_input_cost(
 }
 
 // copy_of(32 bytes) uses one native temporary_buffer allocation and one exact
-// fresh descriptor reservation. Its later sharing uses the native free-deleter
-// control already included by the substrate's allocation-cost contract.
+// descriptor reservation.
 result<void> admit_header_owner(
   const bytes::buffer_allocation_cost& body_cost,
   operation_usage live,
@@ -360,9 +358,8 @@ seastar::future<result<fragmented_buffer>> encode_owned(
             frozen_header.error(), context, context.origin));
     }
     header.emplace(std::move(*frozen_header));
-    // Checksum-only aliases are gone. Assembly admits the actual header/body
-    // input owners and its own output/slice/migration peaks, using the ORIGINAL
-    // parent allowance, not a second debit of the stages already released.
+    // Assembly admits its input owners and its own peaks under the original
+    // parent allowance, not a second debit.
     co_return co_await assemble_buffer_cooperatively(
       std::move(*header),
       std::move(body),

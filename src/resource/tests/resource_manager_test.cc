@@ -151,7 +151,6 @@ seastar::future<> verify_dma_scheduling_group(
   seastar::tmp_file& temporary) {
     auto& file = temporary.get_file();
     const auto memory_alignment = file.memory_dma_alignment();
-    // Address alignment can be smaller than the required direct-I/O length.
     // All three alignments are powers of two, so their maximum satisfies each.
     const auto transfer_size = std::max(
       {memory_alignment,

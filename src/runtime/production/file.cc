@@ -340,9 +340,8 @@ seastar::future<result<directory_cursor>>
 file_system::open_directory(file_path path) {
     assert_current();
     [[maybe_unused]] auto metric = admit(path);
-    // Opening takes no listing slot: see directory_cursor_memory. An open
-    // directory is a descriptor like any open file, bounded by the handle
-    // credits of whoever holds it and by the process.
+    // Opening takes no listing slot: an open directory is a descriptor bounded
+    // by its holder's handle credits.
     auto memory = seastar::make_lw_shared<detail::directory_cursor_memory>(
       cursor_slots_);
     auto state = std::make_unique<directory_cursor::state>(
@@ -444,7 +443,9 @@ seastar::future<result<file_system_space>> file_system::space(file_path path) {
           native.f_blocks,
           native.f_bfree,
           native.f_bavail,
-          (native.f_flag & ST_RDONLY) != 0);
+          (native.f_flag & ST_RDONLY) != 0,
+          native.f_files,
+          native.f_favail);
     } catch (const std::bad_alloc&) {
         throw;
     } catch (...) {
@@ -579,10 +580,9 @@ seastar::future<result<void>> file_system::create_directories(file_path path) {
                   errc::not_a_directory, file_failure_detail::unknown));
             break;
         }
-        // Creation only. A new entry is durable once the directory holding
-        // it is synced, which the caller does, as for files and renames.
-        // Seastar's recursive_touch_directory also syncs every existing
-        // ancestor up to the root, one after another.
+        // Creation only: a new entry is durable once the caller syncs its
+        // directory. Seastar's recursive_touch_directory also syncs every
+        // existing ancestor.
         for (auto next = present; next < prefixes.size(); ++next)
             co_await seastar::touch_directory(prefixes[next]);
         co_return result<void>{};

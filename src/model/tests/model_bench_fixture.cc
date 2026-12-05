@@ -72,8 +72,7 @@ seastar::future<> model_fixture::account(codec::cooperative_work& work) {
               .value();
     cache_charge = total;
     // Cache aliases are conservatively counted separately. A distinct 1-MiB
-    // allowance covers native engines and fixture/coroutine frames; native
-    // qualification remains required for that allowance.
+    // allowance covers native engines and fixture/coroutine frames.
     remaining
       = byte_count{64_MiB - codec::testing::execution_reservation.value()}
           .checked_sub(total)

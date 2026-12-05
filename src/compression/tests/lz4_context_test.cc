@@ -287,7 +287,6 @@ TEST(Lz4ContextTest, NativeBudgetDenialPreservesPartialContextCleanup) {
     for (const auto direction :
          {lz4_direction::compress, lz4_direction::decompress}) {
         auto admitted = plan(direction, work).value();
-        // Narrow only the native subreservation to cover context creation.
         admitted.native_bytes = charge(byte_count{4_KiB});
         lz4_context owner{admitted};
         ASSERT_TRUE(owner.memory().status());

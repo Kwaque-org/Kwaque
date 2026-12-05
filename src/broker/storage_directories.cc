@@ -1,10 +1,14 @@
 #include "src/broker/storage_directories.h"
 
+#include "src/runtime/file_error.h"
+#include "src/runtime/file_error_internal.h"
+
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/file.hh>
 #include <seastar/core/seastar.hh>
 
 #include <string>
+#include <system_error>
 
 namespace kwaque::broker {
 namespace {
@@ -13,13 +17,31 @@ runtime::result<void> mismatch() {
       runtime::operation_error{
         errc::wrong_context, runtime::operation_kind::file});
 }
+// The status of `path`, not following links, as a result. A path that is not
+// there is the device gone (device_gone), not found, so a data device that
+// went away is set aside as a failed one.
+seastar::future<runtime::result<seastar::stat_data>> stat_of(std::string path) {
+    try {
+        co_return co_await seastar::file_stat(
+          std::move(path), seastar::follow_symlink::no);
+    } catch (const std::system_error& error) {
+        const auto code = error.code();
+        if (code == std::errc::no_such_file_or_directory)
+            co_return runtime::failure(
+              runtime::make_file_error(
+                errc::not_found, runtime::file_failure_detail::device_gone));
+        co_return runtime::failure(
+          runtime::detail::map_file_operation_error(code));
+    }
+}
 seastar::future<runtime::result<void>>
 check_directory(const storage::local_device_spec& spec) {
     const auto& root = spec.root.value();
     std::size_t end = 1;
     for (;;) {
-        auto status = co_await seastar::file_stat(
-          root.substr(0, end), seastar::follow_symlink::no);
+        auto stated = co_await stat_of(root.substr(0, end));
+        if (!stated) co_return runtime::failure(stated.error());
+        const auto& status = *stated;
         if (status.type != seastar::directory_entry_type::directory)
             co_return mismatch();
         if (end == root.size()) {
@@ -35,8 +57,9 @@ check_directory(const storage::local_device_spec& spec) {
     if (spec.mount_marker) {
         auto marker = storage::local_child_path(spec.root, *spec.mount_marker);
         if (!marker) co_return runtime::failure(marker.error());
-        auto status = co_await seastar::file_stat(
-          marker->value(), seastar::follow_symlink::no);
+        auto stated = co_await stat_of(marker->value());
+        if (!stated) co_return runtime::failure(stated.error());
+        const auto& status = *stated;
         if (
           status.type != seastar::directory_entry_type::regular
           || status.device_id != spec.directory.device)
@@ -64,8 +87,7 @@ storage_directories::acquire(
                 errc::invalid_argument, runtime::operation_kind::file});
         result->entries_.push_back(entry{spec, {}, {}});
     }
-    // Check the complete device set before changing even broker-owned PID
-    // files.
+    // Check the whole device set before changing even broker-owned PID files.
     for (const auto& entry : result->entries_) {
         auto checked = co_await check_directory(entry.spec);
         if (!checked) co_return runtime::failure(checked.error());
@@ -99,8 +121,9 @@ storage_directories::validate(const storage::local_device_spec& spec) {
         if (entry.spec != spec) continue;
         auto checked = co_await check_directory(spec);
         if (!checked) co_return checked;
-        const auto status = co_await seastar::file_stat(
-          entry.lock->path().string(), seastar::follow_symlink::no);
+        auto stated = co_await stat_of(entry.lock->path().string());
+        if (!stated) co_return runtime::failure(stated.error());
+        const auto& status = *stated;
         const auto acquired = entry.lock->identity();
         if (
           status.type != seastar::directory_entry_type::regular

@@ -40,7 +40,6 @@ struct store_admission final {
     // The device that keeps the store closed. For `unconfigured`, the
     // device the checkpoint names.
     std::optional<device_store_id> device;
-    // What its inspection failed with, when it failed.
     std::optional<runtime::operation_error> error;
     // In configuration order: devices the runtime schedules on no queue of
     // their own. Reported; never a refusal.
@@ -70,17 +69,10 @@ store_refusal_of(recovery_store_verdict verdict) noexcept {
     return store_refusal::foreign;
 }
 
-// Whether the store that was there may be opened on the configured
-// devices, before anything is admitted. Every configured device must be
-// that store's and ready, as its inspection found it; no two may be one;
-// and every device the durable checkpoint names must be configured to hold
-// data, since a segment the checkpoint pins on a device that is not there
-// would look as if it had never been written. The first refusal by
-// severity names its device.
-//
-// `pinned` is the entries of every shard's durable checkpoint. `queued`,
-// when given, says for each configured device whether the runtime
-// schedules it on a queue of its own.
+// Whether the store may be opened on the configured devices, before anything is
+// admitted: every device must be that store's and ready, no two may be one, and
+// every device the durable checkpoint names must be configured. The first
+// refusal by severity names its device.
 [[nodiscard]] inline store_admission admit_local_store(
   std::span<const local_device_spec> devices,
   const recovery_store_report& inspected,

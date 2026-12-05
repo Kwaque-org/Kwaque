@@ -23,8 +23,7 @@
 namespace kwaque::codec {
 namespace detail {
 
-// Internal framing result, not a decoded body or a transferable validation
-// capability. Its producer leaves the caller's transaction at the body start.
+// Its producer leaves the caller's transaction at the body start.
 struct envelope_body_extent final {
     byte_count bytes;
     byte_count encoded_bytes;
@@ -75,35 +74,10 @@ concept envelope_body_decoder
 
 } // namespace detail
 
-// Decode one envelope under a single parent transaction. The static body
-// decoder is invoked only after header/body integrity, compatibility and the
-// independently requested family pass. It receives an exact complete body,
-// absolute coordinates and the remaining shared memory/work allowances.
-// Successful decoding consumes precisely this envelope; rejection, exceptions
-// and observed cancellation restore the original parent position and marks.
-// The body decoder must leave its child extent unchanged and marks balanced.
-// It may not access the parent through another alias or publish partial state.
-// It owns/drains its private staging on failure and returns an owning value;
-// direct-borrow checks do not inspect arbitrary aggregate members.
-//
-// Before invoking this coroutine, reserve_decode_input must have reserved this
-// parent's backing/descriptors/potential share controls ONCE for its lifetime.
-// memory is the residual after that reservation and verified native CRC,
-// coroutine-frame, callback and other live costs. The decoder admits only its
-// additional aliases and gives the body callback the reduced residual. The
-// caller retains reservations for returned owners and for persistent parent
-// share promotion, including on failure. No allocator/frame introspection or
-// implicit refund is performed. Parent, work, abort source and all explicitly
-// borrowed callback state stay alive, unmoved and exclusive through completion.
-//
-// The native coroutine starts synchronously. The forwarding-reference argument
-// is used only to construct frame-owned callback storage before the first
-// await; it is never accessed afterward. That storage and temporary child
-// ownership are destroyed before the final abort poll/commit. Callback/result
-// destruction must have reviewed bounded work; moving the final result must
-// leave an inert source. Native bounded slice/publication/release operations
-// retain the substrate's explicit fragment ceiling and are bracketed by
-// shared-work checkpoints.
+// Decode one envelope under a single parent transaction. Successful decoding
+// consumes precisely this envelope; rejection, exceptions and observed
+// cancellation restore the original parent position and marks. The body
+// decoder must leave its child extent unchanged and marks balanced.
 template<typename T, typename Decoder>
 requires detail::envelope_body_decoder<T, Decoder>
 [[nodiscard]] seastar::future<result<T>> decode_envelope(
@@ -173,8 +147,7 @@ requires detail::envelope_body_decoder<T, Decoder>
             body_bytes = framing->bytes;
             body_context = framing->context;
             parent_body_position = input.bytes_consumed();
-            // Cost lookup and native slice construction are bounded substrate
-            // leaves. No child allocation occurs before this admission.
+            // No child allocation occurs before this admission.
             if (auto ready = co_await work.checkpoint(anchor); !ready) {
                 failed = ready.error();
                 break;
@@ -280,7 +253,7 @@ requires detail::envelope_body_decoder<T, Decoder>
         && input.checkpoint_depth() == entry_depth + 1U,
       "temporary decoder cleanup changed its enclosing parser");
     // The final poll above, advancement, commit and result transfer have no
-    // intervening suspension. Only inert moved-from state remains afterward.
+    // intervening suspension.
     const auto advanced = input.skip(body_bytes);
     KWAQUE_INVARIANT(
       invariant_id{"KQ-ENVELOPE-COMMIT"},

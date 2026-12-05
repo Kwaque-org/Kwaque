@@ -7,7 +7,9 @@ start. The store's segments were written through the table, a few tiny
 requests each, and all but those left writable were sealed. The catalog the
 start is given lists some of the sealed segments and every writable one; the
 store may retain sealed segments it does not list. A case's name carries
-those three counts.
+those three counts. The engine runs the tests' configuration, whose WAL holds
+no spare file and no control reserve: a start's cost of keeping those, which
+the product's default WAL pays at every start, is in no row.
 
 A row holds the case's dimensions, the start's own report, the reactor's
 flushes, writes and reads, the store's files and bytes by kind and, in the
@@ -67,11 +69,12 @@ COUNTERS = (
 FLAGS = ("one_bucket", "timing_only", "ndebug", "libcxx_hardening_none", "complete")
 # What the start reported, beside its state and whether it restarted. All
 # but `recovered` and `wal_files` count work a clean stop leaves none of:
-# among them what the start would write back from the WAL, since a clean
-# stop synced every run its segments held.
+# among them what the start would write back from the WAL, or write again,
+# since a clean stop synced every run its segments held and its checkpoint
+# passed their PREPAREs.
 START_COUNTERS = (
     "recovered",
-    "unadopted",
+    "adoptable",
     "resumed",
     "marked_retained",
     "gone",
@@ -80,13 +83,14 @@ START_COUNTERS = (
     "sealing",
     "unresolved",
     "materialized",
+    "rewritten",
     "repaired",
     "candidates",
     "uncertified_tails",
     "wal_files",
 )
 UNFOUND = (
-    "unadopted",
+    "adoptable",
     "resumed",
     "marked_retained",
     "gone",
@@ -95,6 +99,7 @@ UNFOUND = (
     "sealing",
     "unresolved",
     "materialized",
+    "rewritten",
     "repaired",
     "candidates",
     "uncertified_tails",

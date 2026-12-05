@@ -35,8 +35,7 @@ struct shard_set_config final {
     // 4009-4015). The simulation gives each pair of each group this many.
     std::uint32_t units_per_pair{1'024};
     // Calls admitted on one pair may be delivered out of order, as the
-    // sanitizer build's task shuffle can make them; otherwise they are
-    // delivered in admission order, as Seastar's per-pair ring does.
+    // sanitizer build's task shuffle can; otherwise in admission order.
     bool reorder{false};
     // Delays above minimum_nanoseconds: 999 in 1,000 uniform up to
     // fast_nanoseconds, the rest uniform up to slow_nanoseconds, so a rare
@@ -46,15 +45,11 @@ struct shard_set_config final {
     std::uint64_t slow_nanoseconds{1'000'000};
 };
 
-// Cross-shard calls between the virtual shards of one simulated broker, with
-// Seastar's semantics rather than a stronger order (smp.hh 211-279,
-// reactor.cc 3893-3954): a call to the current shard runs inline; a remote
-// call first takes one of its pair's units on the sender, in FIFO order, and
-// a woken waiter is admitted in a later task, so a later call that finds a
-// unit free overtakes it (semaphore.hh 406-417); it is delivered to the
-// target after a keyed delay, its reply comes back to the sender as an event
-// of the sender's, and the unit is returned then. No correctness may depend
-// on the order of two separate calls on one pair.
+// Cross-shard calls between virtual shards with Seastar's semantics, not a
+// stronger order (smp.hh 211-279, reactor.cc 3893-3954): a remote call takes
+// one of its pair's units on the sender, a later call may overtake a woken
+// waiter, and the unit returns with the reply. No correctness may depend on the
+// order of two separate calls on one pair.
 class shard_set final : public runtime::reactor_affine {
 public:
     shard_set(
@@ -193,9 +188,8 @@ private:
         co_return co_await std::move(replied);
     }
 
-    // Runs as the target: starts the call, and when its future resolves
-    // sends the answer back as an event of the sender's. Each answer takes
-    // the minimum delay, so answers return in completion order.
+    // Runs as the target and sends the answer back as an event of the sender's;
+    // answers return in completion order.
     template<typename Futurator, typename Func>
     void start_call(
       call_state<Futurator, Func>& call,

@@ -358,7 +358,6 @@ seastar::future<runtime::result<local_retry_page>> local_root_pin::read_retries(
         return reject(detail::path_error(errc::wrong_context));
     if (auto at = position(ordinal); !at) return reject(at.error());
     const auto limits = state_->bundle.limits();
-    // The read buffer and the decoder each have a full operation budget.
     auto held = state_->budget.try_reserve(
       byte_count{
         2U * limits.operation_bytes.value() + limits.execution_bytes.value()});
@@ -377,7 +376,6 @@ seastar::future<runtime::result<local_root_page>> local_root_pin::read(
     };
     if (auto at = position(ordinal); !at) return reject(at.error());
     auto limits = state_->bundle.limits();
-    // Original read buffer and decoder/share each have a full operation budget.
     auto held = state_->budget.try_reserve(
       byte_count{
         2U * limits.operation_bytes.value() + limits.execution_bytes.value()});

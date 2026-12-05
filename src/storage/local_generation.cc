@@ -198,6 +198,17 @@ runtime::result<local_generation_pin> local_generation_owner::pin() {
     return local_generation_pin{
       std::move(*held), state_, state_->readers.hold()};
 }
+std::uint32_t local_generation_owner::pins() const noexcept {
+    assert_current();
+    return static_cast<std::uint32_t>(state_->readers.get_count());
+}
+std::uint32_t
+local_generation_owner::root_pins(local_root_kind kind) const noexcept {
+    assert_current();
+    for (const auto& owner : state_->roots)
+        if (owner && owner->reference().kind() == kind) return owner->pins();
+    return 0;
+}
 void local_generation_owner::retire() noexcept {
     assert_current();
     state_->retired = true;

@@ -274,9 +274,8 @@ TEST(
 #else
     const auto encoded = header_bytes(std::string(4064, 'x'));
     auto header = fixture::fragmented(encoded, 4);
-    // Warm the actual native CRC dispatch with a full-size span. Critical
-    // coroutine frames are outside ordinary allocation injection; no frame or
-    // cold-native allocation guarantee is inferred by this test.
+    // Warm the native CRC dispatch with a full-size span; critical coroutine
+    // frames are outside allocation injection.
     codec::crc32c warm;
     warm.extend(std::span<const char>{encoded});
     seastar::abort_source abort;

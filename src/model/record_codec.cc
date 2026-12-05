@@ -154,8 +154,6 @@ finish_size(record_sizes size, const codec::limits& policy) {
     return size;
 }
 
-// Fold the bounded metadata walk into either public entry point. Keep the
-// named steps shared with cooperative sizing and its separate work admission.
 [[gnu::always_inline]] inline result<record_sizes> calculate_size(
   record_fields fields,
   const nullable_bytes& key,

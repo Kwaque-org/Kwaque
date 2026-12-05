@@ -17,8 +17,7 @@ class abort_source;
 namespace kwaque::codec {
 
 // One operation and its sequential children share this work account. It and its
-// abort source must remain alive and unmoved until all using futures complete;
-// concurrent use is not supported. Memory admission remains with the owner.
+// abort source must remain alive and unmoved until all using futures complete.
 class cooperative_work final {
 public:
     cooperative_work(limits policy, seastar::abort_source& abort) noexcept;
@@ -41,27 +40,21 @@ public:
         return items_remaining_;
     }
 
-    // Only the anchor's diagnostic coordinates are used. Poll synchronously
-    // after EVERY awaited admission/checkpoint and before mutation: awaiting an
-    // already-ready future can itself preempt after the helper's last poll.
-    // Final poll, commit and publication must form one non-suspending block.
+    // Poll synchronously after EVERY awaited admission/checkpoint and before
+    // mutation: awaiting an already-ready future can itself preempt.
     [[nodiscard]] result<void>
     poll(error anchor = error{errc::success}) const noexcept;
 
     // Admit a conservative whole-leaf cost before performing it. Oversized
-    // leaves reject without charging; split them unless explicitly indivisible.
-    // An all-zero request costs one item so empty children cannot evade checks.
+    // leaves reject without charging.
     [[nodiscard]] seastar::future<result<void>> admit(
       byte_count bytes, item_count items, error anchor = error{errc::success});
 
-    // Check around an explicitly bounded indivisible leaf. This attempts native
-    // preemption and resets the residual quantum; it need not suspend.
+    // Check around an explicitly bounded indivisible leaf; it need not suspend.
     [[nodiscard]] seastar::future<result<void>>
     checkpoint(error anchor = error{errc::success});
 
     // Embedded in the calling coroutine: no helper future/frame is allocated.
-    // The native awaiter schedules that same coroutine when a checkpoint is
-    // required; admission resumes before the caller can perform cleanup.
     class [[nodiscard("co_await the cleanup admission")]]
     cleanup_awaiter final {
     public:
@@ -116,11 +109,8 @@ public:
         bool admitted_{false};
     };
 
-    // Cleanup ignores abort, but still admits bounded work and attempts
-    // preemption. The owner preserves its original error and joins teardown.
-    // The cost must fit the complete quantum; oversized cleanup must be split.
-    // Use drain_inline from a coroutine for allocation-free admission. drain
-    // retains the future interface for synchronous Seastar-thread callers.
+    // Cleanup ignores abort, but still admits bounded work. Use drain_inline
+    // from a coroutine for allocation-free admission.
     [[nodiscard]] cleanup_awaiter
     drain_inline(byte_count bytes, item_count items) noexcept {
         return cleanup_awaiter{*this, bytes, items};

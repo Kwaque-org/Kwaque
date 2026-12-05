@@ -187,7 +187,6 @@ TEST(Lz4StreamTest, NativeInteroperabilityAcrossBlockAndFragmentBoundaries) {
             ASSERT_TRUE(encoded.has_value());
             EXPECT_EQ(
               native_decode(flatten(encoded->value), plain.size()), plain);
-            // Independent encoder, also split independently on the read path.
             const auto reference = native_frame(plain);
             auto wire = layout(reference, width);
             auto decoded = decompress_lz4(

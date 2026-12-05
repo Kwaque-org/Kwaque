@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -180,6 +181,17 @@ fault_rule rule(
         fault_selector::once(),
         decision));
 }
+// The first flush, of `object` or of any, fails before its effect.
+fault_rule
+failed_flush(std::optional<runtime::fault_object_key> object = std::nullopt) {
+    return rule(
+      builtin_fault_point::file_flush,
+      checked(
+        fault_decision::make_file_failure(
+          fault_action::file_failure_before_effect,
+          file_failure_detail::device_io)),
+      object);
+}
 bytes::fragmented_buffer payload(char value) {
     const std::string data(4096, value);
     return checked(
@@ -333,13 +345,9 @@ SEASTAR_TEST_CASE(
     }
 }
 
-// A device that is down takes nothing: what a crash left running is refused
-// and changes nothing, and the device holds what the crash left when it is
-// brought back.
 SEASTAR_TEST_CASE(a_device_that_is_down_refuses_every_submission) {
     fixture test{config()};
     stable_file(test, "a", 'a');
-    checked(co_await test.drive(test.files->crash()));
     fake_file_test_access::set_down(*test.files, true);
     const auto refused = co_await test.drive(
       test.files->rename(test.public_path("a"), test.public_path("b")));
@@ -354,8 +362,68 @@ SEASTAR_TEST_CASE(a_device_that_is_down_refuses_every_submission) {
     BOOST_CHECK(test.names() == std::set<std::string>{"b"});
 }
 
-// The device counts the operations it applied that may have changed it, and
-// no other: a sweep of crashes takes one cut after each.
+// Every crash leaves the device down until power_on(), which traces nothing.
+SEASTAR_TEST_CASE(a_crash_leaves_the_device_down_until_power_on) {
+    enum class way : std::uint8_t { asked, selective, fault, synchronous };
+    for (const auto crash :
+         {way::asked, way::selective, way::fault, way::synchronous}) {
+        seastar::chunked_vector<fault_rule> rules;
+        if (crash == way::fault)
+            rules.push_back(rule(
+              builtin_fault_point::file_write, fault_decision::make_crash()));
+        fixture test{
+          config(
+            crash == way::selective
+              ? std::optional{fake_crash_policy{.namespace_percent = 100}}
+              : std::nullopt),
+          std::move(rules)};
+        stable_file(test, "a", 'a');
+        if (crash == way::fault) {
+            auto owner = checked(
+              co_await test.drive(test.files->open(
+                test.public_path("a"),
+                {.access = runtime::file_access::read_write})));
+            BOOST_REQUIRE(!(co_await test.drive(owner.write(
+                              runtime::file_position{}, payload('b'))))
+                             .has_value());
+            static_cast<void>(co_await test.drive(owner.close()));
+        } else if (crash == way::synchronous) {
+            fake_file_test_access::crash(*test.files);
+        } else {
+            checked(co_await test.drive(test.files->crash()));
+        }
+        const auto changes = fake_file_test_access::device_changes(*test.files);
+        const auto renamed = co_await test.drive(
+          test.files->rename(test.public_path("a"), test.public_path("b")));
+        BOOST_REQUIRE(!renamed.has_value());
+        BOOST_CHECK(renamed.error().code() == errc::unavailable);
+        const auto created = co_await test.drive(test.files->open(
+          test.public_path("c"),
+          {.access = runtime::file_access::read_write, .create = true}));
+        BOOST_REQUIRE(!created.has_value());
+        BOOST_CHECK(created.error().code() == errc::unavailable);
+        BOOST_CHECK(test.names() == std::set<std::string>{"a"});
+        BOOST_CHECK_EQUAL(test.files->pending_operations(), 0U);
+        BOOST_CHECK_EQUAL(
+          fake_file_test_access::device_changes(*test.files), changes);
+        checked(co_await test.drive(test.files->crash()));
+        const auto looked = co_await test.drive(
+          test.files->exists(test.public_path("a")));
+        BOOST_REQUIRE(!looked.has_value());
+        BOOST_CHECK(looked.error().code() == errc::unavailable);
+        const auto traced = test.owned_trace.entries().size();
+        const auto scheduled = test.events.pending_events();
+        test.files->power_on();
+        BOOST_CHECK_EQUAL(test.owned_trace.entries().size(), traced);
+        BOOST_CHECK_EQUAL(test.events.pending_events(), scheduled);
+        checked(
+          co_await test.drive(
+            test.files->rename(test.public_path("a"), test.public_path("b"))));
+        BOOST_CHECK(test.names() == std::set<std::string>{"b"});
+    }
+}
+
+// A sweep of crashes takes one cut after each counted operation.
 SEASTAR_TEST_CASE(device_changes_count_what_may_change_the_device) {
     fixture test{config()};
     const auto before = fake_file_test_access::device_changes(*test.files);
@@ -383,8 +451,8 @@ SEASTAR_TEST_CASE(device_changes_count_what_may_change_the_device) {
     fake_file_test_access::set_down(*test.files, false);
 }
 
-// Unsynced names chosen one by one: of the groups pending at the crash,
-// oldest first, those the policy names survive and no other does.
+// Of the groups pending at the crash, oldest first, those the policy names
+// survive and no other does.
 SEASTAR_TEST_CASE(selective_namespace_survivors_are_the_ones_named) {
     for (const std::uint64_t named :
          {std::uint64_t{0},
@@ -611,6 +679,12 @@ SEASTAR_TEST_CASE(
         BOOST_CHECK(before.objects == after.objects);
         BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'b'));
         BOOST_CHECK(test.files->state() == fake_file_system_state::open);
+        // A crash refused before its effect crashed nothing: the device is
+        // still up.
+        if (!trace_pressure)
+            BOOST_CHECK(checked(
+              co_await test.drive(
+                test.files->exists(test.public_path("file")))));
     }
 }
 
@@ -1078,6 +1152,7 @@ SEASTAR_TEST_CASE(
               fake_file_test_access::sync_directory(
                 *test.files, test.path("right")));
         checked(co_await test.drive(test.files->crash()));
+        test.files->power_on();
         const auto source = co_await test.drive(
           test.files->exists(test.public_path("left/a")));
         BOOST_CHECK(checked(source) == !sync_destination);
@@ -1240,4 +1315,1014 @@ SEASTAR_TEST_CASE(fake_cursor_sync_flushes_the_directory_it_opened) {
       fake_file_test_access::list(*test.files, test.path("d")));
     BOOST_REQUIRE_EQUAL(entries.size(), 1U);
     BOOST_CHECK_EQUAL(entries[0].name, "file");
+}
+
+namespace {
+// A configuration whose writes take longer than any other operation, so a
+// crash or a flush asked for after a write completes before it.
+fake_file_system_config
+slow_writes(std::optional<fake_crash_policy> policy = std::nullopt) {
+    auto result = config(policy);
+    result.write_latency_min = runtime::monotonic_duration{1000};
+    result.write_latency_mean = runtime::monotonic_duration{1000};
+    return result;
+}
+} // namespace
+
+// The device may take a write in flight after its cache flush.
+SEASTAR_TEST_CASE(a_flush_does_not_cover_a_write_in_flight_when_it_was_asked) {
+    fixture test{config()};
+    stable_file(test, "file", 'a');
+    auto owner = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    const auto writes = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::write);
+    auto writing = owner.write(runtime::file_position{}, payload('b'));
+    co_await test.drive(
+      fake_file_test_access::wait_submitted(
+        *test.files, fake_submission_kind::write, writes + 1U));
+    const auto flushes = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::flush);
+    auto flushing = owner.flush();
+    co_await test.drive(
+      fake_file_test_access::wait_submitted(
+        *test.files, fake_submission_kind::flush, flushes + 1U));
+    // Both were asked for before either completed.
+    BOOST_REQUIRE_EQUAL(test.files->pending_writes(), 1U);
+    BOOST_REQUIRE_EQUAL(test.files->pending_operations(), 2U);
+    static_cast<void>(checked(co_await test.drive(std::move(writing))));
+    checked(co_await test.drive(std::move(flushing)));
+    BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'b'));
+    checked(co_await test.drive(owner.close()));
+    checked(co_await test.drive(test.files->crash()));
+    BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
+}
+
+SEASTAR_TEST_CASE(a_flush_covers_a_write_completed_before_it_was_asked) {
+    fixture test{config()};
+    stable_file(test, "file", 'a');
+    auto owner = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    static_cast<void>(checked(
+      co_await test.drive(
+        owner.write(runtime::file_position{}, payload('b')))));
+    checked(co_await test.drive(owner.flush()));
+    checked(co_await test.drive(owner.close()));
+    checked(co_await test.drive(test.files->crash()));
+    BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'b'));
+}
+
+// A late flush never undoes newer bytes or size a later flush made durable.
+SEASTAR_TEST_CASE(a_late_flush_keeps_what_a_newer_flush_made_durable) {
+    seastar::chunked_vector<fault_rule> rules;
+    rules.push_back(rule(
+      builtin_fault_point::file_flush,
+      fault_decision::make_delay(runtime::monotonic_duration{5000})));
+    fixture test{config(), std::move(rules)};
+    stable_file(test, "file", 'a');
+    auto late = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    auto prompt = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    static_cast<void>(checked(
+      co_await test.drive(late.write(runtime::file_position{}, payload('b')))));
+    const auto flushes = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::flush);
+    // The first flush of the file is delayed; it covers 'b' at page 0.
+    auto delayed = late.flush();
+    co_await test.drive(
+      fake_file_test_access::wait_submitted(
+        *test.files, fake_submission_kind::flush, flushes + 1U));
+    static_cast<void>(checked(
+      co_await test.drive(
+        prompt.write(runtime::file_position{}, payload('c')))));
+    static_cast<void>(checked(
+      co_await test.drive(
+        prompt.write(runtime::file_position{4096}, payload('d')))));
+    checked(co_await test.drive(prompt.flush()));
+    BOOST_REQUIRE(!delayed.available());
+    checked(co_await test.drive(std::move(delayed)));
+    checked(co_await test.drive(late.close()));
+    checked(co_await test.drive(prompt.close()));
+    checked(co_await test.drive(test.files->crash()));
+    BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'c'));
+    BOOST_CHECK_EQUAL(test.read("file", 4096), std::string(4096, 'd'));
+}
+
+// A crash keeps the size and bytes the flush was asked for, not the truncation.
+SEASTAR_TEST_CASE(a_flush_does_not_cover_a_truncation_applied_after_it) {
+    seastar::chunked_vector<fault_rule> rules;
+    rules.push_back(rule(
+      builtin_fault_point::file_flush,
+      fault_decision::make_delay(runtime::monotonic_duration{5000})));
+    fixture test{config(), std::move(rules)};
+    stable_file(test, "file", 'a');
+    auto owner = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    static_cast<void>(checked(
+      co_await test.drive(
+        owner.write(runtime::file_position{4096}, payload('b')))));
+    const auto flushes = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::flush);
+    auto flushing = owner.flush();
+    co_await test.drive(
+      fake_file_test_access::wait_submitted(
+        *test.files, fake_submission_kind::flush, flushes + 1U));
+    checked(co_await test.drive(owner.truncate(1024)));
+    BOOST_REQUIRE(!flushing.available());
+    checked(co_await test.drive(std::move(flushing)));
+    BOOST_CHECK_EQUAL(test.read("file", 0, 8192), std::string(1024, 'a'));
+    checked(co_await test.drive(owner.close()));
+    checked(co_await test.drive(test.files->crash()));
+    BOOST_CHECK_EQUAL(
+      test.read("file", 0, 8192),
+      std::string(4096, 'a') + std::string(4096, 'b'));
+}
+
+// What another handle wrote and did not flush stays volatile, and no flush
+// reaches the device.
+SEASTAR_TEST_CASE(a_flush_through_a_synchronized_handle_syncs_nothing) {
+    fixture test{config()};
+    stable_file(test, "file", 'a');
+    auto plain = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    auto synced = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write, .synchronous = true})));
+    static_cast<void>(checked(
+      co_await test.drive(
+        plain.write(runtime::file_position{}, payload('b')))));
+    const auto flushes = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::flush);
+    checked(co_await test.drive(synced.flush()));
+    BOOST_CHECK_EQUAL(
+      fake_file_test_access::submitted(
+        *test.files, fake_submission_kind::flush),
+      flushes);
+    checked(co_await test.drive(plain.close()));
+    checked(co_await test.drive(synced.close()));
+    checked(co_await test.drive(test.files->crash()));
+    BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
+}
+
+// A rename asked for after a delayed sync stays unsynced: a crash keeps the
+// name it replaced.
+SEASTAR_TEST_CASE(a_directory_sync_does_not_cover_a_rename_asked_after_it) {
+    for (const bool cursor : {false, true}) {
+        seastar::chunked_vector<fault_rule> rules;
+        rules.push_back(rule(
+          builtin_fault_point::directory_sync,
+          fault_decision::make_delay(runtime::monotonic_duration{5000})));
+        fixture test{config(), std::move(rules)};
+        std::optional<fake_directory_cursor> opened;
+        if (cursor)
+            opened.emplace(checked(
+              co_await test.drive(
+                test.files->open_directory(test.public_path("")))));
+        test.create("a");
+        test.write("a", 'a');
+        test.sync("a");
+        auto syncing = cursor
+                         ? opened->sync()
+                         : test.files->sync_directory(test.public_path(""));
+        checked(
+          co_await test.drive(
+            test.files->rename(test.public_path("a"), test.public_path("b"))));
+        BOOST_REQUIRE(!syncing.available());
+        checked(co_await test.drive(std::move(syncing)));
+        if (opened) checked(co_await test.drive(opened->close()));
+        BOOST_CHECK(test.names() == std::set<std::string>{"b"});
+        checked(co_await test.drive(test.files->crash()));
+        const auto names = test.names();
+        BOOST_CHECK_MESSAGE(
+          names == std::set<std::string>{"a"},
+          (cursor ? "cursor" : "pathname") << " sync covered a later rename");
+        if (names.contains("a"))
+            BOOST_CHECK_EQUAL(test.read("a"), std::string(4096, 'a'));
+    }
+}
+
+SEASTAR_TEST_CASE(a_directory_sync_covers_a_rename_completed_before_it) {
+    fixture test{config()};
+    test.create("a");
+    test.write("a", 'a');
+    test.sync("a");
+    checked(
+      co_await test.drive(
+        test.files->rename(test.public_path("a"), test.public_path("b"))));
+    checked(
+      co_await test.drive(test.files->sync_directory(test.public_path(""))));
+    checked(co_await test.drive(test.files->crash()));
+    BOOST_CHECK(test.names() == std::set<std::string>{"b"});
+    BOOST_CHECK_EQUAL(test.read("b"), std::string(4096, 'a'));
+}
+
+// A synchronized handle's write is torn by a crash as any other write is.
+SEASTAR_TEST_CASE(selective_crash_may_keep_the_write_it_interrupted) {
+    seastar::chunked_vector<fault_rule> rules;
+    rules.push_back(
+      rule(builtin_fault_point::file_write, fault_decision::make_crash()));
+    fixture test{
+      config(fake_crash_policy{.data_percent = 100, .eof_percent = 100}),
+      std::move(rules)};
+    stable_file(test, "file", 'a');
+    auto owner = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write, .synchronous = true})));
+    const auto written = co_await test.drive(
+      owner.write(runtime::file_position{4096}, payload('b')));
+    BOOST_REQUIRE(!written.has_value());
+    static_cast<void>(co_await test.drive(owner.close()));
+    BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
+    BOOST_CHECK_EQUAL(test.read("file", 4096), std::string(4096, 'b'));
+}
+
+// With half the candidates kept, a granule-by-granule mix; a default crash
+// keeps none of it.
+SEASTAR_TEST_CASE(selective_crash_may_keep_part_of_a_write_in_flight) {
+    for (const auto percent :
+         {std::uint8_t{0}, std::uint8_t{50}, std::uint8_t{100}}) {
+        fixture test{slow_writes(
+          fake_crash_policy{
+            .data_percent = percent,
+            .eof_percent = percent == 0 ? std::uint8_t{0} : std::uint8_t{100},
+            .granule_bytes = 64})};
+        stable_file(test, "file", 'a');
+        // A handle serializes its own writes, so each write has its own.
+        auto first_owner = checked(
+          co_await test.drive(test.files->open(
+            test.public_path("file"),
+            {.access = runtime::file_access::read_write})));
+        auto second_owner = checked(
+          co_await test.drive(test.files->open(
+            test.public_path("file"),
+            {.access = runtime::file_access::read_write})));
+        const auto writes = fake_file_test_access::submitted(
+          *test.files, fake_submission_kind::write);
+        auto overwriting = first_owner.write(
+          runtime::file_position{}, payload('b'));
+        auto growing = second_owner.write(
+          runtime::file_position{4096}, payload('c'));
+        co_await test.drive(
+          fake_file_test_access::wait_submitted(
+            *test.files, fake_submission_kind::write, writes + 2U));
+        BOOST_REQUIRE_EQUAL(test.files->pending_writes(), 2U);
+        checked(co_await test.drive(test.files->crash()));
+        const auto overwritten = co_await test.drive(std::move(overwriting));
+        const auto grown = co_await test.drive(std::move(growing));
+        BOOST_CHECK(!overwritten.has_value());
+        BOOST_CHECK(!grown.has_value());
+        static_cast<void>(co_await test.drive(first_owner.close()));
+        static_cast<void>(co_await test.drive(second_owner.close()));
+        const auto first = test.read("file");
+        const auto second = test.read("file", 4096);
+        if (percent == 0) {
+            BOOST_CHECK_EQUAL(first, std::string(4096, 'a'));
+            BOOST_CHECK_EQUAL(second, std::string{});
+        } else if (percent == 100) {
+            BOOST_CHECK_EQUAL(first, std::string(4096, 'b'));
+            BOOST_CHECK_EQUAL(second, std::string(4096, 'c'));
+        } else if (first.size() != 4096U || second.size() != 4096U) {
+            BOOST_ERROR(
+              "half of the writes in flight: sizes " << first.size() << ", "
+                                                     << second.size());
+        } else {
+            for (std::size_t offset = 0; offset < 4096; offset += 64) {
+                const auto old = first.substr(offset, 64);
+                BOOST_CHECK(
+                  old == std::string(64, 'a') || old == std::string(64, 'b'));
+                const auto grown = second.substr(offset, 64);
+                BOOST_CHECK(
+                  grown == std::string(64, '\0')
+                  || grown == std::string(64, 'c'));
+            }
+            BOOST_CHECK(first.find('a') != std::string::npos);
+            BOOST_CHECK(first.find('b') != std::string::npos);
+            BOOST_CHECK(second.find('c') != std::string::npos);
+        }
+    }
+}
+
+// Each granule boundary past the synced end survives on its own draw.
+SEASTAR_TEST_CASE(selective_crash_may_keep_an_intermediate_end) {
+    std::set<std::uint64_t> sizes;
+    for (std::uint64_t scope = 1; scope <= 32; ++scope) {
+        fixture test{config(fake_crash_policy{.eof_percent = 50}, scope)};
+        stable_file(test, "file", 'a');
+        for (std::uint64_t page = 1; page < 16; ++page)
+            test.write("file", 'b', page * 4096U);
+        checked(co_await test.drive(test.files->crash()));
+        test.files->power_on();
+        const auto size = checked(
+                            co_await test.drive(
+                              test.files->stat(test.public_path("file"))))
+                            .size.value();
+        BOOST_CHECK(size >= 4096U && size <= 65536U);
+        BOOST_CHECK_EQUAL(size % 512U, 0U);
+        sizes.insert(size);
+    }
+    BOOST_CHECK(sizes.contains(4096U));
+    BOOST_CHECK(sizes.contains(65536U));
+    BOOST_CHECK(std::ranges::any_of(sizes, [](std::uint64_t size) {
+        return size > 4096U && size < 65536U;
+    }));
+}
+
+// What a failed flush covered stays readable until the crash, and no later
+// flush makes it durable.
+SEASTAR_TEST_CASE(a_failed_flush_that_forgets_is_not_repaired_by_a_later_one) {
+    for (const auto mode :
+         {fake_failed_flush::retain, fake_failed_flush::forget_file}) {
+        for (const bool selective : {false, true}) {
+            seastar::chunked_vector<fault_rule> rules;
+            rules.push_back(failed_flush());
+            auto configuration = config(
+              selective ? std::optional{fake_crash_policy{
+                            .data_percent = 100, .eof_percent = 100}}
+                        : std::nullopt);
+            configuration.failed_flush = mode;
+            fixture test{configuration, std::move(rules)};
+            stable_file(test, "file", 'a');
+            auto failing = checked(
+              co_await test.drive(test.files->open(
+                test.public_path("file"),
+                {.access = runtime::file_access::read_write})));
+            static_cast<void>(checked(
+              co_await test.drive(
+                failing.write(runtime::file_position{}, payload('b')))));
+            BOOST_REQUIRE(!(co_await test.drive(failing.flush())).has_value());
+            BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'b'));
+            auto later = checked(
+              co_await test.drive(test.files->open(
+                test.public_path("file"),
+                {.access = runtime::file_access::read_write})));
+            static_cast<void>(checked(
+              co_await test.drive(
+                later.write(runtime::file_position{4096}, payload('c')))));
+            checked(co_await test.drive(later.flush()));
+            BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'b'));
+            static_cast<void>(co_await test.drive(failing.close()));
+            checked(co_await test.drive(later.close()));
+            checked(co_await test.drive(test.files->crash()));
+            BOOST_CHECK_MESSAGE(
+              test.read("file")
+                == std::string(
+                  4096, mode == fake_failed_flush::retain ? 'b' : 'a'),
+              "mode " << static_cast<int>(mode) << ", selective " << selective);
+            BOOST_CHECK_EQUAL(test.read("file", 4096), std::string(4096, 'c'));
+        }
+    }
+}
+
+// A synchronized handle's write was durable when it completed, and is kept.
+SEASTAR_TEST_CASE(a_failed_flush_that_forgets_the_device_forgets_every_file) {
+    for (const auto mode :
+         {fake_failed_flush::forget_file, fake_failed_flush::forget_device}) {
+        seastar::chunked_vector<fault_rule> rules;
+        // Only the first file's flush fails: objects are numbered from 2 as
+        // they are made, after the root.
+        rules.push_back(failed_flush(runtime::fault_object_key::from_u64(2)));
+        auto configuration = config();
+        configuration.failed_flush = mode;
+        fixture test{configuration, std::move(rules)};
+        stable_file(test, "first", 'a');
+        stable_file(test, "second", 'x');
+        auto first = checked(
+          co_await test.drive(test.files->open(
+            test.public_path("first"),
+            {.access = runtime::file_access::read_write})));
+        auto second = checked(
+          co_await test.drive(test.files->open(
+            test.public_path("second"),
+            {.access = runtime::file_access::read_write})));
+        auto synced = checked(
+          co_await test.drive(test.files->open(
+            test.public_path("second"),
+            {.access = runtime::file_access::read_write,
+             .synchronous = true})));
+        static_cast<void>(checked(
+          co_await test.drive(
+            first.write(runtime::file_position{}, payload('b')))));
+        static_cast<void>(checked(
+          co_await test.drive(
+            second.write(runtime::file_position{}, payload('y')))));
+        static_cast<void>(checked(
+          co_await test.drive(
+            synced.write(runtime::file_position{4096}, payload('z')))));
+        BOOST_REQUIRE(!(co_await test.drive(first.flush())).has_value());
+        checked(co_await test.drive(second.flush()));
+        BOOST_CHECK_EQUAL(test.read("second"), std::string(4096, 'y'));
+        static_cast<void>(co_await test.drive(first.close()));
+        checked(co_await test.drive(second.close()));
+        checked(co_await test.drive(synced.close()));
+        checked(co_await test.drive(test.files->crash()));
+        BOOST_CHECK_EQUAL(test.read("first"), std::string(4096, 'a'));
+        BOOST_CHECK_MESSAGE(
+          test.read("second")
+            == std::string(
+              4096, mode == fake_failed_flush::forget_device ? 'x' : 'y'),
+          "mode " << static_cast<int>(mode));
+        BOOST_CHECK_EQUAL(test.read("second", 4096), std::string(4096, 'z'));
+    }
+}
+
+// A reverting failed flush makes what it covered read back as durable content;
+// a later flush makes durable only what was written after it.
+SEASTAR_TEST_CASE(a_failed_flush_that_reverts_reads_back_durable_content) {
+    for (const auto mode :
+         {fake_failed_flush::forget_file, fake_failed_flush::revert}) {
+        const bool reverts = mode == fake_failed_flush::revert;
+        seastar::chunked_vector<fault_rule> rules;
+        rules.push_back(failed_flush());
+        auto configuration = config();
+        configuration.failed_flush = mode;
+        configuration.memory_dma_alignment = 512;
+        configuration.disk_read_dma_alignment = 512;
+        configuration.disk_write_dma_alignment = 512;
+        configuration.disk_overwrite_dma_alignment = 512;
+        fixture test{configuration, std::move(rules)};
+        stable_file(test, "file", 'a');
+        auto failing = checked(
+          co_await test.drive(test.files->open(
+            test.public_path("file"),
+            {.access = runtime::file_access::read_write})));
+        static_cast<void>(checked(
+          co_await test.drive(
+            failing.write(runtime::file_position{}, payload('b')))));
+        static_cast<void>(checked(
+          co_await test.drive(
+            failing.write(runtime::file_position{4096}, payload('b')))));
+        BOOST_REQUIRE(!(co_await test.drive(failing.flush())).has_value());
+        BOOST_CHECK_MESSAGE(
+          test.read("file") == std::string(4096, reverts ? 'a' : 'b'),
+          "mode " << static_cast<int>(mode));
+        auto later = checked(
+          co_await test.drive(test.files->open(
+            test.public_path("file"),
+            {.access = runtime::file_access::read_write})));
+        BOOST_CHECK_MESSAGE(
+          checked(co_await test.drive(later.size()))
+            == (reverts ? 4096U : 8192U),
+          "mode " << static_cast<int>(mode));
+        const std::string part(512, 'c');
+        static_cast<void>(checked(
+          co_await test.drive(later.write(
+            runtime::file_position{},
+            checked(
+              bytes::fragmented_buffer::copy_of(
+                std::span{part.data(), part.size()}))))));
+        const auto written = part + std::string(3584, reverts ? 'a' : 'b');
+        BOOST_CHECK_EQUAL(test.read("file"), written);
+        checked(co_await test.drive(later.flush()));
+        static_cast<void>(co_await test.drive(failing.close()));
+        checked(co_await test.drive(later.close()));
+        checked(co_await test.drive(test.files->crash()));
+        BOOST_CHECK_MESSAGE(
+          test.read("file") == written, "mode " << static_cast<int>(mode));
+        // The page past the old end was forgotten either way.
+        BOOST_CHECK_MESSAGE(
+          test.read("file", 4096)
+            == (reverts ? std::string{} : std::string(4096, '\0')),
+          "mode " << static_cast<int>(mode));
+    }
+}
+
+SEASTAR_TEST_CASE(failed_flush_mode_is_part_of_the_recorded_configuration) {
+    auto configuration = config();
+    configuration.failed_flush = fake_failed_flush::forget_device;
+    fixture captured{configuration};
+    auto wire = checked(captured.owned_trace.encode());
+    auto parsed = checked(event_trace::decode(wire, captured.limits));
+    auto replay = checked(
+      event_trace::replay(
+        header(scheduler_budget(), captured.limits),
+        captured.limits,
+        std::move(parsed)));
+    scheduler events{scheduler_budget(), replay.get()};
+    auto faults = checked(fault_schedule::make(events, *replay, seed, {}));
+    configuration.failed_flush = fake_failed_flush::forget_file;
+    const auto rejected = fake_file_system::make(
+      configuration, events, *faults);
+    BOOST_REQUIRE(!rejected.has_value());
+    BOOST_CHECK(rejected.error().code() == errc::replay_divergence);
+    auto invalid = config();
+    invalid.failed_flush = static_cast<fake_failed_flush>(4);
+    BOOST_CHECK(!fake_file_system::validate_config(invalid).has_value());
+    co_return;
+}
+
+namespace {
+fault_rule rule_at(
+  std::uint64_t id,
+  builtin_fault_point point,
+  std::uint64_t occurrence,
+  fault_decision decision) {
+    const auto at = checked(runtime::fault_occurrence::make(occurrence));
+    return checked(
+      fault_rule::make(
+        checked(fault_rule_id::make(id)),
+        point,
+        std::nullopt,
+        at,
+        at,
+        fault_selector::once(),
+        decision));
+}
+} // namespace
+
+// A late flush keeps the size a later synchronized write made durable.
+SEASTAR_TEST_CASE(a_late_flush_keeps_the_size_a_synchronized_write_made) {
+    seastar::chunked_vector<fault_rule> rules;
+    rules.push_back(rule(
+      builtin_fault_point::file_flush,
+      fault_decision::make_delay(runtime::monotonic_duration{5000})));
+    fixture test{config(), std::move(rules)};
+    stable_file(test, "file", 'a');
+    auto plain = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    auto synced = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write, .synchronous = true})));
+    static_cast<void>(checked(
+      co_await test.drive(
+        plain.write(runtime::file_position{}, payload('b')))));
+    const auto flushes = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::flush);
+    // Asked for at 4096 bytes; it completes after the write below.
+    auto late = plain.flush();
+    co_await test.drive(
+      fake_file_test_access::wait_submitted(
+        *test.files, fake_submission_kind::flush, flushes + 1U));
+    static_cast<void>(checked(
+      co_await test.drive(
+        synced.write(runtime::file_position{4096}, payload('c')))));
+    BOOST_REQUIRE(!late.available());
+    checked(co_await test.drive(std::move(late)));
+    checked(co_await test.drive(plain.close()));
+    checked(co_await test.drive(synced.close()));
+    checked(co_await test.drive(test.files->crash()));
+    BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'b'));
+    BOOST_CHECK_EQUAL(test.read("file", 4096), std::string(4096, 'c'));
+}
+
+// Once the file grows again, the cut range reads as zeros, never as the bytes
+// the truncation removed.
+SEASTAR_TEST_CASE(a_late_flush_drops_what_its_covered_truncation_cut) {
+    seastar::chunked_vector<fault_rule> rules;
+    rules.push_back(rule(
+      builtin_fault_point::file_flush,
+      fault_decision::make_delay(runtime::monotonic_duration{5000})));
+    fixture test{config(), std::move(rules)};
+    stable_file(test, "file", 'a');
+    test.write("file", 'a', 4096);
+    test.sync("file");
+    auto owner = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    checked(co_await test.drive(owner.truncate(1024)));
+    const auto flushes = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::flush);
+    auto flushing = owner.flush();
+    co_await test.drive(
+      fake_file_test_access::wait_submitted(
+        *test.files, fake_submission_kind::flush, flushes + 1U));
+    auto other = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    static_cast<void>(checked(
+      co_await test.drive(
+        other.write(runtime::file_position{4096}, payload('b')))));
+    BOOST_REQUIRE(!flushing.available());
+    checked(co_await test.drive(std::move(flushing)));
+    checked(co_await test.drive(owner.close()));
+    checked(co_await test.drive(other.close()));
+    checked(co_await test.drive(test.files->crash()));
+    BOOST_CHECK_EQUAL(test.read("file", 0, 8192), std::string(1024, 'a'));
+    checked(
+      fake_file_test_access::truncate(*test.files, test.path("file"), 8192));
+    BOOST_CHECK_EQUAL(test.read("file", 4096), std::string(4096, '\0'));
+}
+
+// A delayed write is taken at the device's own pace: a crash does not lay it.
+SEASTAR_TEST_CASE(selective_crash_does_not_lay_a_delayed_write) {
+    seastar::chunked_vector<fault_rule> rules;
+    rules.push_back(rule(
+      builtin_fault_point::file_write,
+      fault_decision::make_delay(runtime::monotonic_duration{5000})));
+    fixture test{
+      config(fake_crash_policy{.data_percent = 100, .eof_percent = 100}),
+      std::move(rules)};
+    stable_file(test, "file", 'a');
+    auto owner = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    const auto writes = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::write);
+    auto delayed = owner.write(runtime::file_position{4096}, payload('b'));
+    co_await test.drive(
+      fake_file_test_access::wait_submitted(
+        *test.files, fake_submission_kind::write, writes + 1U));
+    BOOST_REQUIRE_EQUAL(test.files->pending_writes(), 1U);
+    checked(co_await test.drive(test.files->crash()));
+    const auto dropped = co_await test.drive(std::move(delayed));
+    BOOST_CHECK(!dropped.has_value());
+    static_cast<void>(co_await test.drive(owner.close()));
+    BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
+    BOOST_CHECK_EQUAL(test.read("file", 4096), std::string{});
+}
+
+SEASTAR_TEST_CASE(selective_crash_does_not_lay_a_write_the_device_cannot_hold) {
+    fixture test{
+      slow_writes(fake_crash_policy{.data_percent = 100, .eof_percent = 100})};
+    stable_file(test, "file", 'a');
+    auto owner = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    const auto writes = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::write);
+    // The device holds 16 MiB.
+    auto beyond = owner.write(runtime::file_position{32_MiB}, payload('b'));
+    co_await test.drive(
+      fake_file_test_access::wait_submitted(
+        *test.files, fake_submission_kind::write, writes + 1U));
+    BOOST_REQUIRE_EQUAL(test.files->pending_writes(), 1U);
+    const auto crashed = co_await test.drive(test.files->crash());
+    BOOST_CHECK_MESSAGE(
+      crashed.has_value(),
+      "the crash failed: " << (crashed ? "" : crashed.error().render()));
+    static_cast<void>(co_await test.drive(std::move(beyond)));
+    static_cast<void>(co_await test.drive(owner.close()));
+    BOOST_CHECK_EQUAL(
+      checked(
+        fake_file_test_access::visible_size(*test.files, test.path("file"))),
+      4096U);
+    BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
+}
+
+// The commit cannot copy a cover: the flush covers the size it was asked at.
+SEASTAR_TEST_CASE(a_flush_asked_during_a_partial_resize_covers_what_was_then) {
+    seastar::chunked_vector<fault_rule> rules;
+    rules.push_back(rule(
+      builtin_fault_point::file_truncate,
+      fault_decision::make_partial_resize()));
+    fixture test{config(), std::move(rules)};
+    stable_file(test, "file", 'a');
+    test.write("file", 'a', 4096);
+    test.sync("file");
+    auto resizing = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    auto flushing_owner = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    const auto truncates = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::truncate);
+    auto truncating = resizing.truncate(10);
+    co_await test.drive(
+      fake_file_test_access::wait_submitted(
+        *test.files, fake_submission_kind::truncate, truncates + 1U));
+    // The truncation's completion alone: it prepares the partial resize and
+    // schedules its commit as an event of its own.
+    BOOST_REQUIRE(checked(test.events.advance_to_next()));
+    BOOST_REQUIRE_EQUAL(checked(test.events.run_ready_batch(1)), 1U);
+    BOOST_REQUIRE(!truncating.available());
+    BOOST_REQUIRE_EQUAL(
+      checked(
+        fake_file_test_access::visible_size(*test.files, test.path("file"))),
+      8192U);
+    const auto flushes = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::flush);
+    auto flushing = flushing_owner.flush();
+    co_await test.drive(
+      fake_file_test_access::wait_submitted(
+        *test.files, fake_submission_kind::flush, flushes + 1U));
+    BOOST_REQUIRE(!truncating.available());
+    const auto resized_result = co_await test.drive(std::move(truncating));
+    BOOST_CHECK(!resized_result.has_value());
+    const auto resized = checked(
+      fake_file_test_access::visible_size(*test.files, test.path("file")));
+    BOOST_CHECK(resized > 10U && resized < 8192U);
+    checked(co_await test.drive(std::move(flushing)));
+    BOOST_CHECK_EQUAL(
+      checked(
+        fake_file_test_access::durable_size(*test.files, test.path("file"))),
+      8192U);
+    static_cast<void>(co_await test.drive(resizing.close()));
+    checked(co_await test.drive(flushing_owner.close()));
+    checked(co_await test.drive(test.files->crash()));
+    BOOST_CHECK_EQUAL(
+      test.read("file", 0, 8192),
+      std::string(4096, 'a') + std::string(4096, 'a'));
+}
+
+// Durable is what was applied up to the synchronized write's completion, not
+// what a later write put in the same pages.
+SEASTAR_TEST_CASE(a_synchronized_write_makes_durable_only_what_it_wrote) {
+    for (const bool truncated : {false, true}) {
+        fixture test{config()};
+        stable_file(test, "file", 'a');
+        test.write("file", 'a', 4096);
+        test.sync("file");
+        auto synced = checked(
+          co_await test.drive(test.files->open(
+            test.public_path("file"),
+            {.access = runtime::file_access::read_write,
+             .synchronous = true})));
+        auto plain = checked(
+          co_await test.drive(test.files->open(
+            test.public_path("file"),
+            {.access = runtime::file_access::read_write})));
+        if (truncated) checked(co_await test.drive(plain.truncate(4096)));
+        const auto writes = fake_file_test_access::submitted(
+          *test.files, fake_submission_kind::write);
+        // Both complete in one turn of the device, before either caller is
+        // answered.
+        auto first = synced.write(runtime::file_position{}, payload('b'));
+        auto second = plain.write(
+          runtime::file_position{truncated ? 4096U : 0U}, payload('c'));
+        co_await test.drive(
+          fake_file_test_access::wait_submitted(
+            *test.files, fake_submission_kind::write, writes + 2U));
+        BOOST_REQUIRE_EQUAL(test.files->pending_writes(), 2U);
+        static_cast<void>(checked(co_await test.drive(std::move(first))));
+        static_cast<void>(checked(co_await test.drive(std::move(second))));
+        checked(co_await test.drive(synced.close()));
+        checked(co_await test.drive(plain.close()));
+        checked(co_await test.drive(test.files->crash()));
+        BOOST_CHECK_MESSAGE(
+          test.read("file") == std::string(4096, 'b'),
+          "truncated " << truncated << ": a synchronized write lost");
+        BOOST_CHECK_MESSAGE(
+          test.read("file", 4096, 4096)
+            == (truncated ? std::string{} : std::string(4096, 'a')),
+          "truncated " << truncated
+                       << ": a plain write applied after a synchronized one "
+                          "was made durable by it");
+    }
+}
+
+// A late flush makes nothing durable of what a reverting failed flush covered,
+// its size included.
+SEASTAR_TEST_CASE(a_late_flush_keeps_a_reverted_file_at_its_durable_size) {
+    seastar::chunked_vector<fault_rule> rules;
+    rules.push_back(rule_at(
+      1,
+      builtin_fault_point::file_flush,
+      1,
+      fault_decision::make_delay(runtime::monotonic_duration{5000})));
+    rules.push_back(rule_at(
+      2,
+      builtin_fault_point::file_flush,
+      2,
+      checked(
+        fault_decision::make_file_failure(
+          fault_action::file_failure_before_effect,
+          file_failure_detail::device_io))));
+    auto configuration = config();
+    configuration.failed_flush = fake_failed_flush::revert;
+    fixture test{configuration, std::move(rules)};
+    stable_file(test, "file", 'a');
+    auto first = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    auto second = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    static_cast<void>(checked(
+      co_await test.drive(
+        first.write(runtime::file_position{4096}, payload('b')))));
+    const auto flushes = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::flush);
+    auto late = first.flush();
+    co_await test.drive(
+      fake_file_test_access::wait_submitted(
+        *test.files, fake_submission_kind::flush, flushes + 1U));
+    static_cast<void>(checked(
+      co_await test.drive(
+        second.write(runtime::file_position{8192}, payload('c')))));
+    BOOST_REQUIRE(!(co_await test.drive(second.flush())).has_value());
+    const auto file = test.path("file");
+    BOOST_REQUIRE_EQUAL(
+      checked(fake_file_test_access::visible_size(*test.files, file)), 4096U);
+    BOOST_REQUIRE(!late.available());
+    checked(co_await test.drive(std::move(late)));
+    BOOST_CHECK_EQUAL(
+      checked(fake_file_test_access::durable_size(*test.files, file)), 4096U);
+    BOOST_CHECK_EQUAL(
+      checked(fake_file_test_access::visible_size(*test.files, file)), 4096U);
+    checked(co_await test.drive(first.close()));
+    static_cast<void>(co_await test.drive(second.close()));
+    checked(co_await test.drive(test.files->crash()));
+    BOOST_CHECK_EQUAL(
+      checked(fake_file_test_access::visible_size(*test.files, file)), 4096U);
+    BOOST_CHECK_EQUAL(
+      checked(fake_file_test_access::durable_size(*test.files, file)), 4096U);
+    BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
+}
+
+// Its walk of the pages up to the write fits the work it reserved.
+SEASTAR_TEST_CASE(selective_crash_lays_a_write_in_flight_far_past_the_end) {
+    auto configuration = slow_writes(
+      fake_crash_policy{.data_percent = 100, .eof_percent = 100});
+    configuration.logical_capacity = byte_count{128_MiB};
+    fixture test{configuration};
+    stable_file(test, "file", 'a');
+    auto owner = checked(
+      co_await test.drive(test.files->open(
+        test.public_path("file"),
+        {.access = runtime::file_access::read_write})));
+    const auto writes = fake_file_test_access::submitted(
+      *test.files, fake_submission_kind::write);
+    auto far = owner.write(runtime::file_position{64_MiB}, payload('b'));
+    co_await test.drive(
+      fake_file_test_access::wait_submitted(
+        *test.files, fake_submission_kind::write, writes + 1U));
+    BOOST_REQUIRE_EQUAL(test.files->pending_writes(), 1U);
+    const auto crashed = co_await test.drive(test.files->crash());
+    static_cast<void>(co_await test.drive(std::move(far)));
+    static_cast<void>(co_await test.drive(owner.close()));
+    BOOST_REQUIRE_MESSAGE(
+      crashed.has_value(),
+      "the crash failed: " << (crashed ? "" : crashed.error().render()));
+    BOOST_CHECK_EQUAL(
+      checked(
+        fake_file_test_access::visible_size(*test.files, test.path("file"))),
+      64_MiB + 4096U);
+    BOOST_CHECK_EQUAL(test.read("file", 64_MiB), std::string(4096, 'b'));
+    BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
+}
+
+// A torn write lays its prefix; a corrupting one its bytes, one bit flipped.
+SEASTAR_TEST_CASE(selective_crash_lays_a_faulted_write_with_its_fault) {
+    for (const bool torn : {true, false}) {
+        seastar::chunked_vector<fault_rule> rules;
+        rules.push_back(rule(
+          builtin_fault_point::file_write,
+          torn ? fault_decision::make_torn_write()
+               : fault_decision::make_corrupt()));
+        fixture test{
+          slow_writes(
+            fake_crash_policy{.data_percent = 100, .eof_percent = 100}),
+          std::move(rules)};
+        stable_file(test, "file", 'a');
+        auto owner = checked(
+          co_await test.drive(test.files->open(
+            test.public_path("file"),
+            {.access = runtime::file_access::read_write})));
+        const auto writes = fake_file_test_access::submitted(
+          *test.files, fake_submission_kind::write);
+        auto faulted = owner.write(runtime::file_position{4096}, payload('b'));
+        co_await test.drive(
+          fake_file_test_access::wait_submitted(
+            *test.files, fake_submission_kind::write, writes + 1U));
+        BOOST_REQUIRE_EQUAL(test.files->pending_writes(), 1U);
+        checked(co_await test.drive(test.files->crash()));
+        static_cast<void>(co_await test.drive(std::move(faulted)));
+        static_cast<void>(co_await test.drive(owner.close()));
+        BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
+        const auto laid = test.read("file", 4096);
+        if (torn) {
+            BOOST_CHECK_MESSAGE(
+              !laid.empty() && laid.size() < 4096U
+                && laid == std::string(laid.size(), 'b'),
+              "a torn write in flight laid " << laid.size() << " bytes");
+            continue;
+        }
+        BOOST_REQUIRE_EQUAL(laid.size(), 4096U);
+        const auto flipped = std::ranges::count_if(
+          laid, [](char value) { return value != 'b'; });
+        BOOST_CHECK_EQUAL(flipped, 1);
+        const auto at = laid.find_first_not_of('b');
+        if (at != std::string::npos) {
+            const auto bits = static_cast<unsigned>(
+              static_cast<unsigned char>(laid[at] ^ 'b'));
+            BOOST_CHECK_EQUAL(std::popcount(bits), 1);
+        }
+    }
+}
+
+namespace {
+bool replay_refused(
+  const fake_file_system_config& recorded,
+  const fake_file_system_config& replayed) {
+    fixture captured{recorded};
+    auto wire = checked(captured.owned_trace.encode());
+    auto parsed = checked(event_trace::decode(wire, captured.limits));
+    auto replay = checked(
+      event_trace::replay(
+        header(scheduler_budget(), captured.limits),
+        captured.limits,
+        std::move(parsed)));
+    scheduler events{scheduler_budget(), replay.get()};
+    auto faults = checked(fault_schedule::make(events, *replay, seed, {}));
+    const auto made = fake_file_system::make(replayed, events, *faults);
+    return !made.has_value() && made.error().code() == errc::replay_divergence;
+}
+} // namespace
+
+// Every field that changes what the device does is recorded: a replay differing
+// only in inode counts or corruption chance refuses.
+SEASTAR_TEST_CASE(
+  space_override_inodes_are_part_of_the_recorded_configuration) {
+    auto overridden = config();
+    overridden.space_override = checked(
+      runtime::file_system_space::make(
+        byte_count{16_MiB},
+        byte_count{8_MiB},
+        byte_count{8_MiB},
+        false,
+        100,
+        50));
+    auto fewer = overridden;
+    fewer.space_override = checked(
+      runtime::file_system_space::make(
+        byte_count{16_MiB},
+        byte_count{8_MiB},
+        byte_count{8_MiB},
+        false,
+        100,
+        49));
+    BOOST_CHECK(replay_refused(overridden, fewer));
+    const auto sampled = config(fake_crash_policy{.data_percent = 50});
+    const auto corrupting = config(
+      fake_crash_policy{.data_percent = 50, .corrupt_percent = 50});
+    BOOST_CHECK(replay_refused(sampled, corrupting));
+    co_return;
+}
+
+// A configuration that sets none of them still records it: a replay differing
+// only in device size refuses.
+SEASTAR_TEST_CASE(logical_capacity_is_part_of_the_recorded_configuration) {
+    const auto recorded = config();
+    auto larger = recorded;
+    larger.logical_capacity = byte_count{32_MiB};
+    BOOST_CHECK(replay_refused(recorded, larger));
+    co_return;
+}
+
+// At a chance of 100 the laid write differs in one bit; at 0 it is the write.
+SEASTAR_TEST_CASE(selective_crash_may_corrupt_a_write_in_flight) {
+    for (const auto percent : {std::uint8_t{0}, std::uint8_t{100}}) {
+        fixture test{slow_writes(
+          fake_crash_policy{
+            .data_percent = 100,
+            .eof_percent = 100,
+            .corrupt_percent = percent})};
+        stable_file(test, "file", 'a');
+        auto owner = checked(
+          co_await test.drive(test.files->open(
+            test.public_path("file"),
+            {.access = runtime::file_access::read_write})));
+        const auto writes = fake_file_test_access::submitted(
+          *test.files, fake_submission_kind::write);
+        auto writing = owner.write(runtime::file_position{4096}, payload('b'));
+        co_await test.drive(
+          fake_file_test_access::wait_submitted(
+            *test.files, fake_submission_kind::write, writes + 1U));
+        BOOST_REQUIRE_EQUAL(test.files->pending_writes(), 1U);
+        checked(co_await test.drive(test.files->crash()));
+        static_cast<void>(co_await test.drive(std::move(writing)));
+        static_cast<void>(co_await test.drive(owner.close()));
+        BOOST_CHECK_EQUAL(test.read("file"), std::string(4096, 'a'));
+        const auto laid = test.read("file", 4096);
+        BOOST_REQUIRE_EQUAL(laid.size(), 4096U);
+        const auto flipped = std::ranges::count_if(
+          laid, [](char value) { return value != 'b'; });
+        BOOST_CHECK_MESSAGE(
+          flipped == (percent == 0 ? 0 : 1),
+          "corrupt " << static_cast<unsigned>(percent) << ": " << flipped
+                     << " bytes differ");
+        const auto at = laid.find_first_not_of('b');
+        if (at != std::string::npos)
+            BOOST_CHECK_EQUAL(
+              std::popcount(
+                static_cast<unsigned>(
+                  static_cast<unsigned char>(laid[at] ^ 'b'))),
+              1);
+    }
 }

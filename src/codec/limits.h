@@ -11,8 +11,7 @@ namespace kwaque::codec {
 
 inline constexpr std::uint64_t absolute_max_original_records{4096};
 
-// The defaults are the absolute ceilings for this codec profile. Callers can
-// narrow individual ceilings; they need not make every maximum fit at once.
+// The defaults are the absolute ceilings for this codec profile.
 struct limits_config final {
     byte_count max_allocation_bytes{maximum_contiguous_allocation_bytes};
     item_count max_buffer_fragments{1024};
@@ -64,7 +63,6 @@ struct operation_usage final {
     // Only non-decoded payload buffer descriptors/share bookkeeping here.
     byte_count payload_bookkeeping;
     // Additional overlapping payload allocations not already charged above.
-    // Metadata migration belongs in decoded_metadata, not in this field.
     byte_count payload_migration;
 
     bool operator==(const operation_usage&) const noexcept = default;
@@ -79,13 +77,12 @@ public:
     [[nodiscard]] static kwaque::result<limits>
     make(limits_config config) noexcept;
 
-    // An owning snapshot; editing it cannot mutate a validated limits value.
     [[nodiscard]] constexpr limits_config config() const noexcept {
         return config_;
     }
 
     // Child ceilings can never widen the parent's policy. This does not reserve
-    // memory: nested operations must also carry the remaining parent budget.
+    // memory.
     [[nodiscard]] limits intersect(const limits& requested) const noexcept;
 
     // Supply the served/reserved allocation capacity, including rounding.
@@ -97,29 +94,22 @@ public:
         return {};
     }
 
-    // Conservative per-fragment backing charges, not deduplicated aliases.
-    // Empty allocated staging is valid. The owner supplies the complete logical
-    // cap for this buffer; a body cap alone omits envelope headers/padding.
-    // Each actual allocation still needs its own capacity check.
+    // Conservative per-fragment backing charges, not deduplicated aliases. The
+    // owner supplies the complete logical cap for this buffer.
     [[nodiscard]] kwaque::result<void> validate_buffer(
       byte_count logical_bytes,
       byte_count retained_bytes,
       item_count fragments,
       byte_count logical_limit) const noexcept;
 
-    // Data-bearing batches only. Zero retained data uses separate extent/retry
-    // metadata. These bounds do not prove per-record counts or payload
-    // contents.
+    // Data-bearing batches only.
     [[nodiscard]] kwaque::result<void> validate_batch_counts(
       item_count original_records,
       item_count retained_records,
       item_count headers) const noexcept;
 
-    // The owner charges each accepted object's backing separately and passes
-    // additional live charges here. Deduplicate already-charged shared storage
-    // only with ownership/accounting evidence. parent_remaining is mandatory,
-    // including zero; no child receives a fresh allowance. This check does not
-    // reserve or mutate the supplied budget.
+    // parent_remaining is mandatory, including zero; no child receives a fresh
+    // allowance. This check does not reserve or mutate the supplied budget.
     [[nodiscard]] kwaque::result<byte_count> remaining_operation_bytes(
       const operation_usage& usage, byte_count parent_remaining) const noexcept;
 

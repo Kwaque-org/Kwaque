@@ -49,10 +49,6 @@ struct range_cursor_less final {
 // Checked construction lives in checkpoint_codec.h. This immutable owner is
 // topic-scoped, nonempty and sorted by unsigned range-identity octets. Its
 // structural validity proves neither topic membership nor consumer progress.
-// Storage is shard-local. Views end on move, replacement or destruction;
-// moved-from owners may only be destroyed or reassigned. Scalar entries have
-// no hidden allocations. Equality compares at most maximum_cursors entries;
-// it does not order checkpoints by progress.
 class read_checkpoint final {
 public:
     static constexpr std::size_t maximum_cursors = 4096;

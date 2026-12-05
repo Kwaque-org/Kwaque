@@ -1,4 +1,3 @@
-#include "src/base/allocation.h"
 #include "src/base/units.h"
 #include "src/bytes/test_allocation_profile.h"
 #include "src/storage/recovery_cases.h"
@@ -7,13 +6,19 @@
 #include "src/storage/recovery_pins.h"
 #include "src/storage/recovery_plan.h"
 #include "src/storage/recovery_publication.h"
+#include "src/storage/recovery_tail.h"
 #include "src/storage/tests/footer_test_support.h"
 #include "src/storage/tests/wal_test_support.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <map>
+#include <numeric>
 #include <string>
+#include <vector>
 
 namespace kwaque::storage {
 namespace {
@@ -27,8 +32,6 @@ recovery_parameters pattern(unsigned bits) {
     return output;
 }
 
-// Every pattern matches exactly one case and fails no assertion, or matches
-// none and fails an assertion of some case.
 TEST(RecoveryCasesTest, EveryPatternMatchesOneCaseOrIsImpossible) {
     std::map<std::string_view, unsigned> hits;
     unsigned impossible = 0;
@@ -60,8 +63,8 @@ TEST(RecoveryCasesTest, EveryPatternMatchesOneCaseOrIsImpossible) {
         EXPECT_GT(hits[candidate.label], 0U) << candidate.label;
         possible += hits[candidate.label];
     }
-    EXPECT_EQ(possible, 46U);
-    EXPECT_EQ(impossible, 8146U);
+    EXPECT_EQ(possible, 48U);
+    EXPECT_EQ(impossible, 16336U);
 }
 
 struct copies final {
@@ -103,12 +106,10 @@ TEST(RecoveryCasesTest, ExactCopiesAreComparedFieldByField) {
           1024))
         .value(),
       recovery_copy_difference::target);
-    // Another request at the same slot.
     EXPECT_EQ(
       compare_recovery_copies(prepare, make.block(data_block(101, 0, 512)))
         .value(),
       recovery_copy_difference::batch_id);
-    // The same request, encoded differently.
     EXPECT_EQ(
       compare_recovery_copies(
         prepare, make.block(block_wire(assigned_wire(true))))
@@ -125,13 +126,25 @@ TEST(RecoveryCasesTest, ExactCopiesAreComparedFieldByField) {
     EXPECT_EQ(
       compare_recovery_copies(prepare, later).value(),
       recovery_copy_difference::stamps);
-    EXPECT_EQ(
-      compare_recovery_claims(
-        recovery_identity(
-          prepare, codec::immutable_object_digest{codec::content_digest{}}),
-        later)
-        .value(),
-      recovery_copy_difference::stamps);
+    // Once its copy is gone, a PREPARE is compared by the digest of what the
+    // comparison reads.
+    const auto identity = detail::recovery_identity_digest(recovery_identity(
+      prepare,
+      detail::hash_exact(prepare.batch().bytes(), make.work, {})
+        .get()
+        .value()));
+    const auto matches = [&](const segment_block& found) {
+        return detail::recovery_identity_matches(identity, found, make.work)
+          .get()
+          .value();
+    };
+    EXPECT_TRUE(matches(make.block(block_wire())));
+    EXPECT_FALSE(matches(make.block(
+      block_wire(assigned_wire(), block_expected(0x30, 1, 1024, 0, 512)),
+      1024)));
+    EXPECT_FALSE(matches(make.block(data_block(101, 0, 512))));
+    EXPECT_FALSE(matches(make.block(block_wire(assigned_wire(true)))));
+    EXPECT_FALSE(matches(later));
 }
 
 TEST(RecoveryCasesTest, MatrixRowsClassifyFromTheirEvidence) {
@@ -145,8 +158,6 @@ TEST(RecoveryCasesTest, MatrixRowsClassifyFromTheirEvidence) {
     EXPECT_EQ(
       label({&prepare, nullptr, true, true, true, true}), "@satisfied_pinned");
     EXPECT_EQ(label({nullptr, &block, false, true}), "@footer_only");
-    // After the recovered boundary: below the boundary restart publishes,
-    // or behind a slot nothing fills.
     EXPECT_EQ(
       label({&prepare, nullptr, false, false, true, true, true}),
       "@materialize");
@@ -176,6 +187,21 @@ TEST(RecoveryCasesTest, MatrixRowsClassifyFromTheirEvidence) {
     EXPECT_EQ(
       label({&prepare, nullptr, false, true, true, false}),
       "@covered_misplaced");
+    // At or after a sealed root, whose cold extent is not read: the seal
+    // left the slot out, and only WAL order is still checked.
+    const auto excluded = [](bool ordered) {
+        recovery_slot_evidence evidence;
+        evidence.prepare = true;
+        evidence.excluded = true;
+        evidence.ordered = ordered;
+        return classify_recovery(batch_parameters(evidence));
+    };
+    EXPECT_EQ(excluded(true).label, "@excluded");
+    EXPECT_EQ(
+      excluded(true).classification, recovery_classification::discarded);
+    EXPECT_EQ(excluded(false).label, "@excluded_out_of_order");
+    EXPECT_EQ(
+      excluded(false).classification, recovery_classification::conflict);
     const auto region =
       [](bool slack, bool damage, bool certified, bool filled) {
           return classify_recovery(
@@ -216,6 +242,10 @@ TEST(RecoveryCasesTest, PredicatesOfAnAbsentCopyAreFalse) {
     EXPECT_TRUE(alone[at(recovery_predicate::ordered)]);
     EXPECT_FALSE(alone[at(recovery_predicate::identical)]);
     EXPECT_FALSE(alone[at(recovery_predicate::region)]);
+    EXPECT_FALSE(alone[at(recovery_predicate::excluded)]);
+    recovery_slot_evidence unclaimed;
+    unclaimed.excluded = true;
+    EXPECT_FALSE(batch_parameters(unclaimed)[at(recovery_predicate::excluded)]);
     const auto tail = region_parameters(false, true, false);
     EXPECT_TRUE(tail[at(recovery_predicate::region)]);
     EXPECT_FALSE(tail[at(recovery_predicate::prepare)]);
@@ -342,7 +372,24 @@ TEST(RecoveryMergeTest, TargetsAreIndependentAndConsistent) {
     EXPECT_TRUE(
       valid({target(sc(), active), target(sc(0x31), recovering, footer)}));
     EXPECT_TRUE(valid({target(sc(), sealed, root)}));
-    EXPECT_FALSE(valid({target(sc(), active), target(sc(), recovering)}));
+    EXPECT_TRUE(valid({target(sc(), active), target(sc(), recovering)}));
+    const auto distinct = [](std::vector<recovery_target> targets) {
+        std::vector<std::uint32_t> order(targets.size());
+        std::iota(order.begin(), order.end(), 0U);
+        std::ranges::sort(order, [&targets](std::uint32_t a, std::uint32_t b) {
+            return targets[a].descriptor.segment.canonical_less(
+              targets[b].descriptor.segment);
+        });
+        return detail::segments_distinct(
+          order, [&targets](std::uint32_t index) -> const segment_context& {
+              return targets[index].descriptor.segment;
+          });
+    };
+    EXPECT_TRUE(distinct({target(sc(), active), target(sc(0x31), recovering)}));
+    EXPECT_FALSE(distinct(
+      {target(sc(), active),
+       target(sc(0x31), recovering),
+       target(sc(), active)}));
     EXPECT_FALSE(valid({target(sc(), sealed)}));
     EXPECT_FALSE(valid({target(sc(), sealed, footer)}));
     EXPECT_FALSE(valid({target(sc(), active, root)}));
@@ -363,20 +410,37 @@ TEST(RecoveryMergeTest, ResumeBindingCoversEveryInput) {
       local_wal_head{id<model::wal_incarnation_id>(0x70), identity("header")}};
     const std::vector targets{
       target(sc(), active, footer_at(12288, 6)), target(sc(0x31), active)};
+    const byte_count window{detail::recovery_tail_window};
     const auto base = detail::recovery_binding(
-      control, std::nullopt, targets, 128);
+      control, std::nullopt, targets, 128, 4096, window);
     EXPECT_EQ(
-      base, detail::recovery_binding(control, std::nullopt, targets, 128));
+      base,
+      detail::recovery_binding(
+        control, std::nullopt, targets, 128, 4096, window));
     auto other_head = control;
     other_head.wal_head->header_digest = identity("other header");
     EXPECT_NE(
-      base, detail::recovery_binding(other_head, std::nullopt, targets, 128));
+      base,
+      detail::recovery_binding(
+        other_head, std::nullopt, targets, 128, 4096, window));
     const auto cutoff = local_wal_cursor::make(
       id<model::wal_incarnation_id>(0x70), runtime::file_position{4096});
-    EXPECT_NE(base, detail::recovery_binding(control, *cutoff, targets, 128));
+    EXPECT_NE(
+      base,
+      detail::recovery_binding(control, *cutoff, targets, 128, 4096, window));
     // The queue bound decides where a full queue's slots fall.
     EXPECT_NE(
-      base, detail::recovery_binding(control, std::nullopt, targets, 64));
+      base,
+      detail::recovery_binding(
+        control, std::nullopt, targets, 64, 4096, window));
+    EXPECT_NE(
+      base,
+      detail::recovery_binding(
+        control, std::nullopt, targets, 128, 64, window));
+    EXPECT_NE(
+      base,
+      detail::recovery_binding(
+        control, std::nullopt, targets, 128, 4096, byte_count{1_MiB}));
     for (std::size_t field = 0; field < 4; ++field) {
         auto changed = targets;
         if (field == 0) changed[0].state = recovering;
@@ -386,7 +450,9 @@ TEST(RecoveryMergeTest, ResumeBindingCoversEveryInput) {
         if (field == 2) changed[0].pin = footer_at(16384, 6);
         if (field == 3) changed[1].pin = footer_at(12288, 6);
         EXPECT_NE(
-          base, detail::recovery_binding(control, std::nullopt, changed, 128))
+          base,
+          detail::recovery_binding(
+            control, std::nullopt, changed, 128, 4096, window))
           << field;
     }
 }
@@ -410,9 +476,7 @@ recovery_segment_report report_of(
     return report;
 }
 
-// Startup plans never remove bytes: damaged certified history and conflicts
-// stop their scope, a tail keeps its candidates and suffix for a supplied
-// decision, and a recovering publication is never lowered.
+// Startup plans never remove bytes.
 TEST(RecoveryPlanTest, DamageStopsAndTailsArePublishedNeverTruncated) {
     using enum local_object_state;
     using enum recovery_plan_action;
@@ -445,7 +509,6 @@ TEST(RecoveryPlanTest, DamageStopsAndTailsArePublishedNeverTruncated) {
     const auto empty = planned(report_of(active, std::nullopt, std::nullopt));
     EXPECT_EQ(empty.action, publish_recovering);
     EXPECT_FALSE(empty.boundary);
-    // Already pinned there: nothing to publish. Higher: published.
     EXPECT_EQ(planned(report_of(recovering, pin, 12288)).action, retain);
     EXPECT_EQ(
       planned(report_of(recovering, pin, 16384)).action, publish_recovering);
@@ -547,8 +610,6 @@ TEST(RecoveryDecisionTest, SuffixIdentityFramesThePlanCanonically) {
     EXPECT_NE(base, plan(sc(), 1536, other));
 }
 
-// One seal resolves every candidate of its segment: those below the end are
-// reconstructed and the rest discarded; preserving one contradicts it.
 TEST(RecoveryDecisionTest, CandidatesAgreeWithTheirSegmentSeal) {
     local_recovery_decision candidate{
       local_wal_cursor::make(
@@ -573,9 +634,7 @@ TEST(RecoveryDecisionTest, CandidatesAgreeWithTheirSegmentSeal) {
     EXPECT_FALSE(agrees(8192));
 }
 
-// A failed read of authoritative metadata says what restart may conclude; a
-// failure of the operation itself concludes nothing. A store that must exist
-// and is pristine is lost, never empty.
+// A store that must exist and is pristine is lost, never empty.
 TEST(RecoveryInventoryTest, VerdictsClassifyFailuresAndStates) {
     EXPECT_EQ(
       recovery_failure_verdict(errc::unsupported_format),
@@ -615,7 +674,6 @@ TEST(RecoveryInventoryTest, VerdictsClassifyFailuresAndStates) {
     EXPECT_EQ(
       recovery_state_verdict(local_store_state::corrupt),
       recovery_store_verdict::corrupt);
-    // The set takes its most severe device.
     EXPECT_LT(
       recovery_store_verdict::ready, recovery_store_verdict::unavailable);
     EXPECT_LT(
@@ -627,10 +685,7 @@ TEST(RecoveryInventoryTest, VerdictsClassifyFailuresAndStates) {
       recovery_store_verdict::unsupported, recovery_store_verdict::corrupt);
 }
 
-// A durable seal decision is pending until its segment is sealed at its end:
-// another segment's seal or a candidate decision is not one, the same
-// decision twice resumes from its first record, and two different seals of
-// one segment, or a seal somewhere else, contradict it.
+// A durable seal decision is pending until its segment is sealed at its end.
 TEST(RecoveryInventoryTest, PendingSealIsTheDecisionNotYetCarriedOut) {
     const auto seal = [](
                         std::uint64_t sequence,
@@ -689,9 +744,99 @@ TEST(RecoveryInventoryTest, PendingSealIsTheDecisionNotYetCarriedOut) {
     EXPECT_EQ(pending(twice).value(), std::nullopt);
 }
 
+TEST(RecoveryInventoryTest, StartRetiresWhatNoLaterStartReads) {
+    // A record's size by its fields, which the log's fragments are shaped
+    // by: its pin's 32 bytes and its decision's 136.
+    static_assert(sizeof(recovery_decision_record) == 168);
+    const auto decision = [](
+                            std::uint64_t sequence,
+                            local_recovery_action action,
+                            segment_context segment = sc()) {
+        return recovery_decision_record{
+          {local_decision_sequence::make(sequence).value(),
+           identity("record"),
+           byte_count{4096}},
+          {local_wal_cursor::make(
+             id<model::wal_incarnation_id>(0x70), runtime::file_position{8192})
+             .value(),
+           identity("plan"),
+           segment,
+           runtime::file_position{8192},
+           action,
+           7}};
+    };
+    const auto entry =
+      [](recovery_entry_state state, local_object_state published) {
+          recovery_entry value{
+            state,
+            device_store_id{},
+            segment_history_context{
+              sc(),
+              alignment(),
+              runtime::file_position{4096},
+              model::range_logical_end{100},
+              model::segment_relative_end{}},
+            local_publication_generation::make(1).value(),
+            local_object_publication{sc(), published, std::nullopt, {}}};
+          return value;
+      };
+    const auto carrying = [](const recovery_decision_record& record) {
+        return local_checkpoint_entry{
+          record.value.segment,
+          local_checkpoint_disposition::authorized_discard,
+          device_store_id{},
+          record.pin.sequence.value(),
+          record.pin.bytes,
+          0,
+          record.pin.digest};
+    };
+    using action = local_recovery_action;
+    const auto seal = decision(1, action::seal_at);
+    const auto reconstruct = decision(2, action::reconstruct);
+    const auto discard = decision(3, action::discard);
+    const auto kept_discard = decision(4, action::discard);
+    const std::array durable{carrying(kept_discard)};
+    const auto retired =
+      [&](const recovery_decision_record& record, const recovery_entry& found) {
+          const std::array entries{found};
+          return recovery_decision_retired(
+            record,
+            table_view<recovery_entry>{entries},
+            table_view<local_checkpoint_entry>{durable});
+      };
+    using state = recovery_entry_state;
+    using published = local_object_state;
+    EXPECT_TRUE(retired(
+      decision(5, action::seal_at, sc(0x31)),
+      entry(state::target, published::active)));
+    for (const auto& gone : {state::deleting, state::gone}) {
+        EXPECT_TRUE(retired(seal, entry(gone, published::deleting)));
+        EXPECT_TRUE(retired(reconstruct, entry(gone, published::deleting)));
+        EXPECT_TRUE(retired(discard, entry(gone, published::deleting)));
+        EXPECT_FALSE(retired(kept_discard, entry(gone, published::deleting)));
+    }
+    const auto sealed = entry(state::target, published::sealed);
+    EXPECT_TRUE(retired(seal, sealed));
+    EXPECT_TRUE(retired(reconstruct, sealed));
+    EXPECT_TRUE(retired(discard, sealed));
+    EXPECT_FALSE(retired(kept_discard, sealed));
+    const auto sealing = entry(state::sealing, published::active);
+    EXPECT_FALSE(retired(seal, sealing));
+    EXPECT_FALSE(retired(reconstruct, sealing));
+    EXPECT_TRUE(retired(discard, sealing));
+    for (const auto& open : {published::active, published::recovering}) {
+        const auto unsealed = entry(state::target, open);
+        EXPECT_FALSE(retired(reconstruct, unsealed));
+        EXPECT_TRUE(retired(discard, unsealed));
+        EXPECT_FALSE(retired(kept_discard, unsealed));
+    }
+    const auto prepared = entry(state::prepared, published::active);
+    EXPECT_FALSE(retired(reconstruct, prepared));
+    EXPECT_TRUE(retired(discard, prepared));
+}
+
 // Reads stop at the smaller of the supplied visible end and the recovered
-// boundary, never before the origin; without a supplied end nothing is
-// readable. A visible end past the boundary is reported, not lowered.
+// boundary, never before the origin.
 TEST(RecoveryPublicationTest, ReadsHonourTheSuppliedVisibleEnd) {
     using end = model::range_logical_end;
     const end origin{100}, recovered{102};
@@ -712,7 +857,6 @@ TEST(RecoveryPublicationTest, ReadsHonourTheSuppliedVisibleEnd) {
       bound(recovered, true));
     EXPECT_EQ(
       bound_recovered_reads(origin, recovered, end{90}), bound(origin, false));
-    // Without a boundary nothing past the origin is certified.
     EXPECT_EQ(
       bound_recovered_reads(origin, origin, end{101}), bound(origin, true));
     EXPECT_TRUE(recovered_publication_limits{}.validate());
@@ -722,8 +866,6 @@ TEST(RecoveryPublicationTest, ReadsHonourTheSuppliedVisibleEnd) {
       recovered_publication_limits{maximum_recovery_jobs + 1}.validate());
 }
 
-// Open segment walks, slots waiting for coverage and obligation rows each
-// have a bound, never none and never zero.
 TEST(RecoveryMergeTest, LimitsBoundWalksAndHeldState) {
     const auto bounded = [] {
         recovery_merge_limits limits;
@@ -755,14 +897,65 @@ TEST(RecoveryMergeTest, LimitsBoundWalksAndHeldState) {
     EXPECT_TRUE(limits.validate());
     ++limits.obligations;
     EXPECT_FALSE(limits.validate());
-    // A segment's queue holds at most what one allocation would: the
-    // largest such bound is valid and one more is not.
+    // The record pool holds one record at least and its bound at most.
+    for (const std::uint32_t records : {1U, maximum_recovery_records}) {
+        limits = bounded();
+        limits.records = records;
+        EXPECT_TRUE(limits.validate()) << records;
+    }
+    for (const std::uint32_t records : {0U, maximum_recovery_records + 1}) {
+        limits = bounded();
+        limits.records = records;
+        EXPECT_FALSE(limits.validate()) << records;
+    }
     limits = bounded();
-    limits.pending = static_cast<std::uint32_t>(
-      maximum_contiguous_allocation_bytes / sizeof(detail::recovery_queued));
+    limits.pending = std::numeric_limits<std::uint32_t>::max();
     EXPECT_TRUE(limits.validate());
-    ++limits.pending;
-    EXPECT_FALSE(limits.validate());
+    // A tail pass's window is a page at least, which holds no PREPARE, and
+    // more than the largest shard's maintenance class gives it at most.
+    for (const auto window :
+         {minimum_recovery_tail_window, maximum_recovery_tail_window}) {
+        limits = bounded();
+        limits.tail_window = window;
+        EXPECT_TRUE(limits.validate()) << window.value();
+    }
+    for (const auto window :
+         {byte_count{minimum_recovery_tail_window.value() - 1},
+          byte_count{maximum_recovery_tail_window.value() + 1}}) {
+        limits = bounded();
+        limits.tail_window = window;
+        EXPECT_FALSE(limits.validate()) << window.value();
+    }
+}
+
+// A recovery walk's write is what it may write, rounded up to a power of
+// two, within the limit and never below a unit.
+TEST(RecoveryWriteSizeTest, SizesAWalksWriteToItsExtent) {
+    const auto unit = storage_alignment::make(byte_count{8_KiB}).value();
+    const byte_count limit{1_MiB};
+    const auto size = [&](std::uint64_t extent) {
+        return detail::recovery_write_size(unit, limit, extent).value();
+    };
+    EXPECT_EQ(size(0), 8_KiB);
+    EXPECT_EQ(size(1), 8_KiB);
+    EXPECT_EQ(size(8_KiB - 1), 8_KiB);
+    EXPECT_EQ(size(8_KiB), 8_KiB);
+    EXPECT_EQ(size(8_KiB + 1), 16_KiB);
+    EXPECT_EQ(size(122'880), 128_KiB);
+    EXPECT_EQ(size(256_KiB), 256_KiB);
+    EXPECT_EQ(size(256_KiB + 1), 512_KiB);
+    EXPECT_EQ(size(1_MiB), 1_MiB);
+    EXPECT_EQ(size(1_MiB + 1), 1_MiB);
+    EXPECT_EQ(size(std::uint64_t{1} << 40U), 1_MiB);
+    EXPECT_EQ(size(std::numeric_limits<std::uint64_t>::max()), 1_MiB);
+    // A limit of one unit holds one unit whatever the extent.
+    const auto widest = storage_alignment::make(byte_count{32_KiB}).value();
+    EXPECT_EQ(
+      detail::recovery_write_size(widest, byte_count{32_KiB}, 1).value(),
+      32_KiB);
+    EXPECT_EQ(
+      detail::recovery_write_size(widest, byte_count{32_KiB}, 64_MiB).value(),
+      32_KiB);
 }
 
 } // namespace

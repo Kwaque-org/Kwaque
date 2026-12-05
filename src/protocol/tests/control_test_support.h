@@ -25,9 +25,8 @@ inline constexpr codec::field_context context{
 
 inline constexpr std::size_t control_fixture_fragment_limit = 128;
 
-// Keep small fixtures fragmented at the requested width; grow that width for
-// larger inputs so parent/child descriptors leave room for native parse state.
-// Exact split-point and deliberately oversized layouts use fragmented/split_at.
+// Small fixtures stay fragmented at the requested width; larger inputs grow it
+// to leave room for native parse state.
 inline bytes::fragmented_buffer
 bounded_fragmented(std::string_view wire, std::size_t requested_width = 7) {
     if (requested_width == 0)
@@ -39,7 +38,7 @@ bounded_fragmented(std::string_view wire, std::size_t requested_width = 7) {
 }
 
 // Independent literal wire construction; production serialization is not an
-// oracle for these fixtures. Native parsing is checked separately.
+// oracle for these fixtures.
 inline std::string varint(std::uint64_t value) {
     std::string out;
     while (value >= 128) {

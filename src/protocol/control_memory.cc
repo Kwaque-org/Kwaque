@@ -61,10 +61,8 @@ std::uint64_t message_bytes(control_message message) noexcept {
     return 0;
 }
 
-// A native repeated array doubles bytes including its header. When growing
-// past capacity<n, its new request is <=2*n*element+2*header. The complete
-// public container sizeof is a conservative header bound for these three
-// concrete native array types. AllocateAtLeast returns the requested capacity.
+// A native repeated array doubles bytes including its header: growing past
+// capacity<n requests <=2*n*element+2*header.
 constexpr std::uint64_t array_request(
   std::uint64_t count,
   std::uint64_t element,
@@ -203,9 +201,8 @@ codec::result<control_parse_cost> bound_control_parse(
         return error(errc::resource_exhausted);
 
     footprint bound{policy, charge, context};
-    // Every tag/packed element occupies at least one wire byte. String objects
-    // and unknown entries are each associated with a tag, so this bounds both
-    // even when all input is empty or tiny unknown fields.
+    // Every tag/packed element occupies at least one wire byte, so this bounds
+    // string objects and unknown entries too.
     const auto units = std::min(
       limits.max_control_fields.value(), wire_bytes.value());
     std::uint64_t objects = 0;
@@ -223,10 +220,8 @@ codec::result<control_parse_cost> bound_control_parse(
         const auto unknown_request = array_request(
           units, sizeof(UnknownField), sizeof(unknown_array));
         const auto maximum_request = std::max(text_request, unknown_request);
-        // Monotonicity plus the upper endpoint of each dyadic bucket proves
-        // charge(n)<=slope*n+small for every request through maximum_request.
-        // The slope is derived from the supplied capacity profile, not assumed
-        // from payload length or hard-coded to a particular allocator.
+        // Monotonicity plus each dyadic bucket's upper endpoint proves
+        // charge(n)<=slope*n+small through maximum_request.
         const auto small = bound.measure(32, false);
         std::uint64_t slope = 0;
         for (std::uint64_t upper = 64;; upper *= 2U) {
@@ -238,9 +233,7 @@ codec::result<control_parse_cost> bound_control_parse(
         }
         if (bound.failure) return codec::failure(*bound.failure);
         // Fresh strings grow to at most twice their largest observed length
-        // plus terminator/alignment slack. Sum of those lengths cannot exceed
-        // all wire bytes, including overwritten BuildInfo fields. Add one old
-        // character buffer for the currently executing native mutation.
+        // plus slack, and those lengths sum to at most the wire bytes.
         const auto character_requests = 2U * wire_bytes.value()
                                         + string_slack * units;
         if (

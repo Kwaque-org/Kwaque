@@ -30,7 +30,6 @@ using store_contract::take;
 namespace append_contract = local_append_contract;
 namespace installation = installation_contract;
 
-// Feeds every merged item to the planner and keeps the obligation rows.
 struct restart_view final {
     recovery_planner* planner;
     std::vector<recovery_obligation>* rows;
@@ -55,10 +54,9 @@ inline segment_writer_config segment_configuration(std::uint64_t retry) {
     config.admission.working_bytes = byte_count{1_MiB};
     return config;
 }
-// A scan keeps each window it reads as one allocation. The charge model of
-// a build without the native allocator rounds a window of 128 KiB up past
-// what one allocation may be, and a restart over more than one window of a
-// file is refused there: such a build reads windows of half that.
+// The charge model of a build without the native allocator rounds a window
+// of 128 KiB up past what one allocation may be: such a build reads windows
+// of half that.
 inline recovery_merge_limits merge_limits() {
     scan_reader_limits reader{};
     if (!bytes::testing::native_charge_profile)
@@ -68,16 +66,17 @@ inline recovery_merge_limits merge_limits() {
       {store_contract::limits(), reader, byte_count{4_MiB}, byte_count{64_KiB}},
       2,
       16,
-      8};
+      8,
+      byte_count{storage::detail::recovery_write_bytes},
+      2048,
+      byte_count{1_MiB}};
 }
 struct chain_link final {
     model::wal_incarnation_id incarnation;
     std::optional<runtime::file_position> sealed_end;
 };
 // What a crash leaves of a segment whose write at `lost` went astray: from
-// there on the file holds the block at `first` again, then zeros. Those are
-// intact bytes of the segment that its prefix rejects, so restart fills
-// nothing over them, and the PREPARE naming `lost` stays a candidate.
+// there on the file holds the block at `first` again, then zeros.
 inline std::string misdirected(
   std::string image, const model::file_byte_span& first, std::uint64_t lost) {
     const auto begin = first.begin().value();
@@ -88,18 +87,9 @@ inline std::string misdirected(
     return image;
 }
 
-// A restart reads everything before it changes anything: the device, every
-// durable decision and the catalog's segments. Then the recovered segment
-// gets one fresh flush and only after it a recovering publication at its
-// recovered boundary. The WAL head is closed, never resumed: one fresh flush
-// of the head, then a successor whose predecessor cursor is its classified
-// content end, and only then the control's new head. The head's bytes,
-// including its uncertified tail, never change. The obligations recovery
-// rebuilt pin their WAL file in the append path's own table, older than every
-// new group and never expiring, and a table without room for them is
-// refused. The recovered segment stays roll-required, so new appends use a
-// new generation and the new head. flushes(path) counts a file's flushes
-// where the backend can tell.
+// A restart reads everything before it changes anything. The WAL head is
+// closed, never resumed, and its bytes never change. flushes(path) counts a
+// file's flushes where the backend can tell.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -127,7 +117,6 @@ seastar::future<> recovered_successor(
     std::optional<local_wal_head> old_head;
     std::vector<appended> before;
 
-    // Before the crash: two requests, each its own group with its footer.
     co_await append_contract::with_local_append<Clock>(
       files,
       owner,
@@ -164,8 +153,6 @@ seastar::future<> recovered_successor(
       spec, old_head->incarnation);
     const auto old_segment = append_contract::segment_path(spec, 1);
 
-    // The crash loses the second group's block and footer to a write gone
-    // astray: its PREPARE is a candidate.
     const auto lost = before[1].block.records.bytes().begin().value();
     const auto damaged = misdirected(
       co_await append_contract::read_segment(files, spec, 1, drive),
@@ -178,7 +165,6 @@ seastar::future<> recovered_successor(
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     const std::array specs{spec};
-    // The device first: an existing store this configuration owns.
     require(
       take(
         co_await drive.lifecycle(inspect_local_recovery(
@@ -214,8 +200,6 @@ seastar::future<> recovered_successor(
     std::unique_ptr<append_type> small, pair;
     runtime::first_failure failed;
     try {
-        // Every durable decision, then the catalog's segments, then
-        // classification and the read-only plan.
         const auto fields = take(control->snapshot()).fields;
         const std::array descriptors{described(1)};
         std::vector<recovery_decision_record> decided;
@@ -275,6 +259,7 @@ seastar::future<> recovered_successor(
             merge_limits(),
             work,
             restart_view{&planner, &rows},
+            recovery_writes::rewrite,
             std::nullopt,
             &tails)));
         take(planner.finish(merged));
@@ -325,7 +310,6 @@ seastar::future<> recovered_successor(
 
         ids = take(allocator_type::make(*control, budget, 4));
         const auto config = wal_writer_contract::configuration();
-        // An owner for a fresh store cannot take a recovered head.
         auto refused = writer_type::make(
           *control, *ids, budget, config, wal_start_intent::known_unactivated);
         require(
@@ -352,7 +336,6 @@ seastar::future<> recovered_successor(
               local_wal_cursor::make(
                 old_head->incarnation,
                 runtime::file_position{old_bytes.size() + 8192}));
-            // The chain it is handed ends at the head it recovers.
             retained_wal other;
             take(other.extend(
               local_wal_high{}.checked_advance(0xee)->incarnation().value()));
@@ -510,10 +493,7 @@ seastar::future<> recovered_successor(
             failed.observe(co_await drive.lifecycle(small->close()));
             small.reset();
         }
-        // A discard decision names one PREPARE and releases that one. With
-        // two candidates of a segment pinned, discarding the older leaves
-        // the other holding the WAL where it begins; one decision never
-        // releases both.
+        // A discard decision names one PREPARE and releases that one.
         {
             pair = take(
               append_type::make(
@@ -544,8 +524,6 @@ seastar::future<> recovered_successor(
                 && neither.error().code() == errc::wrong_context
                 && take(pair->obligations(none)).discharged == before[0].begin,
               "one discard decision released more than its PREPARE, or none");
-            // Discarding the later candidate leaves the older one pinned
-            // where it begins: no decision moves a PREPARE it does not name.
             const auto skipping = pair->discharge_pinned(
               discard_of(before[1].begin), 1, before[1].end);
             require(
@@ -568,8 +546,6 @@ seastar::future<> recovered_successor(
             pair.reset();
         }
 
-        // In the WAL, whose files a checkpoint retires, and written at once:
-        // each append ends with the footer a checkpoint pins.
         append = take(
           append_type::make(
             budget,
@@ -594,6 +570,12 @@ seastar::future<> recovered_successor(
         require(pins_wal(), "a restored candidate did not pin its WAL file");
 
         // The recovered generation is roll-required; appends use a new one.
+        const auto latched_config = [&](std::uint64_t retry_object) {
+            auto config = segment_configuration(retry_object);
+            config.device_latch = take(
+              append->device_latch_of(spec.owner.device()));
+            return config;
+        };
         recovered = take(
           co_await drive.lifecycle(
             segment_type::open_existing(
@@ -610,7 +592,7 @@ seastar::future<> recovered_successor(
                append_contract::segment_origin(),
                {}},
               budget,
-              segment_configuration(46),
+              latched_config(46),
               work)));
         require(
           take(recovered->roll_required()) && !append->attach(*recovered),
@@ -624,7 +606,7 @@ seastar::future<> recovered_successor(
             described(2),
             append_contract::segment_origin(),
             budget,
-            segment_configuration(47)));
+            latched_config(47)));
         take(co_await drive.lifecycle(fresh->create_new(work)));
         const auto target = take(append->attach(*fresh));
         auto outcome = co_await append_contract::settle(
@@ -660,7 +642,6 @@ seastar::future<> recovered_successor(
                  == damaged,
           "the recovered head or segment was written outside a decided seal");
 
-        // The rebuilt rows fold to the one pin per segment that was restored.
         const auto shard = writer->progress()->owner;
         seastar::chunked_vector<local_pinned_obligation> folded;
         for (const auto& row : rows)
@@ -683,10 +664,8 @@ seastar::future<> recovered_successor(
           "the cutoff passed an unresolved candidate's PREPARE");
 
         // A checkpoint run while the candidate is unresolved ends at its
-        // PREPARE and no further, and the WAL file that holds it stays: no
-        // run, however often it is asked for, drops a candidate. The WAL's
-        // unreclaimed part begins where the recovered head's first PREPARE
-        // did.
+        // PREPARE and no further: no run, however often it is asked for, drops
+        // a candidate.
         checkpoint = take(
           local_checkpoint<Backend, Owner, Clock>::make(
             files,
@@ -791,7 +770,6 @@ seastar::future<> recovered_successor(
             && carried.entries()[0] == pinned_footer,
           "an unchanged entry was not carried forward");
         take(pins.adopt(std::move(carried)));
-        // A footer on a device the store does not have is not read.
         auto elsewhere = durable[0];
         elsewhere.device
           = device_store_id::make(std::array<std::uint8_t, 16>{0x7f}).value();
@@ -860,15 +838,12 @@ seastar::future<> recovered_successor(
             && append->reclaimable(old_head->incarnation)
             && rejects(discard, 0, std::nullopt, errc::not_found),
           "a durable discard did not release its PREPARE exactly once");
-        // The cutoff moves on to the WAL-durable end; a hold keeps it.
         const auto moved = take(
           checkpoint_cutoff(shard, settled, std::nullopt, held));
         require(
           moved == settled.wal_durable
             && take(checkpoint_cutoff(shard, settled, held, held)) == held,
           "the cutoff did not follow the discharged prefix");
-        // The discard is carried once the cutoff has passed its PREPARE, and
-        // leaves with the segment's sealed publication.
         take(pins.hold(record));
         auto early = take(pins.capture(shard, held));
         require(
@@ -924,9 +899,7 @@ seastar::future<> recovered_successor(
             && control->checkpoint_end() == first_run.end
             && !checkpoint->running(),
           "a checkpoint did not move the head to the cutoff");
-        // Only now does the WAL below the cutoff's file go: the recovered
-        // head, oldest first. The file the cutoff lies in is the chain's
-        // start from here on, and it is the head.
+        // Only now does the WAL below the cutoff's file go.
         require(
           first_run.wal_removed == 1 && first_run.wal_owed == 0
             && !first_run.wal_failed
@@ -956,7 +929,6 @@ seastar::future<> recovered_successor(
                  == local_checkpoint_disposition::authorized_discard
             && table[1] == pinned_footer,
           "the durable checkpoint's table was not adopted");
-        // With the cutoff where it was, nothing is written.
         const auto idle = take(co_await drive.lifecycle(checkpoint->request()));
         require(
           !idle.published && idle.end == first_run.end && head_of() == head1
@@ -973,9 +945,9 @@ seastar::future<> recovered_successor(
         const auto& grown = append_contract::durable(more).boundary;
         // Its segment's barrier may follow the WAL's that published it.
         co_await append_contract::covered<Clock>(*append, drive, timer);
-        // A hold keeps the cutoff, as for a scan that reads from it.
         {
-            const auto hold = take(checkpoint->hold_cutoff());
+            const auto hold = take(
+              co_await drive.lifecycle(checkpoint->hold_cutoff()));
             const auto held_run = take(
               co_await drive.lifecycle(checkpoint->request()));
             require(
@@ -1011,8 +983,6 @@ seastar::future<> recovered_successor(
             && second_root.end == second_run.end
             && second_root.entry_count == 2,
           "a checkpoint did not continue the one before it");
-        // The segment's refreshed footer is pinned, and the bundle only the
-        // previous head referenced is gone now that the new head is durable.
         require(
           checkpoint->pins().entries()[1].locator
               == grown.footer()->begin().value()
@@ -1035,7 +1005,8 @@ seastar::future<> recovered_successor(
         co_await append_contract::covered<Clock>(*append, drive, timer);
         {
             auto racing = checkpoint->request();
-            const auto hold = take(checkpoint->hold_cutoff());
+            const auto hold = take(
+              co_await drive.lifecycle(checkpoint->hold_cutoff()));
             const auto lost = co_await drive.lifecycle(std::move(racing));
             require(
               !lost && lost.error().code() == errc::queue_full
@@ -1100,7 +1071,8 @@ seastar::future<> recovered_successor(
                 pages,
                 ready,
                 budget,
-                work));
+                work,
+                {}));
             require(
               published.reference == reference,
               "a well-formed bundle was not published");
@@ -1126,9 +1098,7 @@ seastar::future<> recovered_successor(
 
         // Completed facts are derived as their batches are published, and
         // nothing beside the segment holds them until its seal writes its
-        // summary. On the sealed segment a lookup returns each original, a
-        // stream's newest with one page read, and nothing for a batch never
-        // appended.
+        // summary.
         {
             const auto published =
               [&]() -> seastar::future<local_object_publication> {
@@ -1246,7 +1216,6 @@ seastar::future<> recovered_successor(
                         && walked[3] == four,
                       "the sealed summary did not return its originals");
                 }
-                // Nothing in the segment's directory is unreferenced.
                 require(
                   take(
                     co_await drive.lifecycle(remove_unreferenced_objects(
@@ -1291,8 +1260,6 @@ seastar::future<> recovered_successor(
                   loaded->entries.end(),
                   carried.begin()),
               "the reopened checkpoint is not the durable one");
-            // The discard entry needs its durable decision, and the boundary
-            // entry its segment in the catalog.
             seastar::chunked_vector<local_checkpoint_entry> discards;
             discards.push_back(loaded->entries[0]);
             const std::array known{record};
@@ -1307,8 +1274,6 @@ seastar::future<> recovered_successor(
                 && undecided.error().code() == errc::not_found && !unknown
                 && unknown.error().code() == errc::not_found,
               "a checkpoint entry resumed without what it pins");
-            // Every bundle but the head's is unreferenced, whichever side
-            // of the head its sequence lies on.
             const auto stale = take(
               co_await drive.lifecycle(remove_stale_checkpoints(
                 files, owner, spec, 0, *control, work)));
@@ -1320,8 +1285,6 @@ seastar::future<> recovered_successor(
                 && take(
                   co_await drive.lifecycle(files.exists(bundle_path(*head3)))),
               "a reopen did not remove exactly the unreferenced bundles");
-            // Nothing below the cutoff's file is left to remove, and the
-            // file it lies in stays.
             const auto below = take(
               co_await drive.lifecycle(
                 remove_wal_below(files, owner, spec, 0, *control, work)));
@@ -1349,7 +1312,6 @@ seastar::future<> recovered_successor(
             const auto clean = co_await inspected();
             co_await store_contract::write_bytes(
               files, old_path, std::string(4096, 'x'), drive);
-            // The inspection that precedes a restart does not open it either.
             require(
               co_await inspected() == clean,
               "a WAL name below the cutoff changed what a restart finds");
@@ -1375,10 +1337,9 @@ seastar::future<> recovered_successor(
                   restored.entries().end(),
                   carried.begin()),
               "the durable table was not restored as it was carried");
-            // The owner's second lifetime, as after a reopen. A new owner
-            // over a head it did not write cuts nothing until it has that
-            // head's table: a checkpoint from an empty table would retire
-            // the bundle that carries every earlier entry.
+            // A new owner over a head it did not write cuts nothing until it
+            // has that head's table: a checkpoint from an empty table would
+            // retire the bundle that carries every earlier entry.
             take(co_await drive.lifecycle(checkpoint->close()));
             checkpoint.reset();
             checkpoint = take(
@@ -1417,8 +1378,6 @@ seastar::future<> recovered_successor(
             take(checkpoint->restore(std::move(*reloaded)));
             const auto resumed_run = take(
               co_await drive.lifecycle(checkpoint->request()));
-            // It continues the durable checkpoint: a cut that moved begins
-            // where that one ended and carries its entries forward.
             if (resumed_run.published) {
                 const auto resumed_head = head_of();
                 require(
@@ -1435,8 +1394,6 @@ seastar::future<> recovered_successor(
               checkpoint->pins().entries().size() == count
                 && !checkpoint->failure().failed(),
               "a restored owner lost an entry it carried");
-            // The first segment's sealed publication takes over from its
-            // entries: only the other segment's pin is left.
             take(checkpoint->cover(
               local_object_publication{
                 append_contract::context(1),
@@ -1483,12 +1440,8 @@ seastar::future<> recovered_successor(
 }
 
 // Restart after restart, the device crashing between them where the backend
-// can. Every restart reads the device, its decisions and the catalog before
-// changing anything. The recovered segment is published as recovering once,
-// and its pin never lowers or moves; its candidate, and the obligation that
-// pins the original WAL file, survive every restart. Each restart closes its
-// head with one successor, and the original head's bytes and the segment's
-// bytes never change.
+// can. The recovered segment's pin never lowers or moves; its candidate, and
+// the obligation that pins the original WAL file, survive every restart.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1533,8 +1486,6 @@ seastar::future<> repeated_restarts(
                   work),
                 drive);
               const auto& receipt = append_contract::durable(outcome);
-              // Either barrier may publish it; once both have run, the WAL's
-              // durable end is where its group's PREPAREs end.
               co_await append_contract::covered<Clock>(append, drive, timer);
               before.push_back(
                 {start, writer.progress()->durable, receipt.block});
@@ -1544,8 +1495,6 @@ seastar::future<> repeated_restarts(
       old_head && before.size() == 2
         && before[1].begin.incarnation() == old_head->incarnation,
       "the requests before the crash were not durable in one WAL file");
-    // The crash loses the second group's block and footer to a write gone
-    // astray.
     const auto damaged = misdirected(
       co_await append_contract::read_segment(files, spec, 1, drive),
       before[0].block.records.bytes(),
@@ -1652,6 +1601,7 @@ seastar::future<> repeated_restarts(
                 merge_limits(),
                 work,
                 restart_view{&planner, &rows},
+                recovery_writes::rewrite,
                 std::nullopt,
                 &tails)));
             take(planner.finish(merged));
@@ -1732,23 +1682,18 @@ seastar::future<> repeated_restarts(
             && (co_await append_contract::read_segment(files, spec, 1, drive))
                  == damaged,
           "a restart wrote the recovered head or segment");
-        if constexpr (crashable) take(co_await drive.lifecycle(files.crash()));
+        if constexpr (crashable) {
+            // Every owner closed first: the next restart is the next life's.
+            take(co_await drive.lifecycle(files.crash()));
+            files.power_on();
+        }
     }
 }
 
-// One crash history of a checkpoint run. A first checkpoint completes, so
-// the run under test replaces a head, removes WAL files and retires a bundle.
-// That run is then cut after `cut` scheduler events: the device crashes with
-// the run wherever it stood, between or inside the bundle's temporary, its
-// rename, the head's rename and sync, each WAL unlink and the old bundle's.
-// step(pending) advances one event and says whether it did. Then the store is
-// reopened twice, a crash before each. Every reopen finds the old head or the
-// new one, never anything else, and a run that returned before the crash is
-// never lost. Its bundle reads whole; every WAL file from the head down to the
-// cutoff's file is there once the names below the cutoff are removed again;
-// the bundles no head names go; and the temporaries an interrupted run left
-// do not grow from one restart to the next. Returns whether the run finished
-// before the cut, which ends a sweep over cuts.
+// One crash history of a checkpoint run, cut after `cut` scheduler events:
+// every reopen finds the old head or the new one, and a run that returned
+// before the crash is never lost. Returns whether the run finished before
+// the cut. step(pending) advances one event and says whether it did.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1779,7 +1724,9 @@ seastar::future<bool> checkpoint_crash(
       budget,
       drive,
       timer,
-      {.wal_capacity = byte_count{24_KiB}, .fenced = 1, .tolerate_close = true},
+      {.wal_capacity = byte_count{24_KiB},
+       .fenced = 1,
+       .tolerate_close = local_append_contract::tolerated_close::any},
       [&](
         auto& append,
         auto& writer,
@@ -1868,9 +1815,11 @@ seastar::future<bool> checkpoint_crash(
     std::optional<local_wal_cursor> reopened;
     std::uint64_t leftover = 0;
     for (unsigned restart = 0; restart != 2; ++restart) {
-        // The owners above kept running after the first crash; only what
-        // survives another one is what a restart sees.
-        take(co_await drive.lifecycle(files.crash()));
+        // The device stayed down from the first crash while the owners above
+        // were joined and closed, so the first restart sees what that crash
+        // left; the second follows a crash of the first restart's process.
+        if (restart != 0) take(co_await drive.lifecycle(files.crash()));
+        files.power_on();
         seastar::abort_source abort;
         codec::cooperative_work work{codec::limits::defaults(), abort};
         auto control = take(
@@ -1931,8 +1880,6 @@ seastar::future<bool> checkpoint_crash(
                 && !seen.uncovered(
                   shard, *cutoff, loaded->entries, publications),
               "a crash left a PREPARE below the cutoff that nothing covers");
-            // Names below the cutoff go again, unread; then every file the
-            // cutoff still needs must be there.
             const auto below = take(
               co_await drive.lifecycle(
                 remove_wal_below(files, owner, spec, 0, *control, work)));
@@ -2003,20 +1950,6 @@ seastar::future<bool> checkpoint_crash(
 
 // What a checkpoint must never do, on one store, and what its durable head
 // guarantees afterwards.
-//
-// A run that cannot finish enables nothing: with the data device missing,
-// with a pin table too small for the segments that need a pin, and with its
-// bundle unable to take its name, the head stays absent and every WAL file
-// stays. Only the run that publishes moves the head, and only then does the
-// WAL below the cutoff go. The segment has no index, and none is asked for.
-//
-// After a reopen the loaded head is the guard: a durable bundle that does not
-// continue it is refused. Every PREPARE the driver saw below the cutoff is
-// covered by the pin, and by nothing else here, so the pin is what replaced
-// the WAL. Then the pinned footer is damaged. With the WAL that covered it
-// gone, a restart resuming from the checkpoint's pin reports proven
-// corruption and plans nothing for the segment; so does one resuming from
-// the segment's publication alone, which the later stamps tell.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2057,7 +1990,6 @@ seastar::future<> checkpoint_regressions(
         auto& ids) -> seastar::future<> {
           origin = writer.progress()->reserved;
           first_path = append_contract::wal_path(spec, origin->incarnation());
-          // Four requests fill two WAL files of this size.
           const auto request = [&](std::uint64_t logical) -> seastar::future<> {
               const auto outcome = co_await append_contract::settle(
                 append.append(
@@ -2101,9 +2033,6 @@ seastar::future<> checkpoint_regressions(
                   codec::limits::defaults(),
                   *origin));
           };
-          // One run of a freshly made owner, which is then closed. It may
-          // first be handed the final footer of a segment that detached
-          // earlier, which it must keep pinned beside the attached one's.
           const auto attempt = [&](
                                  std::span<const local_device_spec> devices,
                                  checkpoint_pin_limits pins,
@@ -2163,8 +2092,7 @@ seastar::future<> checkpoint_regressions(
                 "a checkpoint whose bundle was not published moved the head "
                 "or removed WAL");
               take(co_await drive.lifecycle(files.remove_file(blocking)));
-              // The same owner then publishes, and only now does WAL go. A
-              // close asked for meanwhile waits for that run and loses
+              // A close asked for meanwhile waits for that run and loses
               // nothing of it; afterwards the owner takes no request.
               auto publishing = checkpoint->request();
               auto closing = checkpoint->close();
@@ -2194,8 +2122,6 @@ seastar::future<> checkpoint_regressions(
           }
           failed.observe(co_await drive.lifecycle(checkpoint->close()));
           take(failed.outcome());
-          // One more request, above the cutoff: the only PREPARE a restart
-          // has to read.
           co_await request(104);
       });
     require(
@@ -2263,8 +2189,6 @@ seastar::future<> checkpoint_regressions(
           "a PREPARE below the cutoff is covered by no pin, or by something "
           "that is not one");
 
-        // The loaded end is the guard a reopened control starts from: a
-        // durable bundle that begins anywhere else is never installed.
         ids = take(allocator_type::make(*control, budget));
         {
             const auto sequence = take(
@@ -2303,7 +2227,8 @@ seastar::future<> checkpoint_regressions(
                       runtime::result<void>{});
                 },
                 budget,
-                work));
+                work,
+                {}));
             require(
               published.reference == reference,
               "a well-formed bundle was not published");
@@ -2342,8 +2267,6 @@ seastar::future<> checkpoint_regressions(
           segment_header::make(append_contract::context(1), alignment(8192))
             .value(),
           append_contract::segment_origin()}};
-        // One restart's read-only plan, resuming from the checkpoint's pin
-        // or from the publication alone, and the PREPAREs it read.
         struct planned final {
             recovery_segment_plan segment;
             std::uint64_t prepares;
@@ -2389,7 +2312,8 @@ seastar::future<> checkpoint_regressions(
                 budget,
                 merge_limits(),
                 work,
-                restart_view{&planner, &rows})));
+                restart_view{&planner, &rows},
+                recovery_writes::none)));
             take(planner.finish(merged));
             co_return planned{planner.segments()[0], merged.wal.prepares};
         };
@@ -2446,14 +2370,7 @@ inline bool retention_refused(
 } // namespace detail
 
 // A shard whose WAL nothing pins stays within its retained limit on its own.
-// The checkpoint owner is bound as the reclaimer of the append owner's WAL,
-// and from then on nobody asks for a run: each rotation leaves a closed file
-// behind, a run starts once no obligation holds it, and the file goes. Six
-// WAL files are filled under a limit of two and no request is refused.
-//
-// The owner that reclaims has a budget of its own. One made on the append
-// owner's budget is refused the binding, and with every handle credit of the
-// append budget taken, a checkpoint still publishes.
+// The owner that reclaims has a budget of its own.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2545,8 +2462,7 @@ seastar::future<> retained_wal_reclaimed(
                 writer.statistics().rotations == 1,
                 "the history did not close a WAL file");
               // With every handle credit of the append budget taken, an
-              // explicit run still publishes. It finds the closed file gone:
-              // the run nobody asked for removed it.
+              // explicit run still publishes.
               {
                   auto taken = take(budget.try_reserve(byte_count{4_KiB}));
                   const auto free = budget.limits().handles
@@ -2590,11 +2506,7 @@ seastar::future<> retained_wal_reclaimed(
 
 // A shard that never asks for a sync still stays within its retained limit:
 // each rotation syncs the segment whose WAL-placed groups the closed file
-// holds, a checkpoint then passes them, and the file goes. Twelve requests,
-// settled with nothing synced by the caller, fill six files under a limit of
-// two, held or not, and none is refused. A slow segment flush (the caller's
-// environment may delay some) only makes a rotation at the limit wait for
-// it, and never deadlocks it.
+// holds.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2686,12 +2598,7 @@ seastar::future<> retained_wal_synced(
 
 // A checkpoint flushes nothing, and so passes no WAL-placed PREPARE whose
 // segment has not synced it: the WAL below a cutoff never holds the only
-// copy of anything. With a request held in its segment and published by
-// its WAL barrier, a run's cutoff stays where its PREPARE begins, which is
-// where the checkpoints begin, so it publishes nothing, though the WAL is
-// durable past the PREPARE, and it issues no flush of the segment; after a
-// sync of the segment, the next run passes the PREPARE. `flushes` counts a
-// file's flushes where the backend can.
+// copy of anything.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2782,20 +2689,6 @@ seastar::future<> checkpoint_after_sync(
 
 // A candidate nobody resolves holds the WAL, and the retained limit turns
 // that into admission pressure, never into a lost file.
-//
-// One PREPARE in the first WAL file is pinned as a restart would pin it. No
-// checkpoint can pass it, so at the limit a rotation first has a checkpoint
-// run and is then refused. The requests forming are rejected unwritten with
-// the limit and the files held, the group already in flight becomes durable,
-// and nothing is latched. Every refusal names the pinning segment and where
-// its PREPARE begins, not only the first, and the file that holds it stays.
-// Once its segment's sealed publication resolves the candidate, the same
-// request goes through: the checkpoint the rotation waited for removes the
-// file.
-//
-// A held cutoff bounds the WAL the same way, with no segment to name. And a
-// request waiting at the limit does not keep the checkpoint owner from
-// closing: both finish, and the request reports that nothing was written.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2917,8 +2810,7 @@ seastar::future<> retained_wal_pressure(
                       && !report.reclaim,
                     "a refusal did not name the pinning segment and where "
                     "its PREPARE begins");
-              // Its segment's sealed publication resolves the candidate. The
-              // same request then waits for one checkpoint, which removes
+              // The same request then waits for one checkpoint, which removes
               // the first file, and is written.
               take(append.discharge_pinned(
                 local_object_publication{
@@ -2937,7 +2829,8 @@ seastar::future<> retained_wal_pressure(
               {
                   // A held cutoff: the file it lies in stays, and at the
                   // limit there is no segment to name.
-                  const auto hold = take(checkpoint->hold_cutoff());
+                  const auto hold = take(
+                    co_await drive.lifecycle(checkpoint->hold_cutoff()));
                   for (std::uint64_t logical = 105; logical != 108; ++logical)
                       co_await request(logical);
                   const auto held_back = co_await settled(108);
@@ -2948,12 +2841,8 @@ seastar::future<> retained_wal_pressure(
                       && !reports.back().reclaim && reports.back().retained == 2
                       && checkpoint->end() == relieved.end,
                     "a held cutoff did not bound the WAL as pressure");
-                  // The reclaimer closes while a request is at the limit.
-                  // The close completes and the request ends unwritten
-                  // either way. When its rotation had already asked for a
-                  // run, the close joins that run: it ran against the held
-                  // cutoff, so nothing failed and nothing is named. When it
-                  // had not, nobody is left to ask.
+                  // The reclaimer closes while a request is at the limit. The
+                  // close completes and the request ends unwritten either way.
                   auto waiting = append.append(
                     *targets[0], co_await offer(108), work);
                   const bool asked = checkpoint->running();
@@ -2995,11 +2884,8 @@ seastar::future<> retained_wal_pressure(
 }
 
 // A segment that detaches leaves its newest durable footer with the shard's
-// checkpoint owner in the detach itself, so the next checkpoint pins it
-// beside the attached segment's with no hand-off by the caller. When the pin
-// table has no room for it the detach is refused and the segment stays
-// attached: a checkpoint then fails as for any attached segment it cannot
-// pin, and never passes that segment's PREPAREs with nothing covering them.
+// checkpoint owner in the detach itself. When the pin table has no room for
+// it the detach is refused and the segment stays attached.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -3070,8 +2956,8 @@ seastar::future<> detached_boundary_pinned(
               return take(control.snapshot()).fields.checkpoint;
           };
           {
-              // A table with room for one segment. A run takes the first
-              // attached segment's footer and cannot take the second's.
+              // A run takes the first attached segment's footer and cannot take
+              // the second's.
               auto crowded = make({.segments = 1, .decisions = 1});
               runtime::first_failure failed;
               try {
@@ -3084,7 +2970,6 @@ seastar::future<> detached_boundary_pinned(
                       && !head_of(),
                     "a segment whose footer the pin table cannot take was "
                     "detached, or a checkpoint passed it");
-                  // It is still attached, and still takes appends.
                   co_await request(1, 101);
               } catch (...) {
                   failed.observe(std::current_exception());

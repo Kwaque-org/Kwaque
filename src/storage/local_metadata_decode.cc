@@ -235,35 +235,9 @@ public:
             auto sc = detail::read_local_segment<0>(*raw, c);
             if (!sc) co_return codec::failure(sc.error());
             if (auto valid = matches_segment(*sc); !valid) co_return valid;
-            auto alignment = page_wire(
-              storage_alignment::make(
-                byte_count{load<88, std::uint32_t>(*raw)}),
-              c,
-              88);
-            if (!alignment) co_return codec::failure(alignment.error());
-            if (load<72, std::uint64_t>(*raw) != 0)
-                co_return codec::failure(
-                  page_error(errc::malformed_data, c, 72));
-            const auto depth = load<97, std::uint8_t>(*raw);
-            if (depth == 0 || depth > maximum_retry_depth)
-                co_return codec::failure(
-                  page_error(errc::malformed_data, c, 97));
-            if (!std::all_of(raw->begin() + 98, raw->begin() + 104, [](char b) {
-                    return b == 0;
-                }))
-                co_return codec::failure(
-                  page_error(errc::malformed_data, c, 98));
-            value_.emplace(
-              local_segment_descriptor{
-                *sc,
-                model::segment_relative_end{load<80, std::uint64_t>(*raw)},
-                *alignment,
-                static_cast<storage_profile>(load<92, std::uint16_t>(*raw)),
-                load<94, std::uint16_t>(*raw),
-                static_cast<local_layout_kind>(load<96, std::uint8_t>(*raw)),
-                depth,
-                byte_count{load<104, std::uint64_t>(*raw)},
-                runtime::monotonic_duration{load<112, std::uint64_t>(*raw)}});
+            auto value = detail::read_local_descriptor(*raw, c);
+            if (!value) co_return codec::failure(value.error());
+            value_.emplace(*value);
             break;
         }
         case local_metadata_kind::object_publication: {

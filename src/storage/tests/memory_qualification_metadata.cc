@@ -14,9 +14,7 @@ namespace mi = testing::manifest;
 using namespace testing;
 enum class kind { retry, index, manifest };
 
-// Fixture bytes and their independent pins are prepared before observation.
-// Complete walks cache bounded encoded pages but retain only one decoded page
-// at a time. The entire cache remains charged, even after a page is consumed.
+// The entire cache remains charged, even after a page is consumed.
 struct fixture final {
     fixture(kind selected, std::string_view name, codec::cooperative_work& work)
       : type(selected)

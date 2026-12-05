@@ -148,8 +148,8 @@ registry_error(errc reason, error anchor) noexcept {
     return error{reason, anchor.family(), anchor.field(), anchor.byte_offset()};
 }
 
-// These errors are independent of family lookup. Framing readers apply them
-// first after header integrity, before selecting a family's reader profile.
+// Framing readers apply these first after header integrity, before selecting
+// a family's reader profile.
 [[nodiscard]] constexpr result<void> validate_sender_version_values(
   std::uint16_t writer,
   std::uint16_t minimum_reader,
@@ -171,8 +171,7 @@ registry_error(errc reason, error anchor) noexcept {
 
 } // namespace detail
 
-// The anchor supplies trusted diagnostics. An unknown wire family is never
-// promoted to a descriptor or used to select payload allocation policy.
+// An unknown wire family is never promoted to a descriptor.
 [[nodiscard]] constexpr result<format_descriptor> lookup_format(
   std::uint16_t raw, error anchor = error{errc::unsupported_format}) noexcept {
     if (raw == 0) {

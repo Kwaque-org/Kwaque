@@ -136,7 +136,6 @@ TEST(EngineLedgerTest, TheImageHoldsEveryAcknowledgedBlockWhereItWasReported) {
     EXPECT_EQ(cut.ledger.image_back(1, file.substr(0, 8195)), verdict::lost);
     history gone;
     EXPECT_EQ(gone.ledger.image_missing(1), verdict::lost);
-    // Blocks reported against the segment's order.
     engine_ledger ledger;
     ledger.create_asked(1);
     ledger.created(1);
@@ -202,7 +201,6 @@ TEST(EngineLedgerTest, ANameIsOneItsHistoryAllows) {
     EXPECT_EQ(ledger.named(1, name::absent), verdict::holds);
     EXPECT_EQ(ledger.named(1, name::own), verdict::misnamed);
 
-    // One that made nothing is not listed at all.
     engine_ledger nothing;
     nothing.create_asked(1);
     nothing.create_refused(1, true);
@@ -324,8 +322,7 @@ TEST(EngineLedgerTest, AnAnswerThatIsWithheldWasNeverHeard) {
     }
     heard.crash();
     heard.restart();
-    // Neither creation was answered: each is an interrupted one. Nothing
-    // was reported durable, so nothing is owed.
+    // Neither creation was answered: each is an interrupted one.
     EXPECT_EQ(heard.listed(1), listing::expiring);
     EXPECT_EQ(heard.listed(2), listing::expiring);
     EXPECT_EQ(heard.acknowledged(1), 0U);

@@ -6,10 +6,9 @@
 
 namespace kwaque::storage {
 
-// Where a group makes one segment's requests durable before they are
-// reported: in the WAL, whose PREPAREs carry them until a barrier of their
-// segment covers them, or in the segment alone, whose footer describes
-// itself.
+// Where a group makes one segment's requests durable before they are reported:
+// in the WAL until a barrier of their segment covers them, or in the segment
+// alone.
 enum class local_append_placement : std::uint8_t { wal, segment };
 inline constexpr std::size_t local_append_placements = 2;
 
@@ -70,7 +69,6 @@ enum class local_append_verdict : std::uint8_t {
     impossible,
 };
 
-// One row: the sets of values it covers, one bit per value of each.
 struct local_verdict_case final {
     std::string_view label;
     local_append_verdict verdict;
@@ -87,8 +85,7 @@ struct local_verdict_case final {
 [[nodiscard]] std::span<const local_verdict_case>
 local_verdict_cases() noexcept;
 
-// The one row these match. The owner never produces an impossible state;
-// doing so is an invariant violation.
+// The one row these match; an impossible state is an invariant violation.
 [[nodiscard]] const local_verdict_case& classify_local_append(
   local_append_placement,
   local_wal_state,

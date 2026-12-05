@@ -379,6 +379,8 @@ jobs:
         run: bazel run --lockfile_mode=error //tools:check_bazel_package_cycles
       - name: Check cross-shard ownership
         run: bazel run --lockfile_mode=error //tools:check_cross_shard_usage
+      - name: Check abort subscriptions
+        run: bazel run --lockfile_mode=error //tools:check_abort_subscriptions
       - name: Check runtime dependency boundaries
         run: bazel run --lockfile_mode=error //tools:check_runtime_boundaries
       - name: Check deterministic source boundaries
@@ -437,11 +439,12 @@ jobs:
       - uses: ./.github/actions/setup-build
       - name: Allow concurrent linux-aio reactors
         run: sudo sysctl -w fs.aio-max-nr=1048576
-      - name: Build all ordinary targets
+      - name: Build all ordinary targets two at a time
         # The simulated storage tests run on x86-64; compiling the largest of
-        # them here has taken the runner down.
+        # them here has taken the runner down. The native storage tests take
+        # up to 5.6 GiB each to compile, and this runner has 12 GB.
         run: >-
-          bazel build --config=ci-release
+          bazel build --config=ci-release --jobs=2
           --build_tag_filters=-fuzz,-manual,-simulated_storage
           //...
       - name: Test deterministic runtime, goldens and native storage on aarch64 release

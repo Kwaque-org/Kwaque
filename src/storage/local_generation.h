@@ -52,28 +52,20 @@ public:
     boundary() const&;
     const std::optional<local_boundary_metadata>& boundary() const&& = delete;
     // not_found for a root the generation does not hold open. An index root
-    // the publication names is not held when it did not open: damaged, as
-    // index_rebuild_reason() then says, or kept from opening by something
-    // that is not the root's, which whoever opens it next meets again.
+    // the publication names is not held when it did not open.
     [[nodiscard]] runtime::result<local_root_pin> root(local_root_kind) const;
     // Why the index root the publication names is owed: it is missing or
-    // damaged. Never a reason to fail the generation, whose data is read
-    // without it.
+    // damaged. Never a reason to fail the generation.
     [[nodiscard]] std::optional<runtime::operation_error>
     index_rebuild_reason() const;
     // Where the data its publication pins ends: the end of a sealed extent,
     // or of what the durable footer of a segment that was not sealed covers.
-    // A reader of this generation takes its bound from here. Nothing for a
-    // publication that pins no boundary.
+    // Nothing for a publication that pins no boundary.
     [[nodiscard]] std::optional<runtime::file_position> data_end() const;
     // Reads the segment's data below `bound`, through the one handle the
-    // generation holds on it and without its writer's owner; see
-    // read_segment_data(). Opening the generation checked its descriptor,
-    // its publication and the footer or sealed root that publication pins,
-    // and walked no extent: each block read here is checked where it lies,
-    // by whoever reads it. A bound past a sealed extent's end is refused with
-    // out_of_range, and so is any read of a generation that holds no data
-    // handle, which one without a boundary does not. The read keeps the
+    // generation holds on it; see read_segment_data(). Each block read here
+    // is checked where it lies, by whoever reads it. A bound past a sealed
+    // extent's end is refused with out_of_range. The read keeps the
     // generation open by itself, and its failure fails nothing but itself.
     [[nodiscard]] seastar::future<runtime::result<bytes::fragmented_buffer>>
     read_data(
@@ -93,19 +85,20 @@ private:
 };
 
 // Each generation consumes a nonwaiting workload slot/bytes/handles; old and
-// new generations therefore share a real finite bound. Exactly four root
-// slots are available. Replacement first durably publishes the new pointer,
-// then retires old admission. Shutdown may retire without a replacement.
-// Live-pin drain never proves durable reference discharge or authorizes unlink.
-// The workload/directory owners outlive every generation and pin. Open borrows
-// its independent expected fields under quiescent publication ownership until
-// joined completion; all retained metadata thereafter belongs to the owner.
+// new generations therefore share a real finite bound. Replacement first
+// durably publishes the new pointer, then retires old admission. Live-pin
+// drain never proves durable reference discharge or authorizes unlink.
 class local_generation_owner final : public runtime::shard_affine {
 public:
     local_generation_owner(const local_generation_owner&) = delete;
     local_generation_owner& operator=(const local_generation_owner&) = delete;
     ~local_generation_owner();
     [[nodiscard]] runtime::result<local_generation_pin> pin();
+    // Pins alive now, shared ones and the copies data reads hold included;
+    // and those of the root of `kind` it holds open, none when it holds
+    // none.
+    [[nodiscard]] std::uint32_t pins() const noexcept;
+    [[nodiscard]] std::uint32_t root_pins(local_root_kind kind) const noexcept;
     void retire() noexcept;
     [[nodiscard]] seastar::future<runtime::result<void>> close();
     template<runtime::file_system_backend Backend, local_directory_owner Owner>
@@ -278,10 +271,8 @@ local_generation_owner::open(
                   readers);
                 if (!opened) {
                     // An index is derived: whatever keeps its root from
-                    // opening, the data is read without it. Damage is owed
-                    // and reported. Anything else is met again by the
-                    // index's own owner, which opens the root itself. Only
-                    // a caller that gave this open up ends it here.
+                    // opening, the data is read without it. Only a caller
+                    // that gave this open up ends it here.
                     if (
                       expected.publication.roots[i].kind()
                         == local_root_kind::index

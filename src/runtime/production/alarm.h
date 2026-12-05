@@ -8,10 +8,8 @@
 
 namespace kwaque::runtime::production {
 
-// A Seastar low-resolution timer. The reactor refreshes that clock on every
-// loop and checks these timers as it does, so the alarm rings within about a
-// task quota of its time. Its callback is set once, here; arming moves only
-// the time.
+// A Seastar low-resolution timer: the alarm rings within about a task quota of
+// its time. Its callback is set once; arming moves only the time.
 class alarm final {
 public:
     explicit alarm(alarm_callback callback);

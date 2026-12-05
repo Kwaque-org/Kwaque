@@ -29,8 +29,7 @@ struct slot {
     std::size_t bytes{};
     bool critical{};
 };
-// Loader-initialized test workspace, outside every sampled operation. It is
-// never allocated in a codec frame or charged as production working memory.
+// Loader-initialized test workspace, never allocated in a codec frame.
 std::array<slot, 16384> slots;
 thread_local bool active = false;
 thread_local unsigned nesting = 0;
@@ -82,10 +81,8 @@ void insert(void* pointer, bool critical) noexcept {
         return;
     }
     if (cell->pointer == pointer) {
-        // A native allocation cannot reuse a still-live allocation address.
         // An internal free can bypass link wrapping; conservatively retain its
-        // charge until reuse proves release. All allocations must still agree
-        // with the native counters before this bound can qualify.
+        // charge until reuse proves release.
         ++inferred_frees;
         erase(pointer);
     }
@@ -108,9 +105,8 @@ void erase(void* pointer) noexcept {
 }
 } // namespace
 
-// The guard also covers indirect allocator calls made by a wrapped entry
-// point. Only the outer entry records its native operation, preventing double
-// counting without replacing allocator behavior or touching failure injection.
+// Only the outer entry records its native operation, preventing double
+// counting.
 class allocation_call final {
 public:
     allocation_call() noexcept
@@ -127,9 +123,7 @@ public:
         insert(pointer, critical_);
     }
     void releasing(void* pointer) noexcept {
-        // Pre-existing owners are outside this observation. In particular,
-        // reactor startup can release system-allocated owners during a yield;
-        // those releases do not increment the native allocator's free count.
+        // Pre-existing owners are outside this observation.
         if (!outer_ || !pointer || !find(pointer, false)) return;
         ++observation.frees;
         erase(pointer);
@@ -149,9 +143,8 @@ public:
             return;
         }
         if (pointer == old) {
-            // Native shrink records one balanced malloc/free event, including
-            // when the size class itself cannot shrink. Preserve the original
-            // allocation's classification; no new owner was created.
+            // Native shrink records one balanced malloc/free event; preserve
+            // the original allocation's classification.
             if (requested < old_size) {
                 ++observation.allocations;
                 if (auto* cell = find(old, false)) {
@@ -163,9 +156,8 @@ public:
             }
             return;
         }
-        // The native implementation allocates/copies before freeing old. Its
-        // return has already freed old, but the recorded overlap must include
-        // both blocks. This is conservative for other realloc implementations.
+        // The native implementation allocates/copies before freeing old, so the
+        // recorded overlap includes both blocks.
         allocated(pointer);
         releasing(old);
     }
@@ -176,10 +168,8 @@ private:
 };
 
 // Error-message translation allocates inside libc, beyond executable link
-// wrappers. This synchronous call cannot yield. Count its native allocations
-// and bound every one by the charge for the entire requested-byte delta; retain
-// all charges until end(). This overestimates both overlap and largest size,
-// without excluding translation or tolerating unobserved allocations elsewhere.
+// wrappers: bound each of its allocations by the charge for the whole
+// requested-byte delta, retained until end().
 class strerror_observation final {
 public:
     strerror_observation() noexcept {
@@ -214,8 +204,8 @@ public:
             return;
         }
         add(observation.allocations, count);
-        // The opaque call cannot classify individual owners. Conservatively
-        // charge all of them to the critical subset when it is supported.
+        // The opaque call cannot classify individual owners: charge all of them
+        // to the critical subset.
 #if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
         constexpr bool critical = true;
 #else

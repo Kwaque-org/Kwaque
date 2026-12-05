@@ -50,8 +50,7 @@ private:
 };
 
 // Monotonic values are meaningful only within the clock/environment that
-// produced them. Their integer form exists for checked scheduling and trace
-// coordinates, not for persistence or comparison across process lifetimes.
+// produced them.
 class monotonic_time final {
 public:
     using rep = std::uint64_t;

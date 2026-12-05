@@ -12,13 +12,10 @@ class Redirect;
 } // namespace kwaque::control::v1
 
 namespace kwaque::protocol::detail {
-// Private conversion leaves, shared by the owning decoder and stage-specific
-// measurements. The SAME fresh native owner must already have passed exact
-// profile preflight and parsing, and remain immutable/alive through completion.
-// These functions neither validate arbitrary generated objects nor mint an
-// accepted control. The owner admits returned storage against simultaneous
-// native/staging costs, owns partial output, joins teardown and polls before
-// publication. No generated type enters public control/model headers.
+// Private conversion leaves shared by the owning decoder and measurements. The
+// SAME fresh native owner must already have passed exact profile preflight and
+// parsing and stay immutable and alive through completion. No generated type
+// enters public control/model headers.
 #define KWAQUE_CONTROL_CONVERSION(Type)                                        \
     codec::result<byte_count> control_conversion_storage(                      \
       const Type&,                                                             \

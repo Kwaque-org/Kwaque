@@ -260,8 +260,6 @@ struct body_decoder final {
                 value.emplace(
                   detail::checkpoint_builder::publish(
                     expected, std::move(cursors)));
-                // Make the vacated staging state explicit before common
-                // cleanup.
                 cursors = {};
                 const auto digest = co_await compute_checkpoint_fingerprint(
                   *value, work, anchor);

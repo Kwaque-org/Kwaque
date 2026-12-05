@@ -290,7 +290,6 @@ run_write_zeroes_contract(Backend& files, file_path root, Driver drive) {
           std::string_view{stored.get(), stored.size()}
             == content + std::string(end - unit, '\0'),
           "write_zeroes changed bytes outside its zeros");
-        // The handle stays usable after either answer.
         take(co_await drive(opened->write(file_position{end}, bytes(content))));
         require(
           take(co_await drive(opened->size())) == end + unit,

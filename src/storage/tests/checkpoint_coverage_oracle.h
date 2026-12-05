@@ -9,12 +9,9 @@
 
 namespace kwaque::storage::testing {
 
-// What a test driver saw of the PREPAREs it caused, from its own inputs and
-// the receipts it was handed: where each ends in the WAL, the segment it
-// names and where its block ends in that segment's data file. No engine
-// cursor, pin table or scan supplies these. After a checkpoint drops the WAL
-// below its cutoff, every PREPARE below it must still be accounted for by
-// something durable, and this says which one is not.
+// What a driver saw of the PREPAREs it caused, from its own inputs and
+// receipts: after a checkpoint drops the WAL below its cutoff, says which
+// PREPARE below it nothing durable accounts for.
 class checkpoint_coverage_oracle final {
 public:
     struct prepare final {

@@ -14,6 +14,8 @@
 "role"
 "mount_marker"
 "metadata_alignment_bytes"
+"wal_file_bytes"
+"wal_retained_files"
 "metadata"
 "ring_size"
 "journal_file_bytes"

@@ -19,8 +19,7 @@ using namespace kwaque::runtime;
 std::uint64_t ticks = 0;
 monotonic_time tick() noexcept { return monotonic_time{ticks}; }
 
-// Operations are kept in the order they started. The oldest one's start is
-// a read, and the stamp is written only when the oldest one changes.
+// Operations are kept in the order they started.
 TEST(FileFlightTest, TheOldestOperationInFlightIsARead) {
     std::atomic<std::uint64_t> stamp{7};
     file_flight flight{{tick, &stamp}};
@@ -35,12 +34,10 @@ TEST(FileFlightTest, TheOldestOperationInFlightIsARead) {
     ticks = 300;
     std::optional<file_flight::entry> third{std::in_place, &flight};
     EXPECT_EQ(flight.oldest(), monotonic_time{100});
-    // One that is not the oldest ends: nothing is written.
     stamp.store(1);
     second.reset();
     EXPECT_EQ(stamp.load(), 1U);
     EXPECT_EQ(flight.oldest(), monotonic_time{100});
-    // The oldest ends: the next oldest is.
     first.reset();
     EXPECT_EQ(flight.oldest(), monotonic_time{300});
     EXPECT_EQ(stamp.load(), 300U);
@@ -49,7 +46,6 @@ TEST(FileFlightTest, TheOldestOperationInFlightIsARead) {
     EXPECT_EQ(stamp.load(), no_file_operation_in_flight);
 }
 
-// A token moves with its operation and keeps its place.
 TEST(FileFlightTest, AMovedTokenKeepsItsPlace) {
     std::atomic<std::uint64_t> stamp{0};
     file_flight flight{{tick, &stamp}};
@@ -83,8 +79,6 @@ TEST(FileFlightTest, AMovedTokenKeepsItsPlace) {
     EXPECT_EQ(statistics.snapshot().completed, 3U);
 }
 
-// Each watched device's operations are kept apart, by the root its files
-// are under.
 TEST(FileFlightTest, DevicesAreKeptApartByTheirRoots) {
     file_flights flights;
     ASSERT_TRUE(flights.watch("/data/a", {tick, nullptr}).has_value());
@@ -119,8 +113,7 @@ TEST(FileFlightTest, DevicesAreKeptApartByTheirRoots) {
     EXPECT_EQ(ninth.error().code(), kwaque::errc::resource_exhausted);
 }
 
-// The stamps of every shard are read by one scan, which finds the
-// operation that has been in flight for longest past a threshold.
+// The stamps of every shard are read by one scan.
 TEST(StallWatchTest, TheOldestStampPastTheThresholdIsFound) {
     stall_stamps stamps{3};
     EXPECT_EQ(stamps.shards(), 3U);
@@ -129,13 +122,11 @@ TEST(StallWatchTest, TheOldestStampPastTheThresholdIsFound) {
     EXPECT_FALSE(stamps.oldest_past(1'000, 10).has_value());
     stamps.at(1, 2)->store(900);
     stamps.at(2, 7)->store(400);
-    // Exactly the threshold is not past it.
     EXPECT_FALSE(stamps.oldest_past(1'000, 600).has_value());
     const auto found = stamps.oldest_past(1'000, 599);
     ASSERT_TRUE(found.has_value());
     EXPECT_EQ(*found, (stalled_operation{2, 7, 600}));
     EXPECT_EQ(stamps.oldest_past(1'000, 50), (stalled_operation{2, 7, 600}));
-    // A stamp from after the reading is no age at all.
     stamps.at(2, 7)->store(2'000);
     EXPECT_EQ(stamps.oldest_past(1'000, 50), (stalled_operation{1, 2, 100}));
     // A flight writes its stamp, and clears it when it has none left.

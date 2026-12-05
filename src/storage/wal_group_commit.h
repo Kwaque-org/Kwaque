@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/timer.h"
 #include "src/storage/wal_writer.h"
 
@@ -96,9 +97,7 @@ struct wal_commit_node final : runtime::shard_affine {
       std::uint32_t,
       runtime::monotonic_time);
     ~wal_commit_node();
-    // Result storage and promise state are admitted before writer acceptance.
-    // Results never point back to the node/promise, avoiding an ownership
-    // cycle.
+    // Admitted before writer acceptance; results never point back to the node.
     seastar::lw_shared_ptr<wal_commit_result_state> result;
     seastar::shared_promise<wal_commit_result> durable;
     std::optional<wal_submission> submission;
@@ -188,14 +187,15 @@ private:
         auto holder = node->result->lifetime->observer_work.hold();
         runtime::first_failure reason;
         seastar::abort_source peer_abort, timer_abort;
-        // Install fallible subscription storage before creating the native
-        // peer.
-        auto subscription = caller.subscribe([&reason, &peer_abort] noexcept {
-            reason.observe(
-              runtime::operation_error{
-                errc::aborted, runtime::operation_kind::timer});
-            peer_abort.request_abort();
-        });
+        auto subscription = runtime::subscribe(
+          caller,
+          [&reason,
+           &peer_abort](const std::optional<std::exception_ptr>&) noexcept {
+              reason.observe(
+                runtime::operation_error{
+                  errc::aborted, runtime::operation_kind::timer});
+              peer_abort.request_abort();
+          });
         if (!subscription) {
             reason.observe(
               runtime::operation_error{
@@ -228,10 +228,8 @@ private:
     detail::wal_commit_node_ptr node_;
 };
 
-// A cohort node and the writer's admission for one later submission, taken
-// synchronously before the caller commits irreversibly (e.g. freezing target
-// positions). Consuming it can then fail only for a terminal owner state.
-// Dropping it releases both without effect.
+// A node and the writer's admission for one later submission, taken before
+// the caller commits irreversibly; dropping it releases both.
 class wal_commit_admission final {
 public:
     wal_commit_admission(wal_commit_admission&&) noexcept = default;
@@ -282,12 +280,9 @@ private:
     runtime::monotonic_time deadline_{};
 };
 
-// A shard-local cohort owner. Submission and capture use the same file
-// lifetime; providers outlive joined close. It owns write observers and
-// batching. start() runs the single automatic barrier consumer. close() forces
-// every accepted cohort, joins observers and unregisters this owner before the
-// writer may close its file. Providers outlive close; results may outlive
-// providers.
+// A shard-local cohort owner. close() forces every accepted cohort, joins
+// observers and unregisters before the writer may close its file. Providers
+// outlive close; results may outlive providers.
 class wal_group_commit final : public runtime::shard_affine {
 public:
     template<runtime::file_system_backend Backend, typename Owner>
@@ -415,7 +410,6 @@ public:
           !admission.node_ || admission.node_->result->lifetime != lifetime_
           || offered.size() == 0 || offered.size() > admission.node_->members)
             return reject_submission(error(errc::wrong_context));
-        // A frozen membership may be smaller than the admitted one.
         admission.node_->members = static_cast<std::uint32_t>(offered.size());
         try {
             return submit_owned<Clock>(
@@ -450,9 +444,8 @@ public:
           &timer, sleep_function<Timer>, Clock::now, operations_.hold());
     }
 
-    // Bind startup-held capabilities. No environment task is spawned during
-    // drain, and a timer-service abort removes batching delay without aborting
-    // the writer.
+    // Binds startup-held capabilities. A timer-service abort removes the
+    // batching delay without aborting the writer.
     template<runtime::monotonic_clock Clock, runtime::timer_service Timer>
     [[nodiscard]] runtime::result<void> start(Timer& timer) {
         assert_current();
@@ -530,9 +523,7 @@ public:
 
     void force() noexcept;
     void request_stop() noexcept;
-    // Start or join the same captured operation without creating another I/O
-    // path. Completion is observed through the admitted tickets. A completed
-    // same-owner capture is reusable without another barrier.
+    // Starts or joins the same captured operation; no second I/O path.
     template<runtime::file_system_backend Backend, typename Owner>
     [[nodiscard]] runtime::result<void>
     flush(wal_writer<Backend, Owner>& writer, wal_flush_capture capture) {
@@ -557,7 +548,6 @@ public:
     // Up to eight concurrent callers join the same close. Further pending
     // interests reject; calls after completion return the cached outcome.
     [[nodiscard]] seastar::future<runtime::result<void>> close();
-    // The member and byte bounds this owner submits one group under.
     [[nodiscard]] wal_submission_limits submission_limits() const noexcept {
         return {
           std::min(config_.maximum_members, maximum_wal_group_members),
@@ -565,7 +555,7 @@ public:
     }
     [[nodiscard]] std::size_t queued_groups() const noexcept;
     [[nodiscard]] std::uint32_t retained_groups() const noexcept;
-    // The budget that funds this owner.
+    [[nodiscard]] runtime::result<byte_count> group_charge() const;
     [[nodiscard]] const workload_budget& budget() const noexcept {
         assert_current();
         return budget_;

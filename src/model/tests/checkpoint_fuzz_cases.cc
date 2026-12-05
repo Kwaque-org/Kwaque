@@ -71,7 +71,7 @@ constexpr errc construction_error(unsigned flags, bool duplicate) noexcept {
 }
 
 // Reject deliberately incorrect observations even when the production codec
-// is correct, so the oracle cannot silently lose its fault checks again.
+// is correct, so the oracle cannot silently lose its fault checks.
 static_assert(!matches_decode(errc::success, errc::success, 8, 0, true));
 static_assert(!matches_decode(errc::success, errc::success, 64, 0, true));
 static_assert(!matches_decode(errc::aborted, errc::success, 16, 0, true));

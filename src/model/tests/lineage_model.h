@@ -37,9 +37,8 @@ struct lineage_edge final {
 
 class lineage_model;
 
-// Small owning position snapshot for the model. Construction checks topic,
-// count and strict RangeID order only; it does not certify topology or prior
-// processing. Scalar copies are independent; no storage or wire codec is used.
+// Small owning position snapshot. Construction checks topic, count and strict
+// RangeID order only; it does not certify topology or prior processing.
 class lineage_frontier final {
 public:
     [[nodiscard]] static result<lineage_frontier>
@@ -64,13 +63,8 @@ private:
 };
 
 // Immutable, self-contained test view of one complete committed history.
-// The caps include historical ranges/edges. Construction checks one full-space
-// root, reachability, cycles, known seals and reciprocal split/merge geometry.
-// All work is synchronous and bounded: at most 16^3 closure steps and fixed
-// arrays below 8 KiB. No allocation, reactor, external lifetime, cancellation
-// source or mutable completion ledger is involved.
-// Borrowed fact views require a stable, unchanged owner; copies own their
-// facts.
+// Construction checks one full-space root, reachability, cycles, known seals
+// and reciprocal split/merge geometry. All work is synchronous and bounded.
 class lineage_model final {
 public:
     [[nodiscard]] static result<lineage_model> make(
@@ -91,40 +85,27 @@ public:
     [[nodiscard]] result<bool>
     precedes(range_id ancestor, range_id descendant) const noexcept;
 
-    // Topology validity is separate from structural construction and from
-    // advancement. Require topic membership, full coverage, a transitive
-    // antichain and positions within known seals. Unknown unsealed ends do
-    // not invent a high-watermark; logical holes remain valid positions.
+    // Require topic membership, full coverage, a transitive antichain and
+    // positions within known seals. Logical holes remain valid positions.
     [[nodiscard]] result<void>
     validate_frontier(const lineage_frontier& frontier) const noexcept;
 
     // Advance one present range monotonically, leaving every sibling intact.
-    // An equal position is a no-op. This models a supplied read boundary; it
-    // does not prove that records were processed or authorize consumption.
+    // An equal position is a no-op.
     [[nodiscard]] result<lineage_frontier> advance(
       const lineage_frontier& before, range_cursor position) const noexcept;
 
     // Accept equality or exactly one elementary action: advance one existing
     // cursor, perform one enabled split, or perform one enabled merge. Both
-    // snapshots must be topology-valid. This is not a general progress order:
-    // combined updates, traversal over several edges and topology replacement
-    // with already-advanced children reject. Existing transition gates decide
-    // readiness, and equality with their full result protects siblings.
+    // snapshots must be topology-valid.
     [[nodiscard]] result<void> validate_advance(
       const lineage_frontier& before,
       const lineage_frontier& after) const noexcept;
 
-    // Check the supplied frontier's topic, membership, coverage, transitive
-    // ancestry and known-end bounds before applying the selected transition.
     // Split replaces one parent exactly at its seal with both children at zero.
     // Merge names the successor and requires both distinct parents at their
-    // own seals. A partial/absent parent never counts as complete. Sealed
-    // terminal leaves remain in the snapshot.
-    //
-    // After frontier admission, an incomplete predecessor returns unavailable;
-    // an absent selected parent returns not_found. Invalid inputs reject.
-    // Replacement uses private fixed storage; every result leaves before
-    // untouched. The supplied ceiling can only narrow the 16-cursor cap.
+    // own seals. An incomplete predecessor returns unavailable; an absent
+    // selected parent returns not_found. Every result leaves before untouched.
     [[nodiscard]] result<lineage_frontier> split(
       const lineage_frontier& before,
       range_id parent,

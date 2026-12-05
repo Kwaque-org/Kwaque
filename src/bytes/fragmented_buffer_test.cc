@@ -44,8 +44,7 @@ fragment_type borrowed_fragment(std::span<char> bytes) {
       bytes.data(), bytes.size(), seastar::deleter{});
 }
 
-// Builds a buffer with an exact fragmentation pattern so tests can pin
-// behaviour to fragment boundaries rather than to whatever the builder chose.
+// Builds a buffer with an exact fragmentation pattern.
 fragmented_buffer fragmented(std::initializer_list<std::string_view> parts) {
     std::vector<fragment_type> fragments;
     fragments.reserve(parts.size());
@@ -104,8 +103,7 @@ TEST(FragmentedBuffer, EmptyAndSingleFragmentShapes) {
     EXPECT_EQ(single.fragment_count(), 1U);
     EXPECT_TRUE(single.content_equals("hello"));
 
-    // Empty donations never become links, so the canonical empty
-    // representation has no fragments at all.
+    // Empty donations never become links.
     auto sparse = fragmented({"", "ab", "", "c", ""});
     EXPECT_EQ(sparse.fragment_count(), 2U);
     EXPECT_EQ(sparse.size().value(), 3U);
@@ -136,7 +134,6 @@ TEST(FragmentedBuffer, MoveTransfersOwnershipAndClearsSource) {
     assigned = std::move(moved);
     EXPECT_EQ(assigned.size().value(), 5U);
     EXPECT_EQ(assigned.fragment_at(0)->data(), first);
-    // Move assignment provides the same canonical source state.
     // NOLINTBEGIN(bugprone-use-after-move)
     EXPECT_TRUE(moved.empty());
     EXPECT_EQ(moved.size().value(), 0U);
@@ -166,8 +163,7 @@ TEST(FragmentedBuffer, MoveAssignmentInvalidatesBothScatterPresentations) {
     EXPECT_FALSE(
       destination.export_scatter(1, byte_count{5}, source_cursor).has_value());
 
-    // A moved-from buffer is still a live object; neither its empty state nor
-    // a replacement presentation can make its old cursor valid again.
+    // A moved-from buffer cannot make its old cursor valid again.
     // NOLINTBEGIN(bugprone-use-after-move)
     EXPECT_FALSE(
       source.export_scatter(1, byte_count{5}, source_cursor).has_value());
@@ -264,8 +260,7 @@ TEST(FragmentedBuffer, PresentationExhaustionNeverWrapsOrTransfersIdentity) {
     EXPECT_FALSE(buffer.export_scatter(1, byte_count{5}, fresh).has_value());
     EXPECT_TRUE(buffer.content_equals("12345"));
 
-    // A new owner has its own presentation space. Its exhausted source keeps
-    // rejecting cursors after move construction and subsequent replacement.
+    // A new owner has its own presentation space.
     auto new_owner = std::move(buffer);
     ASSERT_TRUE(new_owner.export_scatter(1, byte_count{5}, fresh).has_value());
     // NOLINTBEGIN(bugprone-use-after-move)
@@ -376,7 +371,7 @@ TEST(FragmentedBuffer, WarmShareAllocatesOneDescriptorBlock) {
         auto source = fragmented_buffer::copy_from_fragments(fragments);
         ASSERT_TRUE(source.has_value());
         // Match steady-state sharing: the first share establishes the native
-        // reference counts, independently of descriptor storage allocation.
+        // reference counts.
         auto first_share = source->share();
         const auto before = seastar::memory::stats().mallocs();
         auto shared = source->share();
@@ -476,9 +471,6 @@ TEST(FragmentedBuffer, CopyIsDeepAndIndependent) {
     EXPECT_TRUE(large_source->content_equals(chunked));
 }
 
-// Walks a four-fragment buffer down to empty one trim at a time, checking the
-// fragment count, total size, and boundary fragment after each step, then that
-// underflow past an exhausted buffer is a typed failure.
 TEST(FragmentedBuffer, TrimSequenceAcrossFourFragments) {
     auto buffer = fragmented({"0123", "456789", "abcdefgh", "ijklmnopqr"});
     EXPECT_EQ(buffer.fragment_count(), 4U);
@@ -561,7 +553,6 @@ TEST(FragmentedBuffer, ScatterExportRespectsCapAndResumes) {
           std::string_view((*batch)[1].data, (*batch)[1].size), "goodbye");
         EXPECT_EQ(
           std::string_view((*batch)[2].data, (*batch)[2].size), "hello again");
-        // Exported vectors borrow the buffer's storage; nothing was copied.
         EXPECT_EQ((*batch)[0].data, buffer.fragment_at(0)->data());
     }
 
@@ -646,8 +637,7 @@ TEST(FragmentedBuffer, ScatterExportRespectsByteCapInsideFragments) {
     auto buffer = fragmented({"abcde", "fghij", "klmno"});
     const std::string whole = "abcdefghijklmno";
 
-    // Exercise one byte below, exactly at, and one byte above a fragment
-    // boundary. Enough vector slots are supplied so only the byte budget binds.
+    // One byte below, exactly at, and one byte above a fragment boundary.
     for (const std::uint64_t byte_cap : {4U, 5U, 6U}) {
         std::array<scatter_segment, 4> vectors{};
         scatter_cursor cursor;
@@ -764,8 +754,7 @@ TEST(FragmentedBuffer, LinearizationIsExplicitAndBounded) {
 TEST(FragmentedBuffer, CopyToPacketPreservesPublishedImmutability) {
     auto buffer = fragmented({"abcd", "efgh"});
     const auto expected_bytes = buffer.size().value();
-    // A share taken beforehand keeps its own claim, so handing the fragments to
-    // the transfer type must not invalidate it.
+    // A share taken beforehand keeps its claim through the transfer.
     auto retained = buffer.share();
 
     auto transferred = buffer.copy_to_packet();
@@ -838,9 +827,7 @@ TEST(BufferBuilder, RejectsInvalidConfigurationAndUseAfterFinish) {
 
     EXPECT_TRUE(fragmented_buffer_builder_config{}.validate().has_value());
 
-    // Lowering the fragment ceiling is coherent on its own. The packing
-    // threshold is not part of the configuration, so there is no second field
-    // that has to be kept in step with it.
+    // Lowering the fragment ceiling is coherent on its own.
     fragmented_buffer_builder_config lowered;
     lowered.initial_fragment_bytes = byte_count{16};
     lowered.max_fragment_bytes = byte_count{64};
@@ -887,7 +874,6 @@ TEST(BufferBuilder, MoveTransfersStateAndLeavesSourceFinished) {
 
     fragmented_buffer_builder assigned;
     assigned = std::move(moved);
-    // Move assignment provides the same canonical source state.
     // NOLINTBEGIN(bugprone-use-after-move)
     EXPECT_TRUE(moved.empty());
     EXPECT_EQ(moved.size().value(), 0U);
@@ -928,8 +914,8 @@ TEST(BufferBuilder, TinyAppendsReuseTheTailInsteadOfGrowingLinks) {
       (std::vector<std::size_t>{16, 32, 48, 64, 40}));
     EXPECT_EQ(contents(*published), std::string(200, 'x'));
 
-    // Tiny owned fragments follow the same bounded packing policy even when
-    // the builder starts without a tail allocation.
+    // Tiny owned fragments follow the same packing policy without a tail
+    // allocation.
     fragmented_buffer_builder donated_builder{config};
     for (std::size_t index = 0; index < 200; ++index) {
         ASSERT_TRUE(
@@ -943,13 +929,11 @@ TEST(BufferBuilder, TinyAppendsReuseTheTailInsteadOfGrowingLinks) {
     EXPECT_EQ(contents(*donated), std::string(200, 'x'));
 
     // Published donations preserve ownership when there is no mutable tail.
-    // Tiny copied appends above still use bounded growth and packing.
     fragmented_buffer_builder buffered_builder{config};
     for (std::size_t index = 0; index < 200; ++index) {
         auto source = fragmented({"x"});
         ASSERT_TRUE(
           buffered_builder.append_buffer(std::move(source)).has_value());
-        // append_buffer consumes and empties every published source.
         // NOLINTNEXTLINE(bugprone-use-after-move)
         EXPECT_TRUE(source.empty());
     }
@@ -972,9 +956,7 @@ TEST(BufferBuilder, LongAppendSplitsAtTheFragmentCeiling) {
     ASSERT_TRUE(published.has_value());
     EXPECT_EQ(published->size().value(), 70U);
     EXPECT_EQ(contents(*published), payload);
-    // No allocation exceeds the ceiling even for one long append. A large
-    // request starts at the ceiling rather than the initial size, so it does
-    // not pay for the geometric ramp.
+    // No allocation exceeds the ceiling; a large request starts at the ceiling.
     for (const auto fragment : *published) {
         EXPECT_LE(fragment.size(), 16U);
     }
@@ -984,8 +966,7 @@ TEST(BufferBuilder, LongAppendSplitsAtTheFragmentCeiling) {
 }
 
 TEST(BufferBuilder, ExternalFragmentsAreFrozenThenPackedOrLinked) {
-    // Fragments large enough that the packing threshold, not tail capacity, is
-    // what decides each case below.
+    // Fragments large enough that the packing threshold decides each case.
     constexpr std::uint64_t ceiling = 8192;
     fragmented_buffer_builder_config config;
     config.initial_fragment_bytes = byte_count{ceiling};
@@ -999,8 +980,7 @@ TEST(BufferBuilder, ExternalFragmentsAreFrozenThenPackedOrLinked) {
     ASSERT_TRUE(builder.append_fragment_copy(fragment_of("tiny")).has_value());
     EXPECT_EQ(builder.fragment_count(), 1U);
 
-    // Above the threshold: copied once into frozen backing and linked, even
-    // though it would have fitted the tail.
+    // Above the threshold: copied once and linked, though it fit the tail.
     const std::string large(
       fragmented_buffer_builder::pack_copy_threshold.value() + 1, 'L');
     ASSERT_LT(large.size(), ceiling - 8);
@@ -1010,7 +990,7 @@ TEST(BufferBuilder, ExternalFragmentsAreFrozenThenPackedOrLinked) {
     EXPECT_EQ(builder.fragment_count(), 2U);
 
     // Below the threshold with no spare capacity: open a bounded growth tail
-    // and copy instead of creating an exact-size link for every tiny donation.
+    // and copy.
     auto spill = fragment_of("spill");
     const auto* spill_backing = spill.get();
     ASSERT_TRUE(builder.append_fragment_copy(spill).has_value());
@@ -1020,8 +1000,7 @@ TEST(BufferBuilder, ExternalFragmentsAreFrozenThenPackedOrLinked) {
     ASSERT_TRUE(published.has_value());
     EXPECT_EQ(contents(*published), "headtiny" + large + "spill");
     EXPECT_EQ(published->fragment_count(), 3U);
-    // Neither linked nor packed external storage remains writable through the
-    // caller's original aliases.
+    // No external storage stays writable through the caller's aliases.
     EXPECT_NE(published->fragment_at(1)->data(), backing);
     EXPECT_NE(published->fragment_at(2)->data(), spill_backing);
     // Sealing the tail exposes only the bytes that were written.
@@ -1182,7 +1161,6 @@ TEST(BufferBuilder, AppendBufferSplicesAndEmptiesTheSource) {
     auto donated = fragmented({"second", "third"});
     const auto donated_size = donated.size().value();
     ASSERT_TRUE(builder.append_buffer(std::move(donated)).has_value());
-    // append_buffer consumes and empties the published source.
     // NOLINTBEGIN(bugprone-use-after-move)
     EXPECT_TRUE(donated.empty());
     EXPECT_EQ(donated.fragment_count(), 0U);
@@ -1205,7 +1183,6 @@ TEST(BufferBuilder, AppendBufferSplicesAndEmptiesTheSource) {
     const auto* backing = frozen->fragment_at(0)->data();
     ASSERT_TRUE(
       zero_copy_builder.append_buffer(std::move(*frozen)).has_value());
-    // The move contract explicitly canonicalizes the donated source.
     // NOLINTBEGIN(bugprone-use-after-move)
     EXPECT_TRUE(frozen->empty());
     EXPECT_EQ(frozen->fragment_count(), 0U);
@@ -1299,7 +1276,6 @@ TEST(BufferBuilder, SplicePacksOnlyOneBoundedPrefixIntoExistingTail) {
     const auto* third = input.fragment_at(2)->data();
     const auto* fourth = input.fragment_at(3)->data();
     ASSERT_TRUE(builder.append_buffer(std::move(input)));
-    // Successful splicing guarantees an empty donor.
     // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_TRUE(input.empty());
     auto output = builder.finish();
@@ -1368,7 +1344,6 @@ TEST(BufferBuilder, SplicePreparationFailurePreservesBothOwners) {
         } else {
             EXPECT_FALSE(failed);
             ASSERT_TRUE(appended.has_value() && appended->has_value());
-            // Successful splicing guarantees an empty donor.
             // NOLINTNEXTLINE(bugprone-use-after-move)
             EXPECT_TRUE(donor.empty());
             EXPECT_TRUE(builder.finish()->content_equals("12345678abcd"));
@@ -1416,7 +1391,7 @@ TEST(BufferBuilder, EnforcesTotalBytesFragmentCountAndReserveBounds) {
     EXPECT_EQ(builder.fragment_count(), 2U);
 
     // A third fragment would exceed max_fragments; the append is rejected and
-    // leaves exactly the content that preceded it.
+    // leaves the content unchanged.
     const auto capped = builder.append(std::string_view{"i"});
     ASSERT_FALSE(capped.has_value());
     EXPECT_EQ(capped.error(), make_error_code(errc::resource_exhausted));
@@ -1443,8 +1418,8 @@ TEST(BufferBuilder, EnforcesTotalBytesFragmentCountAndReserveBounds) {
     fragmented_buffer_builder_config retained_config;
     retained_config.initial_fragment_bytes = byte_count{16};
     retained_config.max_fragment_bytes = byte_count{16};
-    // The second logical byte is within max_total_bytes, but satisfying it
-    // would retain a second 16-byte allocation and exceed the backing cap.
+    // Within max_total_bytes, but a second 16-byte allocation passes the
+    // backing cap.
     retained_config.max_total_bytes = byte_count{17};
     retained_config.max_retained_bytes = byte_count{17};
     fragmented_buffer_builder retained_builder{retained_config};

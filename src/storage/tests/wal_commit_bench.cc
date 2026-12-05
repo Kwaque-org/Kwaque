@@ -126,8 +126,8 @@ std::array<char, 33> hex_digest(codec::content_digest digest) {
     return result;
 }
 
-// How the saturation search steps its offered rate. Each value is the default
-// unless the environment sets a whole number within its bound.
+// Each value is the default unless the environment sets a whole number
+// within its bound.
 struct saturation_plan final {
     // Requests a second at the first step, and what a first pass adds.
     std::uint64_t first_rate, increment;
@@ -209,10 +209,8 @@ struct wal_commit_bench {
         require(
           !preallocate || Profile != arrival_profile::rotation,
           "rotation uses growing files");
-        // The writer zero-writes a window covering every measured write before
-        // measurement and makes small cohorts durable by synchronized writes,
-        // so a cohort needs no flush unless one of its writes was ordinary.
-        // It replaces the fallocated setup extent for this owner.
+        // The writer makes small cohorts durable by synchronized writes, so a
+        // cohort needs no flush unless one of its writes was ordinary.
         const bool zero_written = std::getenv("KWAQUE_WAL_ZERO_WRITTEN")
                                   != nullptr;
         require(
@@ -258,9 +256,12 @@ struct wal_commit_bench {
                       charge};
                     auto writer_config = wal_writer_contract::configuration();
                     writer_config.capacity_bytes = byte_count{128_MiB};
-                    if (zero_written)
+                    if (zero_written) {
                         writer_config.preallocation_bytes = byte_count{
                           zero_window};
+                        writer_config.retained_files
+                          = minimum_retained_wal_files;
+                    }
                     writer_config.children.working_bytes = byte_count{16_MiB};
                     co_await wal_append_contract::with_writer(
                       files,
@@ -620,9 +621,6 @@ struct wal_commit_bench {
                                               take(groups->flush(
                                                 writer, *capture));
                                               if (aggregate) {
-                                                  // One joined cohort observer,
-                                                  // no per-request timing
-                                                  // coroutine.
                                                   auto complete = co_await take(
                                                     aggregate_tickets.back()
                                                       ->observe());
@@ -830,8 +828,6 @@ struct wal_commit_bench {
                                         ? stats.flush_calls <= count / window
                                         : stats.flush_calls == count / window),
                                 "fixed pair changed work or barrier count");
-                          // Only an ordinary write needs a flush: all-
-                          // synchronized work flushes never.
                           require(
                             !zero_written
                               || (stats.synchronized_writes <= stats.write_calls
@@ -839,12 +835,8 @@ struct wal_commit_bench {
                                         != stats.write_calls
                                       || stats.flush_calls == 0)),
                             "zero-written flush rule broken");
-                          // A zero-written run flushes only for an ordinary
-                          // write, over blocks written before; with none, its
-                          // cohorts were durable when their synchronized
-                          // writes completed. A fallocated setup extent takes
-                          // first writes, and the default profile grows the
-                          // file.
+                          // A fallocated setup extent takes first writes, and
+                          // the default profile grows the file.
                           const auto barrier
                             = zero_written
                                 ? stats.flush_calls != 0
@@ -905,15 +897,11 @@ struct wal_commit_bench {
                               auto file = take(co_await files.open(path, {}));
                               runtime::first_failure checked;
                               try {
-                                  // Each file's header ends at 8 KiB, and
-                                  // each member is its own group, so it
-                                  // ends its write. Where its file's
-                                  // certified prefix ended when the group's
-                                  // encoding began depends on which barriers
-                                  // had completed: it is read back and held
-                                  // to its rule (a boundary between the data
-                                  // start and the PREPARE), and every other
-                                  // byte is compared exactly.
+                                  // Where its file's certified prefix
+                                  // ended depends on which barriers had
+                                  // completed: it is read back and held
+                                  // to its rule, and every other byte is
+                                  // compared exactly.
                                   auto stamp = take(
                                     co_await file.read(
                                       runtime::file_position{
@@ -1216,19 +1204,11 @@ struct wal_commit_bench {
 
     // Steps the rate at which one-request groups are offered to the
     // coordinator at its defaults until what it reports durable falls short
-    // of what was planned. A step holds one rate for a period: requests are
-    // offered at their planned instants and never wait for a result, and one
-    // behind its plan is offered at once. A step fails when more than a tenth
-    // of its planned requests are not reported durable by the end of its
-    // period and one further period, or when none is. A refused request is
-    // counted and is not achieved. A pass raises the rate by the increment,
-    // doubled for each pass before it, and the first failing step ends the
-    // search. The runner's time covers the whole search and is no result;
-    // every rate is from this case's own clock.
+    // of what was planned. A step fails when more than a tenth of its planned
+    // requests are not reported durable by the end of its period and one
+    // further period, or when none is.
     seastar::future<std::size_t> saturate() {
         const auto plan = saturation_plan::from_environment();
-        // The search grows one WAL file through ordinary writes, joins every
-        // result and observes nothing at the file.
         for (const char* profile :
              {"KWAQUE_WAL_AGGREGATE_TIMING",
               "KWAQUE_WAL_COHORT_FIXTURE",
@@ -1321,17 +1301,12 @@ struct wal_commit_bench {
                                  runtime::maximum_file_io_bytes})
                                 .value()
                                 .encoded_bytes();
-                          // The groups the file holds past its header. A step
-                          // that could outgrow it is not started, so the
-                          // writer never refuses one for room.
+                          // A step that could outgrow the file is not
+                          // started, so the writer never refuses one for room.
                           const std::uint64_t room
                             = (writer_config.capacity_bytes.value() - 8192)
                               / encoded_size.value();
                           // Offers are made outside a step, this many ahead.
-                          // A refusal before the writer is entered leaves its
-                          // offer whole for the next arrival, so only an
-                          // acceptance uses one up; a step that accepts more
-                          // than were ready makes the next in line.
                           constexpr std::size_t ahead = 128;
                           std::array<std::optional<wal_group>, ahead> offers{};
                           std::array<std::optional<workload_reservation>, ahead>
@@ -1359,8 +1334,6 @@ struct wal_commit_bench {
                                   expected.target_data_start));
                           };
                           std::unique_ptr<wal_group_commit> groups;
-                          // The coordinator's own defaults, which the
-                          // default_paced case spells out.
                           const wal_group_commit_config cfg;
                           cohort_timer batching{timer, false};
                           auto submit = [&](wal_group& offer) {
@@ -1375,14 +1348,11 @@ struct wal_commit_bench {
                           };
                           step_counts step;
                           seastar::condition_variable settled;
-                          // Ends a wait for results at the step's deadline.
                           seastar::timer<> expiry{
                             [&settled] { settled.signal(); }};
-                          // Results not yet joined, oldest first. The
-                          // coordinator bounds how many are outstanding.
+                          // The coordinator bounds how many are outstanding.
                           std::deque<seastar::future<>> joining;
                           runtime::first_failure execution;
-                          // A failure is kept for the case; nothing escapes.
                           // What its request's preparation reserved stays
                           // held until the result is in.
                           auto observe =
@@ -1482,9 +1452,6 @@ struct wal_commit_bench {
                                           joining.pop_front();
                                       }
                                   }
-                                  // The rate is held for the whole period.
-                                  // What was accepted then has one further
-                                  // period to be reported.
                                   for (auto now = measurement_time();
                                        now < start + period;
                                        now = measurement_time())
@@ -1510,8 +1477,6 @@ struct wal_commit_bench {
                                     = wal_bench_support::reactor_io::now()
                                         .since(before);
                                   const auto completed = step.completed;
-                                  // A result that comes later is joined and
-                                  // not counted.
                                   if (step.settled != step.accepted)
                                       groups->force();
                                   while (!joining.empty()) {
@@ -1525,8 +1490,6 @@ struct wal_commit_bench {
                                       && step.settled == step.accepted
                                       && completed <= step.accepted,
                                     "saturation step lost count of a request");
-                                  // What the step calls durable was flushed
-                                  // by this shard inside the step.
                                   require(
                                     completed == 0 || io.flushes != 0,
                                     "saturation step completed with no flush "

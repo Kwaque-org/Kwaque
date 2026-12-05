@@ -22,13 +22,9 @@ class batch_decoder;
 } // namespace detail
 
 // Validated original submission: dense canonical record bytes, immutable
-// original context and the computed fingerprint. No assigned/global position
-// or physical placement is implied. Construction and decoding verify the full
-// original record stream and fingerprint before publishing this owner.
-// Borrows end on move/replacement/destruction. Moving or extracting records
+// original context and the computed fingerprint. Moving or extracting records
 // empties the donor's byte storage; its scalar metadata remains readable, but
-// consuming operations reject empty data. Reservations follow extracted/shared
-// byte owners.
+// consuming operations reject empty data.
 class submitted_batch final {
 public:
     submitted_batch(const submitted_batch&) = delete;
@@ -44,9 +40,7 @@ public:
         return fingerprint_;
     }
     [[nodiscard]] item_count header_count() const noexcept { return headers_; }
-    // The latest record time these bytes hold: the maximum over their records
-    // of the timestamp base plus the record's delta. Derived, never on the
-    // wire.
+    // The latest record time these bytes hold. Derived, never on the wire.
     [[nodiscard]] runtime::wall_time max_record_time() const noexcept {
         return max_record_time_;
     }
@@ -83,17 +77,12 @@ private:
 
 // Validated dense or sparse data with its original logical coverage. Retained
 // count describes these bytes; the original count/span/timestamp base and
-// fingerprint continue to describe the original submission. A sparse persisted
-// decode cannot recompute missing original content; its result reports that
-// distinction separately. Assignment is not
-// a durability/ACK proof and supplies no physical placement or broker counter.
-// Borrows/extraction have the same lifetime and reservation rules as
-// submission.
+// fingerprint continue to describe the original submission. Assignment is not
+// a durability/ACK proof.
 class assigned_batch final {
 public:
     // Pure checked transfer: no allocation, sharing, hashing or byte rewrite.
-    // expected_binding is independently pinned original append context. A
-    // rejection leaves the donor intact; successful transfer consumes it.
+    // A rejection leaves the donor intact; successful transfer consumes it.
     [[nodiscard]] static result<assigned_batch> assign(
       submitted_batch&& submitted,
       range_logical_end base,

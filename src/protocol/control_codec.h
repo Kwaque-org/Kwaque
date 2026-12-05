@@ -18,25 +18,18 @@ struct decoded_control final {
 };
 
 // Consume one of the four concrete owning control aggregates, validate its
-// domains and ordered sets, and retain its actual admitted string/vector
-// capacities. No generated objects are constructed. Transfer precedes the
-// first await (native frame-allocation failure precedes transfer). Failure
-// joins bounded teardown. memory excludes other live/native/frame costs, but
-// not this donor; success returns the same value/residual pair as decoding.
+// domains and ordered sets, and retain its admitted capacities. Transfer
+// precedes the first await; failure joins bounded teardown.
 [[nodiscard]] seastar::future<codec::result<decoded_control>> make_control(
   control_data&&,
   codec::decode_budget memory,
   codec::cooperative_work&,
   codec::field_context = {});
 
-// Borrow a validated, unmoved owner exclusively through completion. Rechecks
-// narrowed limits, capacities and UTF-8 before generated allocation. Writers
-// emit sorted packed advertisements and drop received unknown fields; bytes
-// are not a canonical identity. other_live excludes this input's storage and
-// all generated/output staging; opaque native/frame costs are already covered.
-// Includes the input, fresh generated state, contiguous serialization and
-// immutable publication overlap in parent_remaining. Native exceptions and
-// cancellation join cleanup before returning; the input remains unchanged.
+// Borrow a validated, unmoved owner exclusively through completion. Writers
+// emit sorted packed advertisements and drop received unknown fields; bytes are
+// not a canonical identity. Native exceptions and cancellation join cleanup
+// before returning; the input remains unchanged.
 [[nodiscard]] seastar::future<codec::result<bytes::fragmented_buffer>>
 encode_control(
   const control&,
@@ -54,25 +47,16 @@ void encode_control(
   codec::field_context = {}) = delete;
 
 // Decode the exact complete remaining payload under an independently selected
-// control kind. Raw kinds reject without a trial parse. Reserve this parser's
-// backing/descriptors once with reserve_decode_input; memory is the residual
-// after that and verified native/coroutine frame reservations. work, abort and
-// input remain alive, unmoved and exclusively accessed until completion.
-// context.origin names byte zero of the supplied parser, including any prefix
-// already consumed by the caller.
+// control kind; raw kinds reject without a trial parse. Reserve this parser
+// once with reserve_decode_input. work, abort and input remain alive, unmoved
+// and exclusive until completion.
 //
-// Failure, exception or observed cancellation restores position/marks. Success
-// consumes the exact remaining extent after joined temporary cleanup and a
-// final poll. Native allocation exceptions propagate after teardown; returned
-// residuals retain only owning conversion storage, in addition to the caller's
-// original reservations. No generated objects or borrowed payload views escape.
+// Failure, exception or observed cancellation restores position/marks; success
+// consumes the exact remaining extent after joined cleanup and a final poll. No
+// generated objects or borrowed payload views escape.
 //
-// Expected IDs must be nonnil. Cluster/broker expectations apply to handshakes;
-// broker/topic to redirects; topic to errors with observed context.
-// Inapplicable expectations reject as invalid arguments. A discovery request
-// may omit its expected cluster; a supplied one is compared to the independent
-// cluster. Redirect ranges/epochs are observations, never cross-scope
-// comparisons.
+// Expected IDs must be nonnil; inapplicable expectations reject as invalid
+// arguments. A discovery request may omit its expected cluster.
 [[nodiscard]] seastar::future<codec::result<decoded_control>> decode_control(
   bytes::fragmented_buffer_parser& input,
   frame_kind expected_kind,

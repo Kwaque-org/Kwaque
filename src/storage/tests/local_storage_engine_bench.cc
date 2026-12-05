@@ -7,12 +7,14 @@
 #include "src/runtime/first_failure.h"
 #include "src/runtime/production/timer.h"
 #include "src/runtime/testing/test_directory.h"
+#include "src/storage/footer_format.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_engine.h"
 #include "src/storage/local_metadata.h"
 #include "src/storage/local_store_config.h"
 #include "src/storage/local_types.h"
 #include "src/storage/placement_statistics.h"
+#include "src/storage/retained_wal.h"
 #include "src/storage/retention.h"
 #include "src/storage/segment_lifecycle.h"
 #include "src/storage/segment_writer.h"
@@ -66,13 +68,9 @@
 #include <variant>
 #include <vector>
 
-// Appends through the engine, the product's composition of one shard's
-// storage, on native files: an open-loop stream of requests at a fixed
-// spacing to two segments, alone or with a seal, a removal or a refused
-// creation started beside it, on one data device or two, and at a fixed rate
-// until enough WAL barriers are durable for a tail. Each request's latency is
-// taken from the instant it was planned for. These cases are reported and
-// never paired: what runs beside the stream changes the work.
+// Appends through the engine on native files: an open-loop stream, alone or
+// beside a seal, removal or refused creation. Reported, never paired: what
+// runs beside changes the work.
 namespace kwaque::storage::testing::engine_append_bench {
 namespace {
 using store_contract::require;
@@ -91,26 +89,19 @@ constexpr bool timing_only = true;
 constexpr bool timing_only = false;
 #endif
 
-// The stream's segments by default, created first, and the most a run may
-// set; the one after them is what a seal, a removal or a refused creation
-// takes.
+// The stream's segments by default; the one after them is what runs beside.
 constexpr std::uint32_t stream_targets = 2;
 constexpr std::uint32_t maximum_stream_targets = 1024;
 // What runs beside the stream starts at the planned instant of this request.
 constexpr std::size_t beside_at = 128;
-// Every segment's records begin here, as its creation says.
 constexpr std::uint64_t first_logical = 100;
-// The histograms keep one-second intervals.
 constexpr std::uint64_t interval_ns = 1'000'000'000;
-// The stream's first request is planned this far ahead of the histograms'
-// making, so that it is not late for it.
+// The first request is planned this far ahead, so it is not late.
 constexpr std::uint64_t lead_ns = 1'000'000;
-// The sampler's part, each pool's share for this shard, as the engine's
-// contract hands it.
+// Each pool's share for this shard, as the engine's contract hands it.
 constexpr std::uint64_t pool_share = 1_GiB;
-// The third segment is filled to half of the 64 MiB its descriptor allows:
-// a seal or removal of a near-empty segment interferes little. Its children
-// are the composed cases' aligned ones, offered 16 at a time.
+// The third segment is filled to half its 64 MiB: a near-empty seal or removal
+// interferes little.
 constexpr std::size_t fill_payload = 128_KiB;
 constexpr std::uint32_t fill_requests = 256, fill_burst = 16;
 
@@ -137,28 +128,18 @@ struct case_shape final {
     bool exhausted{false};
     // Planned at its own spacing until enough WAL barriers are durable.
     bool fixed_rate{false};
-    // The bench owns the stream's segments as their owner of segments
-    // would: a request refused because its segment must roll is offered
-    // again to a successor made afresh, and the full segment is sealed
+    // A segment refused for a roll is followed by a fresh successor and sealed
     // beside the stream.
     bool rolling{false};
-    // Segments written at once: the stream's and one more. A creation that
-    // is refused for space needs the room for it, so that the share and
-    // not the bound on writable segments refuses it. A rolling stream's
-    // segments fill together, and each successor is made before its
-    // predecessor's seal ends.
+    // The stream's segments and one more; a refused creation needs the room.
     [[nodiscard]] std::uint32_t writable(std::uint32_t targets) const noexcept {
         if (rolling) return 2 * targets;
         return beside == beside_kind::none ? targets : targets + 1;
     }
 };
 
-// The most requests one stream plans: what its histograms hold, and what its
-// segments take. A request of the stream takes at most its child's units of
-// its segment's alignment and two more, for its block's envelope and its
-// group's footer; a sixteenth of the segment is kept for its header, the
-// root its seal writes and the requests in flight. A rolling stream's
-// segments are followed by others, so only its histograms bound it.
+// The most requests one stream plans: what its histograms hold and its
+// segments take; only the histograms bound a rolling stream.
 std::size_t request_bound(
   std::uint32_t targets,
   std::size_t payload,
@@ -173,7 +154,6 @@ std::size_t request_bound(
                        std::size_t{targets} * each);
 }
 
-// A whole number from the environment within its bound, or the default.
 std::uint64_t setting(
   const char* name,
   std::uint64_t fallback,
@@ -193,10 +173,8 @@ std::uint64_t setting(
     return value;
 }
 
-// What one block device did, from the counters the kernel keeps for it:
-// requests and bytes each way, and the cache flushes sent to it. They count
-// every process's I/O and what the filesystem writes for itself, which no
-// count of the shard's own sees, so a run reads them on a quiet machine.
+// One block device's kernel counters: they count every process's I/O, so a
+// run reads them on a quiet machine.
 struct block_io final {
     std::uint64_t reads{0}, read_bytes{0}, writes{0}, write_bytes{0},
       flushes{0};
@@ -231,49 +209,30 @@ struct block_io final {
     }
 };
 
-// What a case plans. The smoke tests run each case once in three builds:
-// the short streams' defaults keep them brief, and the fixed-rate case runs
-// to the 3,000 independent groups a tail needs, about 12 s at its spacing. A
-// measured run sets the sizes it wants.
+// What a case plans; the defaults keep smoke tests brief.
 struct plan final {
     std::size_t requests{0};
     std::uint64_t spacing_ns{0};
-    // The segments the stream goes to, and the encoded bytes of each
-    // request's one record, from 1 KiB to the 1 MiB a record may take: zero
-    // for the small fixture child.
+    // Each request's one record size; zero for the small fixture child.
     std::uint32_t targets{stream_targets};
     std::size_t payload{0};
-    // The append owner's placement threshold and hold. By default the
-    // engine contract's: every portion in its segment.
+    // Placement threshold and hold; by default the engine contract's.
     byte_count placement{}, hold{};
-    // The fixed-rate case plans until this many WAL barriers are durable.
     std::optional<std::uint64_t> groups;
-    // The WAL file and every segment's data file zero-written before the
-    // timed region, as recycled files would be, so that writes inside them
-    // overwrite and small ones go through a synchronized handle.
+    // Files zero-written before the timed region, as recycled files would be.
     bool synchronized{false};
-    // Of a synchronized run: segments made as new files are, with the
-    // writer's own zero-written window and extensions, rather than with a
-    // window that holds the whole stream.
+    // Synchronized only: segments made as new files are.
     bool fresh{false};
-    // The alignment of the WAL and of every segment: the engine contract's,
-    // or the device's.
     std::uint64_t alignment{0};
-    // The data bytes a segment of the stream holds before it must roll.
     std::uint64_t segment_bytes{0};
-    // The largest write the WAL and the segments make through their
-    // synchronized handles; zero keeps the engine contract's.
+    // The largest synchronized write; zero keeps the engine contract's.
     std::uint64_t synchronous_write{0};
-    // How long the store rests between its setup and the stream, so that a
-    // device still absorbing the files zero-written for the run does not
-    // stall it.
+    // Rest between setup and stream, so zero-writing does not stall it.
     std::uint64_t settle_ms{0};
-    // The block device whose counters the row gives for the interval.
     const char* block{nullptr};
     const char* data{nullptr};
     const char* second{nullptr};
 
-    // The requests one of the stream's segments takes, its first included.
     [[nodiscard]] std::size_t per_target() const noexcept {
         return (requests + targets - 1) / targets + 1;
     }
@@ -304,9 +263,7 @@ struct plan final {
           result.payload == 0 || result.payload >= 1_KiB,
           "KWAQUE_LOCAL_APPEND_STREAM_PAYLOAD_BYTES must be zero or from 1024 "
           "to 1048576");
-        // A rolling stream's segments are the product's: the WAL
-        // zero-written whole, each segment a new file with the writer's own
-        // window and extensions.
+        // A rolling stream's segments are the product's.
         result.synchronized = std::getenv("KWAQUE_LOCAL_APPEND_SYNCHRONIZED")
                                 != nullptr
                               || chosen.rolling;
@@ -324,7 +281,7 @@ struct plan final {
           "KWAQUE_LOCAL_APPEND_ALIGNMENT",
           segment_writer_contract::descriptor().alignment.bytes().value(),
           4_KiB,
-          64_KiB);
+          maximum_segment_alignment_bytes.value());
         require(
           storage_alignment::make(byte_count{result.alignment}).has_value(),
           "KWAQUE_LOCAL_APPEND_ALIGNMENT must be a power of two");
@@ -393,14 +350,8 @@ struct plan final {
     }
 };
 
-// The engine's limits for `chosen`. The WAL file holds every request the
-// case makes, and is at least the composed cases' 128 MiB, so that no case
-// rotates it: a test-sized one would rotate every 128 small groups, and the
-// fixed-rate case at its bound would reach the files a shard may hold. A
-// synchronized run has it zero-written whole when it is made, as the
-// product makes each file. The append owner attaches every segment written
-// at once. A share handed before the interval is not stale inside it,
-// whatever the knobs make it last.
+// The engine's limits for `chosen`: the WAL holds every request, so no case
+// rotates it, and a share handed before the interval stays fresh inside it.
 local_engine_config
 configuration(const case_shape& chosen, const plan& planned) {
     const auto writable = chosen.writable(planned.targets);
@@ -424,6 +375,8 @@ configuration(const case_shape& chosen, const plan& planned) {
         config.wal.synchronous_write_bytes = byte_count{
           planned.synchronous_write};
     if (planned.synchronized) config.wal.preallocation_bytes = wal_whole_file;
+    // Every request in one file: the fewest kept.
+    config.wal.retained_files = minimum_retained_wal_files;
     config.append.maximum_segments = std::max(
       config.append.maximum_segments, writable);
     config.placement.stale_nanoseconds = 86'400'000'000'000ULL;
@@ -432,7 +385,6 @@ configuration(const case_shape& chosen, const plan& planned) {
     return config;
 }
 
-// One device of the store as the row names it.
 struct device_row final {
     device_store_id store;
     std::uint64_t filesystem{0};
@@ -440,36 +392,28 @@ struct device_row final {
     local_device_role role{local_device_role::all};
 };
 
-// What ran beside the stream: when it began and ended, and what it answered.
 struct beside_state final {
     beside_kind kind{beside_kind::none};
     // The segment it seals, removes or makes: the one after the stream's.
     std::uint64_t generation{0};
     bool began{false}, ended{false};
     std::uint64_t begin{0}, end{0};
-    // The removal's authorization and what the segment was sealed as, kept
-    // until the removal returns.
     std::optional<deletion_authorization> authorization;
     seastar::lw_shared_ptr<const sealed_segment_expectation> expected;
     std::optional<segment_sealed> sealed;
     std::optional<segment_removal> removed;
     std::optional<runtime::result<local_append_target>> made;
-    // The table's owners before the refused creation.
     std::size_t table_size{0};
-    // What the third segment was filled with, and what its seal answered.
     std::uint64_t fill_bytes{0}, sealed_end{0}, sealed_records{0};
 };
 
 struct measured_interval final {
     std::uint64_t elapsed{0}, cpu{0}, allocations{0}, tasks{0}, operations{0};
     wal_bench_support::reactor_io io;
-    // The block device's counters across the interval, when the run names
-    // one.
     std::optional<block_io> block;
 };
 
-// The timed region: opened where it is made and closed where it is
-// destroyed. Its time is counted from the stream's first planned instant.
+// The timed region, counted from the stream's first planned instant.
 class interval_scope final {
 public:
     interval_scope(
@@ -513,37 +457,26 @@ private:
     seastar::thread_cputime_clock::time_point cpu_;
 };
 
-// Everything a case's row says, kept until the store is stopped.
 struct row final {
     std::vector<device_row> devices;
     std::vector<std::size_t> target_devices;
     std::uint64_t share{0}, wal_capacity{0};
     std::size_t requests{0}, completed{0};
-    // Distinct barrier cuts that published the stream's requests, those of
-    // them that a request overlapping what ran beside took, and those
+    // Distinct barrier cuts, those overlapping what ran beside, and their
     // requests.
     std::uint64_t groups{0}, overlap_groups{0}, overlapping{0};
-    // The stream's first planned instant.
     std::uint64_t epoch{0};
-    // A rolling stream's successors, and how long their creations held its
-    // requests back, together and the longest.
     std::uint64_t rolls{0}, roll_creation_ns{0}, roll_creation_longest_ns{0};
-    // The largest write a segment makes through its synchronized handle.
     std::uint64_t synchronous_write{0};
     measured_interval interval;
-    // What the append owner placed, held and synced in the interval: its
-    // counts as they grew there, and what stood at its end.
     local_append_statistics placed;
     measured::io_sample observed;
     std::optional<interval_histogram> latency, delay, overlap;
     beside_state beside;
 };
 
-// What one request of the stream left for the count of its barriers: where
-// its WAL barrier's cut ended, and whether it overlapped what ran beside.
-// The barrier that published a request: its WAL barrier, named by its cut,
-// or its segment's barrier, named by the segment and where its cut ends,
-// when that came first.
+// The barrier that published a request: its WAL cut, or its segment and
+// cut end when that came first.
 using publishing_cut = std::
   variant<local_wal_cursor, std::pair<segment_context, runtime::file_position>>;
 struct settled_request final {
@@ -551,8 +484,6 @@ struct settled_request final {
     bool overlapped{false};
 };
 
-// The append owner's counts as they grew from `before` to `after`, and what
-// stood at `after`.
 local_append_statistics grown(
   const local_append_statistics& before, const local_append_statistics& after) {
     auto result = after;
@@ -571,11 +502,7 @@ local_append_statistics grown(
     return result;
 }
 
-// A segment of `generation` as the engine contract makes it, at the run's
-// alignment. A synchronized run has its data file zero-written when it is
-// made, past every request of the stream it takes and within its data
-// limit, as a recycled file would be; a fresh one takes the writer's own
-// window and extensions, as a new file does.
+// A segment as the engine contract makes it, at the run's alignment.
 segment_creation creation(
   const bench_store& store, const plan& planned, std::uint64_t generation) {
     auto made = stores::lifecycle::creation(store.devices.front(), generation);
@@ -603,8 +530,6 @@ segment_creation creation(
     return made;
 }
 
-// The segment of `generation`, created through the table on the device the
-// shard's device table chooses.
 seastar::future<runtime::result<local_append_target>>
 create(bench_store& store, const plan& planned, std::uint64_t generation) {
     auto* table = store.engine->table();
@@ -614,9 +539,7 @@ create(bench_store& store, const plan& planned, std::uint64_t generation) {
       creation(store, planned, generation), work);
 }
 
-// The request at `logical` to the stream's segment of `generation`: the
-// small fixture child, or one record of the run's size. Each segment's
-// requests are one producer stream whose sequence follows the offset.
+// Each segment's requests are one producer stream following the offset.
 seastar::future<local_append_request> stream_request(
   bench_store& store,
   const plan& planned,
@@ -644,8 +567,7 @@ seastar::future<local_append_request> stream_request(
       std::nullopt};
 }
 
-// Joins one request's two stages, its result also after a refusal. It must
-// have been accepted and have ended durable with a receipt.
+// Joins both stages; it must have been accepted and ended durable.
 seastar::future<> settle(
   seastar::future<local_append_acceptance> accepted,
   seastar::future<local_append_outcome> result) {
@@ -667,9 +589,7 @@ seastar::future<> settle(
       "a filling request did not become locally durable");
 }
 
-// Fills a segment with `fill_requests` children of `fill_payload` bytes,
-// `fill_burst` offered together, each with a work account of its own kept
-// until its acceptance is ready. Answers the bytes of the children.
+// Fills a segment, each child with its own work account; answers its bytes.
 seastar::future<std::uint64_t>
 fill(bench_store& store, local_append_target target, std::uint64_t generation) {
     auto* owner = store.engine->append();
@@ -683,8 +603,6 @@ fill(bench_store& store, local_append_target target, std::uint64_t generation) {
         std::vector<local_append_request> requests;
         requests.reserve(fill_burst);
         for (std::uint32_t k = 0; k != fill_burst; ++k) {
-            // One producer stream: its sequence follows the offset, as the
-            // small requests' does.
             auto batch = co_await fixture::make_batch(
               filled,
               context,
@@ -732,9 +650,7 @@ fill(bench_store& store, local_append_target target, std::uint64_t generation) {
     co_return bytes;
 }
 
-// Starts what runs beside the stream, from the planned instant of request
-// `beside_at`, and keeps its answer. Whether it succeeded is judged once the
-// interval is over.
+// Starts what runs beside at request `beside_at`'s planned instant.
 seastar::future<> run_beside(bench_store& store, beside_state& state) {
     auto* table = store.engine->table();
     require(table != nullptr, "the shard is not ready");
@@ -759,29 +675,10 @@ seastar::future<> run_beside(bench_store& store, beside_state& state) {
     state.ended = true;
 }
 
-// The timed stream. Request i is planned at epoch + i * spacing, for the
-// target i % 2; the loop sleeps to that instant when it is early and offers
-// at once when it is late, and holds the arrival back while as many
-// requests as one WAL group holds await their result, as the composed paced
-// arrival does. Each request is made from a child wire just before its
-// planned instant, with a work account of its own that it keeps until its
-// acceptance is ready, so the driver's own work is in the interval: its
-// allocations and tasks are not the owners' alone. Its making counts in a
-// request's delay only when the stream runs late.
-//
-// Latency is from the planned instant to the result, and delay from the
-// planned instant to the offer. Requests are offered in order and a
-// barrier covers a prefix of its file, so a request was published by a
-// barrier not seen before exactly when its cut differs from the last one
-// of its kind: the WAL's, or its segment's. Either barrier may publish a
-// request first, so the two kinds interleave. A barrier is counted once the
+// The timed stream: request i is planned at epoch + i * spacing, to target
+// i % 2, and held back while a WAL group's worth await results. Latency is
+// from the planned instant to the result; a barrier is counted once the
 // requests before it have their results.
-//
-// A rolling stream owns its segments: once a request is refused because its
-// segment must roll, the successor is made while the requests in flight to
-// the full segment are decided, those refused are offered to it again in
-// order, keeping their planned instants, and the full segment is sealed
-// beside the stream.
 seastar::future<> stream(
   bench_store& store,
   const case_shape& chosen,
@@ -795,15 +692,11 @@ seastar::future<> stream(
     const bool beside = chosen.beside != beside_kind::none;
     std::deque<settled_request> results(bound);
     std::vector<std::uint64_t> next(planned.targets, first_logical + 1);
-    // Each target's segment generation, the requests its full segment
-    // refused, its requests in flight, and the seals of full segments.
     std::vector<std::uint64_t> generation(planned.targets);
     for (std::uint32_t t = 0; t != planned.targets; ++t)
         generation[t] = t + 1;
     std::uint64_t successor = planned.targets + 2;
     std::vector<std::vector<std::size_t>> roll_refused(planned.targets);
-    // Each target's first request its full segment refused: the segment's
-    // generation and the request's offset.
     std::vector<std::optional<std::pair<std::uint64_t, std::uint64_t>>> full(
       planned.targets);
     std::vector<std::size_t> in_flight(planned.targets, 0);
@@ -879,11 +772,9 @@ seastar::future<> stream(
             const auto outcome = co_await std::move(result);
             const auto final = measurement_time();
             if (refused) std::rethrow_exception(refused);
-            // Not accepted at or behind the full segment's first refusal:
-            // that one for the roll, the later ones because their offsets no
-            // longer continue the segment. Every one goes to the successor
-            // in order, as a writer resends what a sealed segment left
-            // unacknowledged.
+            // Not accepted at or after the full segment's first refusal: every
+            // one goes to the successor in order, as a writer resends what a
+            // seal left unacked.
             const auto& error = decided->failure.error();
             const bool unaccepted
               = error ? error->code() == errc::wrong_context
@@ -939,7 +830,6 @@ seastar::future<> stream(
         --in_flight[t];
         drained.signal();
     };
-    // Seals a full segment of the stream beside it, as its owner would.
     const auto seal_full = [&store](std::uint64_t full) -> seastar::future<> {
         auto* table = store.engine->table();
         require(table != nullptr, "the shard is not ready");
@@ -949,9 +839,7 @@ seastar::future<> stream(
           sealed.extent && sealed.expected,
           "a full segment of the stream was not sealed");
     };
-    // Rolls target `t` while requests are refused for it: the successor is
-    // made while the requests in flight to the full segment are decided,
-    // then those refused are offered to it in order.
+    // Rolls target `t`: the successor is made, then refused requests offered.
     const auto roll = [&](std::size_t t) -> seastar::future<> {
         while (!roll_refused[t].empty()) {
             const auto began = measurement_time();
@@ -1089,13 +977,8 @@ seastar::future<> stream(
     require(
       !beside || offered > beside_at,
       "the stream ended before what runs beside it began");
-    // Each barrier claimed reached the device: the shard issued a flush, and
-    // at least every one its owners made, or a zero-written file took a
-    // synchronized write, which needs none. One flush covers every write
-    // completed before it began, so a barrier whose writes an earlier flush
-    // covered takes none: the barriers the requests took do not bound the
-    // flushes from below. A synchronized run's writes larger than the
-    // synchronized handle takes still flush.
+    // Each claimed barrier reached the device, by a flush or a synchronized
+    // write; one flush covers earlier writes, so barriers do not bound flushes.
     std::uint64_t issued = 0, synchronized = 0;
     if constexpr (!timing_only) {
         const auto& wal = store.files.sample[measured::file_kind::wal];
@@ -1115,10 +998,7 @@ seastar::future<> stream(
       "claimed barrier reached no device");
 }
 
-// One case on a store that was never used: the engine started, a share
-// handed, the stream's segments created where the device table places
-// them, the third made ready, one request to each stream segment so that
-// its first group's one-time work is not timed, and the stream.
+// One case on a fresh store; first-group one-time work is not timed.
 seastar::future<> run_in(
   bench_store& store, const case_shape& chosen, const plan& planned, row& out) {
     const auto began = co_await stores::start(store, {});
@@ -1130,9 +1010,7 @@ seastar::future<> run_in(
     auto* table = store.engine->table();
     require(placement && table, "the shard is not ready");
     out.wal_capacity = store.config.wal.capacity_bytes.value();
-    // Each pool's share holds the whole bound of every segment the case
-    // makes, as a filesystem with room for them would, and is at least the
-    // engine contract's.
+    // Each pool's share holds every segment the case makes.
     const auto sample = creation(store, planned, 1);
     out.synchronous_write = sample.writer.synchronous_write_bytes.value();
     const auto bound = take(
@@ -1272,8 +1150,7 @@ seastar::future<> run_in(
     out.beside.authorization.reset();
 }
 
-// Runs `function(roots)` with a fresh directory made from each template, and
-// removes them afterwards, whatever it did.
+// Runs `function(roots)` on fresh directories, removing them afterwards.
 template<typename Func>
 seastar::future<>
 with_directories(std::vector<std::filesystem::path> templates, Func function) {
@@ -1302,8 +1179,6 @@ with_directories(std::vector<std::filesystem::path> templates, Func function) {
     if (failure) std::rethrow_exception(failure);
 }
 
-// The control directory under the test directory; each data device under its
-// own directory knob, or the test directory without it.
 std::vector<std::filesystem::path>
 templates(const case_shape& chosen, const plan& planned) {
     const auto under = [](const char* directory) {
@@ -1499,8 +1374,6 @@ void print_row(
           out.observed.renames,
           out.observed.directory_removes);
     }
-    // What the append owner placed, held and synced in the interval, and
-    // what stood at its end.
     const auto& placed = out.placed;
     constexpr auto wal = static_cast<std::size_t>(local_append_placement::wal);
     constexpr auto in_segment = static_cast<std::size_t>(
@@ -1529,7 +1402,6 @@ void print_row(
     number("unsynced_wal_files", placed.unsynced_files);
     const auto& beside = out.beside;
     if (chosen.beside != beside_kind::none) {
-        // Its instants are from the stream's first planned instant.
         const auto since = [&out](std::uint64_t at) {
             return at > out.epoch ? at - out.epoch : 0;
         };
@@ -1606,7 +1478,7 @@ struct engine_append {
         co_await stores::with_bench_resources(
           [&](
             resource::resource_manager& manager,
-            runtime::production::timer& timer) -> seastar::future<> {
+            stores::native_timer& timer) -> seastar::future<> {
               co_await with_directories(
                 templates(chosen, planned),
                 [&](std::span<const std::filesystem::path> roots)

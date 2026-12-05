@@ -97,7 +97,6 @@ bool certified_in_domain(
   storage_alignment alignment) noexcept {
     return data_start <= value && value <= position && alignment.aligned(value);
 }
-// The stamps against the expectation's positions and data starts.
 codec::result<wal_prepare_stamps> read_stamps(
   const prepare_fixed& fixed,
   const wal_prepare_expectation& expected,
@@ -413,6 +412,12 @@ codec::result<aligned_envelope_layout> preflight_wal_prepare(
     return layout;
 }
 
+codec::result<wal_prepare> wal_prepare::copy(byte_count fragment) const {
+    auto child = batch_.copy(fragment);
+    if (!child) return codec::failure(child.error());
+    return wal_prepare{*this, std::move(*child)};
+}
+
 namespace detail {
 class wal_codec final {
 public:
@@ -601,10 +606,8 @@ struct wal_reader final {
     wal_prepare_resolver* resolve{nullptr};
 
     // The declared child size and padding against the envelope, and the file
-    // extent the PREPARE occupies at `wal_position`: nothing here depends on
-    // the segment it names.
-    // The flag decides the padding: the end of a write pads to the next
-    // boundary, any other PREPARE not at all, so one value is accepted.
+    // extent the PREPARE occupies at `wal_position`. The end of a write pads to
+    // the next boundary, any other PREPARE not at all.
     codec::result<model::file_byte_span> occupied(
       const prepare_fixed& fixed,
       const fragmented_buffer_parser& input,

@@ -3,6 +3,7 @@
 #include "src/base/allocation.h"
 #include "src/base/invariant.h"
 #include "src/bytes/fragmented_buffer_builder.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/random.h"
 #include "src/runtime/shard_identity.h"
 #include "src/simulation/deterministic_random.h"
@@ -985,8 +986,7 @@ public:
     bool terminal_schedule_failed_{false};
     bool activated_{false};
 
-    // IDs increase at insertion. Intrusive order adds no allocation and
-    // survives packet-slot reuse and key-ordered link-map insertion/erasure.
+    // IDs increase at insertion; intrusive order adds no allocation.
     void track_packet(packet_state& packet) noexcept {
         KWAQUE_INVARIANT(
           fake_network_state_invariant,
@@ -2806,9 +2806,6 @@ seastar::future<runtime::result<fake_connection>> fake_network::connect(
   runtime::network_connection_limits limits,
   seastar::abort_source& caller_abort) {
     assert_current();
-    // A connection's events run as the virtual shard that schedules them,
-    // not as the shard owning the end they complete, so both ends stay on
-    // the first virtual shard.
     if (runtime::current_shard() != seastar::this_shard_id()) {
         return ready_failure<fake_connection>(errc::unavailable);
     }
@@ -3111,8 +3108,10 @@ seastar::future<runtime::result<fake_connection>> fake_network::connect(
         auto* inserted = impl_->find_operation(operation_id);
         auto& connect_state = std::get<impl::connect_operation>(
           inserted->payload);
-        connect_state.abort_subscription = caller_abort.subscribe(
-          [this, operation_id] noexcept {
+        connect_state.abort_subscription = runtime::subscribe(
+          caller_abort,
+          [this,
+           operation_id](const std::optional<std::exception_ptr>&) noexcept {
               impl_->abort_connect(operation_id);
           });
         if (!connect_state.abort_subscription) {
@@ -5017,8 +5016,12 @@ seastar::future<runtime::result<void>> fake_network::write(
         }
         auto* inserted = impl_->find_operation(operation_id);
         auto& write_state = std::get<impl::write_operation>(inserted->payload);
-        write_state.abort_subscription = caller_abort.subscribe(
-          [this, operation_id] noexcept { impl_->abort_write(operation_id); });
+        write_state.abort_subscription = runtime::subscribe(
+          caller_abort,
+          [this,
+           operation_id](const std::optional<std::exception_ptr>&) noexcept {
+              impl_->abort_write(operation_id);
+          });
         if (!write_state.abort_subscription) {
             impl_->operations.erase(operation_id);
             if (inserted_link) {

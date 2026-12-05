@@ -17,8 +17,7 @@ using store_contract::require;
 using store_contract::take;
 using store_contract::write_bytes;
 
-// Own the fixture text across suspension. Fragment geometry matches the
-// synchronous fixture builder; these callers resume as reactor coroutines.
+// Own the fixture text across suspension.
 inline seastar::future<bytes::fragmented_buffer>
 buffer_async(std::string owned, std::size_t width = 67) {
     if (
@@ -176,6 +175,20 @@ seastar::future<> allocation(
     }
     allocator = take(allocator_type::make(*control, budget, 4));
     try {
+        {
+            // Two allocations that both find their ranges empty: the second
+            // joins the refill in flight, and both are served.
+            seastar::abort_source never;
+            codec::cooperative_work one{codec::limits::defaults(), never};
+            codec::cooperative_work two{codec::limits::defaults(), never};
+            auto first = allocator->allocate_object(one);
+            auto second = allocator->allocate_decision(two);
+            const auto object = co_await drive.lifecycle(std::move(first));
+            const auto decision = co_await drive.lifecycle(std::move(second));
+            require(
+              object.has_value() && decision.has_value(),
+              "an allocation that met a refill in flight was refused");
+        }
         for (std::size_t n = 0; n < 3; ++n) {
             const auto id = take(
               co_await drive.lifecycle(allocator->allocate_wal(work)));
@@ -271,7 +284,7 @@ seastar::future<> descriptors(
     auto expected = descriptor();
     const auto header = segment_head();
     auto published = co_await drive.lifecycle(publish_local_segment_descriptor(
-      files, owner, spec, 0, expected, header, budget, limits(), work));
+      files, owner, spec, 0, expected, header, budget, limits(), work, {}));
     take(published.failure.outcome());
     require(
       published.disposition == local_publication_disposition::durable,
@@ -305,7 +318,7 @@ seastar::future<> descriptors(
           "data header boundary lost");
     }
     auto collision = co_await drive.lifecycle(publish_local_segment_descriptor(
-      files, owner, spec, 0, expected, header, budget, limits(), work));
+      files, owner, spec, 0, expected, header, budget, limits(), work, {}));
     require(
       collision.failure.failed()
         && collision.disposition == local_publication_disposition::untouched,
@@ -354,8 +367,6 @@ seastar::future<> descriptors(
     require(!result, "CRC-valid wrong data header opened");
 }
 
-// Test source retains only fixture names and constructs one bounded page per
-// request. Omitted/extra/corrupted pages exercise the publication cut itself.
 struct fixture_pages final {
     std::span<const std::string_view> names;
     std::size_t next_page{0};
@@ -451,7 +462,8 @@ seastar::future<> checkpoint_bundle(
           source,
           ready_dependencies{},
           budget,
-          work));
+          work,
+          {}));
         require(
           result.publication.failure.failed() && !result.reference,
           "invalid page stream published reference");
@@ -470,7 +482,8 @@ seastar::future<> checkpoint_bundle(
       fixture_pages{names},
       ready_dependencies{},
       budget,
-      work));
+      work,
+      {}));
     take(result.publication.failure.outcome());
     require(
       result.reference == checkpoint_reference(), "durable reference was lost");
@@ -521,7 +534,8 @@ seastar::future<> segment_bundles(
             segment_head(),
             budget,
             limits(),
-            work));
+            work,
+            {}));
         take(installed.failure.outcome());
     }
     const auto data_path = take(
@@ -573,7 +587,8 @@ seastar::future<> segment_bundles(
           fixture_pages{names},
           ready_dependencies{},
           budget,
-          work));
+          work,
+          {}));
         take(published.publication.failure.outcome());
         require(published.reference == ref, "root reference mismatch");
         require(
@@ -624,7 +639,8 @@ seastar::future<> segment_bundles(
           fixture_pages{names},
           ready_dependencies{},
           budget,
-          work));
+          work,
+          {}));
         take(result.publication.failure.outcome());
         require(
           result.reference == ref
@@ -657,7 +673,8 @@ seastar::future<> segment_bundles(
             header,
             budget,
             limits(),
-            work));
+            work,
+            {}));
         take(installed.failure.outcome());
     }
     const auto paths = take(local_paths::make(spec.root));
@@ -702,7 +719,8 @@ seastar::future<> segment_bundles(
       fixture_pages{},
       ready_dependencies{},
       budget,
-      work));
+      work,
+      {}));
     take(published.publication.failure.outcome());
     auto status = take(co_await drive.lifecycle(files.stat(path)));
     require(
@@ -750,7 +768,8 @@ seastar::future<> maximum_bundle(
             segment_head(),
             budget,
             limits(),
-            work));
+            work,
+            {}));
         take(installed.failure.outcome());
     }
     const auto context = sparse_index_context::make(
@@ -760,8 +779,6 @@ seastar::future<> maximum_bundle(
                              exact_digest("bounded fixture extent")},
                            alignment(4096))
                            .value();
-    // Every page is independently framed; no production encoder creates its
-    // expected bytes. Only the <=256 references are retained across iteration.
     for (const bool descending : {true, false}) {
         generated_index_pages source{
           context, descending ? 2U : 256U, 0, descending};
@@ -801,7 +818,8 @@ seastar::future<> maximum_bundle(
           source,
           ready_dependencies{},
           budget,
-          work));
+          work,
+          {}));
         if (descending) {
             require(
               result.publication.failure.failed() && !result.reference,

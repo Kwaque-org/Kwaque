@@ -61,10 +61,10 @@ storage_digest_fields(const codec::sha256_digest& digest) noexcept {
     return fields;
 }
 
-[[nodiscard]] inline bool storage_survives(
-  std::uint64_t seed, storage_fault_context context, std::uint8_t percent) {
-    if (percent == 0) return false;
-    if (percent == 100) return true;
+// A value below `bound`, which must not be zero, drawn from the seed and the
+// whole context: the same context always draws the same value.
+[[nodiscard]] inline std::uint64_t storage_draw(
+  std::uint64_t seed, storage_fault_context context, std::uint64_t bound) {
     const auto digest = storage_context_digest(context);
     std::array<std::uint64_t, 4> words{};
     for (std::size_t word = 0; word < words.size(); ++word)
@@ -77,7 +77,14 @@ storage_digest_fields(const codec::sha256_digest& digest) noexcept {
       words[0] == 0 ? UINT64_MAX : words[0],
       words[1]);
     auto cursor = random.cursor(*coordinate, words[2] & (UINT64_MAX >> 1U));
-    return *runtime::uniform_u64(cursor, 100) < percent;
+    return *runtime::uniform_u64(cursor, bound);
+}
+
+[[nodiscard]] inline bool storage_survives(
+  std::uint64_t seed, storage_fault_context context, std::uint8_t percent) {
+    if (percent == 0) return false;
+    if (percent == 100) return true;
+    return storage_draw(seed, context, 100) < percent;
 }
 
 } // namespace kwaque::simulation

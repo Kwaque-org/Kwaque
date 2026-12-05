@@ -171,8 +171,8 @@ public:
         require(
           published && published->content_equals(view()),
           "scalar encoded bytes mismatch");
-        // These are scalar-write costs; complete-buffer publication is outside
-        // the measurement on both paths, as is eventual owner destruction.
+        // Scalar-write costs only; publication and owner destruction are
+        // outside the measurement.
         return scalar_count;
     }
 
@@ -185,10 +185,8 @@ private:
     bytes::fragmented_buffer source_;
 };
 
-// Conservative capacity reservation for the bounded native fixture profile.
-// This is not a measured allocation size. Real allocator/task counts come from
-// the perf harness; peak ownership and per-allocation bounds are separate
-// gates.
+// Conservative capacity reservation for the bounded native fixture profile, not
+// a measured allocation size.
 byte_count capacity_bound(byte_count requested) noexcept {
     if (requested.value() == 0) {
         return {};
@@ -246,8 +244,7 @@ struct unordered_fixture {
               "canonical owner content mismatch");
             ++expected;
         }
-        // The returned owner's disposal belongs to its caller and is excluded
-        // from construction timing, but still cooperates during fixture reuse.
+        // Disposal of the returned owner is excluded from construction timing.
         while (!result->empty()) {
             co_await work.drain_inline(
               byte_count{2U * sizeof(entry)}, item_count{2});

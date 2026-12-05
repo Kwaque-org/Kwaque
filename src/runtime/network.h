@@ -115,11 +115,9 @@ inline constexpr std::uint32_t maximum_pending_network_writes = 96;
 inline constexpr std::uint32_t maximum_listen_backlog = 65535;
 
 struct network_connection_limits final {
-    // The active write is included in both limits. Byte admission accounts for
-    // retained backing rather than only the logical slice. A single write
-    // larger than the byte capacity is out_of_range; temporary saturation fails
-    // immediately with queue_full. Rejected payload is released rather than
-    // retained in an unbounded waiter list.
+    // The active write is included in both limits. A single write larger than
+    // the byte capacity is out_of_range; temporary saturation fails immediately
+    // with queue_full.
     byte_count pending_write_bytes{16_MiB};
     std::uint32_t pending_writes{64};
 
@@ -162,9 +160,7 @@ public:
     network_write_admission& operator=(network_write_admission&&) = delete;
     ~network_write_admission();
 
-    // The owning connection validates the payload against limits() before this
-    // hot non-blocking operation. A disengaged result means temporary
-    // count/byte saturation and maps to queue_full at the connection boundary.
+    // A disengaged result means temporary count/byte saturation.
     [[nodiscard]] std::optional<reservation>
     try_acquire(byte_count bytes) noexcept {
         auto operation = seastar::try_get_units(operation_units_, 1);
@@ -244,14 +240,9 @@ validate_network_write(const bytes::fragmented_buffer& data) noexcept;
   const bytes::fragmented_buffer& data,
   network_connection_limits limits) noexcept;
 
-// This is a bounded byte-stream contract only. A connection admits one read at
-// a time and serializes writes. A concurrent read fails with unavailable;
-// a write larger than its configured byte capacity is out_of_range and
-// temporary count/byte saturation fails with queue_full. Accepted writes retain
-// their owning payload and admission until native completion. Close rejects new
-// work, resolves queued work exactly once, and drains accepted operations
-// before destruction. Framing, correlation, retries, TLS policy, and protocol
-// negotiation belong to higher-level components.
+// A bounded byte-stream contract only. A connection admits one read at a time
+// and serializes writes. Close rejects new work, resolves queued work exactly
+// once, and drains accepted operations before destruction.
 template<typename Connection>
 concept network_connection_contract
   = std::is_nothrow_move_constructible_v<Connection>

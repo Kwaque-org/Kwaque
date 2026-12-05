@@ -73,7 +73,7 @@ runtime::result<retry_ring*> retry_summary_builder::open(
     using chunk_list = std::vector<std::vector<ring_map::value_type>>;
     const std::array<std::size_t, 5> requests{
       sizeof(retry_ring),
-      std::size_t{depth_} * sizeof(retry_ring::entry),
+      std::size_t{depth_} * sizeof(retry_entry),
       2 * sizeof(ring_map::value_type),
       4 * sizeof(ring_map::bucket_type),
       rings_.empty() ? 2 * 64 * sizeof(chunk_list::value_type) : 0};
@@ -89,7 +89,7 @@ runtime::result<retry_ring*> retry_summary_builder::open(
     }
     auto taken = budget_->try_reserve(cost);
     if (!taken) return runtime::failure(taken.error());
-    std::vector<retry_ring::entry> entries;
+    std::vector<retry_entry> entries;
     entries.reserve(depth_);
     auto ring = ring_ptr(new retry_ring(routing, std::move(entries), depth_));
     auto* made = ring.get();
@@ -140,7 +140,7 @@ void retry_summary_builder::add(
       invariant_id{"KQ-RETRY-SUMMARY-ORDER"},
       ring.size_ == 0 || ring.newest().sequence < sequence,
       "a batch did not follow its prefix's newest");
-    const retry_ring::entry value{sequence, digest, span};
+    const retry_entry value{sequence, digest, span};
     if (ring.size_ < ring.depth_) {
         // Within the capacity reserved when the ring was made.
         ring.entries_.push_back(value);
@@ -181,65 +181,155 @@ retry_summary_builder::derive(const assigned_batch_info& batch) {
     return true;
 }
 
+std::optional<completed_retry> retry_ring::find(
+  segment_context segment,
+  const retry_prefix& prefix,
+  model::batch_sequence sequence) const noexcept {
+    for (std::uint32_t i = 0; i != size_; ++i)
+        if (at(i).sequence == sequence) return fact(segment, prefix, i);
+    return std::nullopt;
+}
+
+const retry_ring*
+retry_summary_builder::ring_of(const retry_prefix& prefix) const noexcept {
+    const auto found = rings_.find(prefix);
+    return found == rings_.end() ? nullptr : found->second.get();
+}
+
 std::optional<completed_retry>
 retry_summary_builder::find(const model::batch_id& id) const {
     const auto prefix = retry_prefix::of(id);
-    const auto found = rings_.find(prefix);
-    if (found == rings_.end()) return std::nullopt;
-    const auto& ring = *found->second;
-    for (std::uint32_t i = 0; i != ring.size_; ++i)
-        if (ring.at(i).sequence == id.sequence())
-            return ring.fact(segment_, prefix, i);
-    return std::nullopt;
+    const auto* ring = ring_of(prefix);
+    if (!ring) return std::nullopt;
+    return ring->find(segment_, prefix, id.sequence());
 }
 
 std::optional<completed_retry>
 retry_summary_builder::last(const retry_prefix& prefix) const {
-    const auto found = rings_.find(prefix);
-    if (found == rings_.end() || found->second->size_ == 0) return std::nullopt;
-    return found->second->fact(segment_, prefix, found->second->size_ - 1);
+    const auto* ring = ring_of(prefix);
+    if (!ring || ring->size() == 0) return std::nullopt;
+    return ring->fact(segment_, prefix, ring->size() - 1);
+}
+
+std::uint32_t
+retry_summary_builder::size(const retry_prefix& prefix) const noexcept {
+    const auto* ring = ring_of(prefix);
+    return ring ? ring->size() : 0;
+}
+
+std::optional<retry_entry> retry_summary_builder::at(
+  const retry_prefix& prefix, std::uint32_t k) const noexcept {
+    const auto* ring = ring_of(prefix);
+    if (!ring || k >= ring->size()) return std::nullopt;
+    return ring->at(k);
 }
 
 seastar::future<runtime::result<retry_summary_source>>
 retry_summary_builder::seal(
   retry_summary_builder builder, codec::cooperative_work& work) {
-    auto sorted = std::move(builder.rings_).extract();
-    builder.rings_ = ring_map{};
+    auto source = retry_summary_source::take(std::move(builder));
+    if (auto sorted = co_await source.sort(work); !sorted)
+        co_return runtime::failure(sorted.error());
+    co_return std::move(source);
+}
+
+retry_summary_source
+retry_summary_source::take(retry_summary_builder&& builder) noexcept {
+    auto rings = std::move(builder.rings_).extract();
+    builder.rings_ = retry_summary_builder::ring_map{};
+    return retry_summary_source{
+      builder.segment_,
+      std::move(builder.held_),
+      std::move(rings),
+      builder.facts_};
+}
+
+seastar::future<runtime::result<void>>
+retry_summary_source::sort(codec::cooperative_work& work) {
+    if (sorted_)
+        co_return runtime::failure(detail::path_error(errc::wrong_context));
     const auto less = [](const auto& left, const auto& right) noexcept {
         return left.first.canonical_less(right.first);
     };
     // A heap sort in place: each push or pop is one bounded step.
-    for (std::size_t i = 2; i <= sorted.size(); ++i) {
+    for (std::size_t i = 2; i <= rings_.size(); ++i) {
         auto admitted = co_await work.admit(byte_count{}, item_count{1});
         if (!admitted)
             co_return runtime::failure(
               detail::path_error(admitted.error().code()));
         std::push_heap(
-          sorted.begin(),
-          sorted.begin() + static_cast<std::ptrdiff_t>(i),
+          rings_.begin(),
+          rings_.begin() + static_cast<std::ptrdiff_t>(i),
           less);
     }
-    for (std::size_t i = sorted.size(); i > 1; --i) {
+    for (std::size_t i = rings_.size(); i > 1; --i) {
         auto admitted = co_await work.admit(byte_count{}, item_count{1});
         if (!admitted)
             co_return runtime::failure(
               detail::path_error(admitted.error().code()));
         std::pop_heap(
-          sorted.begin(),
-          sorted.begin() + static_cast<std::ptrdiff_t>(i),
+          rings_.begin(),
+          rings_.begin() + static_cast<std::ptrdiff_t>(i),
           less);
     }
-    co_return retry_summary_source{
-      builder.segment_,
-      std::move(builder.held_),
-      std::move(sorted),
-      builder.facts_};
+    sorted_ = true;
+    co_return runtime::result<void>{};
+}
+
+const retry_ring*
+retry_summary_source::ring_of(const retry_prefix& prefix) const noexcept {
+    if (sorted_) {
+        const auto found = std::lower_bound(
+          rings_.begin(),
+          rings_.end(),
+          prefix,
+          [](const auto& held, const retry_prefix& wanted) noexcept {
+              return held.first.canonical_less(wanted);
+          });
+        return found != rings_.end() && found->first == prefix
+                 ? found->second.get()
+                 : nullptr;
+    }
+    for (const auto& [held, ring] : rings_)
+        if (held == prefix) return ring.get();
+    return nullptr;
+}
+
+std::optional<completed_retry>
+retry_summary_source::find(const model::batch_id& id) const {
+    const auto prefix = retry_prefix::of(id);
+    const auto* ring = ring_of(prefix);
+    if (!ring) return std::nullopt;
+    return ring->find(segment_, prefix, id.sequence());
+}
+
+std::optional<completed_retry>
+retry_summary_source::last(const retry_prefix& prefix) const {
+    const auto* ring = ring_of(prefix);
+    if (!ring || ring->size() == 0) return std::nullopt;
+    return ring->fact(segment_, prefix, ring->size() - 1);
+}
+
+std::uint32_t
+retry_summary_source::size(const retry_prefix& prefix) const noexcept {
+    const auto* ring = ring_of(prefix);
+    return ring ? ring->size() : 0;
+}
+
+std::optional<retry_entry> retry_summary_source::at(
+  const retry_prefix& prefix, std::uint32_t k) const noexcept {
+    const auto* ring = ring_of(prefix);
+    if (!ring || k >= ring->size()) return std::nullopt;
+    return ring->at(k);
 }
 
 seastar::future<runtime::result<std::vector<completed_retry>>>
 retry_summary_source::read(
   std::uint32_t first, std::uint32_t count, codec::cooperative_work&) {
     using output = runtime::result<std::vector<completed_retry>>;
+    if (!sorted_)
+        return seastar::make_ready_future<output>(
+          runtime::failure(detail::path_error(errc::wrong_context)));
     if (first > facts_ || count > facts_ - first)
         return seastar::make_ready_future<output>(
           runtime::failure(detail::path_error(errc::out_of_range)));
@@ -254,7 +344,7 @@ retry_summary_source::read(
         std::vector<completed_retry> facts;
         facts.reserve(count);
         while (facts.size() != count) {
-            const auto& [prefix, ring] = sorted_[prefix_];
+            const auto& [prefix, ring] = rings_[prefix_];
             if (offset_ == ring->size()) {
                 ++prefix_;
                 offset_ = 0;

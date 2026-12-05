@@ -9,9 +9,8 @@
 
 namespace kwaque::simulation {
 
-// Makes the calling thread virtual shard `shard` until destroyed, then
-// restores what it was. Only the deterministic simulation, which runs on
-// reactor shard 0, makes these.
+// Makes the calling thread virtual shard `shard` until destroyed. Only the
+// deterministic simulation, on reactor shard 0, makes these.
 class virtual_shard_turn final {
 public:
     explicit virtual_shard_turn(std::size_t shard) noexcept

@@ -184,8 +184,8 @@ seastar::future<Result> invoke_on_shard(
           return std::apply(
             [&function](Args&... values) {
                 // Native submission retains this rvalue callback through
-                // asynchronous completion on both local and remote targets.
-                // Reference parameters borrow its retained tuple members.
+                // asynchronous completion; reference parameters borrow its
+                // retained tuple members.
                 return std::invoke(function, std::move(values)...);
             },
             arguments);
@@ -240,11 +240,9 @@ concept cross_shard_invocation = detail::is_cross_shard_callable<Func>
 template<typename Func, typename... Args>
 using cross_shard_result_t = detail::cross_shard_result<Func, Args...>;
 
-// The callable cannot carry mutable shard-local captures. Pass all state as
-// explicitly opted-in value arguments and keep the supplied service group alive
-// until the returned future resolves.
-// A service group limits remote execution, not pending submissions. The
-// submitting component bounds tasks, items and retained bytes before this call.
+// The callable cannot carry mutable shard-local captures. Keep the supplied
+// service group alive until the returned future resolves. The submitting
+// component bounds tasks, items and retained bytes before this call.
 template<typename Func, typename... Args>
 requires cross_shard_invocation<Func, Args...>
 auto invoke_on_owner(
@@ -296,8 +294,7 @@ auto invoke_on_all(
     co_return co_await seastar::when_all_succeed(std::move(invocations));
 }
 
-// The same call through a backend's shard set, so a component written once
-// runs on the broker's reactor shards and on the simulation's virtual ones.
+// The same call through a backend's shard set.
 template<typename ShardSet, typename Func, typename... Args>
 requires cross_shard_invocation<Func, Args...>
 auto basic_invoke_on_owner(
@@ -312,20 +309,13 @@ auto basic_invoke_on_owner(
 
 // Borrowed read-only views.
 //
-// A lender lends a referent it holds in a lendable to one call on another
-// shard, which reads it through a cross_shard_view and copies what it keeps
-// into its own memory. The loan lasts from the submission until the call's
-// future resolves on the lender, which is Seastar's contract for a callable
-// passed by reference: the work item is allocated, completed and deleted on
-// the lender, and the target answers only after its own future resolves. The
-// lender awaits the call even when its own caller aborts and passes no queue
-// timeout. The target keeps no pointer, reference or span into the referent
+// The loan lasts from the submission until the call's future resolves on the
+// lender. The target keeps no pointer, reference or span into the referent
 // once its future resolves, starts nothing that reads it, and forwards it
 // nowhere.
 
 // Opt-ins are reviewed per referent type: one whose const interface neither
-// allocates for the lender nor touches a reference count, and that holds no
-// mutable state. A view is never a cross-shard value.
+// allocates for the lender nor touches a reference count.
 template<typename T>
 struct enable_cross_shard_view : std::false_type {};
 
@@ -353,8 +343,7 @@ struct view_closer;
 template<cross_shard_view_referent T>
 class loan;
 
-// Only a loan makes views. The borrowing helpers keep each loan open until
-// their call resolves, so the views they lend read under an open loan.
+// Only a loan makes views.
 class borrow_key final {
     explicit borrow_key() noexcept = default;
 
@@ -364,9 +353,7 @@ class borrow_key final {
 
 } // namespace detail
 
-// The target's read access to a lent referent for the length of one call. It
-// cannot be copied, taken by value or rvalue, or returned, so the target holds
-// it only as the const reference it was given.
+// The target's read access to a lent referent for the length of one call.
 template<cross_shard_view_referent T>
 class cross_shard_view<const T> final {
 public:
@@ -375,8 +362,7 @@ public:
 
     cross_shard_view(const cross_shard_view&) = delete;
     cross_shard_view& operator=(const cross_shard_view&) = delete;
-    // Moves only inside the helpers' call state; a target cannot move from
-    // the const reference it receives.
+    // Moves only inside the helpers' call state.
     cross_shard_view(cross_shard_view&&) noexcept = default;
     cross_shard_view& operator=(cross_shard_view&&) = delete;
     ~cross_shard_view() = default;
@@ -406,9 +392,7 @@ private:
 };
 
 // The lender's holder for a referent it lends. While a loan is open the
-// referent is neither destroyed nor changed: it gives no mutable access, and
-// the destructor and release() check the loan count. It never moves, so a
-// loan cannot outlive the object it reads.
+// referent is neither destroyed nor changed.
 template<cross_shard_view_referent T>
 class lendable final : public shard_affine {
 public:
@@ -453,8 +437,7 @@ private:
 
 namespace detail {
 
-// Holds a referent's loan open for the lifetime of one borrowing helper, and
-// makes the views it lends.
+// Holds a referent's loan open for the lifetime of one borrowing helper.
 template<cross_shard_view_referent T>
 class loan final {
 public:
@@ -492,8 +475,7 @@ struct view_closer final {
     }
 };
 
-// Runs on the target: hands the user's callable the view as a const
-// reference, and closes the view once the callable's future resolves.
+// Runs on the target: closes the view once the callable's future resolves.
 template<typename Func, typename T>
 struct borrow_call {
     Func function;
@@ -540,7 +522,7 @@ concept cross_shard_borrow_invocation
       detail::borrow_result<Func, T, Args...>>;
 
 // Lends `lent` to one call on the owner's shard. The loan stays open until
-// the returned future resolves; the caller awaits it.
+// the returned future resolves.
 template<typename Func, typename T, typename... Args>
 requires cross_shard_borrow_invocation<Func, T, Args...>
 auto borrow_on_owner(
@@ -559,11 +541,9 @@ auto borrow_on_owner(
       std::move(args)...);
 }
 
-// Lends `lent` to one call on every shard. Every call is submitted before any
-// is awaited, and the returned future resolves only after every call has
-// resolved, so the loan never closes while a shard still reads. If any call
-// fails, one failure is propagated; otherwise the answers come in shard
-// order, or nothing for a callable that returns nothing.
+// Lends `lent` to one call on every shard. The returned future resolves only
+// after every call has resolved, so the loan never closes while a shard still
+// reads.
 template<typename Func, typename T, typename... Args>
 requires cross_shard_borrow_invocation<Func, T, Args...>
          && std::copy_constructible<Func>

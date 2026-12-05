@@ -110,8 +110,7 @@ seastar::future<> application_state::load_configuration(
           "configuration requires a stop owner and may only be loaded once");
     }
     stop_signal_->abort_source().check();
-    // Resolve relative paths once, against the directory the broker started
-    // in, and log the result so the files actually used are unambiguous.
+    // Relative paths resolve once, against the start directory.
     config_path_ = std::filesystem::absolute(
       options["config"].as<std::string>());
     auto loaded = co_await load_configuration_file(

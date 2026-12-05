@@ -74,7 +74,6 @@ seen observe(
     return result;
 }
 
-// Every checked-in record, read once.
 const std::string& checked_in(std::size_t record) {
     static std::array<std::string, std::size(local_fixture_cases)> read;
     static std::array<bool, std::size(local_fixture_cases)> held{};

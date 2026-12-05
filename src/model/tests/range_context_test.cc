@@ -69,7 +69,6 @@ TEST(RangeContextTest, SplitAndMergeKeepNewIdentitiesAndSiblingPositions) {
         range_id id;
         keyspace_interval interval;
     };
-    // Value snapshots only: no allocator or lineage transition is exercised.
     const range_snapshot original{*ids[0], keyspace_interval::root()};
     const std::array children{
       range_snapshot{*ids[1], *left}, range_snapshot{*ids[2], *right}};
@@ -163,8 +162,7 @@ TEST(RangeContextTest, SparseRewriteKeepsOriginalBindingAcrossPhysicalLayouts) {
     const auto sparse = dense->with_retained_count(item_count{1});
     ASSERT_TRUE(sparse.has_value());
 
-    // One selected survivor at original delta 10. The metadata fixture does
-    // not claim to verify record bytes or survivor membership.
+    // One selected survivor at original delta 10.
     const auto logical = range_logical_offset::make(1010);
     const auto old_ordinal = segment_relative_offset::make(10);
     ASSERT_TRUE(logical.has_value());

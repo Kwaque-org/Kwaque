@@ -17,12 +17,9 @@
 
 namespace kwaque::admin {
 
-// The broker-wide readiness reasons, kept by the owner on shard 0. Each shard
-// states its whole set of held reasons with its own increasing sequence, and
-// the owner keeps the last set of each shard and how many shards hold each
-// reason. A statement no newer than its shard's last changes nothing, so
-// duplicated and reordered statements cannot clear a reason a later one
-// holds, and one shard or one reason cannot clear another's.
+// The broker-wide readiness reasons, kept by the owner on shard 0. A
+// statement no newer than its shard's last changes nothing, so duplicated and
+// reordered statements cannot clear a reason a later one holds.
 class readiness_owner final {
 public:
     struct broadcast final {
@@ -75,14 +72,11 @@ public:
     void begin_shutdown();
     [[nodiscard]] seastar::future<> stop();
 
-    // This shard holds or releases `reason`. The shard's new set goes to the
-    // owner, which sends the broker-wide set back to every shard. Each side
-    // keeps one message in flight and sends its latest set when that one is
-    // answered, so a reason that flaps costs no more messages. Allocates the
-    // messages; running out of memory there ends the process.
+    // This shard holds or releases `reason`. Each side keeps one message in
+    // flight, so a reason that flaps costs no more messages. Running out of
+    // memory for the messages ends the process.
     void report(readiness_reason reason, bool held) noexcept;
 
-    // A shard's latest statement of the reasons it holds.
     struct statement final {
         unsigned shard;
         readiness_reasons reasons;
@@ -90,27 +84,24 @@ public:
     };
     [[nodiscard]] statement latest_statement() const;
     // On shard 0, before any shard starts: applies every shard's latest
-    // statement, whether or not its own message has arrived, and answers the
-    // broker-wide set the start begins with.
+    // statement and answers the broker-wide set the start begins with.
     [[nodiscard]] readiness_owner::broadcast
     settle(std::span<const statement> statements);
     // On shard 0.
     void observe_readiness(readiness_observer observer);
 
-    // Liveness means the process should keep running. A draining broker is
-    // still live; only readiness reports that it is leaving service.
+    // A draining broker is still live; only readiness reports that it is
+    // leaving service.
     [[nodiscard]] bool live() const;
     [[nodiscard]] bool started() const;
     [[nodiscard]] bool ready() const;
     [[nodiscard]] bool draining() const;
-    // The broker-wide reasons this shard last heard.
     [[nodiscard]] readiness_reasons reasons() const;
     [[nodiscard]] std::uint64_t reasons_version() const;
     [[nodiscard]] unsigned shard_count() const;
     [[nodiscard]] double startup_duration_seconds() const;
 
-    // The owner's side and every shard's side of the messages; public so
-    // the messages and the tests can reach them.
+    // Public so the messages and the tests can reach them.
     void apply_statement(
       unsigned shard, readiness_reasons reasons, std::uint64_t sequence);
     void apply_reasons(readiness_reasons reasons, std::uint64_t version);

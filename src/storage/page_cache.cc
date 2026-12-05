@@ -31,10 +31,8 @@ void cache_account::make_room(std::uint64_t need) noexcept {
     while (need > capacity - used) {
         const auto before = used;
         const bool evicted = queues.evict(spent);
-        // An eviction frees a value's bytes, and of a value that holds none
-        // it frees nothing. Then, and when nothing could be evicted, what
-        // is only remembered gives way: the oldest first, a bounded number
-        // a request.
+        // Of a value that holds no bytes an eviction frees nothing. Then, and
+        // when nothing could be evicted, what is only remembered gives way.
         if ((!evicted || used == before) && !queues.forget_oldest(spent))
             return;
     }
@@ -239,33 +237,9 @@ seastar::future<> page_cache::stop() {
     stopped_ = true;
     account_->stopped = true;
     stop_.request_abort();
-    slots_.broken();
+    slots_.broken(errc::closed);
     co_await loads_.close();
     co_await account_->release();
-}
-
-seastar::future<runtime::result<page_cache::slot>>
-page_cache::wait_slot(seastar::abort_source& caller) {
-    using output = runtime::result<slot>;
-    assert_current();
-    if (stopped_)
-        co_return output{runtime::failure(detail::cache_error(errc::closed))};
-    auto waited = co_await seastar::coroutine::as_future(
-      seastar::get_units(slots_, 1, caller));
-    if (waited.failed()) {
-        // The wait ends three ways without a slot: its caller left, the
-        // cache stopped, or the wait itself could not be made.
-        waited.ignore_ready_future();
-        co_return output{runtime::failure(
-          detail::cache_error(
-            caller.abort_requested() ? errc::aborted
-            : stopped_               ? errc::closed
-                                     : errc::resource_exhausted))};
-    }
-    // A caller released as the slot came gives it back.
-    if (caller.abort_requested())
-        co_return output{runtime::failure(detail::cache_error(errc::aborted))};
-    co_return output{waited.get()};
 }
 
 runtime::result<detail::cache_admission> page_cache::admit(

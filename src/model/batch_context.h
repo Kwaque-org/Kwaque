@@ -11,7 +11,6 @@
 namespace kwaque::model {
 
 // Original submission metadata, without assigned positions or payload storage.
-// The record owner separately verifies actual contents, timestamps and counts.
 class submitted_batch_context final {
 public:
     [[nodiscard]] static result<submitted_batch_context> make(
@@ -65,8 +64,7 @@ private:
 class assigned_batch_context final {
 public:
     // Reconstruct persisted coverage only. This checks counts and the original
-    // exclusive end; it neither authorizes an append nor validates payloads or
-    // independently expected identity. The decoder owns those separate checks.
+    // exclusive end; it neither authorizes an append nor validates payloads.
     [[nodiscard]] static result<assigned_batch_context> restore(
       submitted_batch_context submitted,
       item_count retained,

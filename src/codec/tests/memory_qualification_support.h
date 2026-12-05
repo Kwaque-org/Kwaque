@@ -21,10 +21,8 @@ namespace kwaque::codec::testing {
 using bytes::fragmented_buffer;
 using bytes::testing::charge;
 
-// Leave room for the system profile's 32-byte slack before capacity rounding.
-// Otherwise each 64-KiB input fragment is charged as 128 KiB, exhausting the
-// maximum owner's allowance before its header/output can be admitted. Native
-// measurements retain the benchmark's original fragment layout.
+// Leave room for the system profile's 32-byte slack, or each 64-KiB input
+// fragment is charged as 128 KiB.
 #if defined(SEASTAR_DEFAULT_ALLOCATOR)
 inline constexpr std::size_t fixture_fragment_bytes = 65536 - 32;
 #else
@@ -143,9 +141,8 @@ inline void report(
           "reservation");
     }
 }
-// A synchronous Seastar-thread caller prevents the measured root coroutine
-// from being elided into an already allocated probe coroutine frame. Setup and
-// diagnostics are outside the interval; output ownership is still live at end.
+// A Seastar-thread caller keeps the measured root coroutine from being elided
+// into the probe's frame.
 template<typename Function>
 auto measure(
   std::string_view name, std::size_t size, byte_count retained, Function fn) {
@@ -165,9 +162,8 @@ auto measure(
     report(name, size, retained, observed);
     return std::move(*result);
 }
-// Account for native owners prepared before the main observation, such as a
-// cancellation exception. The caller retains them through that operation and
-// adds this conservative setup peak to its initial-owner reservation.
+// Accounts for native owners prepared before the main observation, such as a
+// cancellation exception.
 template<typename Function>
 byte_count observe_setup(Function prepare) {
     begin_allocation_observation();

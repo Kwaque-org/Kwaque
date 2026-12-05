@@ -1,9 +1,12 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/storage/device_latch.h"
+#include "src/storage/local_paths.h"
 #include "src/storage/local_store_bootstrap.h"
 
 #include <seastar/core/semaphore.hh>
+#include <seastar/core/shared_future.hh>
 #include <seastar/util/defer.hh>
 
 #include <memory>
@@ -72,12 +75,8 @@ struct unchanged_control_dependencies final {
 };
 } // namespace detail
 
-// Exactly one instance per selected mutable control target, after successful
-// complete-device initialization. The external directory owner and metadata
-// workload outlive this instance and all returned outcomes. Join it in the
-// enclosing operation_scope, then destroy it and its outcomes before stopping
-// either provider. Closing drains I/O; retained state stays admitted until
-// freed.
+// One per mutable control target. The directory owner and workload outlive
+// it and its outcomes; join it in the enclosing operation_scope.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 class local_control_owner final : public runtime::shard_affine {
 public:
@@ -140,9 +139,8 @@ public:
             checkpoint_end
               = std::get<local_checkpoint_root>(root->value.payload()).end;
         }
-        // Reconcile a selected, validated record using fresh joined handles.
-        // Generation/counters are preserved; this does not activate append or
-        // claim checkpoint proof discharge from an existing file alone.
+        // Generation and counters are preserved; no append or checkpoint
+        // authority.
         auto confirmed = co_await detail::confirm_local_metadata(
           files,
           spec,
@@ -155,9 +153,7 @@ public:
             auto failure = confirmed.failure.outcome();
             co_return runtime::failure(failure.error());
         }
-        auto parent = runtime::file_path::make(
-                        path->value().substr(0, path->value().rfind('/')))
-                        .value();
+        auto parent = local_parent_path(*path);
         co_return std::unique_ptr<local_control_owner>{new local_control_owner(
           files,
           owner,
@@ -191,15 +187,9 @@ public:
         assert_current();
         return checkpoint_end_;
     }
-    // The edit is synchronous and changes only a candidate copy. It runs after
-    // nonwaiting admission, under serialization through directory sync and
-    // in-memory installation. Caller-owned captures/pins are already admitted.
-    // Updates take turns in call order: one that finds another in flight
-    // waits, and its edit then runs against the fields current when its turn
-    // starts. Each owner of the control has at most one update outstanding,
-    // so at most maximum_control_waiters wait; one more is rejected with no
-    // effect, as untouched admission pressure. An update still waiting when
-    // the owner closes or fences is rejected as closed.
+    // The edit is synchronous, on a candidate copy. Updates take turns in call
+    // order, each edit against the fields current at its turn; a waiter beyond
+    // maximum_control_waiters is rejected, and waiters are rejected at close.
     template<typename Edit>
     requires std::same_as<
                std::invoke_result_t<Edit&, local_shard_control&>,
@@ -210,13 +200,9 @@ public:
         return update(
           std::move(edit), detail::unchanged_control_dependencies{}, work);
     }
-    // New head/checkpoint references require an explicit readiness validator.
-    // Its owning capture retains old/new dependency pins through publication;
-    // success asserts independent durable installation/full proof obligations
-    // owned by the WAL/checkpoint producer. Read-only header/root checks below
-    // corroborate identity and extent; they cannot manufacture that authority.
-    // A new checkpoint must continue the durable one: its root begins where
-    // that one ended. With the root's own order, the end never moves back.
+    // New head/checkpoint references need a readiness validator, whose capture
+    // pins dependencies through publication. A new checkpoint's root begins
+    // where the durable one ended.
     template<typename Edit, typename Dependencies>
     requires std::same_as<
                std::invoke_result_t<Edit&, local_shard_control&>,
@@ -291,13 +277,83 @@ public:
         assert_current();
         return fenced_;
     }
-    // Updates waiting for their turn behind the one in flight.
+    // Shares the record's device latch: a device failure is kept there, and
+    // every later update is refused with it before anything is touched.
+    void share_device_latch(device_latch_ptr latch) noexcept {
+        assert_current();
+        publisher_.share_device_latch(latch);
+        latch_ = std::move(latch);
+    }
+    // The reserve's bytes while one is held (control_reserve_bytes).
+    [[nodiscard]] std::optional<byte_count> reserve() const noexcept {
+        assert_current();
+        return reserve_;
+    }
+    // Gives the reserve up for a publication refused for space with nothing
+    // visible: unlinked and its directory synced. True when its bytes were
+    // given back, here or by a joined release; only the next start makes it
+    // again.
+    [[nodiscard]] seastar::future<bool> release_reserve() {
+        assert_current();
+        if (releasing_) co_return co_await releasing_->get_shared_future();
+        if (!reserve_ || closing_ || closed_) co_return false;
+        const auto holder = operations_.hold();
+        // Made before the reserve is let go: a release that cannot be
+        // joined leaves the reserve held.
+        releasing_.emplace();
+        reserve_.reset();
+        bool released = false;
+        const auto told = seastar::defer([this, &released] noexcept {
+            auto ended = std::move(*releasing_);
+            releasing_.reset();
+            ended.set_value(released);
+        });
+        try {
+            auto path = reserve_path();
+            const bool gone
+              = path
+                && latched(latch_, co_await detail::unlink_file(files_, *path));
+            if (gone) {
+                // A file system that frees an unlinked file's blocks once
+                // its removal is committed gives them back here.
+                auto parent = co_await files_.open_directory(
+                  local_parent_path(*path));
+                if (parent) {
+                    runtime::first_failure failed;
+                    try {
+                        failed.observe(
+                          latched(latch_, co_await parent->sync()));
+                    } catch (...) {
+                        failed.observe(std::current_exception());
+                    }
+                    // Closed whatever the sync did.
+                    try {
+                        static_cast<void>(co_await parent->close());
+                    } catch (...) {
+                        failed.observe(std::current_exception());
+                    }
+                    if (failed.exception())
+                        std::rethrow_exception(failed.exception());
+                    released = !failed.failed();
+                }
+            }
+        } catch (...) {
+            static_cast<void>(detail::recognized_or_rethrown());
+        }
+        co_return released;
+    }
+    // Whether a publication refused for space with nothing visible is tried
+    // once more: the reserve was given up and no device failure was kept since.
+    [[nodiscard]] seastar::future<bool>
+    space_given(bool space_refused, const device_latch_ptr& latch) {
+        assert_current();
+        if (!space_refused || !co_await release_reserve()) co_return false;
+        co_return latch_proof(latch).has_value();
+    }
     [[nodiscard]] std::uint32_t waiting() const noexcept {
         assert_current();
         return waiting_;
     }
-    // What every update is admitted against: the record it encodes, the
-    // dependencies it loads and its publication.
     [[nodiscard]] const workload_budget& budget() const noexcept {
         assert_current();
         return budget_;
@@ -306,6 +362,12 @@ public:
 private:
     friend class local_id_allocator<Backend, Owner>;
     friend class wal_writer<Backend, Owner>;
+    // Where the reserve is: beside this record, in the shard's directory.
+    [[nodiscard]] runtime::result<runtime::file_path> reserve_path() const {
+        auto paths = local_paths::make(spec_.root);
+        if (!paths) return runtime::failure(paths.error());
+        return paths->reserve(shard_);
+    }
     local_control_owner(
       Backend& files,
       Owner& owner,
@@ -335,7 +397,6 @@ private:
            runtime::file_name::make("control").value(),
            runtime::file_rename_policy::replace,
            current.generation}) {}
-    // Waits for the turn in call order, then runs as any other update.
     template<typename Edit, typename Dependencies>
     seastar::future<local_publication_outcome> update_queued(
       Edit edit,
@@ -466,10 +527,34 @@ private:
                     output.failure.observe(checked);
                     break;
                 }
+                // The device's failure kept since is this update's, and
+                // nothing is touched (share_device_latch()).
+                if (auto proved = latch_proof(latch_); !proved) {
+                    output.failure.observe(proved.error());
+                    break;
+                }
                 output = co_await publisher_.publish(
                   {header.owner(), *generation, current_.generation},
                   std::move(encoded->bytes),
                   work);
+                // Refused for space with nothing visible: encoded again and
+                // tried once more once the reserve was given up. Such a refusal
+                // does not fence the publisher.
+                if (co_await space_given(output.space_refused, latch_)) {
+                    auto again = co_await encode_local_metadata(
+                      {header, spec_.identity.metadata_alignment},
+                      payload,
+                      work,
+                      limits_.operation_bytes,
+                      limits_.charge);
+                    if (again) {
+                        output = local_publication_outcome{};
+                        output = co_await publisher_.publish(
+                          {header.owner(), *generation, current_.generation},
+                          std::move(again->bytes),
+                          work);
+                    }
+                }
                 if (
                   output.disposition
                   == local_publication_disposition::durable) {
@@ -497,9 +582,12 @@ private:
     workload_budget& budget_;
     local_store_io_limits limits_;
     local_control_snapshot current_;
-    // Where the durable checkpoint ends, from its root.
     std::optional<local_wal_cursor> checkpoint_end_;
     local_file_publisher<Backend> publisher_;
+    device_latch_ptr latch_;
+    // Bytes held, set by the WAL writer at a start; the release in flight.
+    std::optional<byte_count> reserve_;
+    std::optional<seastar::shared_promise<bool>> releasing_;
     seastar::gate operations_;
     // One update at a time, in call order.
     seastar::semaphore turn_{1};

@@ -42,10 +42,8 @@
 #include <vector>
 
 // A shard's engine started on a store it wrote and stopped, timed whole from
-// the engine's construction until the shard is ready, over a table of stores
-// that differ in what the owner of segments' catalog lists: sealed segments,
-// segments left writable at the stop, and sealed segments the store retains
-// that the catalog does not list.
+// the engine's construction until the shard is ready. The engine is the
+// tests' configuration: its WAL holds no spare and no control reserve.
 namespace kwaque::storage::testing::engine_start_bench_support {
 namespace {
 namespace bench = engine_bench_support;
@@ -65,21 +63,14 @@ constexpr bool timing_only = true;
 constexpr bool timing_only = false;
 #endif
 
-// Segments the table may leave unsealed: the same bound in every case, so
-// that every start makes the same owners.
+// Segments the table may leave unsealed: the same bound in every case.
 constexpr std::uint32_t writable_bound = 4;
-// Tiny requests appended to each segment, one at a time, before it is sealed
-// or left writable.
 constexpr std::uint32_t requests_per_segment = 4;
-// The most sealed segments one case lists beside every segment the shard
-// may leave writable or being removed: well inside what one catalog holds.
+// The most sealed segments one case lists: well inside what one catalog holds.
 constexpr std::uint32_t top = 103;
 
-// One store and the catalog its start is given. Segments are written in
-// generation order: the sealed ones the catalog lists, then the sealed ones
-// it does not, then those left writable at the stop, which it lists. Every
-// segment is a generation of one segment identity, so the store holds them
-// all in one bucket directory; a production store spreads them over many.
+// Every segment is a generation of one segment identity, so the store holds
+// them all in one bucket directory; a production store spreads them over many.
 struct case_shape final {
     const char* name;
     std::uint32_t sealed{0}, unsealed{0}, unlisted{0};
@@ -109,12 +100,8 @@ const char* state_name(engine_state value) noexcept {
     std::abort();
 }
 
-// Writes the store through the engine on a store never used before: each
-// segment created through the table on the device the device table chooses,
-// its requests appended and made durable one at a time, and sealed through
-// the table before the next is created, except those left writable. The stop
-// closes those unsealed and takes the checkpoint that lets go of the sealed
-// ones. Nothing here is measured.
+// Writes the store through the engine on a store never used before. Nothing
+// here is measured.
 seastar::future<>
 write_store(bench::bench_store& store, const case_shape& shape) {
     const auto began = co_await bench::start(store, {});
@@ -124,8 +111,6 @@ write_store(bench::bench_store& store, const case_shape& shape) {
       "a store that was never used did not start ready");
     for (std::uint32_t generation = 1; generation <= shape.written();
          ++generation) {
-        // The sampler's part: each creation sees a share sampled for it, as
-        // one sampler period would hand it.
         bench::share(store, byte_count{1_GiB});
         const auto target = take(co_await bench::create(store, generation));
         for (std::uint32_t k = 0; k != requests_per_segment; ++k) {
@@ -146,8 +131,7 @@ write_store(bench::bench_store& store, const case_shape& shape) {
     co_await bench::stop(store);
 }
 
-// The catalog the owner of segments gives the start: the sealed segments the
-// case lists and every segment left writable, which a start must find.
+// The catalog the owner of segments gives the start.
 std::vector<recovery_catalog_entry> catalog(const case_shape& shape) {
     std::vector<recovery_catalog_entry> listed;
     listed.reserve(shape.listed());
@@ -200,8 +184,7 @@ struct measurement final {
     observer::work_sample work;
 };
 
-// The start up to ready, and nothing after it. Native work, checksums and
-// the reactor's I/O count only inside.
+// The start up to ready, and nothing after it.
 class measure_scope final {
 public:
     measure_scope(measured::file_system& files, measurement& output)
@@ -248,9 +231,7 @@ private:
     std::uint64_t epoch_{0};
 };
 
-// The start found the store it was given: the shard is ready, every segment
-// left writable is taken in as recovered, and nothing else was found to
-// remove, resume, seal or resolve.
+// The start found the store it was given.
 void verify(
   const start_report& began,
   const case_shape& shape,
@@ -261,16 +242,16 @@ void verify(
         && engine.state() == engine_state::ready,
       "the start did not leave the shard ready");
     require(
-      began.recovered == shape.unsealed && began.unadopted == 0
+      began.recovered == shape.unsealed && began.adoptable == 0
         && began.resumed == 0 && began.marked_retained == 0 && began.gone == 0
         && began.owed == 0 && began.refused == 0 && began.sealing == 0
         && began.unresolved == 0 && began.wal_files != 0,
       "the start found another store than the one written");
-    // A clean stop synced every run its segments held: nothing is left for
-    // the start to write back from the WAL.
+    // A clean stop synced every run its segments held and its checkpoint
+    // passed their PREPAREs.
     require(
       began.materialized == 0 && began.repaired == 0 && began.candidates == 0
-        && began.uncertified_tails == 0,
+        && began.uncertified_tails == 0 && began.rewritten == 0,
       "a start after a clean stop had something to write back");
     for (std::uint32_t generation = shape.sealed + shape.unlisted + 1;
          generation <= shape.written();
@@ -324,7 +305,6 @@ void print_measurement(
     number("listed", shape.listed());
     number("requests_per_segment", requests_per_segment);
     number("request_bytes", appends::child_wire(100, 1).size());
-    // Every segment is in one bucket directory.
     flag("one_bucket", true);
     number("catalog_bound", maximum_recovery_catalog);
     number("writable_bound", config.table.maximum_writable);
@@ -344,7 +324,7 @@ void print_measurement(
       state_name(began.state),
       began.restarted ? "true" : "false");
     number("recovered", began.recovered);
-    number("unadopted", began.unadopted);
+    number("adoptable", began.adoptable);
     number("resumed", began.resumed);
     number("marked_retained", began.marked_retained);
     number("gone", began.gone);
@@ -353,6 +333,7 @@ void print_measurement(
     number("sealing", began.sealing);
     number("unresolved", began.unresolved);
     number("materialized", began.materialized);
+    number("rewritten", began.rewritten);
     number("repaired", began.repaired);
     number("candidates", began.candidates);
     number("uncertified_tails", began.uncertified_tails);
@@ -402,12 +383,10 @@ void print_measurement(
     std::puts("]}");
 }
 
-// One case: the store written and stopped, then one start of a new engine
-// on it, timed.
 seastar::future<> run_in(
   const case_shape& shape,
   resource::resource_manager& manager,
-  runtime::production::timer& timer,
+  bench::native_timer& timer,
   const std::filesystem::path& directory) {
     const auto affinity = seastar::get_current_cpuset();
     const auto root = directory / "store";
@@ -455,7 +434,6 @@ seastar::future<> run_in(
                     "timing stopped with native writes or flushes in flight");
               }
               verify(*began, shape, *restarted.engine);
-              // The head is closed with a successor, which is durable.
               require(
                 result.io.flushes != 0 && result.io.writes != 0,
                 "a start made nothing durable on the device");
@@ -499,7 +477,7 @@ struct engine_start_bench {
         co_await bench::with_bench_resources(
           [&](
             resource::resource_manager& manager,
-            runtime::production::timer& timer) -> seastar::future<> {
+            bench::native_timer& timer) -> seastar::future<> {
               co_await seastar::tmp_dir::do_with(
                 runtime::testing::test_directory_template(),
                 seastar::coroutine::lambda(
@@ -514,9 +492,7 @@ struct engine_start_bench {
 
 struct engine_start : engine_start_bench {};
 
-// Each name carries the case's dimensions: sealed segments the catalog
-// lists, segments left writable (all listed), and sealed segments retained
-// and not listed.
+// Each name carries the case's dimensions.
 #define ENGINE_START_CASE(Name, ...)                                           \
     PERF_TEST_F(engine_start, Name) {                                          \
         return run_case(case_shape{.name = #Name __VA_OPT__(, ) __VA_ARGS__}); \
@@ -525,12 +501,9 @@ struct engine_start : engine_start_bench {};
 ENGINE_START_CASE(no_segments)
 ENGINE_START_CASE(sealed_8, .sealed = 8)
 ENGINE_START_CASE(sealed_32, .sealed = 32)
-// The most sealed segments one catalog lists.
 ENGINE_START_CASE(sealed_103, .sealed = 103)
-// As many listed, four of them left writable at the stop.
 ENGINE_START_CASE(sealed_99_unsealed_4, .sealed = 99, .unsealed = 4)
-// The stores of sealed_8 and sealed_103, started with nothing listed: what a
-// store retains and its catalog does not list is read by no start.
+// What a store retains and its catalog does not list is read by no start.
 ENGINE_START_CASE(unlisted_8, .unlisted = 8)
 ENGINE_START_CASE(unlisted_103, .unlisted = 103)
 #undef ENGINE_START_CASE

@@ -188,9 +188,8 @@ storage_observation observe_metadata(
         const auto length = input.bytes_consumed().value() - 1U;
         require(length >= header && length <= candidate.size());
         require(encoded.size() == length);
-        // Rebuild every body field from decoded values using independent
-        // fixed-offset fixtures. Unknown optional envelope extensions need
-        // not have a canonical representation, so compare the body only.
+        // Unknown optional envelope extensions need not have a canonical
+        // representation, so compare the body only.
         require(
           std::string_view{encoded}.substr(header)
           == candidate.substr(header, length - header));
@@ -288,9 +287,7 @@ storage_observation observe_metadata(
                 require(
                   result->value.entry_count()
                   == get(candidate, header + 156U, 4));
-                // A page begins with whatever anchor its root gives it,
-                // inside the covered extent and after the page before: the
-                // root is rebuilt with the anchors that were decoded, not
+                // The root is rebuilt with the anchors that were decoded, not
                 // with the ones an index without gaps would have.
                 record_body(
                   index::root_wire(

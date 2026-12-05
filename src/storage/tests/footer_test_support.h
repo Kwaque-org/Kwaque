@@ -40,8 +40,6 @@ inline std::string data_child(
   std::uint64_t logical = 100, bool sparse = false, bool compressed = false) {
     auto child = assigned_wire(compressed, 32, sparse);
     if (logical > 100) {
-        // Distinct original requests, with an independently assembled semantic
-        // projection. Placement itself remains outside that projection.
         put(child, 32 + 32, logical - 100U, 8);
         codec::xxh3_128_hasher hash;
         hash.update(
@@ -112,9 +110,8 @@ inline void replace_records(std::string& child, const std::string& records) {
     repair(child);
 }
 // data_child's request at `logical`, but its one record carries a value of
-// `value` bytes, for whatever size a layout needs. For values of 121 to
-// 8,191 bytes both of the record's length varints take two bytes, so the
-// child is 225 + value bytes; below that it is one byte shorter.
+// `value` bytes. For values of 121 to 8,191 bytes the child is 225 + value
+// bytes; below that it is one byte shorter.
 inline std::string valued_child(std::uint64_t logical, std::size_t value) {
     auto child = data_child(logical);
     replace_records(child, valued_record(value));

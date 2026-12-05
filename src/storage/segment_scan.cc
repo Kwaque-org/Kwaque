@@ -175,10 +175,10 @@ segment_scanner::make(
     output->end_ = end;
     auto size = co_await data.size();
     if (!size) co_return runtime::failure(size.error());
-    // A bounded walk sees the file as ending at its bound, and its verifier
-    // admits objects up to that bound even past the current file end: a
-    // recovered seal substitutes objects there.
+    // A bounded walk sees the file as ending at its bound: a recovered seal
+    // substitutes objects there.
     const auto bound = end ? std::min(*size, end->value()) : *size;
+    output->bound_ = runtime::file_position{bound};
     auto expected = open_extent(history, end ? end->value() : *size);
     if (!expected) co_return runtime::failure(expected.error());
     auto& report = output->report_;
@@ -228,6 +228,92 @@ segment_scanner::make(
         co_return runtime::failure(ready.error());
     }
     co_return std::move(output);
+}
+
+seastar::future<runtime::result<std::unique_ptr<segment_scanner>>>
+segment_scanner::make(
+  runtime::file& data,
+  workload_budget& budget,
+  segment_history_context history,
+  const segment_scan_position& at,
+  segment_scan_limits limits,
+  codec::cooperative_work& work) {
+    if (auto valid = limits.validate(); !valid)
+        co_return runtime::failure(valid.error());
+    const auto start = at.report.content_end;
+    if (
+      start != at.verified.position
+      || (at.end && (*at.end < history.data_start || at.bound > *at.end)))
+        co_return runtime::failure(path_error(errc::invalid_argument));
+    auto verifier = extent_verifier::resume(
+      history, at.verified, work.policy());
+    if (!verifier)
+        co_return runtime::failure(path_error(verifier.error().code()));
+    auto working = budget.try_reserve(
+      byte_count{
+        limits.working_bytes.value() + limits.decode_metadata_bytes.value()});
+    if (!working) co_return runtime::failure(working.error());
+    auto output = std::unique_ptr<segment_scanner>(
+      new segment_scanner(data, budget, history, limits, std::move(*working)));
+    output->end_ = at.end;
+    output->bound_ = at.bound;
+    output->report_ = at.report;
+    output->physical_ = at.verified.physical;
+    output->stamp_ = at.stamp;
+    output->verifier_.emplace(std::move(*verifier));
+    // Nothing of the file remains after it: the walk ends there.
+    if (start >= at.bound) {
+        output->stop(segment_scan_stop::end, std::nullopt);
+        co_return std::move(output);
+    }
+    auto reader = scan_reader::make(
+      data, budget, start, at.bound, limits.reader);
+    if (!reader) co_return runtime::failure(reader.error());
+    output->reader_ = std::move(*reader);
+    co_return std::move(output);
+}
+
+std::optional<segment_scanner::taken>
+segment_scanner::taking(bool footer) const {
+    auto verified = verifier_->position();
+    if (!verified) return std::nullopt;
+    return taken{
+      std::move(*verified),
+      stamp_,
+      report_.content_end,
+      report_.proven_end,
+      report_.suffix_blocks,
+      footer,
+      footer ? report_.boundary : std::nullopt};
+}
+
+runtime::result<segment_scan_position> segment_scanner::here() const {
+    // A walk that stopped at its bound, as a reconstructed object that ends
+    // there leaves it, is made again stopped there (make(position)), with
+    // nothing to read; one stopped anywhere else is not resumed.
+    const bool at_bound = stopped_ && report_.stop == segment_scan_stop::end
+                          && report_.content_end >= bound_;
+    if (closed_ || (stopped_ && !at_bound) || !verifier_ || verifier_->closed())
+        return runtime::failure(path_error(errc::invalid_argument));
+    auto verified = verifier_->position();
+    if (!verified) return runtime::failure(path_error(verified.error().code()));
+    return segment_scan_position{
+      std::move(*verified), stamp_, bound_, end_, report_};
+}
+
+runtime::result<segment_scan_position>
+segment_scanner::position(segment_scan_resume at) const {
+    auto now = here();
+    if (!now || at == segment_scan_resume::after) return now;
+    if (!before_) return runtime::failure(path_error(errc::invalid_argument));
+    now->verified = before_->verified;
+    now->stamp = before_->stamp;
+    auto& report = now->report;
+    report.content_end = before_->content_end;
+    report.proven_end = before_->proven_end;
+    report.suffix_blocks = before_->suffix_blocks;
+    if (before_->footer) report.boundary = before_->boundary;
+    return now;
 }
 
 runtime::result<codec::decode_budget> segment_scanner::budget_for(
@@ -325,6 +411,8 @@ segment_scanner::next(codec::cooperative_work& work) {
     // The borrowed object dies before the reader releases or refills the
     // windows that hold its bytes.
     block_.reset();
+    footer_bytes_.reset();
+    before_.reset();
     if (pending_advance_) {
         pending_advance_ = false;
         if (auto moved = reader_->advance(); !moved)
@@ -355,6 +443,7 @@ seastar::future<runtime::result<std::optional<segment_scanned_object>>>
 segment_scanner::take_block(scan_slot slot, codec::cooperative_work& work) {
     using output = std::optional<segment_scanned_object>;
     const auto length = slot.prefix->encoded_bytes();
+    const auto before = taking(false);
     // Only a checksum failure while decoding is damage; anything the decoded
     // object fails is an intact object the prefix rejects.
     const auto damage = [this](
@@ -398,7 +487,6 @@ segment_scanner::take_block(scan_slot slot, codec::cooperative_work& work) {
             static_cast<std::uint16_t>(segment_field::certified_end),
             slot.position.value()},
           true);
-    // The verifier reuses the codec's validation and extends the prefix.
     auto added = co_await verifier_->add_block(
       decoded->value, batch, decoded->remaining, work, context);
     if (!added) co_return damage(added.error(), true);
@@ -409,6 +497,7 @@ segment_scanner::take_block(scan_slot slot, codec::cooperative_work& work) {
     report_.content_end = runtime::file_position{
       slot.position.value() + length.value()};
     block_.emplace(std::move(decoded->value));
+    before_ = before;
     pending_advance_ = true;
     co_return output{segment_scanned_object{&*block_, nullptr}};
 }
@@ -417,6 +506,7 @@ seastar::future<runtime::result<std::optional<segment_scanned_object>>>
 segment_scanner::take_footer(scan_slot slot, codec::cooperative_work& work) {
     using output = std::optional<segment_scanned_object>;
     const auto length = slot.prefix->encoded_bytes();
+    const auto before = taking(true);
     const auto damage = [this](
                           const codec::error& error,
                           bool decoded = false) -> runtime::result<output> {
@@ -464,15 +554,20 @@ segment_scanner::take_footer(scan_slot slot, codec::cooperative_work& work) {
       slot.position, length, footer_family, *digest);
     if (!reference)
         co_return runtime::failure(path_error(errc::invariant_violation));
+    // Its exact bytes, borrowed with it until the next call.
+    auto kept = bytes->share();
     auto added = co_await verifier_->add_footer(
       std::move(*bytes), *memory, work, std::nullopt, context);
     if (!added) co_return damage(added.error(), true);
+    footer_bytes_.emplace(std::move(kept));
     report_.boundary = segment_scan_boundary{*reference, (*footer)->boundary()};
     report_.suffix_blocks = 0;
     report_.content_end = runtime::file_position{
       slot.position.value() + length.value()};
+    before_ = before;
     pending_advance_ = true;
-    co_return output{segment_scanned_object{nullptr, &*report_.boundary}};
+    co_return output{
+      segment_scanned_object{nullptr, &*report_.boundary, &*footer_bytes_}};
 }
 
 runtime::result<verified_extent>
@@ -482,6 +577,8 @@ segment_scanner::finish(codec::cooperative_work& work) {
       || !verifier_)
         return runtime::failure(path_error(errc::invalid_argument));
     block_.reset();
+    footer_bytes_.reset();
+    before_.reset();
     auto finished = verifier_->finish_prefix(work);
     verifier_.reset();
     if (!finished) return runtime::failure(path_error(finished.error().code()));
@@ -526,7 +623,7 @@ segment_scanner::restart(runtime::file_position at) {
     if (!size) co_return runtime::failure(size.error());
     report_.file_bytes = *size;
     const auto bound = end_ ? std::min(*size, end_->value()) : *size;
-    // Nothing of the file remains after the object.
+    bound_ = runtime::file_position{bound};
     if (at.value() >= bound) {
         stop(segment_scan_stop::end, std::nullopt);
         co_return runtime::result<void>{};
@@ -544,6 +641,8 @@ seastar::future<runtime::result<segment_block>> segment_scanner::substitute(
     if (auto valid = substitutable(); !valid)
         co_return runtime::failure(valid.error());
     block_.reset();
+    footer_bytes_.reset();
+    before_.reset();
     const auto at = report_.content_end;
     const auto covered = block.descriptor().coverage();
     if (
@@ -575,6 +674,8 @@ segment_scanner::substitute(
     if (auto valid = substitutable(); !valid)
         co_return runtime::failure(valid.error());
     block_.reset();
+    footer_bytes_.reset();
+    before_.reset();
     const auto at = report_.content_end;
     const auto location = footer.descriptor().location();
     if (location.history != history_ || location.position != at)
@@ -621,6 +722,8 @@ segment_scanner::prove(codec::cooperative_work& work) {
     if (report_.stop == segment_scan_stop::end || !reader_)
         co_return runtime::result<void>{};
     block_.reset();
+    footer_bytes_.reset();
+    before_.reset();
     const auto unit = history_.alignment.bytes().value();
     for (;;) {
         auto slot = co_await reader_->next(work);
@@ -672,6 +775,8 @@ segment_scanner::prove(codec::cooperative_work& work) {
 seastar::future<> segment_scanner::close() noexcept {
     closed_ = true;
     block_.reset();
+    footer_bytes_.reset();
+    before_.reset();
     if (verifier_) {
         verifier_->close();
         verifier_.reset();

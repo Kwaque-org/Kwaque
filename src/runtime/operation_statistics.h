@@ -23,9 +23,7 @@ struct operation_statistics_snapshot final {
 };
 
 // Admission returns one move-only terminal token. Destroying it completes the
-// admitted operation whether its typed result succeeded or failed; rejection
-// is reserved for calls that never crossed admission. Callers add bytes only
-// after the byte-producing result succeeds.
+// admitted operation whether its typed result succeeded or failed.
 class operation_statistics final {
 public:
     class reservation final {
@@ -94,10 +92,8 @@ private:
     operation_statistics_snapshot values_;
 };
 
-// Copyable ownership for one direct statistics block. Runtime handles retain a
-// copy so an accepted operation and its counters cannot outlive the storage.
-// Counter updates still target operation_statistics directly and allocate no
-// per-operation state.
+// Runtime handles retain a copy so an accepted operation and its counters
+// cannot outlive the storage.
 class operation_statistics_owner final {
 public:
     operation_statistics_owner()

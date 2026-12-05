@@ -79,7 +79,6 @@ public:
     [[nodiscard]] constexpr rep value() const noexcept {
         return value_.value();
     }
-    // Convert the coordinate without advancing; end_after() advances one slot.
     [[nodiscard]] constexpr record_boundary<Tag> as_end() const noexcept {
         return record_boundary<Tag>{value()};
     }
@@ -350,7 +349,6 @@ private:
 };
 
 // value - base in signed nanoseconds, if that difference is representable.
-// Ordered unsigned coordinates avoid signed overflow before the bounds check.
 [[nodiscard]] constexpr std::optional<std::int64_t> checked_timestamp_delta(
   runtime::wall_time base, runtime::wall_time value) noexcept {
     constexpr auto sign_bit = std::uint64_t{1} << 63U;

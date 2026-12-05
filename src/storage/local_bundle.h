@@ -2,6 +2,7 @@
 
 #include "src/base/units.h"
 #include "src/runtime/first_failure.h"
+#include "src/storage/device_latch.h"
 #include "src/storage/local_metadata.h"
 #include "src/storage/local_metadata_file.h"
 #include "src/storage/local_paths.h"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 namespace kwaque::storage {
 using local_bundle_context = std::
@@ -93,10 +95,8 @@ private:
     local_store_io_limits limits_;
 };
 
-// Borrows the frozen root for one joined stream. Existing index/retry walkers
-// retain their exact cross-page ordering checks; local pages carry the previous
-// full BID or checkpoint entry through the same contextual decoder used
-// elsewhere.
+// Borrows the frozen root for one joined stream; index/retry walkers keep their
+// exact cross-page ordering checks.
 class local_bundle_verifier final {
 public:
     local_bundle_verifier(const local_bundle&, codec::limits);
@@ -116,12 +116,9 @@ private:
 };
 
 namespace detail {
-// Why bytes that did not decode as the index object a digest pins are
-// refused. `input` stands at the object's first byte, where its decoder left
-// it, with `encoded` bytes of it ahead. Bytes that are not the pinned ones
-// are damage, whatever their decoder met first: corrupt_data, which an index
-// is built again for. The pinned bytes that this reader cannot decode keep
-// the decoder's reason, and so does a check that could not be finished.
+// Why bytes that did not decode as the pinned index object are refused: bytes
+// that are not the pinned ones are corrupt_data; pinned bytes this reader
+// cannot decode keep the decoder's reason.
 [[nodiscard]] seastar::future<runtime::operation_error> undecoded_index_error(
   bytes::fragmented_buffer_parser& input,
   byte_count encoded,
@@ -132,22 +129,16 @@ namespace detail {
 
 struct local_bundle_publication final {
     local_publication_outcome publication;
-    // Present only after every page, exact source/file EOF and both durability
-    // barriers succeeded. The pointer owner installs this in its own serialized
-    // update, keeping dependency pins until that update is joined.
+    // Present only after every page, exact EOF and both durability barriers
+    // succeeded.
     std::optional<local_root_reference> reference;
 };
 
-// Source.next(work) returns one owning encoded page, then nullopt for exact
-// EOF. It produces/adopts at most one <=64-KiB page under the admitted working
-// budget; it cannot retain whole-object history or launch unjoined work. All
-// encoded bytes are checked by the root's concrete format decoder before being
-// written. Dependencies(work) retains independently admitted pins and
-// establishes data/ footer or checkpoint-evidence readiness before this
-// immutable file is exposed. The configured namespace was initialized already;
-// segment/object parent creation belongs to its descriptor/publication owner.
-// A prepared publisher must match the exact target and remains caller-owned
-// through joined close. Its reserved working set includes the streamed page.
+// Source.next(work) returns one owning encoded page of at most 64 KiB, then
+// nullopt for exact EOF; every page is checked by the root's format decoder
+// before being written. Dependencies(work) establishes readiness before this
+// immutable file is exposed. A prepared publisher must match the target and
+// stays caller-owned through joined close. Failures are kept in `latch`.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
@@ -166,7 +157,8 @@ seastar::future<local_bundle_publication> publish_local_bundle(
   Dependencies dependencies,
   workload_budget& budget,
   codec::cooperative_work& work,
-  local_file_publisher<Backend>* prepared = nullptr) {
+  device_latch_ptr latch,
+  std::type_identity_t<local_file_publisher<Backend>>* prepared = nullptr) {
     static_assert(sizeof(Source) + sizeof(Dependencies) <= 8_KiB);
     local_bundle_publication output;
     auto path = bundle.path(spec, shard);
@@ -214,7 +206,10 @@ seastar::future<local_bundle_publication> publish_local_bundle(
         co_return output;
     }
     std::optional<local_file_publisher<Backend>> owned;
-    if (!prepared) owned.emplace(files, budget, target);
+    if (!prepared) {
+        owned.emplace(files, budget, target);
+        owned->share_device_latch(std::move(latch));
+    }
     auto& publisher = prepared ? *prepared : *owned;
     // Named callback/captures remain in this frame across every suspension.
     auto writer =
@@ -290,15 +285,10 @@ seastar::future<local_bundle_publication> publish_local_bundle(
     co_return output;
 }
 
-// At reopen, before any owner of the segment runs: removes every bundle in
-// the segment's objects directory that `publication`, its current one, does
-// not name. Such a bundle is an index a later one replaced and whose removal
-// a crash undid, or the bundle of a seal or index publication that did not
-// finish. Only the segment's own publication references a bundle there, and
-// sequences are never used twice, so none of them can become referenced. A
-// deleting segment is left to its deletion; temporaries and anything unknown
-// are left for their own owner. Returns how many bundles were removed; the
-// first removal that fails is returned instead.
+// At reopen, before any owner of the segment runs: removes every bundle in its
+// objects directory that its current publication does not name. Sequences are
+// never reused, so none can become referenced. Returns how many were removed,
+// or the first removal failure.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<std::uint32_t>> remove_unreferenced_objects(
   Backend& files,

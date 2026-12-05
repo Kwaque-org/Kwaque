@@ -147,9 +147,7 @@ codec::decode_budget reserve_current(
       .value();
 }
 
-// Retain only small encoded fixture bytes between steps. Returned/aliased data,
-// native contexts and test frames fit the unclaimed 32-MiB operation half;
-// each operation still reserves its current input and carries child residuals.
+// Only small encoded fixture bytes are kept between steps.
 std::string make_block(
   std::uint64_t sequence,
   std::uint64_t logical,
@@ -219,7 +217,6 @@ std::string make_block(
       runtime::wall_time{static_cast<std::int64_t>(1000 + sequence)},
       expected.data_start,
       wal.wal_data_start};
-    // The latest record time over the retained records only.
     const runtime::wall_time latest{sparse ? 99 : 110};
     EXPECT_EQ(child.info().max_record_time, latest);
     auto wire = encode_wal_prepare(
@@ -249,8 +246,6 @@ std::string make_block(
           decoded.value.batch().info().fingerprint, original_digest(sequence));
         EXPECT_EQ(decoded.value.stamps(), stamps);
         EXPECT_EQ(decoded.value.batch().info().max_record_time, latest);
-        // The block made from the PREPARE carries its append time and target
-        // stamp.
         const auto carried = decoded.value.stamps();
         auto extracted = std::move(decoded.value).release_batch();
         return encode_segment_block(
@@ -288,8 +283,7 @@ std::string make_block(
     const auto child_at = codec::envelope_prefix_bytes
                           + segment_block_fixed_bytes.value();
     EXPECT_EQ(stored.substr(child_at, child_wire.size()), child_wire);
-    // Read back from the actual stored child, after the WAL parser was
-    // destroyed.
+    // Read back from the stored child, after the WAL parser was destroyed.
     fragmented_buffer_parser input{
       buffer(stored.substr(child_at, child_wire.size()), width)};
     auto decoded = model::decode_assigned_batch(
@@ -984,8 +978,6 @@ TEST(
               model::segment_relative_end{17}};
             const auto expected = location(
               h, 4, mode == 2 ? 23 : 17, mode == 2 ? 1536 : 512);
-            // make_block checks the independent original digest after each
-            // owning decode, including the sparse carried-proof distinction.
             const auto wire = make_block(
               4,
               100,

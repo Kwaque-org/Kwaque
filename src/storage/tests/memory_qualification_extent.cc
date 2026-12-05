@@ -35,10 +35,9 @@ void extent_operation(std::string_view name) {
     require(
       name == "extent-reuse" || failure || close,
       "unknown extent memory scenario");
-    // Two earlier durable boundaries contribute stored bytes, but not data
-    // block counts. All fixtures and expected hashes precede observation.
-    // Three writes: a block and its footer to 1536, another to 2560, and a
-    // last block.
+    // Two earlier durable boundaries contribute stored bytes, not data block
+    // counts. Three writes: a block and its footer to 1536, another to 2560,
+    // and a last block.
     std::array<std::string, 5> wires;
     const boundary_times times{
       runtime::wall_time{1}, runtime::wall_time{1}, runtime::wall_time{0}};
@@ -85,9 +84,8 @@ void extent_operation(std::string_view name) {
                       extent_integrity::crc32c_and_digest)
                       .value();
     const auto outcome = measure(name, all.size(), held, [&] {
-        // One continuous interval includes the verifier's retained state
-        // across calls, finalization and failure/explicit-close cleanup.
-        // Resetting observation between add() calls would lose that owner.
+        // One continuous interval covers the verifier's retained state across
+        // calls and cleanup.
         for (std::size_t i = 0; i < inputs.size(); ++i) {
             const auto result
               = i % 2 == 0

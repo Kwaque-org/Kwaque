@@ -24,8 +24,7 @@ static_assert(!std::is_copy_constructible_v<segment_block>);
 static_assert(!std::is_aggregate_v<segment_block>);
 static_assert(std::is_nothrow_move_constructible_v<segment_block>);
 
-// Bounded slow oracle for the accelerated fixture checksum. Large fixtures
-// use the library implementation; this deliberately visits only short inputs.
+// Bounded slow oracle for the accelerated fixture checksum.
 std::uint32_t bitwise_crc(std::string_view bytes) {
     std::uint32_t value = 0xffffffffU;
     for (char byte : bytes) {
@@ -352,8 +351,6 @@ TEST(
                                            charge)
                                            .get();
                     ASSERT_TRUE(encoded);
-                    // Unpadded at every alignment: the next envelope of the
-                    // write starts where it ends.
                     EXPECT_EQ(
                       flat(encoded->bytes()), block_wire(wire, expected));
                     EXPECT_EQ(
@@ -442,8 +439,6 @@ TEST(SegmentFormatTest, BlockDistinctMultibyteFieldsHaveIndependentOffsets) {
     put(child_wire, 4096 + 176, logical + 5U, 8);
     repair(child_wire);
     const auto expected = block_expected(0x80, generation, position, physical);
-    // Distinct stamps: an append time and an aligned certified end below the
-    // block.
     const segment_block_stamps distinct{
       runtime::wall_time{0x4455667788990011},
       runtime::file_position{position - 0x200000U}};
@@ -800,9 +795,7 @@ TEST(
 }
 
 // The check made of a block read back below a pinned boundary: everything the
-// decoder checks of the block itself, the same answers, and of its child only
-// the fixed header. The body checksum is what covers the child's bytes; its
-// records are not walked.
+// decoder checks of the block itself, and of its child only the fixed header.
 TEST(SegmentFormatTest, IntegrityCheckAgreesWithTheDecoderAndWalksNoRecord) {
     constexpr std::uint64_t generation = 7;
     constexpr std::uint64_t position = 8192;
@@ -866,7 +859,6 @@ TEST(SegmentFormatTest, IntegrityCheckAgreesWithTheDecoderAndWalksNoRecord) {
     EXPECT_FALSE(decode(flipped).has_value());
     EXPECT_TRUE(check(flipped, expected).has_value());
 
-    // The block's spans against its child's fixed header.
     for (const auto [offset, value] :
          {std::pair<std::size_t, std::uint64_t>{88, physical + 3U},
           std::pair<std::size_t, std::uint64_t>{96, logical + 1U},
@@ -928,7 +920,6 @@ TEST(SegmentFormatTest, IntegrityCheckAgreesWithTheDecoderAndWalksNoRecord) {
     EXPECT_EQ(
       recomputed.error().field(),
       static_cast<std::uint16_t>(segment_field::max_record_time));
-    // Stamps are checked as the decoder checks them.
     auto unstamped = literal;
     put(unstamped, header + 112U, 0, 8);
     repair(unstamped);
@@ -939,8 +930,6 @@ TEST(SegmentFormatTest, IntegrityCheckAgreesWithTheDecoderAndWalksNoRecord) {
       static_cast<std::uint16_t>(segment_field::append_time));
 }
 
-// Blocks pack: one starts wherever the envelope before it in its write
-// ended, so its position need not be aligned, and only that position is it.
 TEST(SegmentFormatTest, PackedBlocksLieAtAnyPositionAndOnlyThere) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};

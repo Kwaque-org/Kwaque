@@ -53,10 +53,8 @@ struct kind_sample final {
     std::uint64_t flush_service_ns{0};
     // Flushes that waited for the device flush cap, and how long.
     std::uint64_t cap_waits{0}, cap_wait_ns{0};
-    // Native reads as requested, and the files opened.
     std::uint64_t reads{0}, read_bytes{0}, read_minimum{UINT64_MAX},
       read_maximum{0}, opens{0};
-    // Files removed, how long the removals took together, and the longest.
     std::uint64_t unlinks{0}, unlink_ns{0}, unlink_longest_ns{0};
     // Recorded only when sized before measurement; overflow is reported.
     std::vector<interval> flush_times;
@@ -66,8 +64,6 @@ struct kind_sample final {
 struct io_sample final {
     bool measuring{false};
     std::array<kind_sample, file_kinds> kinds{};
-    // Namespace operations: directory opens, syncs and pages read, path
-    // status lookups, renames and directories removed.
     std::uint64_t directory_opens{0}, directory_syncs{0}, listings{0}, stats{0},
       renames{0}, directory_removes{0};
     [[nodiscard]] kind_sample& operator[](file_kind kind) noexcept {
@@ -85,8 +81,7 @@ struct io_sample final {
 };
 
 // Observes one file's native reads, writes and flushes, and holds a device
-// flush cap slot around each data flush. Namespace, native geometry and
-// checked close remain the real file implementation.
+// flush cap slot around each data flush.
 class measured_file final : public seastar::file_impl {
 public:
     measured_file(

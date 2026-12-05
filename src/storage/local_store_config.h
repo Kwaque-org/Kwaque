@@ -49,7 +49,6 @@ validate_local_device_spec(const local_device_spec&);
 
 // The external owner holds every directory lock through all storage work and
 // validates the independently expected directory/device/alias/mount binding.
-// The fake backend's provider checks supplied ownership inputs, not host flock.
 template<typename Owner>
 concept local_directory_owner = requires(
   Owner& owner, const local_device_spec& spec) {
@@ -58,17 +57,12 @@ concept local_directory_owner = requires(
     } -> std::same_as<seastar::future<runtime::result<void>>>;
 };
 // Creation is for a newly assigned device context or its known interrupted
-// bootstrap. It is never a way to recover erased metadata from an existing
-// device; that independently expected device uses must_exist.
+// bootstrap, never a way to recover erased metadata from an existing device.
 //
-// add_devices is for a store that exists and gains data devices: every
-// device that holds a store must be that store's, and a device named as
-// added that holds nothing, or only the interrupted bootstrap of itself, is
-// initialized. A device that is not named must hold the store already: no
-// record lists the devices a store had, so one it had and lost looks like a
-// new one, and is told apart only by not being named. It never makes a first
-// store, and it never initializes a control device: a store that was used is
-// extended only by this intent.
+// add_devices is for a store that exists and gains data devices. A device
+// that is not named must hold the store already: no record lists the devices
+// a store had, so one it had and lost looks like a new one. It never makes a
+// first store, and it never initializes a control device.
 enum class local_store_intent : std::uint8_t {
     create_or_resume,
     must_exist,
@@ -79,8 +73,7 @@ struct local_store_open_options final {
     // Explicitly false only for a store known not to have activated its WAL.
     bool require_wal_head{true};
     // With add_devices: the data devices this start adds, by identity,
-    // borrowed for the call. Left set after they were added it changes
-    // nothing.
+    // borrowed for the call.
     std::span<const device_store_id> added{};
 };
 struct local_store_io_limits final {
@@ -109,8 +102,7 @@ struct local_store_report final {
     // append can have reached them. Retained; never a store-wide gap.
     std::uint32_t interrupted_creations{0};
     // Segment directories under their deleting name: removals a crash or a
-    // stop left. What is inside one may be in any state and is not looked
-    // at; never a store-wide gap.
+    // stop left; never a store-wide gap.
     std::uint32_t deleting_segments{0};
     std::optional<runtime::operation_error> reason;
 };

@@ -693,7 +693,6 @@ SEASTAR_TEST_CASE(rate_bounded_requests_leave_room_for_the_suppressed_count) {
     BOOST_CHECK(
       event_request::make(
         context(event_kind::append_refused), std::array{topic}));
-    // Every field but the count is the emitter's, and they all fit.
     const std::array all_but_the_count{
       event_field{
         .key = event_field_key::outcome,
@@ -715,7 +714,6 @@ SEASTAR_TEST_CASE(rate_bounded_requests_leave_room_for_the_suppressed_count) {
     BOOST_CHECK(
       event_request::make(
         context(event_kind::append_refused), all_but_the_count));
-    // A kind that is not rate-bounded never carries the count.
     BOOST_CHECK(!event_request::make(
       context(event_kind::readiness_changed), std::array{suppressed}));
     co_return;

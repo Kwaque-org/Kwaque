@@ -92,8 +92,7 @@ struct framed_payload final {
     codec::decode_budget remaining;
 };
 
-// Additional bytes needed to reach the next check boundary, always positive
-// in returned values. This owns no input and carries no validation capability.
+// Additional bytes needed to reach the next check boundary, always positive.
 // Empty open input needs a prefix; it does not establish transport EOF.
 struct need_more final {
     byte_count additional_bytes;
@@ -103,26 +102,18 @@ struct need_more final {
 template<typename T>
 using frame_read_result = codec::result<std::variant<need_more, T>>;
 
-// Decode exactly one frame under one caller mark. On success, consume H+P
-// bytes and return an owning payload with header/payload integrity checked,
-// but no nested batch/control grammar or authorization asserted. Following
-// bytes remain unread. Errors, need_more, exceptions and observed cancellation
-// restore the entry cursor and marks; private owners are drained first.
+// Decode exactly one frame under one caller mark. On success, consume H+P bytes
+// and return an owning payload with header/payload integrity checked, but no
+// nested grammar or authorization asserted. Errors, need_more, exceptions and
+// observed cancellation restore the entry cursor and marks.
 //
-// Open input reports 48-N, H-N or H+P-N at the respective next check boundary.
-// Complete-parent shortage is malformed. Header errors precede missing/corrupt
-// payload, and no incomplete attempt shares or checksums the partial payload.
-// Retry on a longer immutable parser snapshot only after the prior call ends;
-// this function owns no receive queue and retains no state between calls.
+// Open input reports 48-N, H-N or H+P-N at the next check boundary;
+// complete-parent shortage is malformed. Retry on a longer immutable snapshot
+// only after the prior call ends; no state is retained between calls.
 //
-// Reserve this finite parser's input ONCE with reserve_decode_input. memory is
-// the residual after native CRC/frame/callback/other live costs. Child aliases
-// debit their descriptors only. remaining excludes just the returned payload's
-// new descriptors; parent backing/promoted controls remain reserved while any
-// resulting alias lives, including after parent destruction. No automatic
-// resource reservation/refund service is created. Parent/work/abort remain
-// alive, unmoved and exclusive through completion; final poll/commit/transfer
-// do not suspend. Generic framing success never replaces a typed decoder.
+// Reserve this parser's input ONCE with reserve_decode_input; memory is the
+// residual after native CRC/frame/callback/other live costs. Parent/work/abort
+// remain alive, unmoved and exclusive through completion.
 [[nodiscard]] seastar::future<frame_read_result<framed_payload>> decode_frame(
   bytes::fragmented_buffer_parser& input,
   frame_extent_limits owner_limits,
@@ -131,10 +122,8 @@ using frame_read_result = codec::result<std::variant<need_more, T>>;
   codec::field_context context = {},
   codec::input_boundary boundary = codec::input_boundary::open);
 
-// Fixed inline extraction, without marks, shares or allocation. Rejects bad
-// magic/impossible extents/cap excess before waiting for variable-sized input.
-// All caller marks remain untouched. Open shortage is truncated_data; complete
-// shortage is malformed_data. context describes the whole supplied parser.
+// Fixed inline extraction, without marks, shares or allocation. Open shortage
+// is truncated_data; complete shortage is malformed_data.
 [[nodiscard]] codec::result<unverified_frame_prefix> peek_frame_prefix(
   const bytes::fragmented_buffer_parser& input,
   const codec::limits& policy,
@@ -142,19 +131,17 @@ using frame_read_result = codec::result<std::variant<need_more, T>>;
   codec::field_context context = {},
   codec::input_boundary boundary = codec::input_boundary::open);
 
-// Inline, extension-free v1 bytes; supplied CRCs are not verified by this leaf.
-// The owning writer computes them from its actual payload. Invalid kinds or
-// stream combinations supplied to a writer are caller errors.
+// Inline, extension-free v1 bytes; supplied CRCs are not verified here. Invalid
+// kinds or stream combinations are caller errors.
 [[nodiscard]] codec::result<encoded_frame_prefix> encode_frame_prefix(
   frame_prefix_fields fields,
   const codec::limits& policy,
   frame_extent_limits owner_limits,
   codec::field_context context = {});
 
-// Raw integrity only, over an exact admitted header alias. Checks all bytes
-// with 40..43 zeroed, including payload CRC and optional extensions. Header,
-// work and abort source stay alive/unmoved/exclusive until completion. The
-// enclosing owner handles semantic checks, cleanup and final polling.
+// Raw integrity only, over an exact admitted header alias: checks all bytes
+// with 40..43 zeroed. Header, work and abort source stay
+// alive/unmoved/exclusive until completion.
 [[nodiscard]] seastar::future<codec::result<void>> verify_frame_header_crc(
   const bytes::fragmented_buffer& header,
   codec::cooperative_work& work,
@@ -165,15 +152,9 @@ void verify_frame_header_crc(
   codec::field_context = {}) = delete;
 
 // Verify one complete bounded header, including kind/profile/stream and TLVs,
-// without inspecting payload bytes. Restores position/marks on success too.
-// Requires one free caller mark. Before entry, reserve_decode_input has
-// admitted this finite parent's backing/descriptors/promotion ONCE. memory
-// excludes verified native/frame/other live costs; only temporary header
-// aliases are charged here. Persistent promotion remains reserved even after
-// failure. Parent/work/abort stay alive, unmoved and exclusive until
-// completion. Native allocation exceptions propagate after joined cleanup. No
-// header value can authorize skipping checks on a later operation or different
-// bytes.
+// without inspecting payload bytes. Restores position/marks on success too and
+// requires one free caller mark. reserve_decode_input must have admitted this
+// parent ONCE; only temporary header aliases are charged here.
 [[nodiscard]] seastar::future<codec::result<frame_header>> inspect_frame_header(
   bytes::fragmented_buffer_parser& input,
   frame_extent_limits owner_limits,
@@ -182,16 +163,10 @@ void verify_frame_header_crc(
   codec::field_context context = {},
   codec::input_boundary boundary = codec::input_boundary::open);
 
-// Consumes payload before the first await, including entered rejection,
-// exception and abort. Native coroutine-frame allocation failure precedes
-// transfer. Derives length, payload CRC then header CRC; publishes immutable
-// output only after joined cleanup and final polling. Does not validate nested
-// payload grammar. There is no outer compression or extension emission.
-// other_live/parent_remaining exclude this payload and new framing/assembly
-// staging; native CRC/frame/opaque costs are included/excluded once by the
-// caller. charge is a verified monotone nonallocating served-capacity bound.
-// Assembly retains the same payload backing reservation, adding header and
-// descriptor costs. Work/abort remain exclusively alive and unmoved throughout.
+// Consumes payload before the first await, including on rejection, exception
+// and abort. Publishes immutable output only after joined cleanup and final
+// polling; does not validate nested payload grammar. other_live and
+// parent_remaining exclude this payload and new framing staging.
 [[nodiscard]] seastar::future<codec::result<bytes::fragmented_buffer>>
 encode_frame(
   bytes::fragmented_buffer&& payload,

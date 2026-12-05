@@ -107,8 +107,7 @@ public:
               "header inspection changed fields/cursor");
         } else {
             // One caller mark restores the persistent fixture after each
-            // sample. Input reservation and reset are setup; output release is
-            // timed.
+            // sample; output release is timed.
             input_->push_checkpoint().value();
             barrier();
             perf_tests::start_measuring_time();
@@ -305,9 +304,8 @@ private:
               {std::move(inner), checksum}, work, ext, fields);
         }
         input_.emplace(std::move(wire));
-        // The one cached parser is the input owner. Its backing, descriptors
-        // and persistent promotion are reserved once for the fixture lifetime;
-        // samples do not double-charge an alias of that same cached backing.
+        // The one cached parser is the input owner, reserved once for the
+        // fixture lifetime.
         const auto cost = input_->allocation_cost(capacity_bound).value();
         memory_ = codec::reserve_decode_input(*input_, work.policy(), memory_)
                     .value();

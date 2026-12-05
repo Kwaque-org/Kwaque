@@ -504,8 +504,8 @@ TEST(HeaderExtensionsTest, ConstructedScannerNeedsNoOrdinaryAllocation) {
 #if !defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
     GTEST_SKIP() << "allocation failure injection is not enabled";
 #else
-    // Native critical coroutine frames are outside ordinary allocation
-    // injection. This checks subsequent buffer/cursor work, not those frames.
+    // Critical coroutine frames are outside allocation injection; this checks
+    // buffer/cursor work only.
     for (const std::size_t fragment_bytes : {0U, 5U}) {
         seastar::abort_source abort;
         codec::cooperative_work work{codec::limits::defaults(), abort};

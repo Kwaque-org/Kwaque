@@ -114,8 +114,7 @@ storage_observation observe_storage(
   codec::limits policy,
   std::uint8_t restrictions,
   codec::input_boundary boundary) {
-    // Keep 32 MiB outside the operation budget for fixture strings, expected
-    // root metadata, native contexts, oracle state and test/coroutine frames.
+    // Keep 32 MiB outside the operation budget for fixture and test state.
     seastar::abort_source abort;
     codec::cooperative_work work{policy, abort};
     seastar::abort_source root_abort;

@@ -534,6 +534,7 @@ seastar::future<compound_result> run_compound(
     auto close_b = file_b.close();
     co_await require_aborted(environment.events, close_b);
 
+    environment.files->power_on();
     auto reopen_b = environment.files->open(
       path("/kwaque/b/file"),
       {.access = kwaque::runtime::file_access::read_write});
@@ -549,6 +550,7 @@ seastar::future<compound_result> run_compound(
     auto close_after_unsynced = current_b.close();
     co_await require_success(environment.events, close_after_unsynced);
 
+    environment.files->power_on();
     auto reopen_old = environment.files->open(
       path("/kwaque/b/file"),
       {.access = kwaque::runtime::file_access::read_write});
@@ -566,6 +568,7 @@ seastar::future<compound_result> run_compound(
     auto close_after_sync = renamed_b.close();
     co_await require_success(environment.events, close_after_sync);
 
+    environment.files->power_on();
     auto final_a = environment.files->open(
       path("/kwaque/a/file"),
       {.access = kwaque::runtime::file_access::read_only});
@@ -708,7 +711,6 @@ seastar::future<crash_boundary_result> run_crash_boundary(
     auto captured = fake_file_test_access::snapshot(*environment.files);
     BOOST_REQUIRE(captured.has_value());
     auto state = std::move(*captured);
-    // The failed write is the file's first failure; close answers it.
     const auto closed = co_await file.close();
     BOOST_REQUIRE(!closed.has_value());
     BOOST_CHECK(closed.error() == *delayed_failure);
@@ -863,7 +865,6 @@ SEASTAR_TEST_CASE(fake_file_partial_resize_replay_diverges_before_size_change) {
     const auto stopped = co_await std::move(stopping);
     BOOST_REQUIRE(!stopped.has_value());
     BOOST_CHECK(stopped.error().code() == kwaque::errc::replay_divergence);
-    // The diverged truncate is the file's first failure; close answers it.
     const auto closed = co_await file.close();
     BOOST_REQUIRE(!closed.has_value());
     BOOST_CHECK(closed.error() == truncated.error());

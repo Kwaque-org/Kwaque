@@ -20,9 +20,7 @@ enum class metric_label_domain : std::uint8_t {
     workload = 1,
     // A storage device by its index in the configured list, never its path.
     device = 2,
-    // A step of the append admission chain.
     chain_step = 3,
-    // A definite append refusal.
     refusal = 4,
 };
 
@@ -108,6 +106,7 @@ enum class metric_id : std::uint16_t {
     storage_unsynced_bytes = 79,
     storage_unsynced_wal_files = 80,
     observability_events_suppressed_total = 81,
+    storage_tail_device_reads_total = 82,
 };
 
 struct metric_descriptor final {
@@ -122,7 +121,7 @@ struct metric_descriptor final {
     bool operator==(const metric_descriptor&) const = default;
 };
 
-inline constexpr std::size_t metric_inventory_size{81};
+inline constexpr std::size_t metric_inventory_size{82};
 inline constexpr std::string_view metric_workload_label{"workload"};
 inline constexpr std::array<std::string_view, 8> metric_workload_label_values{
   "foreground_protocol",
@@ -175,26 +174,20 @@ inline constexpr std::array<std::string_view, 21> metric_refusal_label_values{
   "closed",
   "unknown_producer",
 };
-inline constexpr std::size_t metric_series_per_shard{109};
+inline constexpr std::size_t metric_series_per_shard{110};
 
-// What one broker shard may register, as a share of the admin scrape caps:
-// three quarters of them, so a scrape never nears a cap. Seastar's own
-// metrics and the build information series come first; each Kwaque group has
-// a budget its descriptors must fit, and the budgets together fit what is
-// left. A component with no metrics yet holds an allocation it may later
-// rebalance, but never exceed without moving another's.
+// What one broker shard may register: three quarters of the admin scrape caps,
+// so a scrape never nears a cap. Each Kwaque group has a budget its descriptors
+// must fit.
 inline constexpr std::size_t metric_shard_families_cap{192};
 inline constexpr std::size_t metric_shard_series_cap{768};
-// Measured on 2026-10-30: a shard running the runtime environment and the
-// admin server registered 103 families and 216 enabled series, of which
-// Kwaque's were 34 and 62. The broker composition test checks this reserve.
+// A shard running the runtime environment and the admin server registered 103
+// families and 216 enabled series, of which Kwaque's were 34 and 62.
 inline constexpr std::size_t metric_native_families{69};
 inline constexpr std::size_t metric_native_series{154};
-// Seastar registers its I/O queue's per-class metrics when a class first
-// issues I/O on a device, which that measurement did not: 17 families, and
-// for each class on each device 11 series and 6 more a stream. The families
-// are reserved here; the series, which grow with the classes and devices in
-// use, are not.
+// Seastar's I/O queue registers 17 families when a class first issues I/O on a
+// device; the families are reserved here, the series, which grow with classes
+// and devices, are not.
 inline constexpr std::size_t metric_io_queue_families{17};
 inline constexpr std::size_t metric_build_info_families{1};
 inline constexpr std::size_t metric_build_info_series{1};
@@ -215,10 +208,7 @@ inline constexpr std::array metric_group_budgets{
   metric_group_budget{"runtime_dns", 4, 4},
   metric_group_budget{"broker", 5, 5},
   metric_group_budget{"observability", 1, 1},
-  // Allocations for the components that will register more: storage by
-  // device, the metadata journal and its groups, and the range engine's
-  // admission, streams, rolls, retention and reads. The I/O queue's
-  // families came out of these, in proportion to what each had left.
+  // Allocations for the components that will register more.
   metric_group_budget{"storage", 37, 320},
   metric_group_budget{"metadata", 11, 64},
   metric_group_budget{"range", 15, 159},

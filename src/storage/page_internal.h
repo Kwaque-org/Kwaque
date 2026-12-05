@@ -143,8 +143,8 @@ void write_digest(std::array<char, N>& out, Digest digest) noexcept {
 
 [[nodiscard]] codec::result<void> check_subkind(
   std::uint16_t actual, std::uint16_t expected, codec::field_context);
-// Concrete codecs supply nonzero wire widths. A root checks minimum-header
-// feasibility; the page reader checks its actual header, body and padding.
+// A root checks minimum-header feasibility; the page reader checks its actual
+// header, body and padding.
 [[nodiscard]] codec::result<void> check_page_ref(
   const page_ref&,
   std::uint32_t ordinal,
@@ -169,8 +169,8 @@ hash_exact(
   codec::cooperative_work&,
   codec::field_context);
 
-// Same served-capacity admission as other decoded descriptor arrays. Callers
-// bound count from the wire extent first and own this vector across awaits.
+// Callers bound count from the wire extent first and own this vector across
+// awaits.
 template<typename T>
 codec::result<codec::decode_budget> reserve_entries(
   std::vector<T>& values,
@@ -198,12 +198,10 @@ codec::result<codec::decode_budget> reserve_entries(
     return *remaining;
 }
 
-// The outer mark retains the original cursor while the ordinary public
-// envelope decoder checks the representation. Rewind that owned mark to hash
-// precisely the verified envelope, including extensions/CRCs/padding. No hash
-// alias or whole-buffer copy; neither parsed state nor cursor is published
-// before the independently pinned digest and final abort poll pass.
-// family is the concrete owner's expected family, never a value from the wire.
+// Rewind the outer mark to hash precisely the verified envelope, including
+// extensions/CRCs/padding. Nothing is published before the independently
+// pinned digest and final abort poll pass. family is the concrete owner's
+// expected family, never a value from the wire.
 template<typename T, typename Reader>
 seastar::future<codec::result<T>> decode_pinned(
   bytes::fragmented_buffer_parser& input,
@@ -250,7 +248,7 @@ seastar::future<codec::result<T>> decode_pinned(
                 break;
             }
             // Replacing our own mark at the same depth is infallible and does
-            // not alter any caller mark. The guard owns the replacement too.
+            // not alter any caller mark.
             input.rollback().value();
             input.push_checkpoint().value();
             const auto actual = co_await hash_exact(input, length, work, c);
@@ -277,8 +275,8 @@ seastar::future<codec::result<T>> decode_pinned(
     co_return std::move(**output);
 }
 
-// One bounded allocation, filled a fixed entry at a time. The caller reserves
-// borrowed entries; this helper admits the complete new tail and bookkeeping.
+// One bounded allocation. The caller reserves borrowed entries; this helper
+// admits the complete new tail and bookkeeping.
 template<std::size_t Width, typename Entry, typename Write>
 seastar::future<codec::result<bytes::fragmented_buffer>> encode_entries(
   std::span<const Entry> entries,
@@ -384,9 +382,8 @@ struct encoded_page_object final {
     bytes::fragmented_buffer bytes;
     codec::immutable_object_digest digest;
 };
-// Owning assembly shared by concrete page/root writers. The caller keeps
-// fixed fields and borrowed entries alive until this child completes, and
-// polls cancellation again after awaiting it before publishing its result.
+// The caller keeps fixed fields and borrowed entries alive until this child
+// completes, and polls cancellation again before publishing its result.
 template<std::size_t Width, std::size_t N, typename Entry, typename Write>
 seastar::future<codec::result<encoded_page_object>> encode_page_object(
   const std::array<char, N>& fixed,

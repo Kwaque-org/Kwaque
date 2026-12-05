@@ -5,12 +5,8 @@
 #include "src/storage/local_control.h"
 
 namespace kwaque::storage {
-// A selected control anchor, not a recovered-tail certificate. The coordinator
-// owns the quiescent namespace/reference pins for the entire joined inventory.
-// Recovery may form this from a context-checked control load; a stopped
-// writer supplies the same facts through inventory_snapshot(). Neither
-// authorizes I/O on an existing WAL tail or release of a checkpoint/recovery
-// pin.
+// A selected control anchor, not a recovered-tail certificate. It authorizes no
+// I/O on an existing WAL tail and no release of a checkpoint/recovery pin.
 struct wal_inventory_snapshot final {
     local_store_context owner;
     local_control_snapshot control;
@@ -24,11 +20,8 @@ enum class wal_inventory_intent : std::uint8_t {
     known_unactivated
 };
 
-// The optional cutoff has independently established checkpoint coverage
-// supplied by the coordinator. This walk verifies its membership/bounds, never
-// its proof. Callbacks borrow one admitted record through a joined await. No
-// retained file list, head election, PREPARE scan, repair, truncation or
-// deletion occurs here.
+// The cutoff's checkpoint coverage is the coordinator's; this walk verifies
+// only its membership/bounds. No repair, truncation or deletion occurs here.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,

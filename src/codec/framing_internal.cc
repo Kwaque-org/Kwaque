@@ -43,9 +43,7 @@ result<void> admit_usage(
 }
 
 // copy_of(prefix_bytes) uses one native temporary_buffer allocation and one
-// exact fresh descriptor reservation. Its later sharing uses the native
-// free-deleter control already included by the substrate's allocation-cost
-// contract.
+// exact fresh descriptor reservation.
 result<void> admit_header_owner(
   byte_count prefix_bytes,
   const bytes::buffer_allocation_cost& body_cost,

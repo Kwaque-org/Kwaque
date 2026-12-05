@@ -58,8 +58,7 @@ using namespace std::literals;
 
 constexpr byte_count parent_budget{64_MiB};
 
-// This is a conservative fixture allowance. Usable-size observations below
-// verify its payload bound only for the allocations made by that fixture.
+// A conservative fixture allowance.
 byte_count charge(byte_count requested) noexcept {
     if (requested.value() == 0) {
         return {};
@@ -220,7 +219,7 @@ TEST(
             observed = active && state.destroyed == 0 && state.live == 1024;
         });
         // Enter with a real pending preemption request, so the operation's
-        // bounded checkpoints must let this queued observer run.
+        // checkpoints must let this observer run.
         while (!seastar::need_preempt()
                && std::chrono::steady_clock::now() < deadline) {
         }
@@ -286,8 +285,8 @@ TEST(
     for (const auto fragment : input) {
         ASSERT_EQ(fragment.size(), 16_KiB);
         bases[index] = fragment.data();
-        // This fixture copied whole native malloc allocations. These addresses
-        // are allocation bases, never offsets into arbitrary shared slices.
+        // These addresses are allocation bases, never offsets into shared
+        // slices.
         served[index] = ::malloc_usable_size(
           const_cast<char*>(fragment.data()));
         ASSERT_GE(served[index], fragment.size());
@@ -310,7 +309,6 @@ TEST(
                     charge)
                     .get();
     ASSERT_TRUE(output.has_value());
-    // The buffer move contract guarantees an empty source after assembly.
     // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_TRUE(input.empty());
     ASSERT_EQ(output->fragment_count(), 1024);
@@ -333,9 +331,8 @@ TEST(
     RecordProperty(
       "observed_retained_payload_bytes", static_cast<int>(observed_payload));
     RecordProperty("conservative_retained_backing_bytes", 32_MiB);
-    // These observations exclude descriptor/share owners, coroutine/native
-    // engine state, allocator pages and transient allocations. They are not an
-    // operation peak measurement or a backend-selection performance result.
+    // Not an operation peak measurement or a backend-selection performance
+    // result.
 }
 
 struct entry final {
@@ -417,8 +414,6 @@ constexpr codec::envelope_extent_limits envelope_bounds{
   .max_encoded_bytes = byte_count{32_MiB}};
 
 // Only this fixture's opaque body grammar: byte i contains (i / 65536) % 127.
-// The four header checksums below were derived independently from literal
-// prefix fields, zeroed self slot and the exact tagged bytes.
 std::string envelope_header(
   std::uint32_t body_bytes,
   std::uint32_t body_checksum,
@@ -632,9 +627,8 @@ TEST(CodecQualificationTest, EnvelopeBodyAbortAfterProgressRollsBackTheParent) {
 }
 
 #if !defined(SEASTAR_DEFAULT_ALLOCATOR)
-// Native large allocations retain a power-of-two page span; their sampled
-// bookkeeping lives outside the payload. Small requests retain a doubled
-// power-of-two bound. This monotone profile is not valid for the system heap.
+// Native large allocations retain a power-of-two page span; small requests
+// retain a doubled power-of-two bound. Not valid for the system heap.
 byte_count envelope_native_charge(byte_count request) noexcept {
     if (request.value() == 0) {
         return {};
@@ -731,9 +725,8 @@ TEST(CodecQualificationTest, MaximumEnvelopeBodyMakesObservedControlProgress) {
     RecordProperty(
       "envelope_observed_retained_payload_bytes",
       std::to_string(observed_payload));
-    // Allocation counts include native/critical coroutine activity; payload
-    // observations cover exact allocation bases. Neither measures transient
-    // peak memory, allocator pages, frame sizes or end-to-end performance.
+    // Neither measures transient peak memory, allocator pages, frame sizes or
+    // end-to-end performance.
 #endif
 }
 

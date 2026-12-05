@@ -81,9 +81,7 @@ static_assert(!failure_probe_point_index(builtin_fault_point::timer));
 class failure_probe;
 class failure_probe_test_access;
 
-// A complete probe result is bounded data. The optional deadline is present
-// only for a validated delay action and is computed before the occurrence is
-// committed.
+// Bounded; the deadline exists only for a validated delay action.
 class failure_evaluation final {
 public:
     [[nodiscard]] owner_shard owner() const noexcept { return owner_; }
@@ -120,9 +118,8 @@ private:
     std::optional<monotonic_time> deadline_;
 };
 
-// Owns only four fixed occurrence counters. The injector is supplied to each
-// evaluation and is never stored, and no callback or action implementation can
-// enter the probe's state.
+// Owns only four occurrence counters; the injector is supplied per
+// evaluation and never stored.
 class failure_probe final : public shard_affine {
 public:
     failure_probe() noexcept = default;

@@ -50,10 +50,8 @@ int application::run(int argc, char** argv) {
         return KWAQUE_EXIT_FAILURE;
     }
 
-    // The configuration is static, so a hang-up has nothing to reload. Its
-    // default action would end the broker without a drain, and a service
-    // manager treats that as a clean exit. The disposition is process-wide,
-    // so it holds whichever thread the kernel delivers the signal to.
+    // The configuration is static, so a hang-up has nothing to reload, and its
+    // default action would end the broker without a drain.
     struct sigaction ignore_hangup{};
     ignore_hangup.sa_handler = SIG_IGN;
     ::sigemptyset(&ignore_hangup.sa_mask);

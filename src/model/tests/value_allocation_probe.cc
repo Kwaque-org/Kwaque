@@ -87,9 +87,8 @@ void report_profile() {
     std::fflush(stdout);
 }
 
-// Each call is synchronous on one reactor. Setup, assertion reporting, error
-// rendering and output are outside the sample. These are cumulative allocation
-// counters, not net live bytes; allocate/free pairs cannot hide an allocation.
+// Setup, assertion reporting, error rendering and output are outside the
+// sample. These are cumulative allocation counters, not net live bytes.
 enum class allocation_expectation { observe, none, present };
 
 template<typename Function, typename Validate>
@@ -152,10 +151,8 @@ int exercise() {
         return !result && result.error() == errc::invalid_argument;
     };
     // No Kwaque factory, error-category access or error comparison precedes
-    // this first invalid call in this standalone process. In particular there
-    // is no test-runner setup that can warm the shared category first.
-    // Shared error initialization is observed separately, without imposing a
-    // new zero-allocation contract on the first invalid-input path.
+    // this first invalid call in this standalone process. Shared error
+    // initialization is observed separately.
     measure(
       "cold-invalid-id",
       invalid_id,

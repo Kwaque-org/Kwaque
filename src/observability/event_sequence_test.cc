@@ -246,8 +246,6 @@ event_request kind_at(event_kind kind, std::uint64_t monotonic) {
 } // namespace
 
 SEASTAR_TEST_CASE(a_refusal_storm_keeps_one_event_a_second_and_every_change) {
-    // 1,000 refusals a second for ten seconds, and a readiness change every
-    // tenth of a second.
     constexpr std::uint64_t millisecond = 1'000'000;
     auto made = event_log_limits::make(
       event_log_limit_values{.entries = 1'024, .encoded_bytes = 1'048'576});
@@ -269,15 +267,12 @@ SEASTAR_TEST_CASE(a_refusal_storm_keeps_one_event_a_second_and_every_change) {
     std::uint64_t carried = 0;
     std::uint64_t expected_sequence = 1;
     for (const auto& value : sink.events().entries()) {
-        // No sequence number is skipped by a dropped event.
         BOOST_CHECK_EQUAL(value.sequence(), expected_sequence++);
         if (value.kind() == event_kind::readiness_changed) {
             ++changes;
             continue;
         }
         BOOST_REQUIRE(value.kind() == event_kind::append_refused);
-        // One a second, from the first, each after the first carrying the
-        // 999 dropped since.
         BOOST_CHECK_EQUAL(
           value.monotonic().nanoseconds(), refusals * 1'000U * millisecond);
         std::uint64_t suppressed = 0;

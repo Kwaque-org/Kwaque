@@ -21,7 +21,6 @@
 
 namespace kwaque::codec {
 
-// The current parser/builder starts at origin in the outer input/output.
 // Family and field are trusted diagnostic identifiers, not incoming wire tags.
 struct field_context final {
     std::uint64_t origin{0};
@@ -84,8 +83,6 @@ namespace detail {
 }
 
 // One scalar is appended atomically to the owner's private staging builder.
-// The owner configures its object/fragment limits and accounts actual backing;
-// this helper neither publishes a complete object nor grants a fresh budget.
 [[nodiscard]] result<void> append_integer(
   bytes::fragmented_buffer_builder& output,
   std::span<const char> encoded,
@@ -147,8 +144,7 @@ template<fixed_width_integer T, std::endian Order>
 } // namespace detail
 
 // Atomic scalar reads. Shortage is incomplete at an open input boundary and
-// malformed inside a complete declared parent. Diagnostics use outer input
-// coordinates. These leaves neither share storage nor use parser checkpoints.
+// malformed inside a complete declared parent.
 template<fixed_width_integer T>
 [[nodiscard]] result<T> read_le(
   bytes::fragmented_buffer_parser& input,
@@ -184,8 +180,6 @@ template<fixed_width_integer T>
 }
 
 // Minimal unsigned base-128 only; this is not the protobuf varint profile.
-// The probe reads at most five/ten bytes and commits only a complete valid
-// value.
 template<varuint_integer T>
 [[nodiscard]] result<T> read_varuint(
   bytes::fragmented_buffer_parser& input,
@@ -228,8 +222,6 @@ template<varint_integer T>
 }
 
 // The allowance applies to the field's payload, so zero permits null/empty.
-// A successful read consumes only the prefix, after validating payload bounds.
-// No slice, payload copy or parser checkpoint is needed for these leaves.
 [[nodiscard]] result<std::optional<byte_count>> read_nullable_length(
   bytes::fragmented_buffer_parser& input,
   byte_count maximum_length,

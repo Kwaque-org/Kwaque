@@ -55,8 +55,7 @@ result<void> fragmented_buffer_builder_config::validate() const noexcept {
       || max_fragment_bytes < initial_fragment_bytes
       // A fragment cannot exceed the whole buffer, and the whole buffer stays
       // inside the range where size arithmetic and allocation rounding are
-      // exact. Without this an enormous ceiling makes the rounding wrap and
-      // report capacity that was never allocated.
+      // exact.
       || max_fragment_bytes > max_total_bytes
       || max_fragment_bytes.value() > maximum_contiguous_allocation_bytes
       || max_total_bytes > max_retained_bytes
@@ -119,21 +118,18 @@ std::uint64_t fragmented_buffer_builder::next_allocation(
     const auto ceiling = config_.max_fragment_bytes.value();
     std::uint64_t candidate = config_.initial_fragment_bytes.value();
     if (previous_allocation != 0) {
-        // Half again rather than double. The tail is trimmed at publication but
-        // trimming does not release the allocation, so a gentler ramp leaves
-        // less permanently held slack behind the final fragment.
+        // Half again rather than double: trimming does not release the
+        // allocation, so a gentler ramp leaves less held slack.
         candidate = previous_allocation > ceiling - previous_allocation / 2
                       ? ceiling
                       : previous_allocation + previous_allocation / 2;
     }
     candidate = std::min(candidate, ceiling);
-    // Never allocate less than the caller needs contiguously, and never more
-    // than the fragment ceiling: a longer append continues in the next
-    // fragment instead.
+    // Never less than the caller needs contiguously, never more than the
+    // fragment ceiling.
     const auto target = std::min(std::max(candidate, requested), ceiling);
-    // Ask for what the allocator would serve anyway so tracked capacity and
-    // served capacity agree. Honouring the ceiling matters more than filling a
-    // size class, so a rounded size that would exceed it falls back.
+    // Ask for what the allocator would serve anyway, unless that exceeds the
+    // ceiling.
     const auto served = served_allocation_size(target);
     return served <= ceiling ? served : target;
 }
@@ -307,8 +303,7 @@ fragmented_buffer_builder::append_buffer(fragmented_buffer&& other) {
         return appendable;
     }
     // Only complete leading fragments that fit the existing mutable tail are
-    // packed. Stop at the first non-fitting fragment; the suffix is
-    // transferred.
+    // packed; the suffix is transferred.
     auto copy_remaining = std::min(
       pack_copy_threshold.value(), tail_capacity().value());
     std::size_t packed = 0;
@@ -327,9 +322,7 @@ fragmented_buffer_builder::append_buffer(fragmented_buffer&& other) {
       || *retained > config_.max_retained_bytes) {
         return failure(errc::resource_exhausted);
     }
-    // Every operation after this reservation is nonallocating. No source
-    // descriptor is moved until all bound checks and preparation have
-    // succeeded.
+    // Every operation after this reservation is nonallocating.
     fragments_.reserve_back(count);
     for (std::size_t index = 0; index < packed; ++index) {
         const auto& fragment = other.fragments_[index].storage;

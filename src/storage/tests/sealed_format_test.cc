@@ -1,4 +1,5 @@
 #include "src/base/units.h"
+#include "src/storage/segment_immutable.h"
 #include "src/storage/tests/retry_test_support.h"
 
 #include <seastar/util/alloc_failure_injector.hh>
@@ -119,6 +120,48 @@ TEST(
     EXPECT_NE(
       evidence.digest()->bytes(),
       exact_digest(first + footer + second + flat(encoded->bytes)));
+}
+
+// A root at `root` over an extent from the data start to `end`, which one
+// block's footer padded to the boundary would close.
+std::string root_over(footer_expectation root, std::uint64_t end) {
+    const auto extent = scope(
+      100, 101, 0, 1, root.history.data_start.value(), end);
+    return sealed_wire(
+      {extent,
+       1,
+       extent,
+       {runtime::wall_time{1}, runtime::wall_time{1}, runtime::wall_time{0}},
+       0},
+      exact_digest(data_block()),
+      {},
+      root);
+}
+
+// A pinned root is its extent's only where that extent ends.
+TEST(SealedFormatTest, SealedRootMatchesItsExtentOnlyAtItsEnd) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    const auto location = root_location();
+    const auto end = location.position.value();
+    const auto at_end = pin_root(root_over(location, end), work, location);
+    const segment_immutable_expectation expected{
+      at_end.coverage(), at_end.extent_digest(), at_end.encoded_extent().end()};
+    EXPECT_TRUE(sealed_root_matches(at_end, expected));
+    auto later = location;
+    later.position = runtime::file_position{
+      end + location.history.alignment.bytes().value()};
+    const auto past = pin_root(root_over(later, end), work, later);
+    ASSERT_EQ(past.coverage(), at_end.coverage());
+    EXPECT_FALSE(sealed_root_matches(
+      past,
+      {past.coverage(), past.extent_digest(), past.encoded_extent().end()}));
+    auto file_end = expected;
+    file_end.file_end = past.encoded_extent().end();
+    EXPECT_FALSE(sealed_root_matches(at_end, file_end));
+    auto digest = expected;
+    digest.digest = codec::extent_digest{codec::content_digest{}};
+    EXPECT_FALSE(sealed_root_matches(at_end, digest));
 }
 
 TEST(SealedFormatTest, RemovedDataPreservesOriginalCoverageAndCompletedResult) {

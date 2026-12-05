@@ -17,9 +17,8 @@ namespace kwaque::storage {
 template<runtime::file_system_backend Backend, typename Owner>
 class wal_writer;
 
-// Owner-issued complete boundary. Copying one preserves the lifetime token;
-// numeric cursors alone cannot manufacture or retarget one. Retained captures
-// retain their small accounting owner, never an open file or the writer itself.
+// Owner-issued complete boundary; numeric cursors alone cannot manufacture or
+// retarget one.
 class wal_captured_boundary final {
 public:
     [[nodiscard]] local_store_context owner() const noexcept { return owner_; }
@@ -93,10 +92,8 @@ struct wal_write_completion final {
     byte_count written{};
 };
 
-// Stable execution node. The queue and the executing operation own it; the
-// caller receives only a future of the completion value. Dropping that future
-// neither aborts execution nor frees its payload. Both error channels are
-// values until the interested caller explicitly observes failure.outcome().
+// Stable execution node owned by the queue and the executing operation.
+// Dropping the caller's future neither aborts execution nor frees its payload.
 class wal_write_descriptor final {
 public:
     using pointer = seastar::lw_shared_ptr<wal_write_descriptor>;
@@ -172,11 +169,9 @@ private:
     bool observed_{false}, notified_{false}, linked_{false};
 };
 
-// Internal ordered execution storage. Installation is fallible and does not
-// reserve file coordinates or attest to their completeness. The enclosing WAL
-// admission path must install a whole group before mutating its reserved end.
-// Retirement releases one reusable slot before signaling its caller, retaining
-// the node/result through notification. It never advances any durable cursor.
+// Internal ordered execution storage. The enclosing WAL admission path must
+// install a whole group before mutating its reserved end. Retirement never
+// advances any durable cursor.
 class wal_descriptor_queue final {
 public:
     struct ready_gather final {
@@ -208,9 +203,8 @@ public:
       = bytes::max_buffer_fragments) const noexcept;
 
 private:
-    // Each chunk allocation is conservatively admitted with its first node.
-    // The queue empties at every idle point and keeps that one emptied chunk
-    // for reuse; the owning writer's startup reservation charges it.
+    // Each chunk allocation is admitted with its first node; one emptied chunk
+    // is kept for reuse.
     seastar::chunked_fifo<wal_write_descriptor::pointer, 16, 1> inflight_;
     runtime::owner_shard owner_;
     std::uint32_t maximum_;
@@ -244,11 +238,9 @@ struct wal_admission_measure final {
     byte_count encoded_bytes;
 };
 
-// Position-independent costs of one later submission, taken before its
-// caller commits irreversibly: working, assembly and descriptor allowances,
-// checked against the file and queue bounds at the reserved end it names.
-// It reserves no coordinates. Only a submission of at most these members,
-// bytes and costs, starting at that same reserved end, can consume it.
+// Position-independent costs of one later submission, taken before its caller
+// commits irreversibly. Only a submission of at most these members, bytes and
+// costs, at the same reserved end, can consume it.
 class wal_submission_admission final {
 public:
     wal_submission_admission(wal_submission_admission&&) noexcept = default;
@@ -265,6 +257,7 @@ private:
     wal_submission_admission(
       wal_captured_boundary start,
       workload_reservation working,
+      bool decodes,
       workload_reservation encoded,
       workload_reservation descriptor,
       std::uint32_t members,
@@ -276,11 +269,15 @@ private:
       , descriptor_(std::move(descriptor))
       , members_(members)
       , extent_(extent)
-      , retained_(retained) {}
+      , retained_(retained)
+      , decodes_(decodes) {}
     wal_captured_boundary start_;
     workload_reservation working_, encoded_, descriptor_;
     std::uint32_t members_;
     byte_count extent_, retained_;
+    // Whether working_ holds a decode allowance: only when a member was
+    // admitted needing a decode.
+    bool decodes_;
 };
 struct wal_admission_outcome final {
     wal_admission_measure measure;

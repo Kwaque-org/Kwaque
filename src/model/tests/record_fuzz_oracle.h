@@ -46,8 +46,7 @@ struct batch_probe final {
     }
 };
 
-// Independent bounded arithmetic grammar. Encoded fuzz bytes are contiguous;
-// native LZ4 expansion uses fixed-size slabs. No model or compression-wrapper
+// Independent bounded arithmetic grammar. No model or compression-wrapper
 // encoder/decoder/factory is used; the caller runs inside the joined reactor.
 record_probe probe_record(
   std::string_view wire,

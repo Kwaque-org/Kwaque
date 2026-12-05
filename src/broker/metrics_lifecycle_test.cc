@@ -112,8 +112,7 @@ struct snapshot_usage final {
     std::size_t series{0};
 };
 
-// The largest per-shard registry the bounded scrape must snapshot. Disabled
-// series are not copied, so they do not count.
+// Disabled series are not copied, so they do not count.
 seastar::future<snapshot_usage> largest_snapshot_usage() {
     co_return co_await seastar::map_reduce(
       seastar::this_smp_all_shards(),
@@ -199,8 +198,7 @@ SEASTAR_TEST_CASE(runtime_and_admin_metrics_follow_endpoint_lifecycle) {
       1U);
     co_await require_registration_count("build_info", 1U);
 
-    // The production composition must leave room under the scrape caps for
-    // metrics later components add.
+    // Leave room under the scrape caps for metrics later components add.
     const auto usage = co_await largest_snapshot_usage();
     std::cout << "per-shard metric families=" << usage.families
               << " enabled series=" << usage.series << '\n';
@@ -274,8 +272,7 @@ SEASTAR_TEST_CASE(admin_registration_failure_removes_partial_owner_metrics) {
         failure = std::current_exception();
     }
     co_await admin.stop();
-    // The admin group rolled back every metric it registered before the
-    // blocked one; only the blocker remains.
+    // Every metric registered before the blocked one was rolled back.
     co_await require_registration_count("broker_process_readiness", 0U);
     co_await require_registration_count("broker_start_time_seconds", 1U);
     co_await blocker.stop();

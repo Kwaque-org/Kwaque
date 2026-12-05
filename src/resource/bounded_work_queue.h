@@ -6,6 +6,7 @@
 #include "src/base/units.h"
 #include "src/resource/resource_manager.h"
 #include "src/resource/workload_class.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/error.h"
 #include "src/runtime/shard_affinity.h"
 #include "src/runtime/task_scope.h"
@@ -138,18 +139,12 @@ struct bounded_queue_worker_config final {
     bool operator==(const bounded_queue_worker_config&) const = default;
 };
 
-// FIFO queue admission is serialized so an expensive producer cannot be
-// bypassed by later cheap producers. Item, local byte, and producer-waiter
-// storage are bounded independently. A manager-backed queue additionally draws
-// every byte from its workload class budget. At most maximum_producer_waiters
-// producers are suspended at once; one of those slots is reserved for the
-// producer holding the admission turn, so a later arrival can never displace
-// the producer already at the head of the admission order.
-// Manual consumer waiters have a separate bound; managed consumers are bounded
-// by their worker count. A zero manual bound permits only ready pops.
-// Inline items are limited to 8 KiB; larger payloads travel through bounded
-// buffer owners. Linked storage chunks keep allocations bounded independently
-// of queue capacity, and one empty chunk is retained for ready push/pop reuse.
+// FIFO admission is serialized so an expensive producer cannot be bypassed by
+// later cheap producers. Items, bytes and suspended producers are bounded
+// independently, one producer slot reserved for the turn holder; a
+// manager-backed queue draws every byte from its workload class budget.
+// Inline items are limited to 8 KiB. A zero manual consumer bound permits
+// only ready pops.
 template<typename T>
 requires std::is_nothrow_move_constructible_v<T>
 class bounded_work_queue final : public runtime::shard_affine {
@@ -569,8 +564,6 @@ private:
         T item;
     };
 
-    // A native chunk holds the items, one link and two unsigned positions.
-    // Allow padding at both boundaries as well as the item's alignment.
     static constexpr std::size_t storage_metadata_bytes
       = sizeof(void*) + 2U * sizeof(unsigned) + 2U * alignof(admitted_item);
     static constexpr std::size_t storage_items_per_chunk = std::bit_floor(
@@ -687,8 +680,11 @@ private:
                   queue_failure_kind::consumer_waiters_exhausted,
                   byte_count{}));
             }
-            auto subscription = abort_source.subscribe(
-              [this] noexcept { consumer_condition_.broadcast(); });
+            auto subscription = runtime::subscribe(
+              abort_source,
+              [this](const std::optional<std::exception_ptr>&) noexcept {
+                  consumer_condition_.broadcast();
+              });
             if (abort_source.abort_requested()) {
                 continue;
             }
@@ -812,11 +808,23 @@ private:
           bounded_work_queue& queue, seastar::abort_source& caller)
           : queue_(queue)
           , caller_subscription_(
-              caller.subscribe([this] noexcept { combined_.request_abort(); }))
-          , queue_subscription_(queue_.producer_abort_.subscribe(
-              [this] noexcept { combined_.request_abort(); }))
-          , wakeup_subscription_(combined_.subscribe(
-              [this] noexcept { queue_.producer_condition_.broadcast(); })) {
+              runtime::subscribe(
+                caller,
+                [this](const std::optional<std::exception_ptr>&) noexcept {
+                    combined_.request_abort();
+                }))
+          , queue_subscription_(
+              runtime::subscribe(
+                queue_.producer_abort_,
+                [this](const std::optional<std::exception_ptr>&) noexcept {
+                    combined_.request_abort();
+                }))
+          , wakeup_subscription_(
+              runtime::subscribe(
+                combined_,
+                [this](const std::optional<std::exception_ptr>&) noexcept {
+                    queue_.producer_condition_.broadcast();
+                })) {
             if (
               caller.abort_requested()
               || queue_.producer_abort_.abort_requested()) {
@@ -847,11 +855,8 @@ private:
         admitting,
     };
 
-    // Holds exactly one producer-waiter slot for the lifetime of one push, in
-    // whichever of the two populations that push is currently suspended in.
-    // Promotion from queued to admitting moves the slot without releasing it,
-    // so the combined population never exceeds its configured bound and the
-    // producer that won the turn never has to re-compete for a slot.
+    // Holds one producer-waiter slot for the lifetime of one push; promotion
+    // from queued to admitting moves the slot without releasing it.
     class producer_wait_token final {
     public:
         explicit producer_wait_token(bounded_work_queue& queue) noexcept

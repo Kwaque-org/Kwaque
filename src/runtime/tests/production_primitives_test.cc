@@ -326,8 +326,7 @@ SEASTAR_TEST_CASE(production_random_statistical_smoke_covers_every_bucket) {
 
 namespace {
 
-// Answers each kernel call from a script of {result, errno} steps and
-// writes the requested bytes with a running counter.
+// Answers each kernel call from a script of {result, errno} steps.
 class scripted_kernel_random final {
 public:
     struct step {

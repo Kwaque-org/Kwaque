@@ -121,12 +121,9 @@ private:
     std::uint32_t shard_;
 };
 
-// A wire cursor carries no owner. Its enclosing record supplies the store;
-// comparisons require both independently selected owner contexts.
-// It names a PREPARE boundary, which packed writes place at any position at
-// or after the file's data start, so only that floor is checked here; its
-// file and membership in its complete prefix still require the
-// independently opened WAL.
+// A wire cursor carries no owner: its enclosing record supplies the store. It
+// names a PREPARE boundary, so only the data-start floor is checked here;
+// membership in the complete prefix needs the opened WAL.
 class local_wal_cursor final {
 public:
     [[nodiscard]] static result<local_wal_cursor>

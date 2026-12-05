@@ -26,8 +26,7 @@ runtime::operation_error buffer_cost_error(std::error_code source) noexcept {
       false,
       "buffer cost query returned an unexpected error category");
 }
-// Includes the shared allocation's control words and alignment. The profile
-// still determines the allocator-served charge for this bounded request.
+// Includes the shared allocation's control words and alignment.
 constexpr std::uint64_t reservation_allocation_bound = 512;
 } // namespace
 
@@ -72,12 +71,23 @@ struct workload_reservation_state final : runtime::shard_affine {
       , handle(std::move(handle))
       , charged(charged)
       , retained(retained) {}
-    ~workload_reservation_state() { assert_current(); }
+    ~workload_reservation_state() {
+        assert_current();
+        if (released) {
+            task.return_all();
+            local.return_all();
+            workload.return_all();
+            handle.return_all();
+            released();
+        }
+    }
     // Units die before the lease and its semaphores, even after budget
     // teardown.
     seastar::lw_shared_ptr<workload_budget_state> owner;
     seastar::semaphore_units<> task, local, workload, handle;
     byte_count charged, retained;
+    // Run once the allowance returned, when the last share is dropped.
+    seastar::noncopyable_function<void() noexcept> released;
 };
 static_assert(
   sizeof(workload_reservation_state) + 64 <= reservation_allocation_bound);
@@ -150,7 +160,7 @@ workload_reservation::adopt(workload_reservation&& other) {
     auto& from = *other.state_;
     if (
       state_ == other.state_ || state_->owner != from.owner || !exclusive()
-      || !other.exclusive() || from.handle.count() != 0)
+      || !other.exclusive() || from.handle.count() != 0 || from.released)
         return runtime::failure(budget_error(errc::invalid_argument));
     // The other state's control allocation is freed below, so only its
     // requested allowance stays charged.
@@ -164,6 +174,16 @@ workload_reservation::adopt(workload_reservation&& other) {
     state_->retained = byte_count{
       state_->retained.value() + from.retained.value()};
     other.state_ = nullptr;
+    return {};
+}
+
+runtime::result<void> workload_reservation::on_release(
+  seastar::noncopyable_function<void() noexcept> released) {
+    if (!state_) return runtime::failure(budget_error(errc::closed));
+    state_->assert_current();
+    if (state_->released)
+        return runtime::failure(budget_error(errc::invalid_argument));
+    state_->released = std::move(released);
     return {};
 }
 
@@ -310,6 +330,16 @@ runtime::result<workload_reservation> workload_budget::try_reserve_buffer(
         return runtime::failure(budget_error(errc::out_of_range));
     }
     return try_reserve(*total);
+}
+
+runtime::result<byte_count>
+largest_chargeable(const workload_budget& budget, byte_count floor) noexcept {
+    auto size = byte_count{maximum_contiguous_allocation_bytes};
+    while (!budget.allocation_charge(size) && size > floor)
+        size = byte_count{size.value() / 2};
+    if (auto charged = budget.allocation_charge(size); !charged)
+        return runtime::failure(charged.error());
+    return size;
 }
 
 runtime::result<byte_count> chunked_allocation_charge(

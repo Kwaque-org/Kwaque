@@ -21,8 +21,7 @@ inline constexpr byte_count range_manifest_page_fixed_bytes{92};
 inline constexpr byte_count range_manifest_entry_wire_bytes{120};
 
 // One immutable manifest identity in a topic/range namespace. Its generation
-// is independent of every referenced segment generation. No allocation of IDs,
-// publication, cluster membership or authorization is established here.
+// is independent of every referenced segment generation.
 class manifest_context final {
 public:
     [[nodiscard]] static result<manifest_context> make(
@@ -59,13 +58,10 @@ private:
 };
 
 // Names an exact immutable extent. Logical coverage is nonempty, including
-// when all records were removed. Physical/byte spans do not imply an affine
-// logical mapping. The digest is a claimed value, not proof of supplied data.
-// Cluster/topic/range membership and each segment's own alignment are checked
-// against independent extent context by its owner, not the manifest's
-// alignment. Its two times are its extent's, as the sealed root carries them,
-// so a time search picks an extent without reading it: both are zero exactly
-// when no record remains, and otherwise the append time is at least 1 ns.
+// when all records were removed. The digest is a claimed value, not proof of
+// supplied data. Its two times are its extent's, as the sealed root carries
+// them: both are zero exactly when no record remains, and otherwise the
+// append time is at least 1 ns.
 class range_manifest_entry final {
 public:
     [[nodiscard]] static result<range_manifest_entry> make(
@@ -118,8 +114,7 @@ private:
 };
 
 // Immutable fixed-header claims, without an owning entry/ref array or a page
-// digest pin. Factories check scalar shape/counts. Encoders additionally check
-// the supplied tail. These values do not claim complete-object validation.
+// digest pin. These values do not claim complete-object validation.
 class range_manifest_root_header final {
 public:
     [[nodiscard]] static result<range_manifest_root_header> make(
@@ -295,12 +290,9 @@ struct decoded_range_manifest_page final {
 };
 
 // Bounded scalar comparison against digest-bearing evidence for independently
-// pinned extent bytes. expected_cluster is enclosing context, absent from MC.
-// Checks the full namespace, segment generation, all spans, both times and
-// the exact digest; the evidence carries the data file's own alignment,
-// independent of metadata alignment. No data fetch, persistence or
-// publication is implied. A driver iterating entries must admit this work and
-// retain at most one supplied proof.
+// pinned extent bytes. Checks the full namespace, segment generation, all
+// spans, both times and the exact digest. No data fetch, persistence or
+// publication is implied.
 [[nodiscard]] codec::result<void> validate_range_manifest_extent(
   manifest_context,
   model::cluster_id expected_cluster,
@@ -309,13 +301,10 @@ struct decoded_range_manifest_page final {
   codec::field_context = {});
 
 // memory excludes input backing/metadata and other live/root/native/frame
-// reservations. Residuals debit only the returned vector after temporary
-// aliases end. Keep input/work/abort and any borrowed root alive, unmoved and
-// exclusive until return. Two free parent marks required; failure restores
-// cursor/marks and drains staging. Same fixed quantum as encoding.
-// The expected MC, retained logical interval and root digest are independent
-// pins, not values recovered from this input. A standalone page is partial
-// metadata; only the sequential verifier checks the complete partition.
+// reservations. Keep input/work/abort and any borrowed root alive, unmoved and
+// exclusive until return. Two free parent marks required. The expected MC,
+// retained logical interval and root digest are independent pins, not values
+// recovered from this input.
 [[nodiscard]] seastar::future<codec::result<decoded_range_manifest_root>>
 decode_range_manifest_root(
   bytes::fragmented_buffer_parser&,
@@ -356,10 +345,8 @@ private:
 };
 
 // Borrows a stable pinned root for its entire lifetime. One active call and
-// one returned page at a time; drop or separately reserve that page before
-// next(). No history retained. Every entered failure closes the walk and
-// restores the current parser transaction. next() requires three free marks.
-// Only finish() establishes all pages supplied and exact root-end coverage.
+// one returned page at a time. next() requires three free marks. Only
+// finish() establishes all pages supplied and exact root-end coverage.
 class range_manifest_verifier final {
 public:
     range_manifest_verifier(
@@ -399,27 +386,19 @@ private:
     state state_{state::open};
 };
 
-// Wire capacity including the actual header and alignment padding. Served
-// allocation and enclosing operation limits are checked separately by owners.
+// Wire capacity including the actual header and alignment padding.
 [[nodiscard]] result<std::uint32_t> range_manifest_page_capacity(
   byte_count header_bytes, storage_alignment, const codec::limits&) noexcept;
 
 // Current writers emit v1 bodies with the extension-free envelope header.
 // alignment belongs to this metadata object, not the referenced data files.
-// header is copied into the coroutine; the tail span remains borrowed, alive
-// and unchanged until completion. remaining excludes its storage and all other
-// live/native/frame reservations, and includes newly allocated output/staging.
-// work and its abort source stay alive, unmoved and exclusive through the call.
-// Validation precedes tail allocation; joined cleanup and a final abort check
-// precede publication. Fixed work requires at least 1024 bytes / 64 items.
+// The tail span remains borrowed, alive and unchanged until completion; work
+// and its abort source stay alive, unmoved and exclusive through the call.
+// Fixed work requires at least 1024 bytes / 64 items.
 //
 // Page entries must partition the declared logical span in ascending order,
-// and the append times of entries that hold records never decrease; there is
-// no implicit sorting, duplicate overwrite or full-object collection.
-// Root PageRefs must have contiguous ordinals/entry indices and the exact
-// total. Their pages and target data are not supplied to the root encoder, so
-// cross-page coverage, extent integrity and whole-manifest proof are separate
-// operations.
+// and the append times of entries that hold records never decrease. Root
+// PageRefs must have contiguous ordinals/entry indices and the exact total.
 [[nodiscard]] seastar::future<codec::result<encoded_range_manifest_page>>
 encode_range_manifest_page(
   range_manifest_page_header,

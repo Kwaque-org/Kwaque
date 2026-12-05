@@ -264,8 +264,7 @@ SEASTAR_TEST_CASE(lifecycle_retains_cleanup_after_start_failure_until_stop) {
     }
 
     BOOST_REQUIRE(failed);
-    // Cleanup for the failed step was registered before it ran; the owner
-    // decides when to roll back.
+    // The failed step's cleanup was registered before it ran.
     BOOST_CHECK_EQUAL(lifecycle.running_steps(), 2U);
     co_await lifecycle.stop();
     const std::vector<std::string> expected{

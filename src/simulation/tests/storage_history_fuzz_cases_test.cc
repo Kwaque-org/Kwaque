@@ -21,7 +21,9 @@ using namespace kwaque::simulation::testing;
 using kwaque::storage::testing::decode_history;
 using kwaque::storage::testing::encode_history;
 
-constexpr std::array<std::string_view, 8> seeds{
+// `crashed_damaged` crashes with the requests it offered still being
+// written, each write the device takes laid with one bit flipped.
+constexpr std::array<std::string_view, 9> seeds{
   "appended",
   "rolled",
   "removed",
@@ -29,9 +31,9 @@ constexpr std::array<std::string_view, 8> seeds{
   "crashed",
   "rolled_crash_all",
   "removed_names",
-  "appended_half"};
+  "appended_half",
+  "crashed_damaged"};
 
-// A seed of the target's corpus, as the fuzzing engine is handed it.
 std::vector<std::uint8_t> seed(std::string_view name) {
     const auto* directory = std::getenv("TEST_SRCDIR");
     const auto* workspace = std::getenv("TEST_WORKSPACE");
@@ -48,8 +50,8 @@ std::vector<std::uint8_t> seed(std::string_view name) {
 }
 } // namespace
 
-// The corpus is the histories the tests name, as bytes: a change to how a
-// history is encoded changes these files with it, or this says which.
+// A change to how a history is encoded changes these seed files with it, or
+// this says which.
 BOOST_AUTO_TEST_CASE(storage_history_fuzz_the_seeds_are_the_fixed_histories) {
     using namespace kwaque::storage::testing;
     BOOST_CHECK(decode_history(seed("appended")) == appended_history());
@@ -67,12 +69,8 @@ BOOST_AUTO_TEST_CASE(storage_history_fuzz_the_seeds_are_the_fixed_histories) {
     }
 }
 
-// Every seed is a history the store keeps its word through, and so is a
-// second run of it on the reactor the first one left: as a fuzzing engine
-// runs one input after another. The two have as many lives. What they leave
-// on the device is not compared: requests that are offered together reach
-// the WAL in the groups the reactor's task order makes of them, and that
-// order follows the reactor's preemption timer.
+// A second run on the reactor the first left holds too. What the runs leave on
+// the device is not compared: grouping follows the reactor's preemption timer.
 SEASTAR_THREAD_TEST_CASE(storage_history_fuzz_every_seed_holds_and_repeats) {
     for (const auto name : seeds) {
         const auto bytes = seed(name);
@@ -91,11 +89,7 @@ SEASTAR_THREAD_TEST_CASE(storage_history_fuzz_every_seed_holds_and_repeats) {
     }
 }
 
-// The histories that ask the most of the fixture end by themselves. A
-// segment and a crash for every other operation runs more scheduler events
-// than any other history found, a third of what the scheduler may run. A
-// segment rolled ten times, with a checkpoint and a restart after each
-// roll, holds more files open than a device of the other tests gives.
+// The costliest histories found end by themselves within the fixture's budgets.
 SEASTAR_THREAD_TEST_CASE(storage_history_fuzz_the_longest_histories_end) {
     using namespace kwaque::storage::testing;
     engine_history crashes{{}, {{history_op::create}}};
@@ -143,8 +137,6 @@ SEASTAR_THREAD_TEST_CASE(storage_history_fuzz_any_bytes_are_a_history) {
     }
 }
 
-// A result that held never ends the process, and under a reduction only a
-// result of the word the first failure had does.
 BOOST_AUTO_TEST_CASE(storage_history_fuzz_only_the_required_word_fails) {
     history_case_result held;
     history_case_result lost{history_case_end::verdict, "lost", "3"};

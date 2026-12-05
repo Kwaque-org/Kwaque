@@ -246,9 +246,7 @@ encode_padded_owned(
                 break;
             }
             bool compact = false;
-            // Pack a small complete object only when the existing staging
-            // reservation covers the single allocation. Large children keep
-            // their backing; the persistent bytes and geometry are identical.
+            // Pack a small object only when the staging reservation covers it.
             if (
               child.size()
               <= bytes::fragmented_buffer_builder::pack_copy_threshold) {
@@ -269,9 +267,8 @@ encode_padded_owned(
                 failed = ready.error();
                 break;
             }
-            // Complete the envelope privately. Only the typed entrance can
-            // reuse child integrity; raw page entries are scanned in full.
-            // Only the published prefix range is initialized and later read.
+            // Only the typed entrance reuses child integrity. Only the
+            // published prefix range is initialized and later read.
             std::array<char, codec::envelope_prefix_bytes + 320> fixed_prefix;
             std::copy(
               fixed.begin(),
@@ -392,9 +389,7 @@ encode_padded_owned(
                 failed = ready.error();
                 break;
             }
-            codec::crc32c header_checksum;
-            header_checksum.extend(std::span<const char>{*header});
-            seastar::write_le(header->data() + 28, header_checksum.value());
+            codec::complete_envelope_header_crc(*header);
             std::copy(header->begin(), header->end(), fixed_prefix.begin());
             if (
               auto ready = co_await work.admit(
@@ -520,8 +515,7 @@ encode_padded_owned(
         co_await work.drain_inline(work.byte_quantum(), work.item_quantum());
         padding_builder.reset();
     }
-    // Reset remains valid after a move and releases retained buffers if a
-    // child coroutine frame could not be allocated before taking ownership.
+    // Reset stays valid after a move and releases retained buffers.
     // NOLINTNEXTLINE(bugprone-use-after-move)
     for (auto* value : {&child, &prefix, &fixed_owner, &padding}) {
         co_await work.drain_inline(work.byte_quantum(), work.item_quantum());

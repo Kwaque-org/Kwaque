@@ -56,8 +56,8 @@ constexpr byte_count parent_remainder{64_MiB - frame_reservation.value()};
 
 [[gnu::always_inline]] inline void
 opaque_fields(envelope_prefix_fields& fields) {
-    // An input/output constraint prevents constant scalar arguments from making
-    // either writer disappear into a hoisted constant result.
+    // An input/output constraint keeps constant arguments from hoisting either
+    // writer.
     // NOLINTNEXTLINE(portability-no-assembler)
     asm volatile("" : "+m"(fields) : : "memory");
 }
@@ -68,12 +68,8 @@ void require(bool condition, const char* message) {
     }
 }
 
-// Native pooled cells have a conservative two-times power-of-two bound.
-// Above the 16-KiB pool ceiling the native buddy allocator serves a
-// power-of-two span. Using that actual distinction leaves room for a
-// maximum-size body and its header. Native-only capability checks precede every
-// benchmark run, and setup additionally checks the allocation bases used by
-// these fixtures.
+// Native pooled cells have a two-times power-of-two bound; above the 16-KiB
+// pool ceiling the buddy allocator serves a power-of-two span.
 byte_count native_capacity_bound(byte_count request) noexcept {
     if (request.value() == 0) {
         return {};
@@ -159,8 +155,7 @@ byte_count sum_cost(const bytes::buffer_allocation_cost& cost) {
 
 seastar::future<>
 verify_source_storage(const bytes::fragmented_buffer& source) {
-    // These newly built, untrimmed-front owners expose allocation bases. Later
-    // input/output slices are never passed to malloc_usable_size.
+    // These untrimmed-front owners expose allocation bases.
     for (std::size_t index = 0; index < source.fragment_count(); ++index) {
         const auto fragment = source.fragment_at(index).value();
         const auto cost
@@ -274,8 +269,8 @@ class envelope_fixture {
             co_return bytes::fragmented_buffer::copy_from_fragments(fragments)
               .value();
         }
-        // Maximum objects use bounded native power-of-two fragments. Neither
-        // fixture preparation nor an expected-value string linearizes them.
+        // Maximum objects use bounded power-of-two fragments; nothing
+        // linearizes them.
         const auto chunk = std::min<std::size_t>(width, 65536);
         require(
           std::has_single_bit(chunk),
@@ -305,9 +300,8 @@ class envelope_fixture {
 
     decode_budget
     memory_for(const bytes::fragmented_buffer_parser& input) const {
-        // This valid input aliases the complete encoded cache. Its backing and
-        // share controls are reserved with input; only the original descriptor
-        // allocation and the independently owned body cache are additional.
+        // This input aliases the complete encoded cache; only the original
+        // descriptor allocation and the body cache are additional.
         const auto other
           = sum_cost(body_cost_).checked_add(encoded_cost_.descriptors).value();
         const auto remaining = parent_remainder.checked_sub(other).value();
@@ -424,9 +418,8 @@ class envelope_fixture {
           "reader context rejection or rollback mismatch");
         auto damaged_header = header_;
         damaged_header[28] ^= 1;
-        // These inputs do not retain the entire encoded cache. Reserve both
-        // preparation owners independently before admitting their input; this
-        // includes a last fragment removed by the truncation case below.
+        // These inputs do not retain the encoded cache: reserve both
+        // preparation owners before admitting their input.
         const auto qualification_remainder
           = parent_remainder
               .checked_sub(sum_cost(body_cost_)
@@ -702,10 +695,8 @@ public:
           result && input.at_end() && input.checkpoint_depth() == 0,
           "full decode rejected or failed exact consumption");
         co_await validate_value(*result);
-        // Both measurements include disposal of the returned payload and input.
-        // Value checks are outside both segments; the native harness
-        // accumulates time, allocations and tasks across the operation and
-        // cleanup segments.
+        // Both measurements include disposal of the returned payload and input;
+        // value checks are outside both.
         clobber_memory();
         perf_tests::start_measuring_time();
         co_await work.drain_inline(work.byte_quantum(), work.item_quantum());

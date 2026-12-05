@@ -53,10 +53,8 @@ enum class runtime_lifetime_state : std::uint8_t {
     closed,
 };
 
-// A backend owns this gate. It remains inactive until every capability owner is
-// ready. Runtime roots and component capability views then hold native gate
-// holders, so backend close cannot complete while a consumer still refers to a
-// seam owner.
+// A backend owns this gate. Backend close cannot complete while a consumer
+// still refers to a seam owner.
 class runtime_lifetime final : public shard_affine {
 public:
     runtime_lifetime() noexcept = default;
@@ -97,8 +95,7 @@ concept fault_backend_contract
         } noexcept -> std::same_as<typename Backend::fault_injector_type&>;
     });
 
-// The shards a backend's code runs on: the current one, how many there are,
-// and a call that runs a function on one of them and answers here.
+// The shards a backend's code runs on.
 template<typename ShardSet>
 concept shard_set_backend = requires(
   ShardSet& shards, const ShardSet& view, seastar::smp_service_group group) {
@@ -137,9 +134,7 @@ concept runtime_backend = clock_backend<Backend> && requires {
     { backend.dns() } -> std::same_as<typename Backend::dns_type&>;
 };
 
-// Runtime backend capability accessors enforce their own shard affinity. A
-// basic_runtime_view performs capability selection and lifetime ownership but
-// does not add a second affinity check to those calls.
+// Runtime backend capability accessors enforce their own shard affinity.
 
 enum class runtime_capability : std::uint8_t {
     timer,

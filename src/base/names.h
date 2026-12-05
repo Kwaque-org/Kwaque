@@ -7,9 +7,7 @@
 namespace kwaque {
 
 // A name that reads as one lowercase word: a letter, then letters, digits and
-// underscores, at most `maximum_bytes` long. Event, metric, outcome, BUGGIFY
-// site and coverage mark names follow it, so each prints as itself in a
-// report line, a label or a structured field.
+// underscores, at most `maximum_bytes` long.
 [[nodiscard]] constexpr bool
 is_lowercase_name(std::string_view name, std::size_t maximum_bytes) noexcept {
     if (name.empty() || name.size() > maximum_bytes) {

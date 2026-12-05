@@ -13,6 +13,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -167,6 +168,43 @@ TEST(Crc32cTest, KnownZeroSuffixesMatchIndependentByteWalk) {
                 seed, std::span<const char>{zeros}.first(length)));
         }
     }
+}
+
+// Zero extension for lengths that set every bit of a 64-bit length: the
+// checksum library's own known answers.
+TEST(Crc32cTest, ZeroExtensionCoversEveryLengthBit) {
+    constexpr std::uint32_t base = 0xc99465aaU;
+    constexpr std::array<std::pair<std::uint64_t, std::uint32_t>, 5> cases{{
+      {0, 0xc99465aaU},
+      {std::numeric_limits<std::uint32_t>::max(), 0x9b1d5aaaU},
+      {0x12345678U, 0xcf0e9553U},
+      {std::numeric_limits<std::uint64_t>::max(), 0xf5bff489U},
+      {0x12345678abcdefffU, 0xaa1ffb0bU},
+    }};
+    static_assert(sizeof(std::size_t) == sizeof(std::uint64_t));
+    for (const auto& [length, expected] : cases) {
+        SCOPED_TRACE(length);
+        checksum extended{base};
+        extended.extend_zeroes(static_cast<std::size_t>(length));
+        EXPECT_EQ(extended.value(), expected);
+    }
+}
+
+// Combining a prefix's checksum with a suffix's gives the whole's; the same
+// combination with the whole's removes the prefix.
+TEST(Crc32cTest, CombinationJoinsAndRemovesAPrefix) {
+    constexpr auto hello = "Hello, "sv;
+    constexpr auto world = "world!"sv;
+    constexpr auto hello_world = "Hello, world!"sv;
+    const auto crc_a = checksum_of(hello);
+    const auto crc_b = checksum_of(world);
+    const auto crc_ab = checksum_of(hello_world);
+    checksum joined{crc_a};
+    joined.extend_checksum(crc_b, world.size());
+    EXPECT_EQ(joined.value(), crc_ab);
+    checksum removed{crc_a};
+    removed.extend_checksum(crc_ab, world.size());
+    EXPECT_EQ(removed.value(), crc_b);
 }
 
 TEST(Crc32cTest, EveryHeaderSplitCanResumeFromTheFinalizedValue) {

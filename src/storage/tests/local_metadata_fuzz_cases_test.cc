@@ -70,9 +70,7 @@ std::string seed(std::string_view name) {
     return {std::istreambuf_iterator<char>(file), {}};
 }
 
-// The corpus is one script a record: its place in the table and nothing
-// done to it. Each must answer as its row says, however its bytes are cut
-// up, so no seed is ever a record the decoders are not held to.
+// Every seed answers as its row says, however its bytes are cut up.
 TEST(LocalMetadataFuzzCasesTest, EverySeedIsItsRowsVerdict) {
     for (std::size_t record = 0; record != std::size(local_fixture_cases);
          ++record) {
@@ -96,9 +94,7 @@ TEST(LocalMetadataFuzzCasesTest, EveryKindHasARecord) {
     EXPECT_EQ(kinds.size(), 10U);
 }
 
-// Every single bit of one record of each kind, flipped with nothing made
-// again, the padding's bits among them: the decoder that knows no owner
-// refuses each, so no bit of a record lies outside its checksums.
+// No bit of a record lies outside its checksums.
 TEST(LocalMetadataFuzzCasesTest, EveryBitOfARecordIsUnderAChecksum) {
     for (const auto record : one_of_each_kind()) {
         const auto& test = local_fixture_cases[record];
@@ -116,10 +112,7 @@ TEST(LocalMetadataFuzzCasesTest, EveryBitOfARecordIsUnderAChecksum) {
     }
 }
 
-// A byte of the padding that is not zero is malformed, wherever in the
-// padding it is and though the record is sealed again around it: for every
-// padding byte of one record of each kind, and for the first and the last of
-// every record.
+// A nonzero padding byte is malformed, even with the record sealed around it.
 TEST(LocalMetadataFuzzCasesTest, ASetPaddingByteIsMalformed) {
     const auto whole = one_of_each_kind();
     for (std::size_t record = 0; record != std::size(local_fixture_cases);
@@ -140,10 +133,8 @@ TEST(LocalMetadataFuzzCasesTest, ASetPaddingByteIsMalformed) {
     }
 }
 
-// One bit of a record's header or payload flipped and the record sealed
-// again is another record or no record: whichever, the two layouts agree, a
-// refusal reads nothing, and what is decoded encodes to bytes that decode
-// to the same.
+// A flipped and resealed bit breaks no rule: both layouts agree and what
+// decodes re-encodes.
 TEST(LocalMetadataFuzzCasesTest, AFlippedBitThatIsSealedBreaksNoRule) {
     for (const auto record : one_of_each_kind()) {
         const auto& test = local_fixture_cases[record];
@@ -161,9 +152,7 @@ TEST(LocalMetadataFuzzCasesTest, AFlippedBitThatIsSealedBreaksNoRule) {
     }
 }
 
-// The other mutations with a declared outcome, on every record: another
-// device's record is refused as that, a record cut short anywhere is
-// refused, and a flipped bit that nothing seals is refused by both decoders.
+// Every other declared mutation holds on every record.
 TEST(LocalMetadataFuzzCasesTest, EveryRecordHoldsWhatIsDeclared) {
     for (std::size_t record = 0; record != std::size(local_fixture_cases);
          ++record) {
@@ -187,8 +176,7 @@ TEST(LocalMetadataFuzzCasesTest, EveryRecordHoldsWhatIsDeclared) {
     }
 }
 
-// A script that writes over a record, and one that stands in a record's
-// place: nothing, a record of another kind, and bytes that are no record.
+// A script that writes over or replaces a record breaks no rule.
 TEST(LocalMetadataFuzzCasesTest, AnyScriptBreaksNoRule) {
     const auto other = local_fixture::read("descriptor_a");
     const std::vector<std::uint8_t> foreign{other.begin(), other.end()};

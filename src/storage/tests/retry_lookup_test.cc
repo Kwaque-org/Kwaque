@@ -55,7 +55,6 @@ Id identity(std::uint8_t byte) {
     bytes.fill(byte);
     return Id::make(bytes).value();
 }
-// The completed fact of the batch with this stream and sequence.
 completed_retry fact(std::uint64_t sequence, std::uint64_t stream = 1) {
     return completed_retry::make(
              model::batch_id::make(
@@ -87,8 +86,7 @@ void ok(const Result& done) {
     BOOST_REQUIRE(done.has_value());
 }
 // What retry_root_reader::find_stream_last answers over these pages, by the
-// same directory and page searches: the page the stream's largest identity
-// floors to, and in it the floor entry when it is the stream's.
+// same directory and page searches.
 std::optional<completed_retry> stream_last(
   const retry_page_directory& directory,
   const std::vector<std::vector<completed_retry>>& pages,
@@ -108,10 +106,9 @@ std::optional<completed_retry> stream_last(
 }
 } // namespace
 
-// The directory names the one page that can hold an identity: the last page
-// that begins at or before it, unless that page ends before it. Nothing lies
-// before the first page, in the gap between two pages or after the last.
-// Pages are added in order and must continue one another.
+// The directory names the last page that begins at or before an identity,
+// unless that page ends before it. Pages are added in order and must continue
+// one another.
 SEASTAR_TEST_CASE(retry_directory_finds_the_one_page) {
     return with_budget([](workload_budget& budget) {
         // Three pages: 10..19, 30..39 and the single identity 50.
@@ -136,13 +133,11 @@ SEASTAR_TEST_CASE(retry_directory_finds_the_one_page) {
         BOOST_CHECK(!at(40) && !at(49));
         BOOST_CHECK(at(50) == 2U);
         BOOST_CHECK(!at(51) && !at(UINT64_MAX));
-        // An exact entry within a page, and its absence.
         const auto* held = find_completed_retry(pages[1], fact(33).id());
         BOOST_REQUIRE(held != nullptr);
         BOOST_CHECK(*held == fact(33));
         BOOST_CHECK(find_completed_retry(pages[1], fact(29).id()) == nullptr);
         BOOST_CHECK(find_completed_retry(pages[1], fact(40).id()) == nullptr);
-        // No page is added past the root's count.
         BOOST_CHECK(!directory.add(pages[2]).has_value());
 
         auto unordered = retry_page_directory::make(budget, 2).value();
@@ -159,9 +154,8 @@ SEASTAR_TEST_CASE(retry_directory_finds_the_one_page) {
     });
 }
 
-// The floor names the page holding the greatest entry at or below an
-// identity, gaps and the far end included; within a page, the floor entry is
-// that greatest entry.
+// The floor names the page holding the greatest entry at or below an identity,
+// gaps and the far end included.
 SEASTAR_TEST_CASE(retry_directory_floors_to_the_earlier_page) {
     return with_budget([](workload_budget& budget) {
         std::vector<std::vector<completed_retry>> pages(3);
@@ -193,10 +187,8 @@ SEASTAR_TEST_CASE(retry_directory_floors_to_the_earlier_page) {
     });
 }
 
-// A stream's newest entry is found from one page: before the first page
-// there is none; a stream spanning two pages ends in the later one; an
-// absent stream between two present ones is absent, never its neighbour;
-// and a stream may end at the largest sequence.
+// A stream's newest entry is found from one page; an absent stream between two
+// present ones is absent, never its neighbour.
 SEASTAR_TEST_CASE(retry_stream_last_reads_one_page) {
     return with_budget([](workload_budget& budget) {
         // Streams 2 and 4 of one producer and epoch; stream 4 spans the two
@@ -219,11 +211,8 @@ SEASTAR_TEST_CASE(retry_stream_last_reads_one_page) {
     });
 }
 
-// At the largest summary a page holds as many entries as the wire allows,
-// and streams of R = 5 cross page boundaries: every stream's newest entry is
-// found from the one page its largest identity floors to, each page is the
-// floor of its own first and last entries, and a stream past the last is
-// absent.
+// At the largest summary, with streams crossing page boundaries, every stream's
+// newest entry is found from the one page its largest identity floors to.
 SEASTAR_TEST_CASE(retry_stream_last_at_the_largest_summary) {
     return with_budget([](workload_budget& budget) {
         constexpr std::uint64_t depth = 5;

@@ -15,26 +15,8 @@ namespace kwaque::codec {
 
 // Wrap an already encoded body in the current extension-free envelope. The
 // body moves into this coroutine before its first suspension or validation;
-// subsequent rejection/exception/abort consumes the donor. If the native frame
-// cannot be allocated, the caller retains it. Only complete immutable output
-// escapes, after body CRC, header CRC, assembly and temporary-owner cleanup.
-// This framing writer does not validate the family's body grammar or context.
-//
-// other_live and parent_remaining use the same convention as cooperative
-// assembly: they exclude this body's backing/descriptors/share controls, the
-// new header and assembly staging. Include verified native CRC,
-// coroutine-frame and opaque-owner reservations in other_live, or exclude them
-// from parent_remaining once. The writer checks the distinct live stages before
-// allocating; assembly then accounts its inputs itself. Known shared backing
-// is not charged twice. Returned ownership retains its reservation until freed.
-// charge is a verified, monotone, nonallocating served-capacity bound; there is
-// no guessed allocator profile, frame-size inference or fresh child allowance.
-//
-// work and its abort source stay alive, unmoved and exclusively used until the
-// future completes. Existing bounded native cost/share/publication/release
-// leaves are bracketed by work checkpoints. Growing CRC and splice work use
-// their existing cooperative drivers. Opaque deleter work is bounded by its
-// producer. Final cancellation polling and output transfer do not suspend.
+// subsequent rejection/exception/abort consumes the donor. Only complete
+// immutable output escapes.
 [[nodiscard]] seastar::future<result<bytes::fragmented_buffer>> encode_envelope(
   bytes::fragmented_buffer&& body,
   format_family family,

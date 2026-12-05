@@ -226,7 +226,6 @@ std::vector<record_case> cases() {
        51},
     };
 }
-// The sample checkpoint page, encoded.
 std::string checkpoint_page_wire() {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -839,8 +838,7 @@ TEST(
 }
 
 // A checkpoint entry is a pin, not a WAL interval: a segment's durable footer
-// on a named data device, or a discard decision on the control device. A page
-// holds them in canonical order with one boundary per segment.
+// on a named data device, or a discard decision on the control device.
 TEST(LocalMetadataTest, CheckpointEntriesArePinsInCanonicalOrder) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};

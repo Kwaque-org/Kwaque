@@ -17,9 +17,8 @@ struct header_extension final {
     std::span<const char> value;
 };
 
-// Synthetic future-header fixtures only. Ordinary writers have no assigned
-// extensions. Input and private output remain alive through this synchronous
-// call; a failure may leave an encoded prefix in private output.
+// Synthetic future-header fixtures only; a failure may leave an encoded prefix
+// in private output.
 [[nodiscard]] result<void> append_header_extensions(
   bytes::fragmented_buffer_builder& output,
   std::span<const header_extension> extensions,

@@ -11,6 +11,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace kwaque;
@@ -479,7 +480,6 @@ SEASTAR_TEST_CASE(segment_reader_fake_crowded_reads) {
           const auto spec = specification(root, {1, 1}, 68);
           const std::array specs{spec};
           ownership_input owner{specs};
-          // The reads the fake device has had of the segment's data.
           const auto reads = [&files, &spec] {
               const auto path
                 = storage::testing::sparse_index_contract::data_path(spec);
@@ -501,8 +501,7 @@ SEASTAR_TEST_CASE(segment_reader_fake_crowded_reads) {
 }
 
 namespace {
-// What the fake device says of one file: the object it is, and the reads it
-// has had.
+// What the fake device says of one file: its object and the reads it has had.
 storage::testing::segment_reader_contract::device_probe
 probe_file(fake_file_system& files, const runtime::file_path& path) {
     const auto found = take(
@@ -514,8 +513,8 @@ probe_file(fake_file_system& files, const runtime::file_path& path) {
         fake_file_test_access::occurrences(
           files, found, runtime::builtin_fault_point::file_read))};
 }
-// One store on the fake device for the two cases below, each of which runs
-// once to learn what to fail and once more with that failing.
+// Each case below runs once to learn what to fail and once more with that
+// failing.
 template<typename Case>
 seastar::future<>
 with_reader_store(environment_config configuration, Case run) {
@@ -537,19 +536,34 @@ with_reader_store(environment_config configuration, Case run) {
 }
 } // namespace
 
-SEASTAR_TEST_CASE(segment_reader_fake_failed_reads) {
+// The second read of the segment's data, which is its second run's, fails
+// with `detail`.
+namespace {
+seastar::future<> failed_reads(runtime::file_failure_detail detail) {
     using storage::testing::segment_reader_contract::device_probe;
     device_probe learned;
     for (const bool faulted : {false, true}) {
         device_probe seen;
-        // The second read of the segment's data, which is its second run's.
+        std::vector<fault_rule> failing;
+        if (faulted) {
+            const auto at = take(
+              runtime::fault_occurrence::make(learned.reads + 2));
+            failing.push_back(take(
+              fault_rule::make(
+                take(fault_rule_id::make(2)),
+                runtime::builtin_fault_point::file_read,
+                runtime::fault_object_key::from_u64(learned.object),
+                at,
+                at,
+                fault_selector::once(),
+                take(
+                  runtime::fault_decision::make_file_failure(
+                    runtime::fault_action::file_failure_before_effect,
+                    detail,
+                    byte_count{0})))));
+        }
         co_await with_reader_store(
-          faulted ? config(
-                      runtime::builtin_fault_point::file_read,
-                      runtime::fault_action::file_failure_before_effect,
-                      learned.reads + 2,
-                      runtime::fault_object_key::from_u64(learned.object))
-                  : config(),
+          config({.faults = std::move(failing)}),
           [faulted, &seen](
             auto& files,
             auto& owner,
@@ -576,16 +590,26 @@ SEASTAR_TEST_CASE(segment_reader_fake_failed_reads) {
         learned = seen;
     }
 }
+} // namespace
+
+SEASTAR_TEST_CASE(segment_reader_fake_failed_reads) {
+    co_await failed_reads(runtime::file_failure_detail::device_io);
+}
+
+// The same with a failure whose cause the file layer could not name.
+SEASTAR_TEST_CASE(segment_reader_fake_failed_reads_unnamed) {
+    co_await failed_reads(runtime::file_failure_detail::unknown);
+}
 
 SEASTAR_TEST_CASE(segment_reader_fake_starved_index) {
     using storage::testing::segment_reader_contract::device_probe;
     device_probe learned;
     for (const bool faulted : {false, true}) {
         device_probe seen;
-        std::optional<fault_rule> starving;
+        std::vector<fault_rule> starving;
         if (faulted)
             // The next three reads of the index's bundle.
-            starving.emplace(take(
+            starving.push_back(take(
               fault_rule::make(
                 take(fault_rule_id::make(2)),
                 runtime::builtin_fault_point::file_read,
@@ -599,13 +623,7 @@ SEASTAR_TEST_CASE(segment_reader_fake_starved_index) {
                     runtime::file_failure_detail::device_io,
                     byte_count{0})))));
         co_await with_reader_store(
-          config(
-            std::nullopt,
-            runtime::fault_action::file_failure_before_effect,
-            1,
-            std::nullopt,
-            std::nullopt,
-            std::move(starving)),
+          config({.faults = std::move(starving)}),
           [faulted, &seen](
             auto& files,
             auto& owner,

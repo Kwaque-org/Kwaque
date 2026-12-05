@@ -2,6 +2,8 @@
 
 #include "src/base/invariant.h"
 #include "src/base/units.h"
+#include "src/storage/device_latch.h"
+#include "src/storage/device_placement.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/workload_budget.h"
 
@@ -18,6 +20,9 @@
 namespace kwaque::storage {
 template<runtime::file_system_backend Backend>
 class local_file_publisher;
+// Attempts one publication of a generation tries, each under its own temporary;
+// one an interrupted attempt left is passed over.
+inline constexpr std::uint8_t local_publication_attempts = 64;
 enum class local_publication_stage : std::uint8_t {
     none,
     parent_open,
@@ -55,12 +60,14 @@ struct local_publication_outcome final {
       local_publication_disposition::untouched};
     runtime::first_failure failure;
     // Explicit pressure at the producer entrance, before starting operations.
-    // The first error alone cannot establish this after native I/O or cleanup.
     bool admission_rejected{false};
-    // Publication may have created a temp that survives/reappears after a
-    // crash, including when exclusive open returned an error. A visible unlink
-    // alone does not discharge this debt. Collisions are not owned temps.
-    // Only externally reconciled ownership authorizes later cleanup.
+    // Refused for want of space or quota before its temporary was written
+    // whole, with the temporary unlinked: nothing is visible, so the publisher
+    // is not fenced and the same publication may be asked again.
+    bool space_refused{false};
+    // Publication may have created a temp that survives a crash, even when
+    // exclusive open returned an error; only externally reconciled ownership
+    // authorizes cleanup.
     std::optional<runtime::file_name> temporary;
     bool temporary_may_exist{false};
     [[nodiscard]] byte_count charged_bytes() const noexcept {
@@ -119,23 +126,18 @@ struct local_publication_limits final {
     auto path = budget.allocation_charge(
       byte_count{runtime::maximum_file_path_bytes + 1});
     if (!path) return runtime::failure(path.error());
-    // The cold publication path installs a single physical write slot.
-    // Its staging plus short-write recovery can each use one maximum
-    // served allocation, independently of a temporary's native geometry.
+    // One physical write slot: staging plus short-write recovery each use at
+    // most one maximum served allocation.
     const byte_count write_credit{2 * maximum_contiguous_allocation_bytes};
     return byte_count{
       working_bytes.value() + limits.execution_bytes.value()
       + write_credit.value() + 8U * path->value()};
 }
 
-// One externally owned namespace target. The caller supplies already validated
-// encoded bytes and dependencies, and holds its mutable-state serialization
-// from snapshot selection through publish completion/in-memory installation.
-// The parent chain is already durably established under that owner; this
-// helper neither creates ancestors nor establishes mount/lock ownership.
-// This owner rejects overlap without queuing and fences after uncertain
-// effects. Join publish/close in the enclosing operation_scope before stopping
-// Backend; release returned outcomes before stopping their workload owner.
+// One externally owned namespace target. The caller holds its serialization
+// from snapshot selection through publish completion, and the parent chain is
+// already durable. Rejects overlap without queuing and fences after uncertain
+// effects.
 template<runtime::file_system_backend Backend>
 class local_file_publisher final : public runtime::shard_affine {
 public:
@@ -158,21 +160,23 @@ public:
           "publisher destroyed before joined close");
     }
 
-    // What prepare() reserves for `working_bytes` under `limits`, for whoever
-    // holds it ready to fund one: see prepare(workload_reservation, ...).
+    // What prepare() reserves for `working_bytes` under `limits`.
     [[nodiscard]] static runtime::result<byte_count> prepared_charge(
       const workload_budget& budget,
       byte_count working_bytes,
       local_publication_limits limits = {}) {
         return local_publication_charge(budget, working_bytes, limits);
     }
+    // The device's shared latch (device_latch): each write-side step of a
+    // publication that fails the device is kept there; reads are not.
+    void share_device_latch(device_latch_ptr latch) noexcept {
+        assert_current();
+        latch_ = std::move(latch);
+    }
 
-    // Reserve before accepting work that must later publish. The namespace
-    // owner keeps this parent stable until joined close. In addition to memory
-    // and handle credits, keep the parent directory open, so its sync after
-    // the rename needs no admission of any kind.
-    // A returned outcome keeps the allowance occupied until it is released;
-    // later publications cannot multiply retained metadata using one grant.
+    // Reserve before accepting work that must later publish. Keeps the parent
+    // directory open, so its sync after the rename needs no admission. A
+    // returned outcome keeps the allowance occupied until released.
     [[nodiscard]] seastar::future<runtime::result<void>>
     prepare(byte_count working_bytes, codec::cooperative_work& admission) {
         assert_current();
@@ -191,10 +195,9 @@ public:
         co_return co_await prepare_funded(
           std::move(*held), working_bytes, admission, false);
     }
-    // The same, funded by `held`: an exclusive grant of this budget of at
-    // least prepared_charge(), holding publication_handles credits, which
-    // whoever funds it reserved before it was needed. The grant stays here
-    // through close, and release_prepared() then gives it back unchanged.
+    // The same, funded by `held`, an exclusive grant of at least
+    // prepared_charge(); release_prepared() gives it back unchanged after
+    // close.
     [[nodiscard]] seastar::future<runtime::result<void>> prepare(
       workload_reservation held,
       byte_count working_bytes,
@@ -214,9 +217,8 @@ public:
         co_return co_await prepare_funded(
           std::move(held), working_bytes, admission, true);
     }
-    // Once closed, the grant a funded prepare() was given, for its funder
-    // to keep; none for one this publisher reserved itself, or while an
-    // outcome still holds a share of it.
+    // Once closed, the grant a funded prepare() was given, for its funder; none
+    // while an outcome still holds a share of it.
     [[nodiscard]] std::optional<workload_reservation>
     release_prepared() noexcept {
         assert_current();
@@ -234,10 +236,9 @@ public:
         return publish(
           request, std::move(payload), admission, immediately_ready{});
     }
-    // As above, but the rename that makes the record current first awaits
-    // `ready`, which runs while the temporary is written and flushed: a
-    // dependency the record must not be visible before. A failed dependency
-    // leaves the target untouched and removes the temporary.
+    // As above, but the rename first awaits `ready`, a dependency the record
+    // must not be visible before; a failed dependency leaves the target
+    // untouched.
     template<typename Ready>
     requires std::same_as<
                std::invoke_result_t<Ready&>,
@@ -285,12 +286,8 @@ public:
           operations_.hold(),
           std::move(ready));
     }
-    // Stream one page of at most 64 KiB per write into a new immutable file.
-    // The writer joins each write; file_bytes is the complete file extent.
-    // The named writer remains alive through the joined call. Its live buffers,
-    // decoder metadata and captures are covered by working_bytes; native
-    // write backing, paths, handles and execution are admitted separately.
-    // Zero length is intentional for an empty page-only retry bundle.
+    // Stream pages of at most 64 KiB per write into a new immutable file of
+    // file_bytes; the writer stays alive through the joined call.
     template<typename Writer>
     requires std::same_as<
                std::invoke_result_t<
@@ -583,7 +580,9 @@ private:
                     parent.emplace(std::move(*directory));
                 }
                 output.stage = local_publication_stage::parent_open;
-                for (std::uint8_t attempt = 0; attempt != 64; ++attempt) {
+                for (std::uint8_t attempt = 0;
+                     attempt != local_publication_attempts;
+                     ++attempt) {
                     auto room = co_await execution.admit(
                       byte_count{16_KiB}, item_count{16});
                     if (!room) {
@@ -614,11 +613,13 @@ private:
                                   .value();
                     started = true;
                     output.temporary_may_exist = true;
-                    auto opened = co_await files_.open(
-                      *temp_path,
-                      {.access = runtime::file_access::read_write,
-                       .create = true,
-                       .exclusive = true});
+                    auto opened = latched(
+                      latch_,
+                      co_await files_.open(
+                        *temp_path,
+                        {.access = runtime::file_access::read_write,
+                         .create = true,
+                         .exclusive = true}));
                     if (!opened) {
                         if (opened.error().code() == errc::already_exists) {
                             output.temporary_may_exist = false;
@@ -648,8 +649,8 @@ private:
                           detail::path_error(errc::resource_exhausted));
                     break;
                 }
-                // Both the single payload and each streamed page are bounded
-                // by 64 KiB. Total file length is not one write's staging size.
+                // Each write is at most 64 KiB; total file length is not one
+                // write's staging size.
                 if (prepared_) {
                     auto limited = temporary->limit_write_allocation(
                       prepared_write_allocation_);
@@ -690,7 +691,8 @@ private:
                     break;
                 }
                 barrier.emplace(std::move(*unit));
-                auto written = co_await writer(*temporary, execution);
+                auto written = latched(
+                  latch_, co_await writer(*temporary, execution));
                 if (!written) {
                     output.failure.observe(written);
                     break;
@@ -708,7 +710,8 @@ private:
                     }
                 }
                 output.stage = local_publication_stage::written;
-                auto synced = co_await temporary->flush(*barrier);
+                auto synced = latched(
+                  latch_, co_await temporary->flush(*barrier));
                 if (!synced) {
                     output.failure.observe(synced);
                     break;
@@ -729,8 +732,9 @@ private:
                 }
                 rename_attempted = true;
                 output.disposition = local_publication_disposition::uncertain;
-                auto renamed = co_await files_.rename(
-                  *temp_path, final, target_.policy);
+                auto renamed = latched(
+                  latch_,
+                  co_await files_.rename(*temp_path, final, target_.policy));
                 if (!renamed) {
                     const auto detail = runtime::file_detail(renamed.error());
                     if ((detail && *detail == runtime::file_failure_detail::admission_not_dispatched)
@@ -741,8 +745,11 @@ private:
                     break;
                 }
                 output.stage = local_publication_stage::renamed;
-                synced = co_await (
-                  prepared_parent_ ? prepared_parent_->sync() : parent->sync());
+                synced = latched(
+                  latch_,
+                  co_await (
+                    prepared_parent_ ? prepared_parent_->sync()
+                                     : parent->sync()));
                 if (!synced) {
                     output.failure.observe(synced);
                     break;
@@ -763,9 +770,12 @@ private:
                 output.failure.observe(std::current_exception());
             }
         }
+        bool removed_temp = !owned_temp;
         if (owned_temp && !rename_attempted) {
             try {
-                auto removed = co_await files_.remove_file(*temp_path);
+                auto removed = latched(
+                  latch_, co_await files_.remove_file(*temp_path));
+                removed_temp = removed.has_value();
                 output.failure.observe(removed);
             } catch (...) {
                 output.failure.observe(std::current_exception());
@@ -778,17 +788,27 @@ private:
                 output.failure.observe(std::current_exception());
             }
         }
-        if (started && output.failure.failed()) fenced_ = true;
+        // A refusal for want of space before the temporary was written whole,
+        // with no rename attempted, left nothing visible once it is unlinked;
+        // any other failure once a temporary may exist fences.
+        output.space_refused = started && !rename_attempted && removed_temp
+                               && output.stage
+                                    < local_publication_stage::written
+                               && !output.failure.exception()
+                               && output.failure.error()
+                               && refuses_space(*output.failure.error());
+        if (started && output.failure.failed() && !output.space_refused)
+            fenced_ = true;
         co_await admission.drain_inline(
           admission.byte_quantum(), admission.item_quantum());
-        // Failures retain their typed error/exception alongside confirmed
-        // stages.
         co_return output;
     }
     Backend& files_;
     workload_budget& budget_;
     local_publication_target target_;
     local_publication_limits limits_;
+    // See share_device_latch().
+    device_latch_ptr latch_;
     std::optional<workload_reservation> prepared_;
     std::optional<typename Backend::directory_cursor_type> prepared_parent_;
     byte_count prepared_working_{};

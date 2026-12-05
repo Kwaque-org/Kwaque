@@ -113,7 +113,6 @@ TEST(MarksTest, AMarkReachesTheBackendsCountersAndProductionIgnoresIt) {
     runtime::mark(production, static_cast<runtime::coverage_mark>(0));
 }
 
-// A campaign's report, read back from the file it was printed to.
 class report_output final {
 public:
     report_output()
@@ -125,7 +124,6 @@ public:
     ~report_output() { std::fclose(file_); }
 
     [[nodiscard]] std::FILE* file() const noexcept { return file_; }
-    // What was printed since the last take.
     [[nodiscard]] std::string take() {
         std::string text;
         EXPECT_EQ(std::fseek(file_, read_, SEEK_SET), 0);
@@ -188,8 +186,7 @@ TEST(MarksTest, ACampaignPrintsItsCatalogThenEachFirstHitOnce) {
       "kwaque-mark-catalog unreached required\n"
       "kwaque-mark-catalog buggify_early_roll rare\n");
 
-    // Each input is a run of its own; a mark is reported the first time any
-    // run hits it, and never again.
+    // A mark is reported the first time any run hits it, and never again.
     for (int input = 0; input < 3; ++input) {
         simulation::event_trace trace{
           simulation::trace_header::current(

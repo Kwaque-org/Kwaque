@@ -83,8 +83,7 @@ inline void native_ok(std::size_t code) {
     if (LZ4F_isError(code)) throw std::runtime_error{LZ4F_getErrorName(code)};
 }
 
-// An independent native writer with bounded input/output offers and ordinary
-// native context allocation. Flush policy/level can differ on the wire.
+// An independent native writer; flush policy/level can differ on the wire.
 inline std::string native_frame(
   std::string_view input,
   std::size_t chunk = 64_KiB,

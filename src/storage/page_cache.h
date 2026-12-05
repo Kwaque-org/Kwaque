@@ -3,8 +3,10 @@
 #include "src/base/error.h"
 #include "src/base/invariant.h"
 #include "src/base/units.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/error.h"
 #include "src/runtime/shard_affinity.h"
+#include "src/runtime/waiting.h"
 #include "src/storage/cache_policy.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/workload_budget.h"
@@ -15,7 +17,6 @@
 #include <seastar/core/gate.hh>
 #include <seastar/core/preempt.hh>
 #include <seastar/core/scheduling.hh>
-#include <seastar/core/semaphore.hh>
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/with_scheduling_group.hh>
 #include <seastar/coroutine/as_future.hh>
@@ -25,6 +26,7 @@
 #include <boost/intrusive/list.hpp>
 
 #include <concepts>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -41,12 +43,9 @@ inline constexpr std::uint32_t default_cache_load_slots = 16;
 inline constexpr std::uint32_t maximum_cache_load_slots = 64;
 
 struct page_cache_config final {
-    // The most the cache is charged at once: what its entries hold, what its
-    // loads in flight are about to hold, and the entries it only remembers.
-    // A tenth of it is the share of values not yet used twice, and a value
-    // as large as that share is not kept.
+    // The most the cache is charged at once, loads included. Values not yet
+    // used twice share a tenth of it; one that large is not kept.
     byte_count capacity{};
-    // The most loads the cache runs at once.
     std::uint32_t load_slots{default_cache_load_slots};
     [[nodiscard]] runtime::result<void> validate() const noexcept;
 };
@@ -73,15 +72,16 @@ template<typename Value>
 class cache_slot;
 template<typename Key, typename Value>
 class cache_index;
+template<typename Value>
+class cache_join;
 class page_cache;
 
 namespace detail {
 
 [[nodiscard]] runtime::operation_error cache_error(errc) noexcept;
 
-// What loads a value for the cache: called once, on the cache's own behalf,
-// with the source the cache requests when it stops. It owns everything it
-// reads through, and no caller can end it.
+// Loads a value once, on the cache's behalf: it owns what it reads through,
+// and no caller can end it.
 template<typename Loader, typename Value>
 concept cache_loader
   = std::is_nothrow_move_constructible_v<Loader>
@@ -91,9 +91,7 @@ concept cache_loader
            } -> std::same_as<seastar::future<runtime::result<Value>>>;
        };
 
-// A value that says what it holds. Its entry is charged exactly that when
-// its load ends, whatever the load was admitted for: a read's buffers are
-// priced only once they are there.
+// Its entry is charged exactly what it holds once its load ends.
 template<typename Value>
 concept priced_value = requires(const Value& value) {
     { value.charge() } noexcept -> std::same_as<byte_count>;
@@ -103,9 +101,7 @@ struct cache_account;
 struct cache_admission;
 class cache_entry;
 
-// What an entry's own type does for it. A cache holds entries of any value
-// and knows none of their types: each type has one of these, and every entry
-// of the type points at it.
+// The operations of one entry type.
 struct cache_entry_kind final {
     // Takes the entry out of its object's index.
     void (*unlink)(cache_entry&) noexcept;
@@ -115,24 +111,17 @@ struct cache_entry_kind final {
     void (*destroy)(cache_entry&) noexcept;
 };
 
-// One caller waiting for a load, in that caller's own frame: waiting
-// allocates nothing, and a load takes any number of callers. Whoever takes a
-// waiter off its load's list tells it, once: the load when it ends, with why
-// there is no value or with nothing, or the caller's own release.
+// One caller's wait, in its own frame: waiting allocates nothing. Told once,
+// by the load's end or the caller's release.
 struct cache_waiter final
   : boost::intrusive::list_base_hook<
       boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
     seastar::promise<std::optional<runtime::operation_error>> told;
 };
 
-// One cached value's place in the cache: what it is charged, who holds it,
-// the load that fills it and its turn to be evicted.
-//
-// An entry is in its object's index or out of it, and lives until it is out
-// of the index and nothing holds it. Its bytes are given back then and not
-// before. In the index it is loading, or holds its value, or is only
-// remembered: its value was evicted before it was used twice, and the entry
-// itself stays for a while so that the value's return is recognized.
+// One cached value's place. It lives until it is out of its object's index
+// and nothing holds it; its bytes are given back then. A remembered entry's
+// value was evicted before a second use, so its return is recognized.
 class cache_entry : public runtime::shard_affine {
 public:
     cache_entry(const cache_entry&) = delete;
@@ -142,14 +131,11 @@ public:
     // alone once it is only remembered. Nothing for an entry its reader
     // funds.
     [[nodiscard]] byte_count cost() const noexcept { return byte_count{cost_}; }
-    // Whether a reader's reservation is charged for it, and not the cache.
     [[nodiscard]] bool funded() const noexcept { return funding_.has_value(); }
     [[nodiscard]] std::uint32_t holders() const noexcept { return holders_; }
     [[nodiscard]] bool loading() const noexcept { return loading_; }
-    // Whether the load in flight is the cache's own: one a reader asked for,
-    // which whoever asks next waits for. A load its object's owner leads
-    // itself, as a writer fills a value part by part, is not, and no reader
-    // is made to wait on it by asking.
+    // Whether the load in flight is the cache's own, which later readers wait
+    // for; an owner-led load is not.
     [[nodiscard]] bool fetching() const noexcept {
         return loading_ && fetched_;
     }
@@ -164,27 +150,20 @@ public:
         assert_current();
         if (--holders_ == 0 && !resident_) destroy();
     }
-    // In its object's index from now on.
     void installed() noexcept { resident_ = true; }
-    // What its value will hold is now known to be `backing`, for a load
-    // still in flight: more is taken as an admission takes it, evicting for
-    // it, and less is given back. Refused as an admission is, and then
-    // nothing changed. An entry its reader funds is checked against what
-    // that reservation can hold.
+    // The value will hold `backing`, for a load still in flight: more is
+    // admitted (evicting), less given back; refused as an admission is,
+    // changing nothing.
     [[nodiscard]] runtime::result<void> resize(std::uint64_t backing) noexcept;
     // Out of its object's index, which has let go of it already.
     void retired() noexcept;
     // Takes it out of its object's index, if it is in it.
     void retire() noexcept;
 
-    // Puts one more caller on the load in flight.
     void enlist(cache_waiter& waiting) noexcept;
-    // Ends the load and tells whoever waits. A value is kept by the cache
-    // from here on. A failure is kept by nothing, and neither is a value its
-    // reader funds or one that outlived its object or its cache: the entry
-    // leaves its index.
-    // The load ended: with its value, its failure, or an exception of no
-    // expected family, which every waiter is given as it is.
+    // Ends the load and tells every waiter. A value is kept by the cache; a
+    // failure, a funded value, or one outliving its object or cache is not. An
+    // unexpected exception reaches every waiter as it is.
     void settle(
       std::optional<runtime::operation_error> failed,
       std::exception_ptr thrown = {}) noexcept;
@@ -196,7 +175,6 @@ private:
     std::uint32_t holders_{0};
 
 public:
-    // Its turn in the cache's queues, and how often it was used.
     cache_hook hook;
 
 protected:
@@ -213,7 +191,6 @@ private:
     seastar::lw_shared_ptr<cache_account> account_;
     // The reservation of the reader that funds it, when the cache does not.
     std::optional<workload_reservation> funding_;
-    // Those waiting for its load, each in its own frame.
     boost::intrusive::
       list<cache_waiter, boost::intrusive::constant_time_size<false>>
         waiters_;
@@ -241,9 +218,8 @@ using cache_queues = cache_policy<
   cache_evict,
   cache_entry_cost>;
 
-// What a cache is charged and the order it evicts in, shared with every
-// entry: an entry released after its cache is gone still gives its bytes
-// back, and one that leaves its index leaves its queue.
+// Shared with every entry: one released after its cache is gone still gives
+// its bytes back.
 struct cache_account final : runtime::shard_affine {
     cache_account(workload_reservation held, std::uint64_t capacity) noexcept;
     ~cache_account();
@@ -291,24 +267,9 @@ struct cached : cache_entry {
     cached(cache_admission&& admitted, const cache_entry_kind& kind) noexcept
       : cache_entry(std::move(admitted), kind) {}
 
-    // Waits for the load in flight and holds what it loaded.
-    seastar::future<runtime::result<cache_ref<Value>>>
-    join(seastar::abort_source& caller) {
-        using output = runtime::result<cache_ref<Value>>;
-        // Held and listed before anything suspends: the waiter needs no
-        // second lookup, whatever becomes of the entry meanwhile.
-        cache_ref<Value> held{*this};
-        cache_waiter waiting;
-        enlist(waiting);
-        // A waiter the load has told already is past leaving.
-        const auto leaving = caller.subscribe([&waiting]() noexcept {
-            if (!waiting.is_linked()) return;
-            waiting.unlink();
-            waiting.told.set_value(cache_error(errc::aborted));
-        });
-        const auto failed = co_await waiting.told.get_future();
-        if (failed) co_return output{runtime::failure(*failed)};
-        co_return output{std::move(held)};
+    [[nodiscard]] cache_join<Value>
+    join(seastar::abort_source& caller) noexcept {
+        return cache_join<Value>{*this, caller};
     }
 
     std::optional<Value> value;
@@ -317,8 +278,7 @@ protected:
     ~cached() = default;
 };
 
-// The kind of the entries of type Entry: the one place that knows the type
-// of an entry the cache holds.
+// The one place that knows an entry's type.
 template<typename Entry>
 inline constexpr cache_entry_kind entry_kind{
   .unlink =
@@ -358,10 +318,8 @@ struct keyed_entry final : cached<Value> {
 
 } // namespace detail
 
-// A cached value, held. While something holds a value it stays what it was
-// and where it was, whatever its object or its cache does meanwhile, and the
-// cache stays charged for it: a value in use is never evicted. Never empty
-// when a lookup returned it as found.
+// A held value stays where and what it was, and charged: a value in use is
+// never evicted. Never empty when a lookup returned it as found.
 template<typename Value>
 class cache_ref final {
 public:
@@ -403,14 +361,13 @@ public:
     // Marks a use of the value, for whoever was given it by a lookup that
     // is not one: see cache_index::floor().
     void use() const noexcept { entry_->hook.touch(); }
-    // Whether a reader's reservation is charged for the value, and not the
-    // cache: one the cache had no room for.
     [[nodiscard]] bool funded() const noexcept { return entry_->funded(); }
 
 private:
     friend struct detail::cached<Value>;
     friend class cache_slot<Value>;
     friend class cache_load<Value>;
+    friend class cache_join<Value>;
     template<typename Key, typename Other>
     friend class cache_index;
     explicit cache_ref(detail::cached<Value>& held) noexcept
@@ -420,10 +377,69 @@ private:
     detail::cached<Value>* entry_{nullptr};
 };
 
-// An entry, held for what it is charged and not for its value: what keeps a
-// part of a value where it is for someone who was given that part, whether
-// or not the entry has its value yet, or ever will. The value is reached
-// only by asking whether there is one. A cache_ref is one of these.
+// One caller's wait for a load, held in its frame: waiting allocates nothing,
+// and it is neither copied nor moved. `caller` releases this caller alone; an
+// unexpected exception of the load is rethrown.
+template<typename Value>
+class [[nodiscard]] cache_join final {
+public:
+    using output = runtime::result<cache_ref<Value>>;
+
+    cache_join(const cache_join&) = delete;
+    cache_join& operator=(const cache_join&) = delete;
+    cache_join(cache_join&&) = delete;
+    cache_join& operator=(cache_join&&) = delete;
+    ~cache_join() = default;
+
+    [[nodiscard]] bool await_ready() const noexcept {
+        return !told_ || told_->await_ready();
+    }
+    template<typename Promise>
+    void await_suspend(std::coroutine_handle<Promise> caller) noexcept {
+        told_->await_suspend(caller);
+    }
+    output await_resume() {
+        if (!told_) return std::move(*answered_);
+        if (const auto failed = told_->await_resume())
+            return output{runtime::failure(*failed)};
+        return output{std::move(held_)};
+    }
+
+private:
+    friend struct detail::cached<Value>;
+    friend class cache_slot<Value>;
+    template<typename Key, typename Other>
+    friend class cache_index;
+
+    explicit cache_join(output answered) noexcept
+      : answered_(std::move(answered)) {}
+    cache_join(
+      detail::cached<Value>& loading, seastar::abort_source& caller) noexcept
+      : held_(loading) {
+        // Held and listed before anything suspends: the waiter needs no
+        // second lookup, whatever becomes of the entry meanwhile.
+        loading.enlist(waiting_);
+        told_.emplace(waiting_.told.get_future());
+        leaving_ = runtime::subscribe(
+          caller, [this](const std::optional<std::exception_ptr>&) noexcept {
+              if (!waiting_.is_linked()) return;
+              waiting_.unlink();
+              waiting_.told.set_value(detail::cache_error(errc::aborted));
+          });
+    }
+
+    std::optional<output> answered_;
+    cache_ref<Value> held_;
+    // Before what waits on it: a promise outlives its future here.
+    detail::cache_waiter waiting_;
+    std::optional<seastar::internal::
+                    awaiter<false, std::optional<runtime::operation_error>>>
+      told_;
+    seastar::optimized_optional<seastar::abort_source::subscription> leaving_;
+};
+
+// An entry held for its charge, not its value: keeps a part of the value
+// charged for whoever was given it.
 template<typename Value>
 class cache_hold final {
 public:
@@ -433,10 +449,8 @@ public:
       : held_(std::move(held)) {}
 
     explicit operator bool() const noexcept { return static_cast<bool>(held_); }
-    // The value, when the entry has one by now.
     [[nodiscard]] const Value* value() const noexcept { return held_.value(); }
     void reset() noexcept { held_.reset(); }
-    // Marks a use of the entry: see cache_ref::use().
     void use() const noexcept { held_.use(); }
     [[nodiscard]] bool funded() const noexcept { return held_.funded(); }
 
@@ -444,11 +458,8 @@ private:
     cache_ref<Value> held_;
 };
 
-// The one load of an entry, for whoever does the work: it ends with the value
-// or with why there is none, once, and everyone waiting is told the same. A
-// load let go of without either has failed with `closed`. It may outlive the
-// object its entry belonged to and the cache: the value then reaches those
-// waiting and is kept by nothing.
+// The one load of an entry: it ends once, with the value or why not, telling
+// every waiter. Dropped without either, it fails with `closed`.
 template<typename Value>
 class cache_load final {
 public:
@@ -472,9 +483,7 @@ public:
         entry_->value.emplace(std::move(value));
         end(std::nullopt);
     }
-    // The same, and the value, held: for a load whose own caller is the one
-    // who wants the value, which one nothing keeps would not outlive its
-    // load otherwise.
+    // The same, and the value held for the load's own caller.
     [[nodiscard]] cache_ref<Value> publish_held(Value value) && noexcept {
         cache_ref<Value> held{*entry_};
         entry_->value.emplace(std::move(value));
@@ -486,22 +495,15 @@ public:
         end(std::nullopt, std::move(thrown));
     }
 
-    // The value will hold `backing` and not what the load was admitted for:
-    // a read whose buffers are priced once they are there, or a value that
-    // is filled part by part, each part taken before it is copied. See
-    // cache_entry::resize().
+    // The value will hold `backing`; see cache_entry::resize().
     [[nodiscard]] runtime::result<void> resize(byte_count backing) noexcept {
         return entry_->resize(backing.value());
     }
-    // The entry, held, before its load ends: what keeps a part of the value
-    // charged for someone who was given that part early. It has no value
-    // until the load publishes one, and none ever if the load fails, so what
-    // is handed out gives no way to one.
+    // The entry held before its load ends, charged for whoever was given part
+    // early; it has no value until the load publishes one.
     [[nodiscard]] cache_hold<Value> hold() const noexcept {
         return cache_hold<Value>{cache_ref<Value>{*entry_}};
     }
-    // The load is the cache's own from here on: see
-    // cache_entry::fetching().
     void fetched() noexcept { entry_->fetched(); }
 
 private:
@@ -526,31 +528,14 @@ private:
     detail::cached<Value>* entry_;
 };
 
-// A bounded shard-local cache of immutable values, each loaded once.
-//
-// A value belongs to one object and is found through that object's own
-// index, a cache_slot or a cache_index, and through nothing else: the cache
-// keeps no map of its own, so what another object cached is never reached.
-// The cache is what every such index charges.
-//
-// The cache is admitted once, for its capacity, and counts bytes inside it.
-// An entry's whole cost, the bytes its value will hold and the entry itself,
-// is taken before its load starts. It is given back when the entry is out of
-// its index and its last holder has let go. Nothing waits for bytes. When
-// there is no room the cache evicts, oldest first, what was not used again
-// and is not held; a load there is still no room for is refused, and its
-// reader then loads under a reservation of its own. A value whose readers
-// were announced is kept for those still to come, and goes before the
-// others once they all have.
-//
-// A load a reader asks for is the cache's own work. It takes one of a bounded
-// number of slots, runs in the scheduling group of the budget, and ends
-// whether or not the reader that asked is still there. A reader waits for a
-// slot and for a load, and may leave either wait.
-//
-// stop() is joined before the cache is destroyed. `budget` outlives the
-// cache. Entries, loads and those holding them may outlive it: what they are
-// charged is given back as each lets go.
+// A bounded shard-local cache of immutable values, each loaded once and found
+// only through its object's own index (cache_slot or cache_index). Admitted
+// once for its capacity; an entry's whole cost is taken before its load and
+// given back when it is out of its index and unheld. Nothing waits for bytes:
+// it evicts what was not used again and is not held, or refuses, and the
+// reader loads under its own reservation. Loads are the cache's own work, in
+// bounded slots. stop() is joined before destruction; `budget` outlives the
+// cache, and entries and their holders may outlive it.
 class page_cache final : public runtime::shard_affine {
 public:
     [[nodiscard]] static runtime::result<std::unique_ptr<page_cache>>
@@ -560,37 +545,52 @@ public:
     ~page_cache();
 
     [[nodiscard]] page_cache_snapshot snapshot() const noexcept;
-    // What the cache is charged for one allocation of `requested` bytes: what
-    // a value's owner adds up, for the memory its value will hold, before it
-    // asks for a load.
+    // The cache's charge for one allocation of `requested` bytes.
     [[nodiscard]] runtime::result<byte_count>
     allocation_charge(byte_count requested) const noexcept {
         assert_current();
         return budget_.allocation_charge(requested);
     }
 
-    // Refuses whatever comes next, ends the wait of every reader waiting for
-    // a slot, joins the loads in flight, each of which tells its waiters,
-    // and lets every value go, in bounded steps. A value something still
-    // holds lives on with its charge until it is released. Called once.
+    // Refuses what comes next, ends slot waits, joins loads and lets every
+    // value go in bounded steps; held values live on until released. Called
+    // once.
     [[nodiscard]] seastar::future<> stop();
+
+    // A load refused for room: queue_full (none now) or out_of_range (too large
+    // to keep). Its reader may load it under its own reservation.
+    [[nodiscard]] static constexpr bool unkept(errc code) noexcept {
+        return code == errc::queue_full || code == errc::out_of_range;
+    }
+    // A lent value's entry, at most 2 KiB (cache_slot::fetch_or_lend()), within
+    // this in every charge profile.
+    static constexpr std::uint64_t lent_entry_bytes = 4096;
+    // A reservation from `lender` for a value of `backing` the cache has no
+    // room for, and for its entry.
+    [[nodiscard]] static runtime::result<workload_reservation>
+    lend(workload_budget& lender, byte_count backing) noexcept {
+        try {
+            return lender.try_reserve(
+              byte_count{backing.value() + lent_entry_bytes});
+        } catch (const std::bad_alloc&) {
+            return runtime::failure(
+              detail::cache_error(errc::resource_exhausted));
+        }
+    }
 
 private:
     template<typename Value>
     friend class cache_slot;
     template<typename Key, typename Value>
     friend class cache_index;
-    using slot = seastar::semaphore_units<>;
+    using slot = runtime::unit_queue::units;
     page_cache(
       workload_budget& budget,
       seastar::lw_shared_ptr<detail::cache_account> account,
       std::uint32_t slots);
 
-    // Takes the cost of an entry of `entry_bytes` whose value will hold
-    // `backing`, evicting for it. With `funding`, the cache is charged
-    // nothing and that reservation must be able to hold it all. Refused with
-    // queue_full when no room can be made now, and with out_of_range for
-    // more than the cache keeps in one value.
+    // Takes an entry's cost, evicting for it; with `funding`, charged there
+    // instead. queue_full: no room now; out_of_range: too large to keep.
     [[nodiscard]] runtime::result<detail::cache_admission> admit(
       byte_count backing,
       std::size_t entry_bytes,
@@ -600,10 +600,8 @@ private:
 
     [[nodiscard]] std::optional<slot> try_slot() noexcept {
         if (stopped_) return std::nullopt;
-        return seastar::try_get_units(slots_, 1);
+        return runtime::try_get_units(slots_, 1);
     }
-    [[nodiscard]] seastar::future<runtime::result<slot>>
-    wait_slot(seastar::abort_source& caller);
 
     // The value at `place`, held: from the load in flight, or from a load
     // this starts as the cache's own.
@@ -619,27 +617,33 @@ private:
         using output = runtime::result<cache_ref<typename Place::value_type>>;
         assert_current();
         if (!place.loading()) {
-            // Joined by stop() from here until the load is started or the
-            // caller is turned away: a caller waiting for a slot is still
-            // in the cache. Not while it waits for a load, which is joined
-            // through the load.
+            // Joined by stop() until the load starts or the caller is turned
+            // away: a caller waiting for a slot is still in the cache.
             auto entered = loads_.try_hold();
             if (!entered)
                 co_return output{
                   runtime::failure(detail::cache_error(errc::closed))};
             auto taken = try_slot();
             if (!taken) {
-                auto waited = co_await wait_slot(caller);
-                if (!waited) co_return output{runtime::failure(waited.error())};
-                taken.emplace(std::move(*waited));
+                // stop() closes loads_, just entered, in the same step it sets
+                // stopped_. In arrival order; the wait ends without a slot on
+                // release or stop.
+                if (auto waited = co_await slots_.wait(1, &caller); !waited)
+                    co_return output{runtime::failure(
+                      detail::cache_error(
+                        caller.abort_requested() ? errc::aborted
+                                                 : errc::closed))};
+                taken.emplace(slots_, 1);
+                // A caller released as the slot came gives it back.
+                if (caller.abort_requested())
+                    co_return output{
+                      runtime::failure(detail::cache_error(errc::aborted))};
                 // Whoever was let in meanwhile may have loaded it.
                 if (auto hit = place.get()) co_return output{std::move(hit)};
             }
             if (!place.loading()) {
                 auto led = place.lead(*this, backing, std::nullopt, readers);
-                if (
-                  !led && funding != nullptr
-                  && (led.error().code() == errc::queue_full || led.error().code() == errc::out_of_range))
+                if (!led && funding != nullptr && unkept(led.error().code()))
                     led = place.lead(*this, backing, funding->share(), 0);
                 if (!led) co_return output{runtime::failure(led.error())};
                 // Listed before the load starts: a load that ends at once
@@ -647,21 +651,17 @@ private:
                 auto waiting = place.wait(caller);
                 start(std::move(*led), std::move(loader), std::move(*taken));
                 entered.reset();
-                co_return co_await std::move(waiting);
+                co_return co_await waiting;
             }
             // The slot goes back here: another caller's load is in flight.
         }
-        // Its owner's own load, begun before this caller came or while it
-        // waited for a slot, is not one to wait for: there is no room for
-        // the value as the cache's own.
+        // An owner-led load is not waited for: there is no room for the value.
         if (!place.fetching())
             co_return output{
               runtime::failure(detail::cache_error(errc::queue_full))};
         co_return co_await place.join(caller);
     }
 
-    // The load of the value at `place`, started for nobody: see
-    // cache_index::prefetch().
     template<typename Place, typename Loader>
     bool prefetch(
       Place place, byte_count backing, Loader loader, std::uint32_t readers) {
@@ -675,8 +675,7 @@ private:
         return true;
     }
 
-    // Starts `load` as the cache's own work. A load that cannot start has
-    // failed, and its waiters are told.
+    // A load that cannot start has failed, and its waiters are told.
     template<typename Value, typename Loader>
     void start(cache_load<Value>&& load, Loader loader, slot&& taken) {
         load.fetched();
@@ -739,23 +738,16 @@ private:
     workload_budget& budget_;
     seastar::lw_shared_ptr<detail::cache_account> account_;
     seastar::scheduling_group group_;
-    seastar::semaphore slots_;
+    runtime::unit_queue slots_;
     seastar::gate loads_;
     // Requested at stop, and by nothing else: a load is no caller's to end.
     seastar::abort_source stop_;
     bool stopped_{false};
 };
 
-// The one cached value of an object that has one. The slot stays where it is
-// while it has an entry.
-//
-// It is empty, loading or ready. fetch() is what a reader calls: it answers
-// from the slot, from the load in flight, or from a load the cache starts.
-// lead() and join() are its two halves, for an owner that does the loading
-// itself. A load that fails leaves the slot empty, and the next request
-// loads again. Destroying the slot lets its entry go: a value something still
-// holds lives on with its charge until it is released, and a load in flight
-// still ends for those waiting on it, with a value nothing keeps.
+// An object's one cached value: empty, loading or ready. A failed load leaves
+// it empty. Destroying it lets the entry go; held values and loads in flight
+// end for their holders and waiters.
 template<typename Value>
 class cache_slot final {
 public:
@@ -764,7 +756,6 @@ public:
     cache_slot& operator=(const cache_slot&) = delete;
     ~cache_slot() { drop(); }
 
-    // Whether there is neither a value nor a load.
     [[nodiscard]] bool empty() const noexcept {
         return entry_ == nullptr || (!entry_->loading() && !entry_->value);
     }
@@ -778,16 +769,10 @@ public:
         return cache_ref<Value>{*entry_};
     }
 
-    // The value, held: at once when it is ready, and otherwise after its
-    // load, which the cache starts if none is in flight. `loader` loads a
-    // value that holds `backing`, and is not called when another load
-    // answers. It owns whatever it uses: its load may still be running when
-    // this caller has left. The slot outlives the call. `caller` releases this
-    // caller alone, with `aborted`: a load goes on for the others and for the
-    // cache. A value the cache has no room for is loaded all the same when
-    // `funding` can hold it: it is shared like any other, charged to that
-    // reservation until its last holder lets go, and never kept. `readers`
-    // is as for lead(), for a load this call starts.
+    // The value, held: at once, or after its load, started if none is in
+    // flight. `loader` owns what it uses and may outlive this caller. A value
+    // the cache cannot keep is still loaded under `funding`, shared, and never
+    // kept.
     template<typename Loader>
     requires detail::cache_loader<Loader, Value>
     [[nodiscard]] seastar::future<runtime::result<cache_ref<Value>>> fetch(
@@ -806,18 +791,31 @@ public:
         return cache.fetch(
           place{*this}, backing, std::move(loader), caller, funding, readers);
     }
+    // As fetch(), but a value the cache cannot keep loads under a reservation
+    // `lender` lends (page_cache::lend()).
+    template<typename Loader>
+    requires detail::cache_loader<Loader, Value>
+             && std::copy_constructible<Loader>
+    [[nodiscard]] seastar::future<runtime::result<cache_ref<Value>>>
+    fetch_or_lend(
+      page_cache& cache,
+      byte_count backing,
+      Loader loader,
+      seastar::abort_source& caller,
+      workload_budget& lender) {
+        static_assert(2 * sizeof(entry) <= page_cache::lent_entry_bytes);
+        auto loaded = co_await fetch(cache, backing, loader, caller);
+        if (loaded || !page_cache::unkept(loaded.error().code()))
+            co_return loaded;
+        const auto funding = page_cache::lend(lender, backing);
+        if (!funding) co_return loaded;
+        co_return co_await fetch(
+          cache, backing, std::move(loader), caller, &*funding);
+    }
 
-    // Starts the load of an empty slot, for a value that will hold `backing`.
-    // The cost is taken here, before any work, and a refusal changes
-    // nothing. `funding` is the reservation of a reader the cache refused.
-    //
-    // `readers` is how many reads of the value are known to be still to
-    // come, the read of whoever asks for the load not among them: what its
-    // writer knows of those reading behind it, or a reader of those behind
-    // itself. The value is kept for them. Each of them, as it comes, is
-    // taken off, and when all have come the value goes before one that is
-    // still waited for. With none known, a value is kept for as long as its
-    // use earns it.
+    // Starts an empty slot's load; its cost is taken first and a refusal
+    // changes nothing. `readers`: reads known to be still to come, for which
+    // the value is kept; once they all came it goes before other values.
     [[nodiscard]] runtime::result<cache_load<Value>> lead(
       page_cache& cache,
       byte_count backing,
@@ -849,23 +847,20 @@ public:
         return cache_load<Value>{*made};
     }
 
-    // The value, held, after the load in flight if there is one: a load
-    // takes any number of callers. This is a use of the value. `caller`
-    // releases this caller alone, with `aborted`, and the load goes on for
-    // the others. Refused with not_found when the slot is empty.
-    [[nodiscard]] seastar::future<runtime::result<cache_ref<Value>>>
-    join(seastar::abort_source& caller) {
+    // The value after the load in flight, each caller waiting in its own frame;
+    // a use. Refused with not_found when the slot is empty.
+    [[nodiscard]] cache_join<Value>
+    join(seastar::abort_source& caller) noexcept {
         using output = runtime::result<cache_ref<Value>>;
-        const auto refused = [](errc code) {
-            return seastar::make_ready_future<output>(
-              runtime::failure(detail::cache_error(code)));
-        };
-        if (empty()) return refused(errc::not_found);
+        if (empty())
+            return cache_join<Value>{
+              output{runtime::failure(detail::cache_error(errc::not_found))}};
         entry_->hook.touch();
         if (!entry_->loading())
-            return seastar::make_ready_future<output>(
-              cache_ref<Value>{*entry_});
-        if (caller.abort_requested()) return refused(errc::aborted);
+            return cache_join<Value>{output{cache_ref<Value>{*entry_}}};
+        if (caller.abort_requested())
+            return cache_join<Value>{
+              output{runtime::failure(detail::cache_error(errc::aborted))}};
         return entry_->join(caller);
     }
 
@@ -877,7 +872,6 @@ public:
 private:
     friend class page_cache;
     using entry = detail::slot_entry<Value>;
-    // The slot, as the cache's own load reaches it.
     struct place final {
         using value_type = Value;
         cache_slot& at;
@@ -905,8 +899,7 @@ private:
     entry* entry_{nullptr};
 };
 
-// The cached values of an object that has many, in the order of their keys.
-// Each key is a cache_slot: empty, loading or ready, loaded once.
+// An object's cached values in key order; each key is a cache_slot.
 template<typename Key, typename Value>
 class cache_index final {
 public:
@@ -933,10 +926,8 @@ public:
         found->hook.touch();
         return cache_ref<Value>{*found};
     }
-    // The value under the greatest key at or below `key`, held, when it is
-    // ready. This is a use of it, unless whoever asks says it is not: a
-    // reader that will not come back reads what is kept and earns it
-    // nothing.
+    // The value under the greatest key at or below `key`, held when ready; a
+    // use unless the caller says otherwise.
     [[nodiscard]] cache_ref<Value>
     floor(const Key& key, bool use = true) noexcept {
         auto after = entries_.upper_bound(key);
@@ -973,13 +964,8 @@ public:
           readers);
     }
 
-    // Starts the load of the value under `key` for nobody in particular:
-    // work a reader expects to want and does not wait for. It takes a load
-    // slot and the value's bytes without waiting, and is dropped when
-    // either is not to be had at once, or when the key is loading or ready
-    // already. True when a load was started; what it loads is an entry like
-    // any other, and nobody is owed anything when it is not wanted after
-    // all.
+    // Prefetch: starts a load for nobody when a slot and the bytes are free
+    // now. True when a load was started.
     template<typename Loader>
     requires detail::cache_loader<Loader, Value>
     bool prefetch(
@@ -1032,24 +1018,22 @@ public:
     }
 
     // As cache_slot::join(), for the key.
-    [[nodiscard]] seastar::future<runtime::result<cache_ref<Value>>>
-    join(const Key& key, seastar::abort_source& caller) {
+    [[nodiscard]] cache_join<Value>
+    join(const Key& key, seastar::abort_source& caller) noexcept {
         using output = runtime::result<cache_ref<Value>>;
-        const auto refused = [](errc code) {
-            return seastar::make_ready_future<output>(
-              runtime::failure(detail::cache_error(code)));
-        };
         const auto found = entries_.find(key);
         if (found == entries_.end() || (!found->loading() && !found->value))
-            return refused(errc::not_found);
+            return cache_join<Value>{
+              output{runtime::failure(detail::cache_error(errc::not_found))}};
         found->hook.touch();
         if (!found->loading())
-            return seastar::make_ready_future<output>(cache_ref<Value>{*found});
-        if (caller.abort_requested()) return refused(errc::aborted);
+            return cache_join<Value>{output{cache_ref<Value>{*found}}};
+        if (caller.abort_requested())
+            return cache_join<Value>{
+              output{runtime::failure(detail::cache_error(errc::aborted))}};
         return found->join(caller);
     }
 
-    // Lets the entry under `key` go, if there is one.
     void drop(const Key& key) noexcept {
         const auto found = entries_.find(key);
         if (found != entries_.end()) found->retire();
@@ -1072,9 +1056,8 @@ public:
             gone.retire();
         }
     }
-    // Lets every entry go, in bounded steps: what an object does when it is
-    // closed or removed. A value something still holds lives on with its
-    // charge until it is released. Nothing is added to the index meanwhile.
+    // Lets every entry go in bounded steps; held values live on until released.
+    // Nothing is added meanwhile.
     [[nodiscard]] seastar::future<> clear_gently() {
         // It restarts from the beginning of the index at each scheduling
         // point, so that no position in it lives across one.
@@ -1107,8 +1090,7 @@ private:
         member_hook<entry, typename entry::tree_hook, &entry::link>,
       boost::intrusive::key_of_value<key_of>,
       boost::intrusive::constant_time_size<false>>;
-    // One key of the index, as the cache's own load reaches it: looked up
-    // again at each use.
+    // One key, looked up again at each use.
     struct place final {
         using value_type = Value;
         cache_index& at;
@@ -1121,7 +1103,6 @@ private:
             const auto found = at.entries_.find(key);
             return found != at.entries_.end() && found->fetching();
         }
-        // Whether the key holds a value. Not a use of it.
         [[nodiscard]] bool ready() const noexcept {
             const auto found = at.entries_.find(key);
             return found != at.entries_.end() && found->value.has_value();

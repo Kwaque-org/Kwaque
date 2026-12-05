@@ -312,9 +312,9 @@ TEST(
         ASSERT_TRUE(result.has_value());
         auto* ready = std::get_if<protocol::decoded_submitted_frame>(&*result);
         ASSERT_NE(ready, nullptr);
-        // Compare the model decoder on the identical fragment boundaries.
-        // Its residual includes its own conservative retained charges; the
-        // frame adapter must preserve those and remove only its outer alias.
+        // Compare the model decoder on the identical fragment boundaries: the
+        // frame adapter must keep its residual charges and remove only its
+        // outer alias.
         const auto inner = batch_wire(false, compressed);
         fragmented_buffer_parser direct_parent{
           fixture::fragmented(frame(inner), 7)};

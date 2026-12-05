@@ -110,8 +110,8 @@ struct measurement final {
     work_sample work;
 };
 
-// The benchmark root and supplied fixtures predate this interval. Report new
-// native allocation bounds separately from retained fixture/admission charges.
+// Report new native allocation bounds separately from retained
+// fixture/admission charges.
 class measure_scope final {
 public:
     measure_scope(file_system& files, measurement& output, bool allocations)
@@ -203,8 +203,7 @@ seastar::future<std::unique_ptr<writer_type>> create_writer(
     runtime::first_failure failed;
     try {
         // Header creation must initialize the same device/workload I/O class
-        // that the dispatcher will use. Lifecycle callers time this setup;
-        // append-only callers complete it before starting their interval.
+        // that the dispatcher will use.
         failed.observe(
           co_await seastar::with_scheduling_group(
             resources.scheduling_group(),
@@ -224,8 +223,7 @@ seastar::future<std::unique_ptr<writer_type>> create_writer(
     co_return writer;
 }
 
-// Freeze one group from all of its supplied batches: the writer places every
-// block and one durable footer follows them, as one group commit would.
+// Freeze one group from all of its supplied batches, as one group commit would.
 seastar::future<segment_frozen_group> freeze_children(
   writer_type& writer,
   std::vector<encoded_assigned_batch> batches,
@@ -235,8 +233,7 @@ seastar::future<segment_frozen_group> freeze_children(
     std::optional<runtime::result<segment_group_preparation>> preparation;
     preparation.emplace(writer.prepare_group(std::span{batches}, work));
     // Ordinary pressure: a written group keeps its memory until the deferred
-    // digest has hashed it. Wait for that, as a caller under pressure must,
-    // and prepare once more.
+    // digest has hashed it.
     if (!*preparation && preparation->error().code() == errc::queue_full) {
         ++observed.pressure_waits;
         take(co_await writer.digest_caught_up());
@@ -824,10 +821,8 @@ struct segment_bench {
                             if (!stop_foreground) ++result.foreground_turns;
                         }
                     };
-                    // Every side starts from the same prepared extent, set
-                    // up before the interval: the writer zero-writes it at
-                    // creation (its own mechanism), while the raw baseline
-                    // and the reference reserve it with fallocate.
+                    // Every side starts from the same prepared extent, set up
+                    // before the interval.
                     const auto setup_extent
                       = preallocate ? ((inputs[0].history.data_start.value()
                                         + inputs[0].encoded_bytes + 2_MiB - 1)
@@ -1151,10 +1146,8 @@ struct segment_bench {
                                 + std::uint64_t{selected.groups}
                                     * (durable_footer_fixed_bytes.value()
                                        + 2 * codec::envelope_prefix_bytes);
-                            // The writer's deferred extent digest takes one
-                            // CRC pass over each stored byte, off the receipt
-                            // path and partly inside the interval. Framing
-                            // never rescans child or padding bytes.
+                            // The writer's deferred extent digest takes one CRC
+                            // pass over each stored byte, off the receipt path.
                             std::uint64_t stored = 0;
                             if (op == operation::writer)
                                 for (const auto& extent : inputs)
@@ -1258,7 +1251,8 @@ SEGMENT_CASE(
   .groups = 1,
   .blocks = 1)
 SEGMENT_CASE(a8192, .payload_bytes = 128_KiB, .alignment = 8192)
-SEGMENT_CASE(a65536, .payload_bytes = 128_KiB, .alignment = 65536)
+// The largest segment alignment, at which every footer still fits its cap.
+SEGMENT_CASE(a32768, .payload_bytes = 128_KiB, .alignment = 32768)
 SEGMENT_CASE(singleton, .payload_bytes = 128_KiB, .groups = 8, .blocks = 1)
 SEGMENT_CASE(final_flush, .groups = 1, .blocks = 8)
 SEGMENT_CASE(footers32, .groups = 32, .blocks = 1, .window = 4)

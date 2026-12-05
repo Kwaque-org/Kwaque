@@ -10,17 +10,9 @@
 namespace kwaque::runtime {
 
 // A rate bound in one word: the generic cell rate algorithm's virtual
-// scheduling form (ITU-T I.371), which decides exactly as its continuous-state
-// leaky bucket form does. The word holds the theoretical arrival time of the
-// next request. A request at `now` is granted when it is no more than
-// (burst - 1) intervals early, and a grant moves the arrival time one interval
-// past the later of itself and `now`. So `burst` requests are granted at once
-// and then one each interval, and a refused request learns the exact time it
-// would be granted. It is the token bucket a shard's I/O scheduler keeps
-// (replenished lazily from elapsed time, a shortfall telling when to return)
-// reduced to one owner and kept in exact time: that bucket rounds elapsed time
-// to whole tokens and drops the remainder at each replenish, so it is exact
-// only at whole intervals. No timer, no allocation, nothing to replenish.
+// scheduling form (ITU-T I.371). The word holds the theoretical arrival time
+// of the next request. `burst` requests are granted at once and then one each
+// interval, and a refused request learns the exact time it would be granted.
 class gcra final {
 public:
     struct decision final {
@@ -33,11 +25,8 @@ public:
 
     constexpr gcra() noexcept = default;
 
-    // A burst of zero is taken as one. A zero interval spends no time per
-    // grant, so a word only ever used with one grants every request. Times,
-    // intervals and (burst - 1) intervals are meant to stay far below 2^64 ns
-    // (about 584 years): there the word saturates, and a tolerance that
-    // saturates grants every request.
+    // A burst of zero is taken as one. Times and intervals are meant to stay
+    // far below 2^64 ns: there the word saturates and grants every request.
     [[nodiscard]] constexpr decision try_take(
       monotonic_time now,
       monotonic_duration interval,

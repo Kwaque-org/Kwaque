@@ -12,7 +12,6 @@ namespace {
 using namespace kwaque::runtime;
 using production::stall_judge;
 
-// What the judge called, for the test's thread to wait on.
 struct verdict final {
     std::mutex mutex;
     std::condition_variable told;
@@ -29,8 +28,6 @@ struct verdict final {
     }
 };
 
-// An operation in flight past the threshold ends the judging, once, from a
-// thread that is no shard's; one that is not past it does not.
 TEST(StallJudgeTest, AnOperationPastTheThresholdEndsTheJudgingOnce) {
     stall_stamps stamps{2};
     verdict seen;
@@ -41,7 +38,6 @@ TEST(StallJudgeTest, AnOperationPastTheThresholdEndsTheJudgingOnce) {
       &seen};
     ASSERT_TRUE(judge.start().has_value());
     EXPECT_FALSE(judge.start().has_value());
-    // Nothing in flight: nothing is found.
     {
         std::unique_lock lock{seen.mutex};
         EXPECT_FALSE(
@@ -50,8 +46,7 @@ TEST(StallJudgeTest, AnOperationPastTheThresholdEndsTheJudgingOnce) {
           }));
     }
     EXPECT_FALSE(judge.ended().has_value());
-    // Started at the host clock's first nanosecond: older than any
-    // threshold by now.
+    // Started at the host clock's first nanosecond: older than any threshold.
     stamps.at(1, 3)->store(1);
     {
         std::unique_lock lock{seen.mutex};
@@ -69,8 +64,7 @@ TEST(StallJudgeTest, AnOperationPastTheThresholdEndsTheJudgingOnce) {
     EXPECT_EQ(judge.ended()->shard, 1U);
 }
 
-// Stopped, it judges no more; and a threshold that is not positive is
-// refused.
+// A threshold that is not positive is refused.
 TEST(StallJudgeTest, AStoppedJudgeFindsNothing) {
     stall_stamps stamps{1};
     verdict seen;

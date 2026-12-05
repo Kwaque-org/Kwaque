@@ -23,13 +23,11 @@ namespace kwaque::admin {
 
 namespace detail {
 struct admin_server_test_access;
-// Every shard's admin state, owned by the server.
 struct admin_shards;
 } // namespace detail
 
-// Holds or releases a readiness reason on the shard that calls it. The broker
-// is to hand storage and the range engine a callback that calls one, so they
-// never depend on admin.
+// Holds or releases a readiness reason on the shard that calls it, so storage
+// and the range engine never depend on admin.
 class readiness_reporter final {
 public:
     void operator()(readiness_reason reason, bool held) const noexcept;
@@ -68,8 +66,7 @@ public:
 
     // Valid on every shard from the start until the stop.
     [[nodiscard]] readiness_reporter reporter();
-    // Called on this shard at each change of readiness or of the reasons held
-    // across the broker, from the start until the stop.
+    // Called on this shard at each change of readiness or of the held reasons.
     void observe_readiness(
       std::function<void(bool ready, readiness_reasons reasons)> observer);
     [[nodiscard]] seastar::future<> stop();

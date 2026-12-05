@@ -32,7 +32,6 @@ TEST(GcraTest, BurstAtOnceThenOneEachInterval) {
     const auto refused = word.try_take(at(0), interval, 3);
     EXPECT_FALSE(refused.granted);
     EXPECT_EQ(refused.retry_at, at(second));
-    // A refusal changes nothing.
     EXPECT_EQ(word.try_take(at(0), interval, 3), refused);
     EXPECT_FALSE(word.try_take(at(second - 1), interval, 3).granted);
     EXPECT_TRUE(word.try_take(at(second), interval, 3).granted);
@@ -60,14 +59,11 @@ TEST(GcraTest, ARefundRestoresAGrant) {
     EXPECT_FALSE(word.try_take(at(0), interval, 1).granted);
     word.refund(interval);
     EXPECT_TRUE(word.try_take(at(0), interval, 1).granted);
-    // A refund on a fresh word stays at the start of time.
     gcra fresh;
     fresh.refund(interval);
     EXPECT_EQ(fresh.theoretical_arrival(), at(0));
 }
 
-// A grant refunded when it was not used, or refunded twice by mistake, never
-// lets more than the burst through at once.
 TEST(GcraTest, RefundsNeverBankMoreThanTheBurst) {
     gcra word;
     const monotonic_duration interval{second};
@@ -83,7 +79,6 @@ TEST(GcraTest, RefundsNeverBankMoreThanTheBurst) {
     EXPECT_EQ(refused.retry_at, at(later + second));
 }
 
-// A burst of zero is a burst of one.
 TEST(GcraTest, ABurstOfZeroIsABurstOfOne) {
     gcra word;
     const monotonic_duration interval{second};
@@ -93,8 +88,6 @@ TEST(GcraTest, ABurstOfZeroIsABurstOfOne) {
     EXPECT_EQ(refused.retry_at, at(second));
 }
 
-// Refunds at the moment of the takes they return, more of them than were
-// taken, restore the burst and never more.
 TEST(GcraTest, RefundsAtTheTakeNeverBankMoreThanTheBurst) {
     gcra word;
     const monotonic_duration interval{second};
@@ -109,7 +102,6 @@ TEST(GcraTest, RefundsAtTheTakeNeverBankMoreThanTheBurst) {
     EXPECT_FALSE(word.try_take(at(5 * second), interval, 2).granted);
 }
 
-// A zero interval spends no time per grant; configured rates are never zero.
 TEST(GcraTest, AZeroIntervalGrantsEveryRequest) {
     gcra word;
     for (int request = 0; request < 1'000; ++request) {
@@ -133,8 +125,7 @@ TEST(GcraTest, ArithmeticSaturatesInsteadOfWrapping) {
     EXPECT_TRUE(word.try_take(at(UINT64_MAX - 1), forever, 1).granted);
     EXPECT_EQ(word.theoretical_arrival(), at(UINT64_MAX));
     EXPECT_FALSE(word.try_take(at(UINT64_MAX - 1), forever, 1).granted);
-    // A tolerance too large to represent saturates and grants every request:
-    // the precondition the header states.
+    // A tolerance too large to represent saturates and grants every request.
     gcra wide;
     EXPECT_TRUE(wide.try_take(at(0), forever, 3).granted);
     EXPECT_TRUE(wide.try_take(at(0), forever, 3).granted);
@@ -157,9 +148,7 @@ using reference_bucket = seastar::internal::shared_token_bucket<
   reference_clock>;
 
 // The bucket's decision for one token at `now`, made as the I/O scheduler's
-// bandwidth throttle makes it: replenish, grab, and on a shortfall wait the
-// time the shortfall takes to replenish, counted from now. A refused grab is
-// returned, so it changes nothing.
+// bandwidth throttle makes it.
 gcra::decision reference_take(reference_bucket& bucket, std::uint64_t now) {
     const reference_clock::time_point point{std::chrono::nanoseconds{now}};
     bucket.replenish(point);
@@ -176,7 +165,6 @@ gcra::decision reference_take(reference_bucket& bucket, std::uint64_t now) {
       .retry_at = at(now + static_cast<std::uint64_t>(wait.count()))};
 }
 
-// A fixed-seed stream for the request times.
 struct splitmix final {
     std::uint64_t next() noexcept {
         state += UINT64_C(0x9e3779b97f4a7c15);
@@ -197,8 +185,6 @@ TEST(GcraTest, MatchesTheTokenBucketAtWholeIntervals) {
             reference_bucket bucket{rate, burst, 1};
             std::uint64_t now = 0;
             for (int request = 0; request < 10'000; ++request) {
-                // Mostly bursts at one time, sometimes a gap of whole
-                // intervals, now and then a long idle.
                 const auto draw = draws.next() % 16U;
                 now += draw < 10U   ? 0U
                        : draw < 15U ? (draw - 9U) * step
@@ -214,11 +200,8 @@ TEST(GcraTest, MatchesTheTokenBucketAtWholeIntervals) {
     }
 }
 
-// The algorithm's other standard form, the continuous-state leaky bucket:
-// the bucket holds X nanoseconds of work as of the last conforming request,
-// drains one nanosecond a nanosecond, and takes a request whose arrival finds
-// at most the tolerance in it, adding one interval. Exact at every time, so
-// it checks the times the token bucket cannot.
+// The algorithm's other standard form, the continuous-state leaky bucket.
+// Exact at every time, so it checks the times the token bucket cannot.
 class leaky_bucket final {
 public:
     gcra::decision
@@ -242,8 +225,6 @@ private:
 
 TEST(GcraTest, MatchesTheLeakyBucketFormAtEveryTime) {
     splitmix draws{.state = 0x6763726100000002};
-    // Intervals that divide a second and ones that do not: seven a minute,
-    // a prime number of nanoseconds, a single nanosecond.
     constexpr std::array<std::uint64_t, 5> intervals{
       second, second / 8, 60 * second / 7, 999'999'937, 1};
     for (const auto interval : intervals) {
@@ -253,8 +234,6 @@ TEST(GcraTest, MatchesTheLeakyBucketFormAtEveryTime) {
             std::uint64_t now = 0;
             for (int request = 0; request < 10'000; ++request) {
                 const auto draw = draws.next();
-                // Bursts at one time, gaps anywhere inside or past an
-                // interval, and now and then a long idle.
                 switch (draw % 4U) {
                 case 0:
                     break;
@@ -278,14 +257,11 @@ TEST(GcraTest, MatchesTheLeakyBucketFormAtEveryTime) {
 }
 
 // The token bucket tests of a replication throttle and of the I/O
-// scheduler, with an explicit clock. Both of those buckets start with
-// tokens a timer or a poll adds; the word starts with its whole burst.
+// scheduler, with an explicit clock.
 TEST(GcraTest, TokenBucketCasesHoldWithAnExplicitClock) {
     constexpr std::uint32_t rate = 25;
     const monotonic_duration interval{second / rate};
     {
-        // Taking the whole rate at once leaves nothing; the next one is due
-        // one interval later.
         gcra word;
         for (std::uint32_t grant = 0; grant < rate; ++grant) {
             ASSERT_TRUE(word.try_take(at(0), interval, rate).granted) << grant;
@@ -293,14 +269,10 @@ TEST(GcraTest, TokenBucketCasesHoldWithAnExplicitClock) {
         const auto refused = word.try_take(at(0), interval, rate);
         EXPECT_FALSE(refused.granted);
         EXPECT_EQ(refused.retry_at, at(second / rate));
-        // A caller that waits until then is granted, and the one after it is
-        // refused again.
         EXPECT_TRUE(word.try_take(refused.retry_at, interval, rate).granted);
         EXPECT_FALSE(word.try_take(refused.retry_at, interval, rate).granted);
     }
     {
-        // A burst of three seconds' worth: after four idle seconds exactly
-        // the burst is taken, not four seconds' worth.
         gcra word;
         const std::uint32_t burst = 3 * rate;
         for (std::uint32_t grant = 0; grant < burst; ++grant) {
@@ -315,8 +287,6 @@ TEST(GcraTest, TokenBucketCasesHoldWithAnExplicitClock) {
         EXPECT_FALSE(word.try_take(at(later), interval, burst).granted);
     }
     {
-        // One a second, burst one: each grant is the only one until the
-        // clock moves a whole second.
         gcra word;
         const monotonic_duration one_second{second};
         std::uint64_t now = 0;

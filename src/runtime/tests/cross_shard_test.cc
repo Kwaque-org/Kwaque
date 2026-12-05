@@ -174,9 +174,7 @@ static_assert(!cross_shard_value<seastar::lw_shared_ptr<int>>);
 static_assert(!cross_shard_value<seastar::weak_ptr<int>>);
 static_assert(!cross_shard_value<seastar::checked_ptr<int*>>);
 static_assert(!cross_shard_value<seastar::foreign_ptr<std::unique_ptr<int>>>);
-// Fragmented buffers own shard-local storage and are deny-by-default here, so a
-// caller that needs bytes on another shard must go through the bounded deep
-// copy above rather than transferring the buffer itself.
+// Fragmented buffers own shard-local storage and are deny-by-default here.
 static_assert(!cross_shard_value<kwaque::bytes::fragmented_buffer>);
 static_assert(!cross_shard_value<seastar::temporary_buffer<char>>);
 static_assert(

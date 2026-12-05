@@ -74,8 +74,7 @@ seastar::future<> prepare_data_directory(
     bool created = false;
     std::exception_ptr failure;
     try {
-        // Preserve probe ownership across suspension points for failure
-        // cleanup.
+        // Probe ownership survives suspension, for failure cleanup.
         created = true; // NOLINT(clang-analyzer-deadcode.DeadStores)
         co_await file.close_checked();
         check_abort();

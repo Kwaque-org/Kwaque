@@ -58,10 +58,8 @@ inline void run_next_batch(scheduler& events, std::uint64_t maximum_batch) {
     }
 }
 
-// Runs one batch, then drains the reactor tasks it woke as the batch's
-// shard, since a batch never mixes shards. A batch that fails part way has
-// still woken the tasks of the events it ran, so they drain as their shard
-// before the failure is reported.
+// Runs one batch, then drains the reactor tasks it woke as the batch's shard,
+// before reporting any failure.
 inline seastar::future<>
 run_next_turn(scheduler& events, std::uint64_t maximum_batch) {
     std::exception_ptr failure;
@@ -82,12 +80,9 @@ run_next_turn(scheduler& events, std::uint64_t maximum_batch) {
 
 } // namespace scheduler_driver_detail
 
-// Every pump tests its future, reports a stall and steps virtual time only
-// once the reactor has nothing left to run. The continuations a batch woke
-// are then complete, in whatever order and however many tasks they took, so
-// a pump's steps and its return do not follow reactor task order. Pumps
-// nest: one started inside a callback of the call another is driving steps
-// the scheduler until it returns, and the outer one resumes after it.
+// Every pump tests its future, reports a stall and steps virtual time only once
+// the reactor has nothing left to run, so its steps do not follow reactor task
+// order. Pumps nest.
 template<typename T>
 seastar::future<>
 pump_deterministic_until(scheduler& events, seastar::future<T>& waiting) {

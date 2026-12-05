@@ -37,9 +37,8 @@ constexpr std::size_t transfer_input_total = 64;
 static_assert(fixture_bytes % scatter_batch_bytes == 0);
 static_assert(scatter_batch_total == 4);
 
-// These measurements exist to inform stride, batch, and growth choices. Nothing
-// here asserts a latency threshold; a test case returns the number of logical
-// operations it performed so the harness reports per-operation cost.
+// A test case returns the number of logical operations it performed, so the
+// harness reports per-operation cost.
 fragmented_buffer
 fixed_fragments(std::size_t fragment_count, std::size_t bytes_per_fragment) {
     std::vector<seastar::temporary_buffer<char>> fragments;
@@ -401,9 +400,7 @@ PERF_TEST(fragmented_buffer, copy_to_packet_10000_bytes_1000_fragments) {
         outputs.emplace_back(std::move(*transferred));
     }
     perf_tests::do_not_optimize(outputs);
-    // Packet ownership cleanup is part of conversion cost rather than deferred
-    // until after the timed region. Source destruction is independent because
-    // this conversion is deliberately non-destructive.
+    // Packet ownership cleanup is part of conversion cost.
     outputs.clear();
     perf_tests::stop_measuring_time();
     inputs.clear();

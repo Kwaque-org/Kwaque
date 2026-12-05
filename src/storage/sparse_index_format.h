@@ -23,8 +23,7 @@ inline constexpr byte_count sparse_index_entry_wire_bytes{16};
 inline constexpr byte_count sparse_index_root_entry_wire_bytes{56};
 
 // Independently pinned target extent and layout. This checked representation
-// does not establish that data was supplied or persisted. There is no index
-// file position; diagnostic parser origins do not identify physical placement.
+// does not establish that data was supplied or persisted.
 class sparse_index_context final {
 public:
     [[nodiscard]] static result<sparse_index_context> make(
@@ -66,8 +65,8 @@ private:
 };
 
 // Absolute original logical batch base and complete block-envelope start.
-// Construction preserves domains; contextual containment/order and actual
-// block membership are separate checks. No affine mapping or stride is implied.
+// Contextual containment/order and actual block membership are separate
+// checks.
 class sparse_index_entry final {
 public:
     sparse_index_entry(
@@ -89,8 +88,7 @@ private:
 };
 
 // One exact-digest-pinned root; its named pages and target data are not
-// verified by parsing this envelope. Only its at-most-256 PageRefs and their
-// first anchors remain allocated.
+// verified by parsing this envelope.
 class sparse_index_root final {
 public:
     sparse_index_root(sparse_index_root&&) noexcept = default;
@@ -112,8 +110,7 @@ public:
         return pages_.capacity();
     }
     // The logical anchor each page begins with, in page order and strictly
-    // increasing. The page whose first anchor is the last one at or below a
-    // key is the only page that can hold that key's nearest preceding anchor.
+    // increasing.
     [[nodiscard]] std::span<const model::range_logical_offset>
     first_anchors() const& noexcept {
         return first_anchors_;
@@ -195,11 +192,8 @@ struct encoded_sparse_index_page final {
   byte_count header_bytes, storage_alignment, const codec::limits&) noexcept;
 
 // These bounded synchronous leaves read no data. The caller supplies evidence
-// for the same pinned immutable extent. Visit page entries and their matching
-// descriptors in order, one at a time; no descriptor-history vector is needed.
-// A descriptor cannot authenticate replacement bytes at the same coordinates.
-// An outer cooperative driver admits these fixed scalar comparisons when
-// iterating over entries; neither leaf performs an unbounded traversal.
+// for the same pinned immutable extent and visits page entries and their
+// matching descriptors in order, one at a time.
 [[nodiscard]] codec::result<void> validate_sparse_index_anchor(
   const sparse_index_context&,
   const sparse_index_entry&,
@@ -210,15 +204,9 @@ struct encoded_sparse_index_page final {
 
 // Borrow one ordered page, or at most 256 root refs and as many first anchors,
 // until joined completion. A root takes one first anchor per ref: inside the
-// logical coverage and strictly increasing. That each equals its page's first
-// entry is checked by the page walk, not here.
-// parent_remaining excludes those inputs and other live/native/frame costs;
-// new output/staging is admitted here. work and abort stay alive and exclusive.
-// These are representation writers; they do not select stride or prove that
-// referenced pages/data were supplied. Exact hashes cover complete envelopes.
+// logical coverage and strictly increasing; that each equals its page's first
+// entry is checked by the page walk. work and abort stay alive and exclusive.
 // Fixed validation needs a 1024-byte / 64-item work quantum.
-// Page zero starts at entry zero; each preceding nonempty page accounts for
-// at least one earlier entry. Complete PageRef topology is checked by the root.
 [[nodiscard]] seastar::future<codec::result<encoded_sparse_index_page>>
 encode_sparse_index_page(
   std::span<const sparse_index_entry>,
@@ -241,11 +229,9 @@ encode_sparse_index_root(
   codec::field_context = {});
 
 // Reserve input backing/metadata once before entry. memory excludes that and
-// other live/root/native/frame costs. The residual charges only the returned
-// vector; temporary aliases end before publication. Two parent marks required.
-// Input, work, abort and any borrowed root stay alive/unmoved/exclusive until
-// return. Failure restores cursor/marks and drains staging. Same fixed quantum
-// as encoding. expected_digest comes from an independent pin, not this input.
+// other live/root/native/frame costs. Two parent marks required. Input, work,
+// abort and any borrowed root stay alive/unmoved/exclusive until return.
+// expected_digest comes from an independent pin, not this input.
 [[nodiscard]] seastar::future<codec::result<decoded_sparse_index_root>>
 decode_sparse_index_root(
   bytes::fragmented_buffer_parser&,
@@ -284,11 +270,9 @@ private:
 };
 
 // Borrows a pinned root for its entire lifetime. Keep it alive and unmoved.
-// One active call and one returned page at a time; drop or separately reserve
-// that page before next(). No history is retained. Every entered failure closes
-// the walk. next() needs three free parser marks. Only finish() proves that all
-// pages were supplied; previously returned pages remain partial results. Each
-// page must begin with the first anchor its root names for it.
+// One active call and one returned page at a time. next() needs three free
+// parser marks. Only finish() proves that all pages were supplied. Each page
+// must begin with the first anchor its root names for it.
 class sparse_index_verifier final {
 public:
     sparse_index_verifier(

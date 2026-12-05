@@ -6,6 +6,8 @@
 
 #include <seastar/core/coroutine.hh>
 
+#include <algorithm>
+
 namespace kwaque::storage {
 namespace {
 runtime::operation_error child_error(errc code) {
@@ -72,16 +74,23 @@ seastar::future<runtime::result<wal_prepared_children>> prepare_wal_children(
                 failed.observe(child_error(valid.error().code()));
                 break;
             }
+            // A decode allowance only for a batch that decodes under this
+            // policy: one validated under limits no looser reuses that.
+            const bool decodes = input->value_.batch.needs_decode(
+              work.policy());
             auto held = budget.try_reserve(
               byte_count{
-                limits.working_bytes.value() + limits.execution_bytes.value()});
+                (decodes ? limits.working_bytes.value() : 0)
+                + limits.execution_bytes.value()});
             if (!held) {
                 failed.observe(held);
                 break;
             }
             working.emplace(std::move(*held));
-            const codec::decode_budget memory{
+            const codec::decode_budget allowance{
               limits.working_bytes, limits.metadata_bytes, limits.charge};
+            const auto memory = decodes ? allowance
+                                        : no_decode_allowance(limits.charge);
             valid = co_await input->value_.batch.validate(
               expected.batch, memory, work);
             if (!valid) {
@@ -95,8 +104,8 @@ seastar::future<runtime::result<wal_prepared_children>> prepare_wal_children(
                 failed.observe(child_error(cost.error()));
                 break;
             }
-            // Reserve the alias independently before constructing it. The
-            // original common reservation continues covering backing/controls.
+            // The alias reserves on its own; the original keeps backing and
+            // controls.
             auto state = budget.allocation_charge(
               byte_count{sizeof(wal_prepared_children) + 64});
             if (!state) {
@@ -114,7 +123,15 @@ seastar::future<runtime::result<wal_prepared_children>> prepare_wal_children(
                 break;
             }
             alias_reservation.emplace(std::move(*held));
-            auto shared = co_await input->value_.batch.share(memory, work);
+            // Without a decode allowance the alias takes only what its own
+            // reservation funds: its descriptors.
+            auto shared = co_await input->value_.batch.share(
+              decodes ? memory
+                      : codec::decode_budget{
+                          cost->descriptors,
+                          std::min(limits.metadata_bytes, cost->descriptors),
+                          limits.charge},
+              work);
             if (!shared) {
                 failed.observe(child_error(shared.error().code()));
                 break;
@@ -147,6 +164,51 @@ seastar::future<runtime::result<wal_prepared_children>> prepare_wal_children(
     co_return wal_prepared_children{
       std::move(preparation),
       std::move(*input),
+      std::move(second),
+      std::move(expected)};
+}
+
+runtime::result<wal_prepared_children> prepare_wal_children_now(
+  admitted_wal_batch&& source,
+  wal_child_expectation expected,
+  workload_budget& budget,
+  wal_child_limits limits,
+  const codec::limits& policy) {
+    admitted_wal_batch input{std::move(source)};
+    if (auto valid = limits.validate(); !valid)
+        return runtime::failure(valid.error());
+    auto& batch = input.value_.batch;
+    if (auto valid = validate_wal_child_context(batch.info(), expected); !valid)
+        return runtime::failure(child_error(valid.error().code()));
+    if (auto valid = batch.check(expected.batch, policy, limits.charge); !valid)
+        return runtime::failure(child_error(valid.error().code()));
+    // The alias's descriptors and the children's state, as the awaited
+    // preparation reserves them; the alias takes only what they fund.
+    const auto& bytes = batch.bytes();
+    auto cost = bytes.slice_allocation_cost({}, bytes.size(), limits.charge);
+    if (!cost) return runtime::failure(child_error(cost.error()));
+    auto state = budget.allocation_charge(
+      byte_count{sizeof(wal_prepared_children) + 64});
+    if (!state) return runtime::failure(state.error());
+    auto total = cost->descriptors.checked_add(*state);
+    if (!total) return runtime::failure(child_error(errc::out_of_range));
+    auto held = budget.try_reserve(*total);
+    if (!held) return runtime::failure(held.error());
+    auto shared = batch.share_checked(
+      {cost->descriptors,
+       std::min(limits.metadata_bytes, cost->descriptors),
+       limits.charge},
+      policy);
+    if (!shared) return runtime::failure(child_error(shared.error().code()));
+    auto preparation = held->share();
+    admitted_wal_batch second{
+      {input.value_.backing.share(),
+       std::optional<workload_reservation>{std::move(*held)},
+       std::move(*shared),
+       input.value_.append_time}};
+    return wal_prepared_children{
+      std::move(preparation),
+      std::move(input),
       std::move(second),
       std::move(expected)};
 }

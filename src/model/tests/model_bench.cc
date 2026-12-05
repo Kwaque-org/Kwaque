@@ -270,8 +270,7 @@ public:
         seastar::abort_source abort;
         codec::cooperative_work work{codec::limits::defaults(), abort};
         // Pure transfer only: preparation, validation and eventual destruction
-        // are outside timing. This is not paired with a serialization
-        // benchmark.
+        // are outside timing.
         std::array<std::optional<submitted_batch>, 64> inputs;
         std::array<std::optional<assigned_batch>, 64> outputs;
         require(

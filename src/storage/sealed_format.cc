@@ -199,8 +199,7 @@ struct sealed_reader final {
             co_return codec::failure(read.error());
         if (auto ready = work.poll(anchor); !ready)
             co_return codec::failure(ready.error());
-        // Prospective until the enclosing decoder drops its temporary body
-        // alias and commits. The PageRef vector is the only retained charge.
+        // Prospective until the enclosing decoder commits.
         const auto retained = codec::detail::consume_decode_budget(
           work.policy(), original, {}, retained_metadata, c, c.origin);
         KWAQUE_INVARIANT(

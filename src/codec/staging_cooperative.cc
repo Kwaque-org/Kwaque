@@ -35,7 +35,6 @@ result<void> add(byte_count& target, byte_count amount, field_context context) {
 }
 
 // Sources are published owners, so assembly transfers whole fragments.
-// Only the preallocated output descriptors are new.
 result<item_count> admit_assembly_descriptors(
   std::uint64_t nodes,
   const limits& policy,
@@ -234,8 +233,6 @@ seastar::future<result<fragmented_buffer>> assemble_owned(
       invariant_id{"KQ-CODEC-STAGING-SIZE"},
       finished->size() == *total,
       "published buffer size differs from admitted size");
-    // This is still private staging. The outer owner checks again after all
-    // input and builder teardown and before transferring the result.
     co_return std::move(*finished);
 }
 
@@ -254,8 +251,7 @@ seastar::future<result<fragmented_buffer>> assemble_inputs(
             if (sources[i] == sources[j])
                 co_return codec::failure(at(errc::invalid_argument, context));
     // Native initial_suspend is suspend_never: references to caller inputs are
-    // consumed into this frame before any suspension. Frame-allocation failure
-    // precedes these moves and leaves the caller's owners intact.
+    // consumed into this frame before any suspension.
     std::array<fragmented_buffer, N> owned;
     for (std::size_t i = 0; i < N; ++i)
         owned[i] = std::move(*sources[i]);
@@ -276,11 +272,8 @@ seastar::future<result<fragmented_buffer>> assemble_inputs(
     } catch (...) {
         exception = std::current_exception();
     }
-    // Cleanup stays in this owning frame. The native awaiter schedules this
-    // frame directly, so allocation failure cannot prevent bounded teardown.
-    // Nonempty foundation owners have at most 1024 descriptors; reserve an
-    // entire quantum around that explicit indivisible release. Empty owners
-    // retain a positive cumulative cost instead of resetting child budgets.
+    // Cleanup stays in this owning frame, so allocation failure cannot prevent
+    // bounded teardown.
     if (output) {
         const bool nonempty = output->fragment_count() != 0;
         co_await work.drain_inline(

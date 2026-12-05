@@ -1,6 +1,5 @@
 #pragma once
 
-#include "src/base/allocation.h"
 #include "src/base/units.h"
 #include "src/bytes/test_allocation_profile.h"
 #include "src/resource/workload_class.h"
@@ -13,6 +12,7 @@
 #include "src/simulation/fault_schedule.h"
 #include "src/simulation/scheduler.h"
 #include "src/simulation/scheduler_driver.h"
+#include "src/simulation/tests/local_store_fixture.h"
 #include "src/storage/tests/local_store_contract.h"
 #include "src/storage/workload_budget.h"
 
@@ -27,85 +27,32 @@
 #include <utility>
 
 // One shard's environment on the simulated file system for the storage
-// contracts that check one component at a time: the environment's limits
-// with up to two fault rules, a budget the body must leave as it found it,
-// and the store on one device that most contracts run on.
+// contracts that check one component at a time; the body must leave the budget
+// as it found it.
 namespace kwaque::simulation::testing::local_store_environment {
 using namespace kwaque::storage;
 using namespace kwaque::storage::testing::store_contract;
 
-inline environment_config config(
-  std::optional<runtime::builtin_fault_point> point = std::nullopt,
-  runtime::fault_action action
-  = runtime::fault_action::file_failure_before_effect,
-  std::uint64_t occurrence = 1,
-  std::optional<runtime::fault_object_key> object = std::nullopt,
-  std::optional<fake_crash_policy> crash_policy = std::nullopt,
-  std::optional<fault_rule> additional = std::nullopt,
-  std::uint32_t native_max_length
-  = static_cast<std::uint32_t>(maximum_contiguous_allocation_bytes),
-  std::uint32_t maximum_open_handles = 16) {
-    environment_config_values values;
-    values.scheduler.pending_events = 256;
-    values.scheduler.events_per_pump = 64;
-    values.scheduler.total_events = 100000;
-    values.trace.entries = 32768;
-    values.trace.encoded_bytes = 8_MiB;
-    values.event_log.entries = 32;
-    values.event_log.encoded_bytes = 32_KiB;
-    values.file.crash_policy = crash_policy;
-    values.file.maximum_objects = 256;
-    values.file.maximum_open_handles = maximum_open_handles;
-    values.file.native_max_length = native_max_length;
-    values.file.maximum_pending_operations = 8;
-    values.file.maximum_pending_reads = 8;
-    values.file.maximum_pending_writes = 8;
-    values.file.memory_dma_alignment = 4096;
-    values.network.maximum_listeners = 2;
-    values.network.maximum_connection_pairs = 2;
-    values.network.maximum_pending_connects = 2;
-    values.network.maximum_backlog_entries = 4;
-    values.network.maximum_operations = 8;
-    values.network.maximum_parked_operations = 4;
-    values.network.maximum_packets = 16;
-    values.network.maximum_direction_packets = 8;
-    values.network.maximum_links = 8;
-    values.network.maximum_address_entries = 8;
-    values.network.maximum_active_flows = 4;
-    values.network.maximum_controls = 8;
-    values.network.stop_batch = 8;
-    values.dns.maximum_records = 16;
-    values.dns.maximum_answers = 32;
-    values.dns.maximum_name_bytes = byte_count{8_KiB};
-    values.dns.stop_batch = 8;
-    values.dns.query_limits.maximum_waiters = 8;
-    values.maximum_fault_rules = 16;
-    if (point) {
-        const auto decision
-          = action == runtime::fault_action::drop_completion
-              ? runtime::fault_decision::make_drop_completion()
-            : action == runtime::fault_action::error
-              ? runtime::fault_decision::make_error()
-              : take(
-                  runtime::fault_decision::make_file_failure(
-                    action,
-                    runtime::file_failure_detail::device_io,
-                    byte_count{
-                      action == runtime::fault_action::file_failure_after_prefix
-                        ? 512U
-                        : 0U}));
-        values.fault_rules.push_back(take(
-          fault_rule::make(
-            take(fault_rule_id::make(1)),
-            *point,
-            object,
-            take(runtime::fault_occurrence::make(occurrence)),
-            take(runtime::fault_occurrence::make(occurrence)),
-            fault_selector::once(),
-            decision)));
-    }
-    if (additional) values.fault_rules.push_back(std::move(*additional));
-    return take(environment_config::make(std::move(values)));
+// The component contracts' device: eight operations in flight at most, on
+// the environment's own resource memory.
+inline constexpr local_store_fixture::environment_profile component_profile{
+  .resource_total_memory = byte_count{128_MiB},
+  .total_events = 100000,
+  .trace_entries = 32768,
+  .trace_bytes = 8_MiB,
+  .maximum_objects = 256,
+  .maximum_open_handles = 16,
+  .maximum_pending_operations = 8,
+  .maximum_pending_writes = 8};
+
+using local_store_fixture::environment_options;
+using local_store_fixture::fault_at;
+
+inline environment_config config(environment_options options = {}) {
+    return take(
+      environment_config::make(
+        local_store_fixture::config_values(
+          std::move(options), component_profile)));
 }
 
 inline void stabilize(fake_file_system& files, const runtime::file_path& path) {
@@ -160,9 +107,8 @@ history_step(scheduler& events, seastar::future<T>& operation) {
     co_return history_boundary::parked;
 }
 
-// The body that makes the store root /kwaque/store durable on one device
-// and runs a contract there, given the files, the ownership, the device,
-// the budget and the driver.
+// The body that makes the store root /kwaque/store durable on one device and
+// runs a contract there.
 template<typename Contract>
 auto on_one_device(std::uint8_t device, Contract contract) {
     return

@@ -111,7 +111,6 @@ trace_header test_header(
       trace_digest{});
 }
 
-// A run's trace, clock and evaluator.
 struct run final {
     explicit run(
       buggify_config config,
@@ -145,7 +144,6 @@ struct run final {
     std::unique_ptr<buggify_evaluator> evaluator;
 };
 
-// A source that yields one fixed word, then fails the test if drawn again.
 struct one_word final {
     std::uint64_t next_u64() noexcept {
         EXPECT_EQ(draws++, 0U);
@@ -165,7 +163,6 @@ std::uint64_t active_set(const buggify_evaluator& evaluator) {
     return set;
 }
 
-// A master seed under which every one of `sites` is active.
 std::uint64_t seed_with_active(std::initializer_list<std::uint16_t> sites) {
     for (std::uint64_t candidate = 1;; ++candidate) {
         const deterministic_random random{candidate};
@@ -208,9 +205,8 @@ TEST(BuggifyTest, ActivationIsTheSpecifiedQuarterChanceOfOneKeyedWord) {
       random.word_at(*coordinate, 0));
 }
 
-// Activation and firing words computed from the counter-based generator's
-// definition and its key derivation alone, not from this code: they pin the
-// two domains, each draw's coordinate and each site's draw offset.
+// Known answers computed from the counter-based generator's definition alone,
+// not from this code.
 TEST(BuggifyTest, ActivationAndFiringMatchKnownAnswers) {
     const deterministic_random random{seed};
     EXPECT_EQ(
@@ -241,9 +237,8 @@ TEST(BuggifyTest, ActivationAndFiringMatchKnownAnswers) {
 }
 
 TEST(BuggifyTest, TheActiveSetDependsOnTheSeedAndSiteAlone) {
-    // Activation is drawn when the evaluator is made, from keyed words of the
-    // run seed and the site: two runs of one seed agree, whatever they then
-    // evaluate.
+    // Activation is drawn from keyed words of the run seed and the site: two
+    // runs of one seed agree, whatever they then evaluate.
     run plain{buggify_config{.enabled = true}};
     run evaluated{buggify_config{.enabled = true}};
     for (std::size_t index = test_sites.size(); index-- > 0;) {
@@ -251,7 +246,6 @@ TEST(BuggifyTest, TheActiveSetDependsOnTheSeedAndSiteAlone) {
           test_sites[index], buggify_key{.object = index, .sequence = 9}));
     }
     EXPECT_EQ(active_set(*plain.evaluator), active_set(*evaluated.evaluator));
-    // And a different seed gives a different set.
     std::uint64_t differs = 0;
     for (std::uint64_t other_seed = seed + 1; other_seed < seed + 16;
          ++other_seed) {
@@ -309,7 +303,6 @@ TEST(BuggifyTest, AFiringAtAKeyIsTheSameInEveryRunThatReachesIt) {
         answers.push_back(first.evaluator->evaluate(
           test_sites[0], buggify_key{.object = 11, .sequence = sequence}));
     }
-    // The second run reaches the keys in reverse, between other evaluations.
     for (std::uint64_t sequence = 64; sequence-- > 0;) {
         static_cast<void>(second.evaluator->evaluate(
           test_sites[1], buggify_key{.object = sequence, .sequence = 3}));
@@ -319,7 +312,6 @@ TEST(BuggifyTest, AFiringAtAKeyIsTheSameInEveryRunThatReachesIt) {
           answers[sequence])
           << sequence;
     }
-    // Two sites at one key draw different words.
     std::uint64_t same = 0;
     for (std::uint64_t sequence = 0; sequence < 256; ++sequence) {
         const buggify_key key{.object = 5, .sequence = sequence};
@@ -342,7 +334,6 @@ TEST(BuggifyTest, DisabledItDrawsTracesAndCountsNothing) {
         EXPECT_EQ(disabled.evaluator->firings(index), 0U);
     }
     EXPECT_TRUE(disabled.trace.entries().empty());
-    // Nothing was reserved: the whole budget is still free.
     auto everything = disabled.trace.reserve(
       disabled.trace_budget.entries(),
       std::uint64_t{disabled.trace_budget.entries()}
@@ -375,7 +366,6 @@ TEST(BuggifyTest, EachSitesFirstEvaluationIsTracedOnceActiveOrNot) {
         EXPECT_EQ(entry.result, traced.evaluator->active(index) ? 1U : 0U);
         EXPECT_TRUE(traced.evaluator->evaluated(index));
     }
-    // The trace encodes and decodes: the validator accepts every entry.
     const auto encoded = traced.trace.encode();
     ASSERT_TRUE(encoded.has_value());
     EXPECT_TRUE(event_trace::decode(*encoded, traced.trace_budget).has_value());
@@ -451,7 +441,6 @@ TEST(BuggifyTest, FiringPoliciesNarrowWhichActiveSitesFire) {
         EXPECT_EQ(neutral, firing != buggify_firing::none);
         EXPECT_EQ(outcome, firing == buggify_firing::every_site);
         EXPECT_EQ((*evaluator)->firings(0), neutral ? 1U : 0U);
-        // Activation and the trace do not depend on the policy.
         EXPECT_TRUE((*evaluator)->active(0) && (*evaluator)->active(1));
         std::size_t traced = 0;
         for (const auto& entry : trace.entries()) {

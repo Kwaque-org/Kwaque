@@ -33,10 +33,8 @@ concept bounded_queue_metric_source = requires(const Queue& queue) {
     { queue.owner() } -> std::same_as<runtime::owner_shard>;
 };
 
-// Registers one fixed aggregate over a compile-time queue set. Queue hot paths
-// retain direct owner-local integer updates; scrape callbacks only read and sum
-// the explicitly bound queues. Every bound queue must outlive this owner and
-// its registration interval.
+// Registers one fixed aggregate over a compile-time queue set. Every bound
+// queue must outlive this owner and its registration interval.
 template<bounded_queue_metric_source... Queues>
 requires(sizeof...(Queues) > 0)
 class bounded_work_queue_metrics final : public runtime::shard_affine {

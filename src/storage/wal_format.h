@@ -56,11 +56,8 @@ struct wal_prepare_stamps final {
     bool operator==(const wal_prepare_stamps&) const noexcept = default;
 };
 
-// Independently pinned file lifetimes and positions. WAL alignment governs its
-// own envelope; target alignment/profile/data_start come from the segment
-// header. The target layout may differ from the child's original append
-// binding. routing_epoch must agree with the original child binding, not a new
-// route.
+// Independently pinned file lifetimes and positions. routing_epoch must agree
+// with the original child binding, not a new route.
 struct wal_prepare_expectation final {
     wal_write_context wal;
     // The end of the WAL file's header, on its alignment.
@@ -90,11 +87,8 @@ struct wal_child_expectation final {
   const wal_child_expectation&,
   codec::field_context context = {});
 
-// Borrowed scalar/layout preflight, used before reserving a complete group.
-// It does not encode or attest to semantic validation under a narrower policy;
+// Borrowed scalar/layout preflight, used before reserving a complete group;
 // validate the exact child separately with encoded_assigned_batch::validate.
-// The consuming encoder repeats these same context/layout leaves. Placement
-// says whether the PREPARE ends its write.
 [[nodiscard]] codec::result<aligned_envelope_layout> preflight_wal_prepare(
   const encoded_assigned_batch&,
   const wal_prepare_expectation&,
@@ -103,11 +97,8 @@ struct wal_child_expectation final {
   codec::envelope_extent_limits owner_limits,
   codec::field_context context = {});
 
-// One fully validated PREPARE payload. The exact family-2 child, including its
-// codec and optional extensions, remains owned; outer envelope extensions are
-// validated but not retained by this value. wal_extent describes the complete
-// input envelope. No replay, persistence, completed-result or ACK is implied.
-// Moves/extraction empty the child's bytes; scalar context remains readable.
+// One fully validated PREPARE payload; the exact family-2 child remains owned.
+// No replay, persistence, completed-result or ACK is implied.
 class wal_prepare final {
 public:
     wal_prepare(const wal_prepare&) = delete;
@@ -136,9 +127,22 @@ public:
     [[nodiscard]] encoded_assigned_batch release_batch() && noexcept {
         return std::move(batch_);
     }
+    // A copy whose child's bytes are its own, in fragments of at most
+    // `fragment` bytes (encoded_assigned_batch::copy()): what decoding this
+    // PREPARE established holds of the copy unchanged. Throws bad_alloc.
+    [[nodiscard]] codec::result<wal_prepare> copy(byte_count fragment) const;
 
 private:
     friend class detail::wal_codec;
+    wal_prepare(const wal_prepare& facts, encoded_assigned_batch batch) noexcept
+      : wal_(facts.wal_)
+      , target_(facts.target_)
+      , routing_(facts.routing_)
+      , profile_(facts.profile_)
+      , target_profile_(facts.target_profile_)
+      , extent_(facts.extent_)
+      , stamps_(facts.stamps_)
+      , batch_(std::move(batch)) {}
     wal_prepare(
       const wal_prepare_expectation& expected,
       model::file_byte_span extent,
@@ -168,11 +172,7 @@ struct decoded_wal_prepare final {
 };
 
 // Consumes the child before the first await, including failure/cancellation.
-// Outer coroutine allocation failure precedes transfer. parent_remaining
-// includes this child's backing/metadata and new fixed/padding/envelope
-// staging; other live/native/frame costs are excluded. The exact child is never
-// recompressed. Narrower semantic limits require revalidation of the same
-// bytes. Work/abort/allocator profile stay stable and exclusive until joined
+// Work/abort/allocator profile stay stable and exclusive until joined
 // completion.
 [[nodiscard]] seastar::future<codec::result<bytes::fragmented_buffer>>
 encode_wal_prepare(
@@ -208,13 +208,9 @@ using wal_prepare_resolver = seastar::noncopyable_function<seastar::future<
   codec::result<wal_prepare_expectation>>(const wal_prepare_claims&)>;
 
 // As decode_wal_prepare, with the expectation chosen from the PREPARE's own
-// claims inside the same envelope transaction, so its body is read and
-// checksummed once. resolve runs once, after integrity and scalar syntax and
-// before any contextual comparison or child decode. Every field is then
-// compared with the returned expectation. Fields the resolver copies from the
-// claims stay claims: the child decode checks the routing epoch against the
-// child's own binding, and target placement is left to its reconciler.
-// resolve stays alive, unmoved and exclusive until joined completion.
+// claims, so its body is read and checksummed once. Fields the resolver copies
+// from the claims stay claims. resolve stays alive, unmoved and exclusive until
+// joined completion.
 [[nodiscard]] seastar::future<codec::result<decoded_wal_prepare>>
 decode_wal_prepare_resolved(
   bytes::fragmented_buffer_parser& input,
@@ -224,15 +220,10 @@ decode_wal_prepare_resolved(
   codec::field_context context = {},
   codec::input_boundary boundary = codec::input_boundary::open);
 
-// Decode one complete PREPARE under one outer envelope transaction. Input,
-// work and abort stay alive, unmoved and exclusive. Reserve the parent input
-// once before entry; memory excludes that backing/metadata/promotion and other
-// live/native/frame costs. remaining reserves the returned child's actual
-// descriptor capacity; original backing remains reserved while any alias lives.
-// Temporary expanded records and parser aliases are joined before publication.
-// Short input, invalid padding after child success, exceptions and cancellation
-// leave the caller's cursor/marks unchanged. Diagnostic origin is independent
-// of both expected file positions. A fragment boundary never completes PREPARE.
+// Decode one complete PREPARE under one outer envelope transaction. Input, work
+// and abort stay alive, unmoved and exclusive; reserve the parent input once
+// before entry. Short input, invalid padding, exceptions and cancellation leave
+// the caller's cursor/marks unchanged.
 [[nodiscard]] seastar::future<codec::result<decoded_wal_prepare>>
 decode_wal_prepare(
   bytes::fragmented_buffer_parser& input,

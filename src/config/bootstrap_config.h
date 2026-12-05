@@ -15,19 +15,14 @@
 namespace kwaque::config {
 
 // Until the first release a change to the key set or to the meaning of a key
-// edits version 1 in place, and nothing reads an older file. After it, a
-// change increments the schema version, and a binary accepts the inclusive
-// range below so it can run with the previous configuration until that is
-// upgraded. The version is read before any other key, so a binary refuses a
-// file of a version it does not accept by its version, and an edited
-// version-1 file by the first key it does not know.
+// edits version 1 in place. The version is read before any other key, so a
+// binary refuses a file of a version it does not accept by its version.
 inline constexpr std::uint32_t bootstrap_config_schema_version = 1;
 inline constexpr std::uint32_t minimum_bootstrap_config_schema_version = 1;
 inline constexpr std::uint32_t maximum_bootstrap_config_schema_version = 1;
 inline constexpr std::size_t max_bootstrap_config_bytes = 64_KiB;
-// The schema nests five collections deep (the root, kwaque, storage, its device
-// list and a device); anything deeper is rejected before the parser recurses
-// further, so parsing fits a small reactor thread stack.
+// Anything deeper is rejected before the parser recurses further, so parsing
+// fits a small reactor thread stack.
 inline constexpr std::size_t max_bootstrap_config_depth = 8;
 inline constexpr std::size_t max_rendered_config_value_bytes = 256;
 
@@ -45,8 +40,11 @@ inline constexpr std::array<std::string_view, 11> bootstrap_config_keys{
   "range"};
 inline constexpr std::array<std::string_view, 2> bootstrap_admin_keys{
   "address", "port"};
-inline constexpr std::array<std::string_view, 2> bootstrap_storage_keys{
-  "devices", "metadata_alignment_bytes"};
+inline constexpr std::array<std::string_view, 4> bootstrap_storage_keys{
+  "devices",
+  "metadata_alignment_bytes",
+  "wal_file_bytes",
+  "wal_retained_files"};
 inline constexpr std::array<std::string_view, 3> bootstrap_device_keys{
   "path", "role", "mount_marker"};
 inline constexpr std::size_t max_bootstrap_devices = 8;
@@ -88,7 +86,6 @@ inline constexpr std::array<std::string_view, 16> bootstrap_range_keys{
   "maximum_consume_streams",
   "wheel_touches_per_task"};
 
-// The words a device's role is written as, as storage names them.
 enum class device_role : std::uint8_t { data, wal_control, all };
 
 struct device_config final {
@@ -103,6 +100,10 @@ struct device_config final {
 struct storage_config final {
     std::vector<device_config> devices;
     std::uint64_t metadata_alignment_bytes{4096};
+    // The size of each of a shard's WAL files, and how many it holds on its
+    // device from its first start.
+    std::uint64_t wal_file_bytes{128_MiB};
+    std::uint64_t wal_retained_files{8};
 
     bool operator==(const storage_config&) const = default;
 };
@@ -194,8 +195,7 @@ enum class config_errc {
     invalid_crash_loop_limit,
     // Outside the key's bounds; the message names them.
     out_of_range,
-    // The right type but a broken rule, such as a power of two or a rule
-    // between two keys.
+    // The right type but a broken rule.
     invalid_value,
     // The device list's count, control role, a path or a role.
     invalid_device_set,
@@ -217,9 +217,8 @@ struct config_value final {
     config_visibility visibility{config_visibility::redacted};
 };
 
-// Parses one YAML 1.2 document of UTF-8 text. Integers are plain decimal
-// without leading zeros, booleans are true or false in any of the three core
-// spellings, and typed values must be unquoted and untagged.
+// Parses one YAML 1.2 document of UTF-8 text; typed values must be unquoted
+// and untagged.
 [[nodiscard]] bootstrap_config_result
 parse_bootstrap_config(std::string_view yaml);
 

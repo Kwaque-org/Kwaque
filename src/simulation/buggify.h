@@ -34,17 +34,10 @@ struct buggify_config final {
 };
 
 // BUGGIFY for one simulated run. A site is active for the whole run with
-// probability 1/4, and an active site fires at an evaluation with its own
-// ratio. Both are keyed draws: activation is a function of the run seed and
-// the site, a firing of the run seed, the site and the caller's key. No draw
-// depends on what ran before, so every reduction of a history, every task
-// order and every count of virtual shards has the same active sites, and a
-// firing at a key is the same in every run that reaches it.
-//
-// Each site's first evaluation is traced, active or not, into an entry
-// reserved when the evaluator is made, so evaluating never fails or
-// allocates. Disabled, an evaluation answers false and draws, traces and
-// counts nothing.
+// probability 1/4 and fires by its own ratio; both are keyed draws on the run
+// seed, so no draw depends on what ran before. Each site's first evaluation is
+// traced into an entry reserved up front, so evaluating never fails or
+// allocates.
 class buggify_evaluator final : public runtime::reactor_affine {
 public:
     [[nodiscard]] static runtime::result<std::unique_ptr<buggify_evaluator>>

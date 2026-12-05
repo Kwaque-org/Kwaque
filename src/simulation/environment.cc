@@ -34,11 +34,9 @@ constexpr std::uint32_t lifecycle_event_count{4};
     return runtime::operation_error{code, runtime::operation_kind::fault};
 }
 
-// A setting that changes what a run draws or delivers joins the
-// configuration digest the trace and event log are bound to, so a trace
-// replays only under the same setting. A run at the setting's default keeps
-// the caller's digest, and every trace made before the setting existed stays
-// valid.
+// A setting that changes what a run draws or delivers joins the configuration
+// digest, so a trace replays only under the same setting; a run at the default
+// keeps the caller's digest.
 [[nodiscard]] trace_digest fold_setting(
   const trace_digest& digest,
   std::string_view tag,
@@ -956,10 +954,8 @@ seastar::future<> environment::stop_once(bool inject_stop) {
         }
     }
 
-    // Stop admission must cancel ordinary virtual-time effects before the
-    // first possible suspension. Even awaiting a ready Seastar future may
-    // preempt, while an injected stop delay remains independently driven by
-    // the control timer prepared above.
+    // Stop admission must cancel virtual-time effects before the first possible
+    // suspension: even awaiting a ready Seastar future may preempt.
     request_abort_unchecked();
     std::exception_ptr time_failure;
     auto time_stopped = time_->stop();

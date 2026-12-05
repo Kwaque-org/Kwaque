@@ -6,8 +6,7 @@
 
 namespace kwaque::codec::detail::framing {
 
-// Shared accounting leaves for owning framing writers. Inputs are immutable;
-// the caller supplies the verified capacity profile and all other live costs.
+// Shared accounting leaves for owning framing writers.
 [[nodiscard]] error encode_error(errc, field_context) noexcept;
 [[nodiscard]] result<void>
 add_charge(byte_count&, byte_count, field_context) noexcept;

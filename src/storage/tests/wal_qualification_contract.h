@@ -195,8 +195,7 @@ seastar::future<> accepted_encoding_allocation_cut(
   Driver drive) {
 #if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION) && !defined(SEASTAR_DEBUG)
     // The always-preempt native debug mode has no synchronous admission
-    // checkpoint. This cut targets the native/injection profile; ordinary
-    // preflight and asynchronous I/O tests still cover the other profiles.
+    // checkpoint; this cut targets the native/injection profile.
     bool injected = false, close_failed = false;
     std::exception_ptr observed;
     try {
@@ -214,9 +213,9 @@ seastar::future<> accepted_encoding_allocation_cut(
               const auto before = *writer.progress();
               seastar::abort_source caller_abort;
               codec::cooperative_work caller{work.policy(), caller_abort};
-              // The checked child reuses semantic validation. Suppress native
-              // preemption only during this synchronous admission so encoding
-              // stays queued in its separate workload scheduling group.
+              // Suppress native preemption only during this synchronous
+              // admission, so encoding stays queued in its own scheduling
+              // group.
               auto pending = [&] {
                   seastar::internal::preemption_monitor uninterrupted{};
                   const auto* previous

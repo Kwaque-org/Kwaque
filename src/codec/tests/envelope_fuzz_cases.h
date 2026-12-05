@@ -20,10 +20,8 @@ struct envelope_fuzz_options final {
     std::uint8_t checkpoint_depth{0};
 };
 
-// Runs within the existing joined reactor bridge; no reactor is created here.
-// Inputs are at most 16 KiB. Six controls select raw/structured input, repairs,
-// mutation, header shape, independent expected context and existing marks.
-// All futures, queued aborts and owned inputs finish before returning.
+// Runs within the joined reactor bridge on inputs of at most 16 KiB; all
+// futures, aborts and owned inputs finish before returning.
 void exercise_envelope_case(
   std::span<const std::uint8_t> input, envelope_fuzz_options options = {});
 

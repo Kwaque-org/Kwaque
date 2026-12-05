@@ -56,9 +56,8 @@ void fragmented_buffer_parser::refresh_cache() noexcept {
     cache_end_ = fragment.get() + fragment.size();
 }
 
-// Keeps the cursor off the end of a fragment so peek_current_fragment() and
-// copy_out() never start from an exhausted position, and leaves the cached
-// bounds pointing at whichever fragment the cursor ended up in.
+// Keeps the cursor off the end of a fragment and the cached bounds on the
+// fragment the cursor is in.
 void fragmented_buffer_parser::normalize() noexcept {
     cache_begin_ = nullptr;
     cache_end_ = nullptr;

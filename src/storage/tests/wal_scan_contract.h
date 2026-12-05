@@ -196,7 +196,8 @@ seastar::future<> seed_targets(
             targets[i].second,
             budget,
             limits(),
-            work));
+            work,
+            {}));
         take(published.failure.outcome());
         const local_segment_name name{
           targets[i].first.segment.segment(),
@@ -352,10 +353,8 @@ seastar::future<> head_tails(
         auto result = take(
           co_await scan(
             files, owner, spec, budget, head_control(), *catalog, out, drive));
-        // A scan reads the head's first envelope in one bounded read, then
-        // what follows its header at most twice: a first pass finds the
-        // last whole write and the visiting pass reads up to it. Here both
-        // read all of it.
+        // A scan reads the head's first envelope in one bounded read, then what
+        // follows its header at most twice.
         const auto data_start = local_fixture::read("wal_header").size();
         const auto first_read = [](std::uint64_t file) {
             return std::min(
@@ -477,10 +476,9 @@ seastar::future<> head_tails(
               (co_await read_bytes(files, path, drive)) == tail.bytes,
               "head scan changed tail bytes");
         }
-        // Read on after its content, as restart reads it, the head's intact
-        // PREPAREs at their own positions are survivals: never content, and
-        // their WAL stamps raise what the file proves certified. Without the
-        // probe nothing after the content is visited.
+        // Read on past its content as restart reads it, the head's intact
+        // PREPAREs are survivals: never content, but their stamps raise what
+        // the file proves certified.
         {
             wal_prepare_expectation later{
               wal_write_context::make(
@@ -556,10 +554,8 @@ seastar::future<> head_tails(
     take(failed.outcome());
 }
 
-// A PREPARE of A1's child at `position` in the head, one member of its write
-// unless it ends it, whose WAL stamp says the bytes before `certified` were
-// durable when its group was formed. Of wal(1) unless `of` names another
-// incarnation, whose file a recycled head could hold.
+// A PREPARE of A1's child at `position` in the head, whose WAL stamp says the
+// bytes before `certified` were durable when its group was formed.
 inline std::string stamped_member(
   std::uint64_t position,
   std::uint64_t certified,
@@ -592,15 +588,9 @@ inline std::string flipped(std::string object, bool header = false) {
 }
 
 // What a head's scan makes of damage, read on past it as restart reads it:
-// the cases of a reader that confirms damage by the sync offsets later
-// chunks carry, on a head of 4 KiB units. Damage below the end the head's
-// intact PREPAREs prove certified is corruption; at or past it the tail is
-// uncertified. A damaged object's stamp proves nothing, nor does a PREPARE
-// of another incarnation. An object whose header holds is passed over by
-// its verified length and anything else at the next unit, so an intact
-// PREPARE after damage in its own unit still counts. Stamps lie on unit
-// boundaries at or before their own object, so no object proves damage in
-// its own unit: only a later unit's can. Nothing is changed.
+// damage below the end the head's intact PREPAREs prove certified is
+// corruption; at or past it the tail is uncertified. A damaged object's stamp
+// proves nothing, nor does a PREPARE of another incarnation.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> proven_heads(
   Backend& files,
@@ -821,12 +811,9 @@ inline std::string member_at(
     return wal_wire(std::move(child), context, 32, stamps);
 }
 
-// Packed writes in the head. A write is content only whole: its members
-// before the one that sets ends_write are visited only once that member is
-// intact, so a write that lost its last member, to zeros, damage or the
-// file's end, ends the content where it began. Zeros where a write would
-// begin are unwritten space. A cutoff at a PREPARE boundary inside a write
-// scans from there. Nothing is changed.
+// A packed write is content only whole: a write that lost its last member ends
+// the content where it began. A cutoff at a PREPARE boundary inside a write
+// scans from there.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> packed_writes(
   Backend& files,
@@ -978,6 +965,29 @@ seastar::future<> packed_writes(
             && out.prepares.empty() && out.files.size() == 1
             && out.files[0].stop == wal_scan_stop::torn,
           "zeros inside a write after a cutoff were not a tear");
+        // A head shorter than the cutoff inside it lost certified bytes: a
+        // durable cutoff is never past the WAL's durable end. It is refused
+        // before anything is read, never ended as a tear.
+        const auto beyond = take(
+          local_wal_cursor::make(wal(1), runtime::file_position{a2_at}));
+        co_await put_wal(files, spec, wal(1), header + a1, drive);
+        auto short_head = co_await scan(
+          files,
+          owner,
+          spec,
+          budget,
+          head_control(),
+          *catalog,
+          out,
+          drive,
+          beyond);
+        require(
+          !short_head && short_head.error().code() == errc::wrong_context
+            && out.prepares.empty() && out.files.empty(),
+          "a head shorter than its cutoff was read, or ended as a tear");
+        require(
+          (co_await read_bytes(files, path, drive)) == header + a1,
+          "a refused head was changed");
     } catch (...) {
         failed.observe(std::current_exception());
     }
@@ -985,9 +995,8 @@ seastar::future<> packed_writes(
     take(failed.outcome());
 }
 
-// The PREPARE a recycled file's earlier incarnation left at 8192: A1's,
-// placed there under another incarnation, so only the scan's identity
-// refuses it, and its child differs from B1's, which belongs there now.
+// A recycled file's earlier PREPARE at 8192, which only the scan's identity
+// refuses.
 inline std::string earlier_prepare() {
     auto stale = local_fixture::read("prepare_a1");
     const auto earlier = wal(2);
@@ -999,10 +1008,8 @@ inline std::string earlier_prepare() {
     return stale;
 }
 
-// A recycled head's own PREPAREs, then its earlier incarnation's: the
-// content ends at its own last PREPARE, the earlier bytes are foreign and
-// never damage. A new PREPARE torn over the earlier bytes never completes:
-// its checksum fails and it ends the content too. Nothing is changed.
+// A recycled head's earlier incarnation's bytes are foreign, never damage; a
+// new PREPARE torn over them ends the content too.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> recycled_head(
   Backend& files,
@@ -1155,7 +1162,8 @@ seastar::future<> rotated_chain(
     auto rejected = co_await scan(
       files, owner, spec, budget, chain_control(), targets, out, drive);
     require(
-      !rejected && out.prepares.empty(),
+      !rejected && rejected.error().code() == errc::wrong_context
+        && out.prepares.empty() && out.files.empty(),
       "a rotated file shorter than its sealed end was accepted");
 }
 

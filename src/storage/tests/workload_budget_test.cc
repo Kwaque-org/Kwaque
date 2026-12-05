@@ -395,7 +395,7 @@ SEASTAR_TEST_CASE(storage_metrics_register_bounded_families_and_rollback_oom) {
           manager.acquire_workload(workload), limits(), bytes::testing::charge};
         storage_statistics statistics;
         const std::array sources{metric_source{&statistics, &budget}};
-        storage_metrics metrics{sources};
+        storage_metrics metrics{sources, {}, {}};
 #if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
         bool reached_success = false, saw_failure = false;
         for (unsigned allocation = 0; allocation < 1024 && !reached_success;
@@ -451,45 +451,45 @@ SEASTAR_TEST_CASE(storage_metrics_register_bounded_families_and_rollback_oom) {
     });
 }
 
-// With a reader of the shard's placement, every placement family registers
-// beside the sources' and reads the append owner's statistics at each
-// scrape: what only grows as a counter, what stands now as a gauge.
+// Every placement family registers beside the sources' and reads the append
+// owner's statistics at each scrape.
 SEASTAR_TEST_CASE(storage_metrics_read_the_placement_at_each_scrape) {
     co_await with_budget(
       [](
-        auto& manager) -> seastar::
-                         future<> {
-                             workload_budget budget{
-                               manager.acquire_workload(workload),
-                               limits(),
-                               bytes::testing::charge};
-                             storage_statistics statistics;
-                             const std::array sources{
-                               metric_source{&statistics, &budget}};
-                             // Each field its own value, in the order of the
-                             // families' ids.
-                             local_append_statistics placed;
-                             placed.portions = {1, 2};
-                             placed.portion_bytes = {3, 4};
-                             placed.held_portions = 5;
-                             placed.held_portion_bytes = 6;
-                             placed.runs = {7, 8, 9, 10, 11};
-                             placed.barriers = 12;
-                             placed.syncs = 13;
-                             placed.sync_rounds = 14;
-                             placed.round_syncs = 15;
-                             placed.held_bytes = 16;
-                             placed.held_runs = 17;
-                             placed.unsynced_bytes = 18;
-                             placed.unsynced_files = 19;
-                             storage_metrics metrics{
-                               sources,
-                               [&placed]() noexcept { return placed; }};
-                             metrics.start();
-                             const auto& map
-                               = seastar::metrics::impl::get_value_map();
-                             const auto
-                               value = [&map](metric_id id) -> std::
+        auto&
+          manager) -> seastar::
+                     future<> {
+                         workload_budget budget{
+                           manager.acquire_workload(workload),
+                           limits(),
+                           bytes::testing::charge};
+                         storage_statistics statistics;
+                         const std::array sources{
+                           metric_source{&statistics, &budget}};
+                         local_append_statistics placed;
+                         placed.portions = {1, 2};
+                         placed.portion_bytes = {3, 4};
+                         placed.held_portions = 5;
+                         placed.held_portion_bytes = 6;
+                         placed.runs = {7, 8, 9, 10, 11};
+                         placed.barriers = 12;
+                         placed.syncs = 13;
+                         placed.sync_rounds = 14;
+                         placed.round_syncs = 15;
+                         placed.held_bytes = 16;
+                         placed.held_runs = 17;
+                         placed.unsynced_bytes = 18;
+                         placed.unsynced_files = 19;
+                         std::uint64_t tail_reads = 20;
+                         storage_metrics metrics{
+                           sources,
+                           [&placed]() noexcept { return placed; },
+                           [&tail_reads]() noexcept { return tail_reads; }};
+                         metrics.start();
+                         const auto& map
+                           = seastar::metrics::impl::get_value_map();
+                         const auto value = [&map](
+                                              metric_id id) -> std::
                                                               uint64_t {
                                                                   const auto&
                                                                     descriptor
@@ -534,30 +534,36 @@ SEASTAR_TEST_CASE(storage_metrics_read_the_placement_at_each_scrape) {
                                                                     ->get_function()()
                                                                     .ui();
                                                               };
-                             constexpr auto first = static_cast<std::uint16_t>(
-                               metric_id::storage_wal_placed_portions_total);
-                             constexpr auto last = static_cast<std::uint16_t>(
-                               metric_id::storage_unsynced_wal_files);
-                             for (auto id = first; id <= last; ++id)
-                                 BOOST_CHECK_EQUAL(
-                                   value(static_cast<metric_id>(id)),
-                                   id - first + 1U);
-                             unsigned families = 0;
-                             for (const auto& [name, family] : map)
-                                 if (
-                                   std::string_view{name.data(), name.size()}
-                                     .starts_with("storage_"))
-                                     ++families;
-                             BOOST_CHECK_EQUAL(families, 30U);
-                             // A later scrape reads what stands then.
-                             placed.held_bytes = 4096;
+                         constexpr auto first = static_cast<std::uint16_t>(
+                           metric_id::storage_wal_placed_portions_total);
+                         constexpr auto last = static_cast<std::uint16_t>(
+                           metric_id::storage_unsynced_wal_files);
+                         for (auto id = first; id <= last; ++id)
                              BOOST_CHECK_EQUAL(
-                               value(metric_id::storage_held_bytes), 4096U);
-                             metrics.stop();
-                             BOOST_CHECK(
-                               map.find("storage_held_bytes") == map.end());
-                             co_return;
-                         });
+                               value(static_cast<metric_id>(id)),
+                               id - first + 1U);
+                         unsigned families = 0;
+                         for (const auto& [name, family] : map)
+                             if (
+                               std::string_view{name.data(), name.size()}
+                                 .starts_with("storage_"))
+                                 ++families;
+                         BOOST_CHECK_EQUAL(families, 31U);
+                         BOOST_CHECK_EQUAL(
+                           value(metric_id::storage_tail_device_reads_total),
+                           20U);
+                         placed.held_bytes = 4096;
+                         tail_reads = 21;
+                         BOOST_CHECK_EQUAL(
+                           value(metric_id::storage_held_bytes), 4096U);
+                         BOOST_CHECK_EQUAL(
+                           value(metric_id::storage_tail_device_reads_total),
+                           21U);
+                         metrics.stop();
+                         BOOST_CHECK(
+                           map.find("storage_held_bytes") == map.end());
+                         co_return;
+                     });
 }
 
 SEASTAR_TEST_CASE(
