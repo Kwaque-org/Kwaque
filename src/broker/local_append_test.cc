@@ -620,7 +620,7 @@ SEASTAR_TEST_CASE(local_append_native_submissions_assigned_in_order) {
     co_await with_append_store(
       [](auto&&... shared) {
           return contract::submissions_assigned_in_order<clock_type>(
-            shared..., 64, 9, byte_count{24_MiB});
+            shared..., 64, 9, byte_count{32_MiB});
       },
       32,
       1024,
@@ -632,7 +632,7 @@ SEASTAR_TEST_CASE(local_append_native_holders_wait_for_places) {
     co_await with_append_store(
       [](auto&&... shared) {
           return contract::holders_wait_for_places<clock_type>(
-            shared..., byte_count{24_MiB});
+            shared..., byte_count{32_MiB});
       },
       32,
       1024,

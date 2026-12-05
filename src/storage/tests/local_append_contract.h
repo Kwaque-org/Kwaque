@@ -6730,7 +6730,7 @@ seastar::future<> room_wait_burns_nothing(
   workload_budget& budget,
   Driver drive,
   Timer& timer) {
-    constexpr byte_count family{4_MiB};
+    constexpr byte_count family{8_MiB};
     constexpr std::size_t value = 20'000;
     co_await with_local_append<Clock>(
       files,

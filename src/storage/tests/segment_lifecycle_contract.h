@@ -1182,6 +1182,9 @@ seastar::future<> restart_bound_reported(
                       appends::large_width),
                     work),
                   drive)));
+              // Durable at its WAL barrier, a block may still be on its way
+              // to its segment: counted only once written.
+              co_await appends::covered<Clock>(append, drive, timer);
           };
           co_await appended(to_b, 100, 2);
           const auto small = segment_table_test_access::unsealed_total(table);
