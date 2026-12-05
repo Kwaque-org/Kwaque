@@ -18,6 +18,7 @@ test_suite(
         ":local_installation_test",
         ":local_qualification_test",
         ":local_reader_test",
+        ":local_segment_lifecycle_test",
         ":local_store_test",
         ":storage_shutdown_test",
         ":wal_writer_test",
@@ -677,6 +678,34 @@ kwaque_cc_seastar_test(
         "//src/storage/tests:local_append_contract",
         "//src/storage/tests:local_store_contract",
         "//src/storage/tests:recovery_successor_contract",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "local_segment_lifecycle_test",
+    timeout = "moderate",
+    srcs = [
+        "local_segment_lifecycle_test.cc",
+        "native_store_test_support.h",
+    ],
+    data = ["//src/storage/tests:local_metadata_fixture_data"],
+    memory = "512MiB",
+    deps = [
+        ":storage_directories",
+        "//src/base",
+        "//src/resource:resource_config",
+        "//src/resource:resource_manager",
+        "//src/resource:resource_registry",
+        "//src/resource:workload_class",
+        "//src/runtime:file",
+        "//src/runtime/production:clocks",
+        "//src/runtime/production:file",
+        "//src/runtime/testing:reactor_tasks",
+        "//src/runtime/testing:test_directory",
+        "//src/runtime/testing/contracts:native_shard_timer",
+        "//src/storage:local_store_config",
+        "//src/storage:workload_budget",
+        "//src/storage/tests:local_store_contract",
         "//src/storage/tests:segment_lifecycle_contract",
     ],
 )

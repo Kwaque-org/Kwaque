@@ -465,6 +465,13 @@ def coverage_errors(workflow: str) -> list[str]:
         errors.append(
             "arm-build: leave only the simulated storage tests out of aarch64 release"
         )
+    # Its runner has 12 GB, and a native storage test takes up to 5.6 GiB to
+    # compile: two compiles at a time.
+    if not any(
+        command.startswith("bazel build ") and "--jobs=2" in command.split()
+        for command in arm_commands
+    ):
+        errors.append("arm-build: compile two at a time")
     # x86-64 release compiles the simulated storage tests in a build of their
     # own, two compiles at a time: the largest take up to 4 GiB each.
     builds = [
@@ -1284,6 +1291,8 @@ class CiCoverageTest(unittest.TestCase):
             ),
             # Its build of them runs as many compiles as the runner has cores.
             self.workflow.replace(build, build.replace(" --jobs=2", "")),
+            # aarch64 release compiles as many at once as its runner has cores.
+            self.workflow.replace(arm, arm.replace(" --jobs=2", "")),
             # aarch64 release leaves out more than the simulated tests.
             self.workflow.replace(
                 arm,
