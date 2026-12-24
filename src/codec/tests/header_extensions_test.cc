@@ -12,9 +12,9 @@
 
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/future.hh>
+#include <seastar/core/preempt.hh>
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/util/alloc_failure_injector.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
@@ -456,48 +456,48 @@ TEST(HeaderExtensionsTest, InitialAbortDoesNotReadOrAdvance) {
     EXPECT_EQ(input.bytes_consumed(), byte_count{});
 }
 
-TEST(HeaderExtensionsTest, QueuedAbortDuringSharedWorkRollsBackTheOwner) {
-    bool observed_during_scan = false;
+TEST(HeaderExtensionsTest, AbortDuringPendingSharedWorkRollsBackTheOwner) {
+    auto config = codec::limits_config{};
+    config.max_work_bytes = byte_count{32};
+    config.max_work_items = item_count{16};
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::make(config).value(), abort};
+    const auto region = extension_prefix(1, 0, 4000) + std::string(4000, 'x');
+    fragmented_buffer_parser input{split_bytes(region, 5)};
+    // With the native quota used up, the scan waits at its first refill; the
+    // abort comes while it does, whatever runs next.
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::seconds{2};
-    for (unsigned attempt = 0; attempt < 64 && !observed_during_scan
-                               && std::chrono::steady_clock::now() < deadline;
-         ++attempt) {
-        auto config = codec::limits_config{};
-        config.max_work_bytes = byte_count{32};
-        config.max_work_items = item_count{16};
-        seastar::abort_source abort;
-        codec::cooperative_work work{
-          codec::limits::make(config).value(), abort};
-        const auto region = extension_prefix(1, 0, 4000)
-                            + std::string(4000, 'x');
-        fragmented_buffer_parser input{split_bytes(region, 5)};
-        bool active = true;
-        auto observer = seastar::yield().then([&] {
-            observed_during_scan = active;
-            abort.request_abort();
-        });
-        std::optional<codec::result<item_count>> scanned;
-        std::exception_ptr failure;
+    while (!seastar::need_preempt()
+           && std::chrono::steady_clock::now() < deadline) {
+    }
+    ASSERT_TRUE(seastar::need_preempt());
+    std::optional<codec::result<item_count>> scanned;
+    std::exception_ptr failure;
+    bool pending = false;
+    input.push_checkpoint().value();
+    {
+        // The scan's owner, as scan_owned() is: rolled back unless committed.
+        codec::detail::parser_transaction_guard transaction{input, 0};
         try {
-            scanned.emplace(scan_owned(input, byte_count{region.size()}, work));
+            auto waiting = codec::scan_header_extensions_in_transaction(
+              input, byte_count{region.size()}, byte_count{32}, work, context);
+            pending = !waiting.available();
+            abort.request_abort();
+            scanned.emplace(waiting.get());
         } catch (...) {
             failure = std::current_exception();
         }
-        active = false;
-        observer.get();
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
-        ASSERT_TRUE(scanned.has_value());
-        if (observed_during_scan) {
-            ASSERT_FALSE(scanned->has_value());
-            EXPECT_EQ(scanned->error().code(), errc::aborted);
-            EXPECT_EQ(input.bytes_consumed(), byte_count{});
-            EXPECT_EQ(input.checkpoint_depth(), 0U);
-        }
     }
-    EXPECT_TRUE(observed_during_scan);
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    EXPECT_TRUE(pending);
+    ASSERT_TRUE(scanned.has_value());
+    ASSERT_FALSE(scanned->has_value());
+    EXPECT_EQ(scanned->error().code(), errc::aborted);
+    EXPECT_EQ(input.bytes_consumed(), byte_count{});
+    EXPECT_EQ(input.checkpoint_depth(), 0U);
 }
 
 TEST(HeaderExtensionsTest, ConstructedScannerNeedsNoOrdinaryAllocation) {

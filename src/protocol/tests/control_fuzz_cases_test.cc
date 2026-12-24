@@ -3,16 +3,13 @@
 #include "src/protocol/tests/control_fuzz_oracle.h"
 #include "src/protocol/tests/control_test_support.h"
 #include "src/protocol/tests/frame_test_support.h"
+#include "src/runtime/testing/control_progress.h"
 
-#include <seastar/core/coroutine.hh>
-#include <seastar/core/preempt.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/util/defer.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -142,27 +139,13 @@ TEST(ControlFuzzCasesTest, RawSnapshotsAndOuterRepairsPreserveExactBoundaries) {
     }
 }
 
-seastar::future<> observer(
-  seastar::abort_source& stop,
-  std::uint64_t& ticks,
-  std::chrono::steady_clock::duration& gap) {
-    auto previous = std::chrono::steady_clock::now();
-    while (!stop.abort_requested()) {
-        co_await seastar::yield();
-        if (!stop.abort_requested()) {
-            const auto now = std::chrono::steady_clock::now();
-            gap = std::max(gap, now - previous);
-            previous = now;
-            ++ticks;
-        }
-    }
-}
 TEST(ControlFuzzCasesTest, MaximumFramesAndSerializationAllowControlProgress) {
     const auto kind = frame_kind::handshake_request;
     const auto payload = test::control_payload(kind, 3);
     auto value = fixture::read(payload, kind);
+    runtime::testing::control_progress control;
     for (const bool write : {false, true}) {
-        seastar::abort_source abort, stop;
+        seastar::abort_source abort;
         codec::cooperative_work work{codec::limits::defaults(), abort};
         auto metadata = frame::metadata;
         metadata.kind = kind;
@@ -176,19 +159,8 @@ TEST(ControlFuzzCasesTest, MaximumFramesAndSerializationAllowControlProgress) {
         wire += payload;
         bytes::fragmented_buffer_parser input{fixture::fragmented(wire, 512)};
         const auto memory = fixture::reserve(input, work);
-        const auto deadline = std::chrono::steady_clock::now()
-                              + std::chrono::seconds{2};
-        while (!seastar::need_preempt()
-               && std::chrono::steady_clock::now() < deadline) {
-        }
-        ASSERT_TRUE(seastar::need_preempt());
-        std::uint64_t ticks = 0;
-        std::chrono::steady_clock::duration gap{};
-        auto progress = observer(stop, ticks, gap);
-        auto joined = seastar::defer([&] noexcept {
-            stop.request_abort();
-            progress.get();
-        });
+        ASSERT_TRUE(control.start());
+        auto joined = seastar::defer([&] noexcept { control.stop(); });
         const auto tasks = seastar::engine().get_sched_stats().tasks_processed;
         bool pending = false;
         if (write) {
@@ -209,6 +181,8 @@ TEST(ControlFuzzCasesTest, MaximumFramesAndSerializationAllowControlProgress) {
             ASSERT_TRUE(decoded.has_value());
             EXPECT_TRUE(input.at_end());
         }
+        control.stop();
+        const auto ticks = control.ticks();
         EXPECT_TRUE(pending);
         EXPECT_GT(ticks, 0U);
         const auto name = write ? "serialize" : "framed_decode";
@@ -221,7 +195,9 @@ TEST(ControlFuzzCasesTest, MaximumFramesAndSerializationAllowControlProgress) {
         ::testing::Test::RecordProperty(
           std::string{name} + "_largest_gap_ns",
           std::to_string(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(gap).count()));
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+              control.largest_gap())
+              .count()));
         // Observer-inclusive counters are progress evidence, not benchmark
         // thresholds.
     }

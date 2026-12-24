@@ -230,7 +230,7 @@ kwaque_cc_library(
         "//src/base",
         "//src/base:error",
         "//src/base:invariant",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/bytes:fragmented_buffer",
         "//src/bytes:fragmented_buffer_builder",
         "//src/bytes:fragmented_buffer_parser",
@@ -627,7 +627,7 @@ kwaque_cc_library(
         "//src/storage/tests:__pkg__",
     ],
     deps = [
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "@seastar",
     ],
 )
@@ -653,7 +653,7 @@ kwaque_cc_binary(
         ":qualification_profile",
         "//src/base",
         "//src/base:error",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/bytes:fragmented_buffer",
         "//src/bytes:fragmented_buffer_parser",
         "//src/codec:collection",
@@ -700,7 +700,7 @@ kwaque_cc_library(
         ":allocation_observer",
         ":qualification_profile",
         "//src/base",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/bytes:fragmented_buffer",
         "@seastar",
     ],
@@ -715,6 +715,7 @@ py_library(
         "//src/protocol/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
+    deps = ["//bazel:native_test_environment"],
 )
 
 kwaque_cc_library(

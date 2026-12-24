@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/tests/envelope_decode_test_support.h"
 #include "src/codec/tests/format_fixture.h"
 #include "src/compression/compression.h"
@@ -16,11 +16,11 @@ TEST(CompressionFormatFixtureTest, IndependentRawBlockIncludesAllChecksums) {
         auto input = codec::testing::envelope_fixture::fragmented(wire, width);
         seastar::abort_source abort;
         codec::cooperative_work work{codec::limits::defaults(), abort};
-        const auto cost = input.allocation_cost(bytes::testing::charge).value();
+        const auto cost = input.allocation_cost(bytes::charge).value();
         const auto memory
           = codec::detail::consume_decode_budget(
               work.policy(),
-              {byte_count{32_MiB}, byte_count{1_MiB}, bytes::testing::charge},
+              {byte_count{32_MiB}, byte_count{1_MiB}, bytes::charge},
               cost.backing,
               cost.descriptors.checked_add(cost.share_controls).value(),
               {},

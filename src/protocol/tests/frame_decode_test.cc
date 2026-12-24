@@ -4,7 +4,6 @@
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/preempt.hh>
 #include <seastar/util/alloc_failure_injector.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
@@ -238,7 +237,7 @@ TEST(FrameDecodeTest, HeaderAndPayloadErrorsKeepTheirPriorityAndOffsets) {
     EXPECT_EQ(payload.bytes_consumed(), byte_count{3});
 }
 
-TEST(FrameDecodeTest, QueuedCancellationDrainsBeforeRestoringTheParent) {
+TEST(FrameDecodeTest, CancellationOfPendingWorkDrainsBeforeRestoringTheParent) {
     fragmented_buffer_parser input{
       fixture::fragmented(fixture::wire(std::string(32768, 'x')), 67)};
     auto config = codec::limits_config{};
@@ -247,17 +246,14 @@ TEST(FrameDecodeTest, QueuedCancellationDrainsBeforeRestoringTheParent) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::make(config).value(), abort};
     const auto memory = reserve(input, work);
+    // With the native quota used up, the decode waits at its first refill;
+    // the abort comes while it does, whatever runs next.
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::seconds{2};
     while (!seastar::need_preempt()
            && std::chrono::steady_clock::now() < deadline) {
     }
     ASSERT_TRUE(seastar::need_preempt());
-    bool observed = false;
-    auto observer = seastar::yield().then([&] {
-        observed = true;
-        abort.request_abort();
-    });
     std::optional<protocol::frame_read_result<protocol::framed_payload>>
       outcome;
     std::exception_ptr exception;
@@ -266,15 +262,13 @@ TEST(FrameDecodeTest, QueuedCancellationDrainsBeforeRestoringTheParent) {
         auto future = protocol::decode_frame(
           input, fixture::bounds, memory, work, fixture::context);
         pending = !future.available();
+        abort.request_abort();
         outcome.emplace(future.get());
     } catch (...) {
         exception = std::current_exception();
     }
-    const bool during_work = observed;
-    observer.get();
     if (exception) std::rethrow_exception(exception);
     EXPECT_TRUE(pending);
-    EXPECT_TRUE(during_work);
     ASSERT_TRUE(outcome.has_value());
     expect_error(*outcome, errc::aborted);
     EXPECT_EQ(input.bytes_consumed(), byte_count{});

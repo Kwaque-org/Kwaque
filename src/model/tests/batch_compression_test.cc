@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/model/batch_builder.h"
 #include "src/model/batch_codec.h"
 #include "src/model/batch_rewrite.h"
@@ -37,7 +37,7 @@ using kwaque::literals::operator""_KiB;
 using kwaque::literals::operator""_MiB;
 constexpr codec::field_context coordinates{.origin = 1234};
 
-using kwaque::bytes::testing::charge;
+using kwaque::bytes::charge;
 codec::decode_budget memory() {
     return {byte_count{32_MiB}, byte_count{1_MiB}, charge};
 }

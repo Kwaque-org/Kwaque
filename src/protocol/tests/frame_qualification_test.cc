@@ -8,15 +8,14 @@
 #include "src/protocol/batch_frame_codec.h"
 #include "src/protocol/frame_decode_internal.h"
 #include "src/protocol/tests/batch_frame_test_support.h"
+#include "src/runtime/testing/control_progress.h"
 
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/memory.hh>
-#include <seastar/core/preempt.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/thread.hh>
 #include <seastar/util/defer.hh>
-#include <seastar/util/later.hh>
 
 #include <crc32c/crc32c.h>
 #include <gtest/gtest.h>
@@ -76,39 +75,11 @@ std::uint64_t observed_backing(const fragmented_buffer& input) {
     return total;
 }
 
-seastar::future<> control_progress(
-  seastar::abort_source& stop,
-  std::uint64_t& ticks,
-  std::chrono::steady_clock::duration& largest_gap) {
-    auto previous = std::chrono::steady_clock::now();
-    while (!stop.abort_requested()) {
-        co_await seastar::yield();
-        if (!stop.abort_requested()) {
-            const auto now = std::chrono::steady_clock::now();
-            largest_gap = std::max(largest_gap, now - previous);
-            previous = now;
-            ++ticks;
-        }
-    }
-}
-
 template<typename Start>
 auto with_control_progress(const std::string& name, Start start) {
-    const auto deadline = std::chrono::steady_clock::now()
-                          + std::chrono::seconds{2};
-    while (!seastar::need_preempt()
-           && std::chrono::steady_clock::now() < deadline) {
-    }
-    if (!seastar::need_preempt())
+    runtime::testing::control_progress control;
+    if (!control.start())
         throw std::runtime_error("native preemption was not observed");
-    seastar::abort_source stop;
-    std::uint64_t ticks = 0;
-    std::chrono::steady_clock::duration gap{};
-    auto observer = control_progress(stop, ticks, gap);
-    auto joined = seastar::defer([&] noexcept {
-        stop.request_abort();
-        observer.get();
-    });
 #if !defined(SEASTAR_DEFAULT_ALLOCATOR)
     const auto allocations = seastar::memory::stats().mallocs();
 #endif
@@ -121,6 +92,8 @@ auto with_control_progress(const std::string& name, Start start) {
 #endif
     const auto processed = seastar::engine().get_sched_stats().tasks_processed
                            - tasks;
+    control.stop();
+    const auto ticks = control.ticks();
     EXPECT_TRUE(suspended);
     EXPECT_GT(ticks, 0U);
 #if !defined(SEASTAR_DEFAULT_ALLOCATOR)
@@ -136,7 +109,9 @@ auto with_control_progress(const std::string& name, Start start) {
     ::testing::Test::RecordProperty(
       name + "_largest_gap_ns",
       std::to_string(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(gap).count()));
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+          control.largest_gap())
+          .count()));
     // Counts include the observer; they establish no latency threshold.
     return result;
 }

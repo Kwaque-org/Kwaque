@@ -1,6 +1,7 @@
 #include "src/protocol/tests/memory_qualification_control.h"
 
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/tests/memory_qualification_support.h"
 #include "src/codec/tests/prepared_abort_source.h"
 #include "src/protocol/control_frame_codec.h"
@@ -30,8 +31,8 @@ namespace {
 namespace observation = codec::testing;
 namespace fixture = control_fixture;
 namespace frame = frame_fixture;
+using bytes::charge;
 using bytes::fragmented_buffer_parser;
-using bytes::testing::charge;
 using observation::measure;
 using observation::require;
 using observation::retained_cost;

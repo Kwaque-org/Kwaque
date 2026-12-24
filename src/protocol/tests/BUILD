@@ -15,7 +15,7 @@ kwaque_cc_seastar_gtest(
         ":frame_test_support",
         "//src/base",
         "//src/base:error",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/bytes:fragmented_buffer",
         "//src/bytes:fragmented_buffer_parser",
         "//src/codec:cooperative",
@@ -48,7 +48,7 @@ kwaque_cc_library(
     ],
     deps = [
         "//src/base",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/bytes:fragmented_buffer",
         "//src/bytes:fragmented_buffer_parser",
         "//src/codec:cooperative",
@@ -134,6 +134,7 @@ kwaque_cc_seastar_gtest(
         "//src/protocol:control_frame_codec",
         "//src/protocol:frame",
         "//src/protocol:frame_codec",
+        "//src/runtime/testing:control_progress",
     ],
 )
 
@@ -289,7 +290,7 @@ kwaque_cc_seastar_gtest(
         "//proto/kwaque/control/v1:redirect_cc_proto",
         "//src/base",
         "//src/base:error",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/codec:integer",
         "//src/codec:limits",
         "//src/protocol:control_memory",
@@ -321,7 +322,7 @@ kwaque_cc_library(
     hdrs = ["frame_test_support.h"],
     deps = [
         "//src/base",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/bytes:fragmented_buffer",
         "//src/bytes:fragmented_buffer_builder",
         "//src/bytes:fragmented_buffer_parser",
@@ -456,6 +457,7 @@ kwaque_cc_seastar_gtest(
         "//src/protocol:batch_frame_codec",
         "//src/protocol:frame",
         "//src/protocol:frame_codec",
+        "//src/runtime/testing:control_progress",
         "@crc32c",
     ],
 )
@@ -635,7 +637,7 @@ kwaque_cc_binary(
         ":frame_test_support",
         "//src/base",
         "//src/base:error",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/bytes:fragmented_buffer",
         "//src/bytes:fragmented_buffer_parser",
         "//src/codec:cooperative",

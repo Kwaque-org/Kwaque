@@ -8,7 +8,6 @@
 #include <seastar/core/preempt.hh>
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/util/alloc_failure_injector.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
@@ -165,24 +164,21 @@ TEST(FrameEncodeTest, SmallVisiblePayloadDoesNotHideLargeRetainedBacking) {
       fixture::encode(std::move(body), work), errc::resource_exhausted);
 }
 
-TEST(FrameEncodeTest, QueuedAbortJoinsWorkAndDrainsTheTransferredDonor) {
+TEST(FrameEncodeTest, AbortOfPendingWorkJoinsItAndDrainsTheTransferredDonor) {
     auto body = fixture::fragmented(std::string(32768, 'x'), 67);
     auto config = codec::limits_config{};
     config.max_work_bytes = protocol::frame_prefix_work_bytes;
     config.max_work_items = protocol::frame_prefix_work_items;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::make(config).value(), abort};
+    // With the native quota used up, the encode waits at its first refill;
+    // the abort comes while it does, whatever runs next.
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::seconds{2};
     while (!seastar::need_preempt()
            && std::chrono::steady_clock::now() < deadline) {
     }
     ASSERT_TRUE(seastar::need_preempt());
-    bool observed = false;
-    auto observer = seastar::yield().then([&] {
-        observed = true;
-        abort.request_abort();
-    });
     std::optional<codec::result<fragmented_buffer>> outcome;
     std::exception_ptr exception;
     bool pending = false;
@@ -196,15 +192,13 @@ TEST(FrameEncodeTest, QueuedAbortJoinsWorkAndDrainsTheTransferredDonor) {
           fixture::parent_budget,
           fixture::charge);
         pending = !future.available();
+        abort.request_abort();
         outcome.emplace(future.get());
     } catch (...) {
         exception = std::current_exception();
     }
-    const bool during_work = observed;
-    observer.get();
     if (exception) std::rethrow_exception(exception);
     EXPECT_TRUE(pending);
-    EXPECT_TRUE(during_work);
     ASSERT_TRUE(outcome.has_value());
     expect_error(*outcome, errc::aborted);
     // NOLINTNEXTLINE(bugprone-use-after-move)

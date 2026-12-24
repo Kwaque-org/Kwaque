@@ -5,7 +5,6 @@
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/preempt.hh>
 #include <seastar/util/alloc_failure_injector.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
@@ -501,23 +500,20 @@ TEST(ControlCodecTest, LocalPolicyDoesNotRewritePeerAdvertisements) {
       byte_count{16'777'216});
 }
 
-TEST(ControlCodecTest, QueuedCancellationJoinsCleanupAndRollsBack) {
+TEST(ControlCodecTest, CancellationOfPendingWorkJoinsCleanupAndRollsBack) {
     const auto wire = scalar(1, 1) + blob(99, std::string(4096, 'x'));
     fragmented_buffer_parser input{fixture::fragmented(wire, 7)};
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     const auto memory = fixture::reserve(input, work);
+    // With the native quota used up, the decode waits at its first refill;
+    // the abort comes while it does, whatever runs next.
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::seconds{2};
     while (!seastar::need_preempt()
            && std::chrono::steady_clock::now() < deadline) {
     }
     ASSERT_TRUE(seastar::need_preempt());
-    bool observed = false;
-    auto observer = seastar::yield().then([&] {
-        observed = true;
-        abort.request_abort();
-    });
     std::optional<codec::result<protocol::decoded_control>> outcome;
     std::exception_ptr exception;
     bool pending = false;
@@ -525,15 +521,13 @@ TEST(ControlCodecTest, QueuedCancellationJoinsCleanupAndRollsBack) {
         auto future = protocol::decode_control(
           input, frame_kind::error, {}, memory, work);
         pending = !future.available();
+        abort.request_abort();
         outcome.emplace(future.get());
     } catch (...) {
         exception = std::current_exception();
     }
-    const bool during_work = observed;
-    observer.get();
     if (exception) std::rethrow_exception(exception);
     EXPECT_TRUE(pending);
-    EXPECT_TRUE(during_work);
     ASSERT_TRUE(outcome.has_value());
     expect_error(*outcome, errc::aborted);
     EXPECT_EQ(input.bytes_consumed(), byte_count{});

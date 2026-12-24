@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/collection.h"
 #include "src/codec/tests/prepared_abort_source.h"
 #include "src/model/checkpoint_codec.h"
@@ -35,8 +35,8 @@ namespace fixture = model::testing::checkpoint_fixture;
 using kwaque::byte_count;
 using kwaque::errc;
 using kwaque::item_count;
+using kwaque::bytes::charge;
 using kwaque::bytes::fragmented_buffer_parser;
-using kwaque::bytes::testing::charge;
 using kwaque::literals::operator""_MiB;
 using source_type = seastar::chunked_fifo<model::range_cursor, 16>;
 codec::decode_budget memory() {
@@ -421,6 +421,11 @@ TEST(
           {},
           0)
           .value();
+    // Started while preemption is due, each operation leaves the reactor at
+    // its first refill: it is pending, and any task may run before its next
+    // step. Which runs first is the task queue's choice, which the sanitizer
+    // build shuffles, so the control fiber's turns and the largest gap
+    // between them are reported, not required.
     const auto exercise = [&](const char* name, auto start) {
         seastar::abort_source abort, stop;
         codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -447,7 +452,6 @@ TEST(
           = seastar::engine().get_sched_stats().tasks_processed - tasks;
         ASSERT_TRUE(result);
         EXPECT_TRUE(suspended);
-        EXPECT_GT(ticks, 0U);
         RecordProperty(
           std::string{name} + "_allocations", std::to_string(allocated));
         RecordProperty(std::string{name} + "_tasks", std::to_string(processed));

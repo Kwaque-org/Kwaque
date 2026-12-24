@@ -1,13 +1,13 @@
 #include "src/base/units.h"
 #include "src/bytes/fragmented_buffer_builder.h"
 #include "src/compression/tests/test_support.h"
+#include "src/runtime/testing/control_progress.h"
 
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/loop.hh>
 #include <seastar/core/preempt.hh>
 #include <seastar/core/thread.hh>
-#include <seastar/util/later.hh>
 
 #include <array>
 #include <chrono>
@@ -43,12 +43,6 @@ bool preempt_requested() {
            && std::chrono::steady_clock::now() < deadline) {
     }
     return seastar::need_preempt();
-}
-seastar::future<> observe(bool& active, std::uint64_t& ticks) {
-    while (active) {
-        co_await seastar::yield();
-        if (active) ++ticks;
-    }
 }
 void check_plain(const fragmented_buffer& value, char expected = 'x') {
     EXPECT_EQ(value.size(), maximum);
@@ -93,11 +87,9 @@ TEST(
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     auto input = maximum_input();
+    runtime::testing::control_progress control;
     for (const bool compress : {true, false}) {
-        ASSERT_TRUE(preempt_requested());
-        bool active = true;
-        std::uint64_t ticks = 0;
-        auto observer = observe(active, ticks);
+        ASSERT_TRUE(control.start());
         std::optional<codec::result<owned_result>> result;
         std::exception_ptr exception;
         bool suspended = false;
@@ -112,13 +104,10 @@ TEST(
         } catch (...) {
             exception = std::current_exception();
         }
-        // Read by the joined observer after its suspension.
-        // NOLINTNEXTLINE(clang-analyzer-deadcode.DeadStores)
-        active = false;
-        observer.get();
+        control.stop();
         if (exception) std::rethrow_exception(exception);
         EXPECT_TRUE(suspended);
-        EXPECT_GT(ticks, 0U);
+        EXPECT_GT(control.ticks(), 0U);
         ASSERT_TRUE(result.has_value());
         ASSERT_TRUE(result->has_value());
         input = std::move((*result)->value);

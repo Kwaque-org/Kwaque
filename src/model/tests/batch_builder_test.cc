@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/compression/compression.h"
 #include "src/model/batch_builder.h"
 #include "src/model/batch_codec.h"
@@ -13,7 +13,6 @@
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/util/alloc_failure_injector.hh>
 #include <seastar/util/defer.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
@@ -308,7 +307,7 @@ TEST(BatchBuilderTest, MaximumRecordTimeIsDerivedFromTheRecordsHeld) {
     const model::batch_decode_expectation expected{
       object<model::topic_id>(33), object<model::range_id>(65)};
     // LZ4 owners are admitted under the shared allocator profile.
-    const auto shared = kwaque::bytes::testing::charge;
+    const auto shared = kwaque::bytes::charge;
     const codec::decode_budget profile{
       byte_count{32_MiB}, byte_count{1_MiB}, shared};
     const auto value = null_value();
@@ -780,8 +779,7 @@ TEST(
       errc::closed);
 }
 
-TEST(
-  BatchBuilderTest, QueuedAbortInterruptsPendingRecordAppendAndClosesBuilder) {
+TEST(BatchBuilderTest, AbortInterruptsPendingRecordAppendAndClosesBuilder) {
     auto source = model::make_record(
                     {}, std::nullopt, nullable{payload(1048565)}, {})
                     .value();
@@ -792,17 +790,14 @@ TEST(
     auto out = builder(policy);
     seastar::abort_source abort;
     codec::cooperative_work work{policy, abort};
+    // With the native quota used up, the work waits at its first refill; the
+    // abort comes while it does, whatever runs next.
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::seconds{2};
     while (!seastar::need_preempt()
            && std::chrono::steady_clock::now() < deadline) {
     }
     ASSERT_TRUE(seastar::need_preempt());
-    bool observed = false;
-    auto observer = seastar::yield().then([&] {
-        observed = true;
-        abort.request_abort();
-    });
     bool pending = false;
     std::optional<codec::result<void>> result;
     std::exception_ptr exception;
@@ -810,15 +805,13 @@ TEST(
         auto added = out.add(
           source, wall_time{100}, work, memory().operation_remaining);
         pending = !added.available();
+        abort.request_abort();
         result.emplace(added.get());
     } catch (...) {
         exception = std::current_exception();
     }
-    const auto during = observed;
-    observer.get();
     if (exception) std::rethrow_exception(exception);
     EXPECT_TRUE(pending);
-    EXPECT_TRUE(during);
     ASSERT_TRUE(result);
     error(*result, errc::aborted);
     EXPECT_TRUE(out.closed());

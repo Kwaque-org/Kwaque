@@ -6,6 +6,7 @@ kwaque_cc_library(
     name = "crc32c",
     hdrs = ["crc32c.h"],
     visibility = [
+        "//src/broker:__pkg__",
         "//src/codec/tests:__pkg__",
         "//src/metadata:__pkg__",
         "//src/metadata/tests:__pkg__",
@@ -104,6 +105,7 @@ kwaque_cc_library(
     srcs = ["limits.cc"],
     hdrs = ["limits.h"],
     visibility = [
+        "//src/broker:__pkg__",
         "//src/codec/tests:__pkg__",
         "//src/compression:__pkg__",
         "//src/compression/tests:__pkg__",
@@ -137,6 +139,7 @@ kwaque_cc_library(
     srcs = ["cooperative.cc"],
     hdrs = ["cooperative.h"],
     visibility = [
+        "//src/broker:__pkg__",
         "//src/codec/tests:__pkg__",
         "//src/compression:__pkg__",
         "//src/compression/tests:__pkg__",
