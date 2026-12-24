@@ -151,7 +151,7 @@ bazel build --config=dev //:kwaque
 bazel-bin/src/broker/kwaque --smp 1 --initialize-store
 bazel-bin/src/broker/kwaque --smp 1
 # In another shell:
-curl -s http://127.0.0.1:9644/v1/health/ready
+curl -s http://127.0.0.1:7825/v1/health/ready
 ```
 
 [Getting started](docs/getting-started.md) covers the build host and a first

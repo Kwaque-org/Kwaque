@@ -8,7 +8,7 @@ kwaque:
   admin:
     # The admin API has no authentication or TLS; keep it on loopback.
     address: "127.0.0.1"
-    port: 9644
+    port: 7825
   developer_mode: false
   # Startup refuses after this many consecutive unclean exits. Clean
   # shutdown, a configuration change, or an hour without a start resets it. A

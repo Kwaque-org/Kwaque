@@ -11,7 +11,7 @@ top-level `kwaque` mapping.
 |---|---|---|
 | `schema_version` | required | Configuration schema; this broker accepts `1` |
 | `data_directory` | `./data` | Broker state; must be absolute unless `developer_mode` is true |
-| `admin.address`, `admin.port` | `127.0.0.1`, `9644` | Numeric listener address and port |
+| `admin.address`, `admin.port` | `127.0.0.1`, `7825` | Numeric listener address and port |
 | `developer_mode` | `false` | For development hosts only; see below |
 | `storage_strict_data_init` | `false` | Require `.kwaque_data_dir` in the data directory |
 | `crash_loop_limit` | `5` | Unclean exits before startup is refused; `null` disables |

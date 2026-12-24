@@ -40,7 +40,7 @@ EXIT_DATA_DIRECTORY_IN_USE = 10
 EXIT_CRASH_LOOP = 11
 EXIT_STORE_DAMAGED = 13
 
-ADMIN_PORT = 9644
+ADMIN_PORT = 7825
 
 # The least storage.wal_file_bytes the configuration accepts.
 TEST_WAL_FILE_BYTES = 16 * 1024 * 1024

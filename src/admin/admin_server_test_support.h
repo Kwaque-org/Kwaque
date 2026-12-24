@@ -193,7 +193,7 @@ struct leased_endpoint final {
 // Returns a loopback address that no concurrent test process uses, so a
 // server never binds a port a probe released. The lease is an abstract Unix
 // socket named after the address, shared with the Python smoke harness.
-inline leased_endpoint lease_loopback_endpoint(std::uint16_t port = 9644) {
+inline leased_endpoint lease_loopback_endpoint(std::uint16_t port = 7825) {
     static std::vector<int> leases;
     constexpr unsigned octets = 254U * 256U * 254U;
     const auto start = static_cast<unsigned>(::getpid()) * 7919U;

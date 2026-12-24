@@ -101,7 +101,7 @@ kwaque_py_native_test(
     deps = [":broker_test_support"],
 )
 
-# The committed example names the one endpoint 127.0.0.1:9644, so its runs take
+# The committed example names the one endpoint 127.0.0.1:7825, so its runs take
 # the committed_admin_endpoint resource (.bazelrc) and run one at a time. Its
 # first start zero-writes the example's eight 128 MiB WAL files, which the
 # readiness wait allows 120 s for.

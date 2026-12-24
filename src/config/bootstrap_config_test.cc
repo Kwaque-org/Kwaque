@@ -65,7 +65,7 @@ TEST(BootstrapConfigTest, HasSafeDefaults) {
     EXPECT_EQ(configuration.schema_version, 1U);
     EXPECT_EQ(configuration.data_directory, "./data");
     EXPECT_EQ(configuration.admin_address, "127.0.0.1");
-    EXPECT_EQ(configuration.admin_port, 9644);
+    EXPECT_EQ(configuration.admin_port, 7825);
     EXPECT_FALSE(configuration.developer_mode);
     EXPECT_FALSE(configuration.storage_strict_data_init);
     EXPECT_EQ(configuration.crash_loop_limit, 5U);
@@ -79,7 +79,7 @@ TEST(BootstrapConfigTest, LoadsCommittedDevelopmentExample) {
     EXPECT_EQ(configuration->schema_version, 1U);
     EXPECT_EQ(configuration->data_directory, "./data");
     EXPECT_EQ(configuration->admin_address, "127.0.0.1");
-    EXPECT_EQ(configuration->admin_port, 9644);
+    EXPECT_EQ(configuration->admin_port, 7825);
     EXPECT_TRUE(configuration->developer_mode);
     EXPECT_FALSE(configuration->storage_strict_data_init);
     EXPECT_EQ(configuration->diagnostic_memory_per_shard_bytes, 536870912U);
@@ -176,12 +176,12 @@ TEST(BootstrapConfigTest, AcceptsOnlyCanonicalUntaggedIntegers) {
          {"010000",
           "0x1F",
           "0o17",
-          "+9644",
-          "\"9644\"",
-          "'9644'",
-          "!!int 9644",
+          "+7825",
+          "\"7825\"",
+          "'7825'",
+          "!!int 7825",
           "9_644",
-          "9644.0",
+          "7825.0",
           "1e3"}) {
         SCOPED_TRACE(port);
         const auto configuration = parse_bootstrap_config(
@@ -489,12 +489,12 @@ kwaque:
 
 TEST(BootstrapConfigTest, RedactsValuesUnlessExplicitlySafe) {
     constexpr std::array values{
-      config_value{"admin_port", "9644", config_visibility::safe},
+      config_value{"admin_port", "7825", config_visibility::safe},
       config_value{"future_secret", "do-not-log"},
     };
     const std::string rendered = render_config(values);
 
-    EXPECT_EQ(rendered, "admin_port=9644 future_secret=<redacted>");
+    EXPECT_EQ(rendered, "admin_port=7825 future_secret=<redacted>");
     EXPECT_EQ(rendered.find("do-not-log"), std::string::npos);
 }
 

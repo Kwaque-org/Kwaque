@@ -3,7 +3,7 @@ kwaque:
   data_directory: "./fuzz-data"
   admin:
     address: 127.0.0.1
-    port: 9644
+    port: 7825
   developer_mode: true
   storage_strict_data_init: false
   crash_loop_limit: ~

@@ -6,7 +6,7 @@ kwaque:
   data_directory: "./data"
   admin:
     address: "127.0.0.1"
-    port: 9644
+    port: 7825
   developer_mode: true
   # Cooperative workload budget for system-allocator diagnostic builds.
   # Native-allocator builds use their observed shard capacity instead. A

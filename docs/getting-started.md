@@ -37,15 +37,15 @@ A broker opens only a store `--initialize-store` made (see
 the shard's WAL files whole, about 1 GiB in `./data` at the example's sizes,
 and refuses with status 6 when its file system cannot hold them above the space
 the broker keeps free (1 %, and at least 1 GiB). The development example
-binds the administrative listener to `127.0.0.1:9644` and keeps its data in
+binds the administrative listener to `127.0.0.1:7825` and keeps its data in
 `./data`, resolved against the directory the broker starts in. In another
 shell:
 
 ```bash
-curl -s http://127.0.0.1:9644/v1/health/live
-curl -s http://127.0.0.1:9644/v1/health/ready
-curl -s http://127.0.0.1:9644/v1/version
-curl -s http://127.0.0.1:9644/metrics | head
+curl -s http://127.0.0.1:7825/v1/health/live
+curl -s http://127.0.0.1:7825/v1/health/ready
+curl -s http://127.0.0.1:7825/v1/version
+curl -s http://127.0.0.1:7825/metrics | head
 ```
 
 Stop the broker with `Ctrl+C` or `SIGTERM`; it drains readiness, stops accepting

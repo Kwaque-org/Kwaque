@@ -169,7 +169,7 @@ struct bootstrap_config final {
     std::uint32_t schema_version{bootstrap_config_schema_version};
     std::filesystem::path data_directory{"./data"};
     std::string admin_address{"127.0.0.1"};
-    std::uint16_t admin_port{9644};
+    std::uint16_t admin_port{7825};
     bool developer_mode{false};
     bool storage_strict_data_init{false};
     std::optional<std::uint32_t> crash_loop_limit{5};
