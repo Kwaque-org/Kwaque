@@ -76,7 +76,7 @@ seastar::future<segment_write_fault_target> segment_write_history(
           contract::descriptor(),
           contract::logical_origin(),
           resources,
-          contract::configuration()));
+          contract::whole_bound()));
     runtime::first_failure failed;
     segment_write_fault_target target;
     try {
@@ -275,7 +275,7 @@ seastar::future<segment_barrier_targets> segment_barrier_history(
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await storage::testing::installation_contract::bootstrap(
       files, owner, spec, resources, work, drive);
-    auto options = contract::configuration();
+    auto options = contract::whole_bound();
     options.admission.working_bytes = byte_count{1_MiB};
     auto writer = take(
       segment_writer<
@@ -290,7 +290,7 @@ seastar::future<segment_barrier_targets> segment_barrier_history(
           contract::descriptor(),
           contract::logical_origin(),
           resources,
-          options));
+          zeros_lent(options, resources)));
     runtime::first_failure failed;
     segment_barrier_targets targets;
     try {
@@ -528,7 +528,7 @@ seastar::future<std::vector<segment_seal_fault>> segment_seal_failure_history(
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await storage::testing::installation_contract::bootstrap(
       files, owner, spec, resources, work, drive);
-    auto options = contract::configuration();
+    auto options = contract::whole_bound();
     options.admission.working_bytes = byte_count{1_MiB};
     auto writer = take(
       segment_writer<
@@ -543,7 +543,7 @@ seastar::future<std::vector<segment_seal_fault>> segment_seal_failure_history(
           contract::descriptor(),
           contract::logical_origin(),
           resources,
-          options));
+          zeros_lent(options, resources)));
     const auto paths = local_paths::make(root).value();
     const local_segment_name name{
       contract::descriptor().segment.segment(),
@@ -824,7 +824,7 @@ seastar::future<segment_write_fault_target> segment_ordering_history(
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await storage::testing::installation_contract::bootstrap(
       files, owner, spec, resources, work, drive);
-    auto options = contract::configuration();
+    auto options = contract::whole_bound();
     options.admission.working_bytes = byte_count{1_MiB};
     auto description = contract::descriptor();
     description.alignment = storage::testing::alignment(4096);
@@ -841,7 +841,7 @@ seastar::future<segment_write_fault_target> segment_ordering_history(
           description,
           contract::logical_origin(),
           resources,
-          options));
+          zeros_lent(options, resources)));
     const auto paths = local_paths::make(root).value();
     const auto sc = contract::descriptor().segment;
     const auto path = take(paths.segment_file(
@@ -1282,12 +1282,19 @@ seastar::future<std::size_t> segment_crash_history(
     const auto pointer_path = take(
       paths.segment_file(0, name, local_segment_file::published));
     const auto pages_path = take(paths.object(0, name, root_ref.sequence()));
-    auto options = contract::configuration();
+    auto options = contract::whole_bound();
     options.admission.working_bytes = byte_count{1_MiB};
     crash_file_session session{files};
     auto writer = take(
       writer_type::make_new(
-        session, owner, spec, 0, description, origin, resources, options));
+        session,
+        owner,
+        spec,
+        0,
+        description,
+        origin,
+        resources,
+        zeros_lent(options, resources)));
     bool received_data = false, received_seal = false;
     auto activity = [&]() -> seastar::future<runtime::first_failure> {
         runtime::first_failure outcome;
@@ -1549,7 +1556,7 @@ seastar::future<index_history_steps> index_crash_history(
     co_await installation_contract::bootstrap(
       files, owner, spec, resources, work, drive);
     const auto description = contract::descriptor();
-    auto options = contract::configuration();
+    auto options = contract::whole_bound();
     options.maximum_groups = 2;
     options.admission.working_bytes = byte_count{1_MiB};
     options.admission.maximum_blocks = 16;
@@ -1573,7 +1580,7 @@ seastar::future<index_history_steps> index_crash_history(
         description,
         contract::logical_origin(),
         resources,
-        options));
+        zeros_lent(options, resources)));
     std::vector<complete_block_descriptor> blocks;
     blocks.reserve(2);
     bool began = false, sealed_returned = false, named_returned = false;

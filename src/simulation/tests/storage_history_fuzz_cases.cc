@@ -22,6 +22,9 @@ history_case_result exercise_history_case(std::span<const std::uint8_t> input) {
         const auto report
           = engine_history_fixture::run(history, {}, {}, true).get();
         result.lives = report.lives;
+        result.given_up = report.given_up;
+        result.refused_space = report.refused_space;
+        result.rotations = report.rotations;
         if (report.verdict != verdict::holds) {
             result.end = history_case_end::verdict;
             result.word = storage::testing::verdict_name(report.verdict);

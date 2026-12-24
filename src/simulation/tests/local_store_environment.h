@@ -1,7 +1,7 @@
 #pragma once
 
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/resource/workload_class.h"
 #include "src/runtime/fault.h"
 #include "src/runtime/file.h"
@@ -76,7 +76,7 @@ seastar::future<> with_store_environment(
         workload_budget budget{
           target->resource_manager().acquire_workload(classification),
           {.tasks = budget_tasks, .bytes = budget_bytes, .handles = 32},
-          bytes::testing::charge};
+          bytes::charge};
         co_await function(*target, budget, drive);
         BOOST_CHECK_EQUAL(
           fake_file_test_access::open_handles(target->file_system()), 0U);

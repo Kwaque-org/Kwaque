@@ -2,10 +2,11 @@
 
 #include "src/base/allocation.h"
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/resource/resource_manager.h"
 #include "src/resource/workload_class.h"
 #include "src/runtime/fault.h"
 #include "src/runtime/file.h"
+#include "src/runtime/file_error.h"
 #include "src/runtime/testing/contracts/shard_timer.h"
 #include "src/runtime/testing/reactor_tasks.h"
 #include "src/simulation/environment.h"
@@ -14,6 +15,7 @@
 #include "src/simulation/fault_schedule.h"
 #include "src/simulation/scheduler.h"
 #include "src/simulation/scheduler_driver.h"
+#include "src/storage/tests/engine_budgets.h"
 #include "src/storage/tests/local_store_contract.h"
 #include "src/storage/workload_budget.h"
 
@@ -23,6 +25,7 @@
 #include <array>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -56,7 +59,7 @@ inline constexpr environment_profile store_profile{
   .trace_entries = 32768,
   .trace_bytes = 8_MiB,
   .maximum_objects = 256,
-  .maximum_open_handles = 16,
+  .maximum_open_handles = 32,
   .maximum_pending_operations = 32,
   .maximum_pending_writes = 16};
 
@@ -72,18 +75,42 @@ struct environment_options final {
     std::optional<std::uint32_t> maximum_objects{};
     // Unset, 64 for a long run and the profile's otherwise.
     std::optional<std::uint32_t> maximum_open_handles{};
-    // Unset, the profile's: the operations and writes the device holds in
-    // flight, past which it refuses one undispatched.
+    // Unset, the profile's, and 8 reads: the operations, reads and writes the
+    // device holds in flight, past which it refuses one undispatched.
     std::optional<std::uint32_t> maximum_pending_operations{};
+    std::optional<std::uint32_t> maximum_pending_reads{};
     std::optional<std::uint32_t> maximum_pending_writes{};
     // Unset, the profile's: the memory the shard's classes divide.
     std::optional<byte_count> resource_total_memory{};
     // Unset, the profile's: the events the scheduler runs, and with a long run
     // the trace's room for them.
     std::optional<std::uint32_t> total_events{};
+    // Unset, 128 MiB for a long run and the profile's otherwise: the bytes the
+    // trace keeps of them.
+    std::optional<std::uint64_t> trace_bytes{};
+    // Unset, the fake's: the bytes the device holds.
+    std::optional<byte_count> capacity{};
     std::uint32_t native_max_length{
       static_cast<std::uint32_t>(maximum_contiguous_allocation_bytes)};
+    // The DMA memory alignment every file the device opens reports.
+    std::uint32_t memory_dma_alignment{4096};
 };
+
+// A store of a few hundred segments and a start over all of them: room for
+// their objects, files open at once, events and the trace of those events.
+inline environment_options catalog_scale_options() {
+    return {
+      .long_run = true,
+      .maximum_objects = 16384,
+      .maximum_open_handles = 1024,
+      // A stop closes every writable segment's files at once, and a cache's
+      // loads read together.
+      .maximum_pending_operations = 256,
+      .maximum_pending_reads = 64,
+      .resource_total_memory = byte_count{16_GiB},
+      .total_events = 1'000'000,
+      .trace_bytes = 768_MiB};
+}
 
 inline environment_config_values
 config_values(environment_options options, const environment_profile& profile) {
@@ -106,20 +133,22 @@ config_values(environment_options options, const environment_profile& profile) {
     values.scheduler.total_events = events;
     values.trace.entries = options.long_run ? 3U * events
                                             : profile.trace_entries;
-    values.trace.encoded_bytes = options.long_run ? 128_MiB
-                                                  : profile.trace_bytes;
+    values.trace.encoded_bytes = options.trace_bytes.value_or(
+      options.long_run ? 128_MiB : profile.trace_bytes);
     values.event_log.entries = 32;
     values.event_log.encoded_bytes = 32_KiB;
     values.file.maximum_objects = options.maximum_objects.value_or(
       profile.maximum_objects);
     values.file.maximum_open_handles = options.maximum_open_handles.value_or(
       options.long_run ? 64U : profile.maximum_open_handles);
+    if (options.capacity) values.file.logical_capacity = *options.capacity;
     values.file.native_max_length = options.native_max_length;
     values.file.maximum_pending_operations = operations;
-    values.file.maximum_pending_reads = 8;
+    values.file.maximum_pending_reads = options.maximum_pending_reads.value_or(
+      8);
     values.file.maximum_pending_writes
       = options.maximum_pending_writes.value_or(profile.maximum_pending_writes);
-    values.file.memory_dma_alignment = 4096;
+    values.file.memory_dma_alignment = options.memory_dma_alignment;
     values.network.maximum_listeners = 2;
     values.network.maximum_connection_pairs = 2;
     values.network.maximum_pending_connects = 2;
@@ -190,12 +219,15 @@ inline fault_rule fault_at(
 // simulated I/O completion.
 struct ordered_driver final {
     scheduler& events;
+    // More events than one operation takes: a start over a catalog of a
+    // thousand segments runs over a hundred thousand.
+    static constexpr unsigned most_steps = 1'000'000;
     template<typename T>
     seastar::future<T> lifecycle(seastar::future<T> waiting) const {
         for (unsigned steps = 0;; ++steps) {
             co_await runtime::testing::drain_reactor_tasks();
             if (waiting.available()) break;
-            if (steps == 100000 || events.pending_events() == 0)
+            if (steps == most_steps || events.pending_events() == 0)
                 throw simulation::testing::scheduler_liveness_error{};
             simulation::testing::scheduler_driver_detail::run_next_batch(
               events, 1);
@@ -226,17 +258,17 @@ struct one_event final {
 
 // The body's budget for appends.
 struct store_budget final {
-    std::uint32_t handles{32};
+    std::uint32_t handles{48};
     std::uint32_t tasks{128};
     byte_count bytes{32_MiB};
 };
 
-// Reserved: the body also takes a second budget, which funds what the
-// appends must not be able to starve: the control owner and whoever reclaims
-// the WAL.
-template<bool Reserved, typename Func>
-seastar::future<> with_store(
-  Func function, environment_options options = {}, store_budget limits = {}) {
+// A store of one device on a shard whose classes divide `options`' memory, and
+// the manager its body cuts budgets from. Whoever cuts one requires it
+// released.
+template<typename Func>
+seastar::future<>
+with_store_classes(Func function, environment_options options = {}) {
     auto target = take(environment::make(config(std::move(options))));
     ordered_driver drive{target->event_scheduler()};
     co_await target->start();
@@ -244,13 +276,6 @@ seastar::future<> with_store(
     runtime::testing::shard_timer timer{target->timer(), target->deadlines()};
     std::exception_ptr first;
     try {
-        workload_budget budget{
-          target->resource_manager().acquire_workload(
-            resource::workload_class::foreground_protocol),
-          {.tasks = limits.tasks,
-           .bytes = limits.bytes,
-           .handles = limits.handles},
-          bytes::testing::charge};
         auto& files = target->file_system();
         const auto root = take(runtime::file_path::make("/kwaque/store"));
         take(co_await drive.lifecycle(files.create_directories(root)));
@@ -260,36 +285,73 @@ seastar::future<> with_store(
         const auto spec = specification(root, {1, 1}, 68);
         const std::array specs{spec};
         ownership_input owner{specs};
-        if constexpr (Reserved) {
-            auto lease = target->resource_manager().acquire_workload(
-              resource::workload_class::metadata);
-            const auto share = std::min<std::uint64_t>(
-              lease.hard_budget().value(), 8_MiB);
-            workload_budget reserve{
-              std::move(lease),
-              {.tasks = 64, .bytes = byte_count{share}, .handles = 16},
-              bytes::testing::charge};
-            co_await function(
-              files, owner, spec, budget, reserve, drive, timer);
-            require(
-              reserve.snapshot().tasks == 0 && reserve.snapshot().bytes == 0,
-              "a store left its reserve charged");
-        } else {
-            co_await function(files, owner, spec, budget, drive, timer);
-        }
+        co_await function(
+          files, owner, spec, target->resource_manager(), drive, timer);
         require(
           fake_file_test_access::open_handles(target->file_system()) == 0
             && target->file_system().pending_operations() == 0,
           "a store left a file open or an operation pending");
-        require(
-          budget.snapshot().tasks == 0 && budget.snapshot().bytes == 0,
-          "a store left its budget charged");
     } catch (...) {
         first = std::current_exception();
     }
     co_await drive.lifecycle(target->stop());
     if (first) std::rethrow_exception(first);
 }
+
+// Reserved: the body also takes a second budget, which funds what the
+// appends must not be able to starve: the control owner and whoever reclaims
+// the WAL.
+template<bool Reserved, typename Func>
+seastar::future<> with_store(
+  Func function, environment_options options = {}, store_budget limits = {}) {
+    return with_store_classes(
+      [function = std::move(function), limits](
+        auto& files,
+        auto& owner,
+        const auto& spec,
+        resource::resource_manager& manager,
+        auto drive,
+        auto& timer) mutable -> seastar::future<> {
+          const auto budget = storage::testing::manager_cut(manager)(
+            resource::workload_class::foreground_protocol,
+            {.tasks = limits.tasks,
+             .bytes = limits.bytes,
+             .handles = limits.handles});
+          if constexpr (Reserved) {
+              const auto reserve = storage::testing::manager_cut(manager)(
+                resource::workload_class::metadata,
+                {.tasks = 64, .bytes = byte_count{8_MiB}, .handles = 16});
+              co_await function(
+                files, owner, spec, *budget, *reserve, drive, timer);
+              storage::testing::require_released("reserve", *reserve);
+          } else {
+              co_await function(files, owner, spec, *budget, drive, timer);
+          }
+          storage::testing::require_released("appends", *budget);
+      },
+      std::move(options));
+}
+// A store for an engine: one budget for each role an engine gives one.
+template<typename Func>
+seastar::future<> with_engine_store(
+  Func function,
+  environment_options options = {},
+  storage::testing::engine_budget_limits limits = {}) {
+    return with_store_classes(
+      [function = std::move(function), limits](
+        auto& files,
+        auto& owner,
+        const auto& spec,
+        resource::resource_manager& manager,
+        auto drive,
+        auto& timer) mutable -> seastar::future<> {
+          const storage::testing::engine_budgets budgets{manager, limits};
+          co_await function(files, owner, spec, budgets, drive, timer);
+          budgets.require_released();
+      },
+      std::move(options));
+}
+
 // The fake object a path names now; creation order is deterministic, so a later
 // environment makes the same file the same object.
 inline std::uint64_t

@@ -6,6 +6,7 @@
 #include "src/storage/tests/engine_history.h"
 #include "src/storage/tests/engine_history_contract.h"
 #include "src/storage/tests/engine_ledger.h"
+#include "src/storage/tests/local_engine_contract.h"
 #include "src/storage/tests/local_store_contract.h"
 
 #include <seastar/core/future.hh>
@@ -39,15 +40,10 @@ using verdict = storage::testing::engine_ledger::verdict;
 // fixture's store, and the engine started on it.
 seastar::future<> on_the_image(bool sealed) {
     namespace image = storage::testing::engine_fixture_contract;
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [sealed](
-        auto& files,
-        auto&,
-        auto&,
-        auto& budget,
-        auto& reserve,
-        auto drive,
-        auto& timer) -> seastar::future<> {
+        auto& files, auto&, auto&, auto& budgets, auto drive, auto& timer)
+        -> seastar::future<> {
           const std::array roots{
             take(runtime::file_path::make("/kwaque/w")),
             take(runtime::file_path::make("/kwaque/a")),
@@ -58,21 +54,15 @@ seastar::future<> on_the_image(bool sealed) {
             roots, {{{1, 2}, {1, 3}, {1, 4}}});
           ownership_input owner{devices};
           co_await image::started_on_the_image<simulation::monotonic_clock>(
-            files, owner, devices, budget, reserve, drive, timer, sealed);
+            files, owner, devices, budgets, drive, timer, sealed);
       });
 }
 // The image with one data device lost, then back.
 SEASTAR_TEST_CASE(engine_fixture_fake_lost_device_set_aside) {
     namespace image = storage::testing::engine_fixture_contract;
-    co_await with_reserved_store(
-      [](
-        auto& files,
-        auto&,
-        auto&,
-        auto& budget,
-        auto& reserve,
-        auto drive,
-        auto& timer) -> seastar::future<> {
+    co_await with_engine_store(
+      [](auto& files, auto&, auto&, auto& budgets, auto drive, auto& timer)
+        -> seastar::future<> {
           const std::array roots{
             take(runtime::file_path::make("/kwaque/w")),
             take(runtime::file_path::make("/kwaque/a")),
@@ -83,7 +73,7 @@ SEASTAR_TEST_CASE(engine_fixture_fake_lost_device_set_aside) {
             roots, {{{1, 2}, {1, 3}, {1, 4}}});
           ownership_input owner{devices};
           co_await image::lost_device_set_aside<simulation::monotonic_clock>(
-            files, owner, devices, budget, reserve, drive, timer);
+            files, owner, devices, budgets, drive, timer);
       });
 }
 // Three devices of their own beside the fixture's store, as the image is laid
@@ -96,15 +86,9 @@ seastar::future<> on_three_devices(
   std::vector<fault_rule> faults = {},
   fake_failed_flush failed_flush = fake_failed_flush::retain) {
     namespace image = storage::testing::engine_fixture_contract;
-    co_await with_store<true>(
-      [&body](
-        auto& files,
-        auto&,
-        auto&,
-        auto& budget,
-        auto& reserve,
-        auto drive,
-        auto& timer) -> seastar::future<> {
+    co_await with_engine_store(
+      [&body](auto& files, auto&, auto&, auto& budgets, auto drive, auto& timer)
+        -> seastar::future<> {
           const std::array roots{
             take(runtime::file_path::make("/kwaque/w")),
             take(runtime::file_path::make("/kwaque/a")),
@@ -118,7 +102,7 @@ seastar::future<> on_three_devices(
           const auto devices = image::devices(
             roots, {{{1, 2}, {1, 3}, {1, 4}}});
           ownership_input owner{devices};
-          co_await body(files, owner, devices, budget, reserve, drive, timer);
+          co_await body(files, owner, devices, budgets, drive, timer);
       },
       {.faults = std::move(faults),
        .long_run = long_run,
@@ -166,15 +150,9 @@ struct flush_target final {
 // started on it twice.
 seastar::future<> materialized_on_the_image() {
     namespace image = storage::testing::engine_fixture_contract;
-    co_await with_reserved_store(
-      [](
-        auto& files,
-        auto&,
-        auto&,
-        auto& budget,
-        auto& reserve,
-        auto drive,
-        auto& timer) -> seastar::future<> {
+    co_await with_engine_store(
+      [](auto& files, auto&, auto&, auto& budgets, auto drive, auto& timer)
+        -> seastar::future<> {
           const std::array roots{
             take(runtime::file_path::make("/kwaque/w")),
             take(runtime::file_path::make("/kwaque/a")),
@@ -186,7 +164,7 @@ seastar::future<> materialized_on_the_image() {
           ownership_input owner{devices};
           co_await image::materialized_on_the_image<
             simulation::monotonic_clock>(
-            files, owner, devices, budget, reserve, drive, timer);
+            files, owner, devices, budgets, drive, timer);
       });
 }
 } // namespace
@@ -201,9 +179,18 @@ SEASTAR_TEST_CASE(engine_history_fake_the_store_is_the_same_on_every_build) {
         left = image(files);
         stored = stored_files(files);
     };
+    // A WAL that keeps no file beside its head: which of those a rotation
+    // takes, and when a sample makes one again, follow the order of the tasks.
+    storage::testing::engine_history_contract::history_settings settings;
+    settings.engine.wal
+      = storage::testing::local_engine_contract::configuration().wal;
     const auto report
       = co_await simulation::testing::engine_history_fixture::run(
-        storage::testing::whole_life_history(), {}, std::move(looked));
+        storage::testing::whole_life_history(),
+        {},
+        std::move(looked),
+        false,
+        settings);
     BOOST_REQUIRE_MESSAGE(
       report.verdict == verdict::holds,
       "the uncut history: verdict " << static_cast<unsigned>(report.verdict)
@@ -217,7 +204,7 @@ SEASTAR_TEST_CASE(engine_history_fake_the_store_is_the_same_on_every_build) {
     }
     BOOST_TEST_MESSAGE("the store's files:" << listing.str());
     BOOST_CHECK_MESSAGE(
-      left == UINT64_C(0x388d5782d14418a5),
+      left == UINT64_C(0x501a2b06710165bb),
       "the store's digest is 0x" << std::hex << left << std::dec
                                  << "; its files:" << listing.str());
 }
@@ -246,6 +233,16 @@ SEASTAR_TEST_CASE(engine_fixture_fake_removal_beside_lost_device) {
         return storage::testing::engine_fixture_contract::
           removal_beside_lost_device<simulation::monotonic_clock>(shared...);
     });
+}
+
+// The image opened without one of its data devices, which the start is told of.
+SEASTAR_TEST_CASE(engine_fixture_fake_opened_without_a_device) {
+    co_await on_three_devices(
+      [](auto&&... shared) {
+          return storage::testing::engine_fixture_contract::
+            opened_without_a_device<simulation::monotonic_clock>(shared...);
+      },
+      true);
 }
 
 // The image with segment B's device lost, and the WAL held at its retained
@@ -297,8 +294,7 @@ seastar::future<> read_failed_at_start(
             auto& files,
             auto& owner,
             auto& devices,
-            auto& budget,
-            auto& reserve,
+            auto& budgets,
             auto drive,
             auto& timer) -> seastar::future<> {
               co_await image::read_failure_sets_device_aside<
@@ -306,8 +302,7 @@ seastar::future<> read_failed_at_start(
                 files,
                 owner,
                 devices,
-                budget,
-                reserve,
+                budgets,
                 drive,
                 timer,
                 which,
@@ -363,8 +358,7 @@ seastar::future<> wal_read_failed_at_start() {
             auto& files,
             auto& owner,
             auto& devices,
-            auto& budget,
-            auto& reserve,
+            auto& budgets,
             auto drive,
             auto& timer) -> seastar::future<> {
               co_await image::wal_read_failure_fails_start<
@@ -372,8 +366,7 @@ seastar::future<> wal_read_failed_at_start() {
                 files,
                 owner,
                 devices,
-                budget,
-                reserve,
+                budgets,
                 drive,
                 timer,
                 [&files, found, armed](
@@ -438,8 +431,7 @@ seastar::future<> streamed_wal_read_failed_at_start() {
             auto& files,
             auto& owner,
             auto& devices,
-            auto& budget,
-            auto& reserve,
+            auto& budgets,
             auto drive,
             auto& timer) -> seastar::future<> {
               if (!armed) {
@@ -465,8 +457,7 @@ seastar::future<> streamed_wal_read_failed_at_start() {
                 files,
                 owner,
                 devices,
-                budget,
-                reserve,
+                budgets,
                 drive,
                 timer,
                 crash_and_stop(files, drive),
@@ -550,8 +541,7 @@ seastar::future<> data_device_failed_at_start(
             auto& files,
             auto& owner,
             auto& devices,
-            auto& budget,
-            auto& reserve,
+            auto& budgets,
             auto drive,
             auto& timer) -> seastar::future<> {
               const auto crash = crash_and_stop(files, drive);
@@ -561,8 +551,7 @@ seastar::future<> data_device_failed_at_start(
                   files,
                   owner,
                   devices,
-                  budget,
-                  reserve,
+                  budgets,
                   drive,
                   timer,
                   deciding,

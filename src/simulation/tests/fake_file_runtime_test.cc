@@ -113,7 +113,8 @@ fault_rule rule(
   builtin_fault_point point,
   std::uint64_t first,
   std::uint64_t last,
-  fault_decision decision) {
+  fault_decision decision,
+  std::optional<kwaque::runtime::fault_object_key> object) {
     auto rule_id = fault_rule_id::make(id);
     auto first_occurrence = fault_occurrence::make(first);
     auto last_occurrence = fault_occurrence::make(last);
@@ -123,7 +124,7 @@ fault_rule rule(
     auto result = fault_rule::make(
       *rule_id,
       point,
-      std::nullopt,
+      object,
       *first_occurrence,
       *last_occurrence,
       first == last ? fault_selector::once() : fault_selector::bounded_range(),
@@ -172,7 +173,8 @@ fault_rule rule(const storage_fault_rule& source) {
         : builtin_fault_point::file_write,
       source.first,
       source.last,
-      decision);
+      decision,
+      std::nullopt);
 }
 
 struct fixture final {
@@ -254,7 +256,8 @@ seastar::future<partial_resize_observation> run_partial_resize_case(
       builtin_fault_point::file_truncate,
       selected_occurrence,
       selected_occurrence,
-      decision));
+      decision,
+      std::nullopt));
     fake_file_system_config config;
     config.logical_capacity = kwaque::byte_count{capacity};
     fixture environment{std::move(rules), config};
@@ -913,7 +916,12 @@ SEASTAR_TEST_CASE(fake_pending_byte_limit_rejects_without_coordinate_growth) {
 SEASTAR_TEST_CASE(fake_metadata_fault_is_applied_before_open_effect) {
     seastar::chunked_vector<fault_rule> rules;
     rules.push_back(rule(
-      31, builtin_fault_point::file_open, 1, 1, fault_decision::make_error()));
+      31,
+      builtin_fault_point::file_open,
+      1,
+      1,
+      fault_decision::make_error(),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto creating = environment.files->create_directories(path("/kwaque/data"));
     co_await pump_until(environment.events, creating);
@@ -941,7 +949,8 @@ SEASTAR_TEST_CASE(fake_drop_completion_remains_bounded_and_parked) {
       builtin_fault_point::file_exists,
       1,
       1,
-      fault_decision::make_drop_completion()));
+      fault_decision::make_drop_completion(),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto waiting = environment.files->exists(path("/kwaque/missing"));
     BOOST_CHECK(!waiting.available());
@@ -976,7 +985,8 @@ SEASTAR_TEST_CASE(fake_delayed_writes_follow_scheduler_completion_order) {
       builtin_fault_point::file_write,
       1,
       1,
-      fault_decision::make_delay(kwaque::runtime::monotonic_duration{50})));
+      fault_decision::make_delay(kwaque::runtime::monotonic_duration{50}),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto creating = environment.files->create_directories(path("/kwaque/data"));
     co_await pump_until(environment.events, creating);
@@ -1035,13 +1045,15 @@ SEASTAR_TEST_CASE(fake_read_corruption_and_misdirection_are_range_exact) {
       builtin_fault_point::file_read,
       1,
       1,
-      fault_decision::make_corrupt()));
+      fault_decision::make_corrupt(),
+      std::nullopt));
     rules.push_back(rule(
       41,
       builtin_fault_point::file_read,
       2,
       2,
-      fault_decision::make_misdirect()));
+      fault_decision::make_misdirect(),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto creating = environment.files->create_directories(path("/kwaque/data"));
     co_await pump_until(environment.events, creating);
@@ -1094,13 +1106,15 @@ SEASTAR_TEST_CASE(fake_write_misdirection_targets_a_disjoint_same_inode_range) {
       builtin_fault_point::file_write,
       1,
       1,
-      fault_decision::make_misdirect()));
+      fault_decision::make_misdirect(),
+      std::nullopt));
     rules.push_back(rule(
       42,
       builtin_fault_point::file_write,
       2,
       2,
-      fault_decision::make_misdirect()));
+      fault_decision::make_misdirect(),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto creating = environment.files->create_directories(path("/kwaque/data"));
     co_await pump_until(environment.events, creating);
@@ -1160,7 +1174,8 @@ SEASTAR_TEST_CASE(fake_short_read_reports_the_native_prefix_and_eof) {
       builtin_fault_point::file_read,
       1,
       1,
-      fault_decision::make_short_operation(kwaque::byte_count{4'096})));
+      fault_decision::make_short_operation(kwaque::byte_count{4'096}),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto creating = environment.files->create_directories(path("/kwaque/data"));
     co_await pump_until(environment.events, creating);
@@ -1199,7 +1214,8 @@ SEASTAR_TEST_CASE(fake_short_write_recovers_through_the_runtime_owner) {
       builtin_fault_point::file_write,
       1,
       1,
-      fault_decision::make_short_operation(kwaque::byte_count{4'096})));
+      fault_decision::make_short_operation(kwaque::byte_count{4'096}),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto creating = environment.files->create_directories(path("/kwaque/data"));
     co_await pump_until(environment.events, creating);
@@ -1233,6 +1249,60 @@ SEASTAR_TEST_CASE(fake_short_write_recovers_through_the_runtime_owner) {
     co_return;
 }
 
+// What a short write left is copied, once more than the layout of a device that
+// never needs it counts, only where the memory alignment asks for it.
+SEASTAR_TEST_CASE(fake_short_write_is_copied_where_the_layout_counts_it) {
+#if defined(SEASTAR_DEFAULT_ALLOCATOR)
+    BOOST_TEST_MESSAGE(
+      "what is staged needs the native allocator's statistics");
+    co_return;
+#else
+    constexpr std::size_t bytes = 64_KiB;
+    // The first run makes what every later one finds made.
+    std::uint64_t copied_nothing = 0;
+    for (const std::uint32_t memory : {4'096U, 4'096U, 8'192U}) {
+        seastar::chunked_vector<fault_rule> rules;
+        rules.push_back(rule(
+          10,
+          builtin_fault_point::file_write,
+          1,
+          1,
+          fault_decision::make_short_operation(kwaque::byte_count{4'096}),
+          std::nullopt));
+        fixture environment{
+          std::move(rules),
+          fake_file_system_config{.memory_dma_alignment = memory}};
+        auto creating = environment.files->create_directories(
+          path("/kwaque/data"));
+        co_await pump_until(environment.events, creating);
+        co_await require_ready_success(creating);
+        auto opening = environment.files->open(
+          path("/kwaque/data/file"),
+          {.access = kwaque::runtime::file_access::read_write, .create = true});
+        co_await pump_until(environment.events, opening);
+        auto opened = co_await std::move(opening);
+        BOOST_REQUIRE(opened.has_value());
+        auto file = std::move(*opened);
+        const auto layout = file.geometry().value().write_buffers(
+          {}, kwaque::byte_count{bytes});
+        auto data = payload(std::string(bytes, 's'));
+        const auto before = seastar::memory::stats().mallocs();
+        auto writing = file.write({}, std::move(data));
+        co_await pump_until(environment.events, writing);
+        const auto made = seastar::memory::stats().mallocs() - before;
+        co_await require_ready_success(writing);
+        auto closing = file.close();
+        co_await pump_until(environment.events, closing);
+        co_await require_ready_success(closing);
+        BOOST_CHECK_EQUAL(layout.allocations, memory == 4'096U ? 1U : 2U);
+        if (memory == 4'096U)
+            copied_nothing = made;
+        else
+            BOOST_CHECK_EQUAL(made, copied_nothing + 1);
+    }
+#endif
+}
+
 SEASTAR_TEST_CASE(fake_zero_write_fails_without_changing_bytes_or_eof) {
     seastar::chunked_vector<fault_rule> rules;
     rules.push_back(rule(
@@ -1240,7 +1310,8 @@ SEASTAR_TEST_CASE(fake_zero_write_fails_without_changing_bytes_or_eof) {
       builtin_fault_point::file_write,
       2,
       2,
-      fault_decision::make_short_operation(kwaque::byte_count{})));
+      fault_decision::make_short_operation(kwaque::byte_count{}),
+      std::nullopt));
     fixture environment{std::move(rules)};
     fake_file_driver drive{&environment.events};
     const auto created = co_await drive(
@@ -1334,7 +1405,8 @@ SEASTAR_TEST_CASE(fake_corrupt_write_does_not_mutate_caller_input) {
       builtin_fault_point::file_write,
       1,
       1,
-      fault_decision::make_corrupt()));
+      fault_decision::make_corrupt(),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto creating = environment.files->create_directories(path("/kwaque/data"));
     co_await pump_until(environment.events, creating);
@@ -1377,7 +1449,8 @@ SEASTAR_TEST_CASE(fake_torn_write_reports_full_transfer_but_applies_a_prefix) {
       builtin_fault_point::file_write,
       1,
       1,
-      fault_decision::make_torn_write()));
+      fault_decision::make_torn_write(),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto creating = environment.files->create_directories(path("/kwaque/data"));
     co_await pump_until(environment.events, creating);
@@ -1439,7 +1512,8 @@ SEASTAR_TEST_CASE(fake_partial_resize_applies_to_unaligned_write_finalization) {
       builtin_fault_point::file_truncate,
       1,
       1,
-      fault_decision::make_partial_resize()));
+      fault_decision::make_partial_resize(),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto creating = environment.files->create_directories(path("/kwaque/data"));
     co_await pump_until(environment.events, creating);
@@ -1548,7 +1622,8 @@ SEASTAR_TEST_CASE(fake_partial_resize_obeys_the_flush_crash_boundary) {
       builtin_fault_point::file_truncate,
       2,
       3,
-      fault_decision::make_partial_resize()));
+      fault_decision::make_partial_resize(),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto creating = environment.files->create_directories(path("/kwaque/data"));
     co_await pump_until(environment.events, creating);
@@ -1675,13 +1750,15 @@ SEASTAR_TEST_CASE(fake_crash_cancels_pending_operations_in_operation_id_order) {
       builtin_fault_point::file_exists,
       1,
       1,
-      fault_decision::make_delay(kwaque::runtime::monotonic_duration{40})));
+      fault_decision::make_delay(kwaque::runtime::monotonic_duration{40}),
+      std::nullopt));
     rules.push_back(rule(
       71,
       builtin_fault_point::file_exists,
       2,
       2,
-      fault_decision::make_delay(kwaque::runtime::monotonic_duration{50})));
+      fault_decision::make_delay(kwaque::runtime::monotonic_duration{50}),
+      std::nullopt));
     fixture environment{std::move(rules)};
 
     auto first = environment.files->exists(path("/kwaque/first"));
@@ -1782,7 +1859,12 @@ SEASTAR_TEST_CASE(fake_crash_fences_new_admission_until_power_on) {
 SEASTAR_TEST_CASE(fake_crash_restores_only_completed_durable_boundaries) {
     seastar::chunked_vector<fault_rule> rules;
     rules.push_back(rule(
-      72, builtin_fault_point::file_write, 3, 3, fault_decision::make_crash()));
+      72,
+      builtin_fault_point::file_write,
+      3,
+      3,
+      fault_decision::make_crash(),
+      std::nullopt));
     fixture environment{std::move(rules)};
 
     auto creating = environment.files->create_directories(path("/kwaque/data"));
@@ -1975,7 +2057,8 @@ SEASTAR_TEST_CASE(
       builtin_fault_point::file_read,
       1,
       2,
-      fault_decision::make_delay(kwaque::runtime::monotonic_duration{50})));
+      fault_decision::make_delay(kwaque::runtime::monotonic_duration{50}),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto creating = environment.files->create_directories(path("/kwaque/data"));
     co_await pump_until(environment.events, creating);
@@ -2076,13 +2159,15 @@ SEASTAR_TEST_CASE(fake_read_and_write_iops_limits_are_independent) {
       builtin_fault_point::file_read,
       1,
       1,
-      fault_decision::make_delay(kwaque::runtime::monotonic_duration{50})));
+      fault_decision::make_delay(kwaque::runtime::monotonic_duration{50}),
+      std::nullopt));
     rules.push_back(rule(
       75,
       builtin_fault_point::file_write,
       2,
       2,
-      fault_decision::make_delay(kwaque::runtime::monotonic_duration{50})));
+      fault_decision::make_delay(kwaque::runtime::monotonic_duration{50}),
+      std::nullopt));
     fake_file_system_config config;
     config.maximum_pending_operations = 4;
     config.maximum_pending_reads = 1;
@@ -2620,7 +2705,8 @@ SEASTAR_TEST_CASE(fake_dropped_open_retains_native_owner_until_stop_or_crash) {
               builtin_fault_point::file_open,
               1,
               1,
-              fault_decision::make_drop_completion()));
+              fault_decision::make_drop_completion(),
+              std::nullopt));
             fake_file_system_config config;
             config.maximum_open_handles = 1;
             fixture environment{std::move(rules), config};
@@ -2781,7 +2867,8 @@ seastar::future<> exercise_dropped_open_cleanup(
       builtin_fault_point::file_open,
       1,
       1,
-      fault_decision::make_drop_completion()));
+      fault_decision::make_drop_completion(),
+      std::nullopt));
     auto faults
       = fault_schedule::make(events, trace, seed, std::move(rules)).value();
     auto files = fake_file_system::make({}, events, *faults).value();
@@ -2857,7 +2944,8 @@ SEASTAR_TEST_CASE(fake_partial_resize_apply_uses_only_prepared_storage) {
       builtin_fault_point::file_truncate,
       1,
       1,
-      fault_decision::make_partial_resize()));
+      fault_decision::make_partial_resize(),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto creating = environment.files->create_directories(path("/kwaque/data"));
     co_await pump_until(environment.events, creating);
@@ -3076,7 +3164,8 @@ SEASTAR_TEST_CASE(
       builtin_fault_point::filesystem_space,
       1,
       1,
-      fault_decision::make_drop_completion()));
+      fault_decision::make_drop_completion(),
+      std::nullopt));
     fixture environment{std::move(rules)};
     auto sampling = environment.files->space(path("/kwaque"));
     BOOST_REQUIRE(environment.events.advance_to_next().has_value());
@@ -3161,7 +3250,8 @@ SEASTAR_TEST_CASE(fake_failed_write_zeroes_fences_later_mutations) {
       builtin_fault_point::file_truncate,
       1,
       1,
-      fault_decision::make_error()));
+      fault_decision::make_error(),
+      std::nullopt));
     fake_file_system_config config;
     config.write_zeroes = true;
     fixture test{std::move(rules), config};
@@ -3191,6 +3281,100 @@ SEASTAR_TEST_CASE(fake_failed_write_zeroes_fences_later_mutations) {
     const auto closed = co_await std::move(closing);
     BOOST_REQUIRE(!closed.has_value());
     BOOST_CHECK(closed.error().code() == zeroed.error().code());
+}
+
+// A call the schedule refuses for want of descriptors.
+struct refused_by_the_schedule final {
+    template<typename Call>
+    auto operator()(Call call) const {
+        return call();
+    }
+};
+
+SEASTAR_TEST_CASE(fake_file_system_runs_shared_descriptor_clock) {
+    const auto failed = [](kwaque::runtime::file_failure_detail detail) {
+        auto made = fault_decision::make_file_failure(
+          kwaque::runtime::fault_action::file_failure_before_effect, detail);
+        BOOST_REQUIRE(made.has_value());
+        return *made;
+    };
+    constexpr auto shortage
+      = kwaque::runtime::file_failure_detail::descriptor_limit;
+    seastar::chunked_vector<fault_rule> rules;
+    rules.push_back(rule(
+      130,
+      builtin_fault_point::file_open,
+      1,
+      2,
+      failed(shortage),
+      std::nullopt));
+    // The contract's own directory, the first made: another object's first
+    // listing, the absent one's, would be refused too.
+    rules.push_back(rule(
+      131,
+      builtin_fault_point::file_list,
+      1,
+      1,
+      failed(shortage),
+      kwaque::runtime::fault_object_key::from_u64(2)));
+    rules.push_back(rule(
+      132,
+      builtin_fault_point::directory_sync,
+      1,
+      1,
+      failed(shortage),
+      std::nullopt));
+    rules.push_back(rule(
+      133,
+      builtin_fault_point::directory_sync,
+      3,
+      3,
+      failed(shortage),
+      std::nullopt));
+    rules.push_back(rule(
+      134,
+      builtin_fault_point::directory_sync,
+      4,
+      4,
+      failed(kwaque::runtime::file_failure_detail::device_io),
+      std::nullopt));
+    rules.push_back(rule(
+      135,
+      builtin_fault_point::directory_cursor_open,
+      1,
+      1,
+      failed(shortage),
+      std::nullopt));
+    fixture test{std::move(rules)};
+    const fake_file_driver drive{&test.events};
+    co_await kwaque::runtime::testing::run_descriptor_clock_contract(
+      *test.files,
+      path("/kwaque/descriptors"),
+      drive,
+      refused_by_the_schedule{});
+    // A sync the device fails opened its directory first, as a native one
+    // does. Each directory counts its own syncs: the first and the third are
+    // refused for want of descriptors, the second is made, and the fourth
+    // fails the device.
+    struct expected_sync final {
+        std::optional<kwaque::runtime::file_failure_detail> refused;
+        bool short_after;
+    };
+    for (const auto& [refused, short_after] :
+         {expected_sync{shortage, true},
+          expected_sync{std::nullopt, false},
+          expected_sync{shortage, true},
+          expected_sync{
+            kwaque::runtime::file_failure_detail::device_io, false}}) {
+        const auto synced = co_await drive(
+          test.files->sync_directory(path("/kwaque")));
+        BOOST_CHECK_EQUAL(synced.has_value(), !refused.has_value());
+        if (!synced && refused)
+            BOOST_CHECK(
+              kwaque::runtime::file_detail(synced.error()) == *refused);
+        BOOST_CHECK_EQUAL(
+          test.files->descriptor_short_since().has_value(), short_after);
+    }
 }
 
 SEASTAR_TEST_CASE(fake_file_system_runs_shared_capability_contract) {
@@ -3244,7 +3428,8 @@ SEASTAR_TEST_CASE(fake_directory_close_joins_pending_next_after_move) {
       builtin_fault_point::directory_cursor_next,
       1,
       1,
-      fault_decision::make_delay(kwaque::runtime::monotonic_duration{50})));
+      fault_decision::make_delay(kwaque::runtime::monotonic_duration{50}),
+      std::nullopt));
     fixture test{std::move(rules)};
     add_cursor_file(test, "owned");
     co_await with_fake_directory(test, [&](auto& cursor) -> seastar::future<> {
@@ -3349,7 +3534,8 @@ SEASTAR_TEST_CASE(fake_directory_lost_next_completion_stays_owned_until_stop) {
       builtin_fault_point::directory_cursor_next,
       1,
       1,
-      fault_decision::make_drop_completion()));
+      fault_decision::make_drop_completion(),
+      std::nullopt));
     fixture test{std::move(rules)};
     co_await with_fake_directory(test, [&](auto& cursor) -> seastar::future<> {
         auto pending = cursor.next({});
@@ -3378,7 +3564,8 @@ SEASTAR_TEST_CASE(fake_directory_open_and_next_faults_release_ownership) {
           builtin_fault_point::directory_cursor_next,
           builtin_fault_point::directory_cursor_close}) {
         seastar::chunked_vector<fault_rule> rules;
-        rules.push_back(rule(1, point, 1, 1, fault_decision::make_error()));
+        rules.push_back(
+          rule(1, point, 1, 1, fault_decision::make_error(), std::nullopt));
         fixture test{std::move(rules)};
         fake_file_driver drive{&test.events};
         auto opened = co_await drive(
@@ -3473,7 +3660,8 @@ SEASTAR_TEST_CASE(
       builtin_fault_point::directory_cursor_open,
       1,
       1,
-      fault_decision::make_drop_completion()));
+      fault_decision::make_drop_completion(),
+      std::nullopt));
     fixture test{std::move(rules)};
     auto opening = test.files->open_directory(path("/kwaque"));
     BOOST_REQUIRE(test.events.advance_to_next().has_value());
@@ -3503,7 +3691,8 @@ SEASTAR_TEST_CASE(
           2,
           mode == 2
             ? fault_decision::make_drop_completion()
-            : fault_decision::make_delay(runtime::monotonic_duration{50})));
+            : fault_decision::make_delay(runtime::monotonic_duration{50}),
+          std::nullopt));
         fixture environment{
           std::move(rules),
           fake_file_system_config{

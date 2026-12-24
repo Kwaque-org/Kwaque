@@ -7,26 +7,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bazel.fuzz_test_wrapper import normalized_environment
+from bazel.native_test_environment import normalized_environment, resolve_runfile
 
 # Each child starts a fresh native reactor; leave room for loaded CI runners.
 # The Bazel target separately bounds the complete replay matrix.
 PROCESS_TIMEOUT_SECONDS = 120
 
 
-def runfile(path: str) -> Path:
-    root = Path(os.environ["RUNFILES_DIR"])
-    workspace = os.environ.get("TEST_WORKSPACE", "_main")
-    candidate = root / workspace / path
-    if candidate.exists():
-        return candidate.resolve()
-    return (root / path).resolve()
-
-
 class FuzzReproductionTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.replay = runfile("src/simulation/tests/fuzz_replay")
-        self.canary = runfile("src/simulation/tests/fuzz_semantic_canary")
+        self.replay = resolve_runfile("src/simulation/tests/fuzz_replay")
+        self.canary = resolve_runfile("src/simulation/tests/fuzz_semantic_canary")
         self.environment = normalized_environment()
         self.artifacts = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
         self.artifacts.mkdir(parents=True, exist_ok=True)

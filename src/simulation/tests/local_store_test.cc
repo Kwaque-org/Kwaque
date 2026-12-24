@@ -1,4 +1,8 @@
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
+#include "src/runtime/fault.h"
+#include "src/runtime/file.h"
+#include "src/runtime/file_error.h"
 #include "src/simulation/environment.h"
 #include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/scheduler_driver.h"
@@ -7,12 +11,21 @@
 #include "src/storage/tests/local_qualification_contract.h"
 #include "src/storage/tests/local_reader_contract.h"
 #include "src/storage/tests/local_store_contract.h"
+#include "src/storage/tests/local_store_walks.h"
 
+#include <seastar/core/abort_source.hh>
+#include <seastar/core/future.hh>
 #include <seastar/testing/test_case.hh>
 
 #include <boost/test/unit_test.hpp>
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace kwaque;
@@ -101,6 +114,169 @@ SEASTAR_TEST_CASE(local_store_fake_bootstrap_and_control) {
       });
 }
 
+SEASTAR_TEST_CASE(local_store_fake_found_identity) {
+    co_await with_store_environment(
+      config(), [](auto& env, auto& budget, auto drive) -> seastar::future<> {
+          const auto root = take(runtime::file_path::make("/kwaque/store"));
+          const auto spare = take(runtime::file_path::make("/kwaque/spare"));
+          take(
+            co_await drive.lifecycle(
+              env.file_system().create_directories(root)));
+          take(
+            co_await drive.lifecycle(
+              env.file_system().create_directories(spare)));
+          stabilize(
+            env.file_system(), take(runtime::file_path::make("/kwaque")));
+          auto spec = specification(root, {1, 1});
+          spec.broker_entries = {
+            take(runtime::file_name::make("crash_reports")),
+            take(runtime::file_name::make(".kwaque-crash-loop"))};
+          const std::array specs{spec};
+          ownership_input owner{specs};
+          co_await storage::testing::store_contract::found_identity(
+            env.file_system(), owner, spec, spare, budget, drive);
+      });
+}
+
+namespace {
+// One initialization of a two-device store, cut after `cut` boundaries (run
+// whole when none), then a crash; a re-run reads every identity as found and
+// keeps it, minting only where nothing is found, as the broker's does, and
+// must finish. Returns the boundaries a whole run crosses.
+seastar::future<std::size_t> initialization_history(
+  environment& env,
+  workload_budget& budget,
+  simulation::testing::scheduler_driver drive,
+  std::optional<std::size_t> cut) {
+    auto& files = env.file_system();
+    const auto root_a = take(runtime::file_path::make("/kwaque/a"));
+    const auto root_b = take(runtime::file_path::make("/kwaque/b"));
+    take(co_await drive.lifecycle(files.create_directories(root_a)));
+    take(co_await drive.lifecycle(files.create_directories(root_b)));
+    stabilize(files, take(runtime::file_path::make("/kwaque")));
+    const std::array first{
+      specification(root_a, {1, 1}, 0x33, local_device_role::all, 1),
+      specification(root_b, {1, 2}, 0x44, local_device_role::data, 1)};
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    std::size_t steps = 0;
+    {
+        ownership_input owner{first};
+        auto pending = initialize_local_stores(
+          files,
+          owner,
+          std::span<const local_device_spec>{first},
+          {local_store_intent::create_or_resume},
+          budget,
+          limits(),
+          work,
+          storage::testing::local_walks_here{});
+        history_boundary boundary = history_boundary::stepped;
+        while ((!cut || steps < *cut) && steps < 4096) {
+            boundary = co_await history_step(env.event_scheduler(), pending);
+            if (boundary != history_boundary::stepped) break;
+            ++steps;
+        }
+        require(steps < 4096, "an initialization exceeded its event bound");
+        take(co_await drive.lifecycle(files.crash()));
+        static_cast<void>(co_await drive.lifecycle(std::move(pending)));
+        files.power_on();
+    }
+    std::array again = first;
+    std::optional<local_store_context> anchor;
+    std::array<bool, 2> found{};
+    for (std::size_t index = 0; index != first.size(); ++index) {
+        const auto read = take(
+          co_await drive.lifecycle(find_local_identity(
+            files, first[index].root, budget, limits(), work)));
+        if (!read) continue;
+        require(
+          read->owner == first[index].owner
+            && read->identity == first[index].identity,
+          "a cut initialization left an identity it was not writing");
+        found[index] = true;
+        anchor = read->owner;
+    }
+    // Nothing found keeps nothing: a fresh store is minted whole.
+    const auto cluster = anchor ? anchor->cluster()
+                                : identity<model::cluster_id>(0x55);
+    const auto broker = anchor ? anchor->broker()
+                               : identity<model::broker_id>(0x66);
+    for (std::size_t index = 0; index != again.size(); ++index) {
+        const auto device = found[index]
+                              ? first[index].owner.device()
+                              : identity<device_store_id>(
+                                  static_cast<std::uint8_t>(0x77 + index));
+        again[index].owner = local_store_context::make(
+                               cluster, broker, device, local_store_shard)
+                               .value();
+    }
+    {
+        ownership_input owner{again};
+        auto finished = co_await drive.lifecycle(initialize_local_stores(
+          files,
+          owner,
+          std::span<const local_device_spec>{again},
+          {local_store_intent::create_or_resume},
+          budget,
+          limits(),
+          work,
+          storage::testing::local_walks_here{}));
+        take(finished.failure.outcome());
+        auto opened = co_await drive.lifecycle(initialize_local_stores(
+          files,
+          owner,
+          std::span<const local_device_spec>{again},
+          {local_store_intent::must_exist},
+          budget,
+          limits(),
+          work,
+          storage::testing::local_walks_here{}));
+        take(opened.failure.outcome());
+    }
+    for (std::size_t index = 0; index != again.size(); ++index) {
+        const auto read = take(
+          co_await drive.lifecycle(find_local_identity(
+            files, again[index].root, budget, limits(), work)));
+        require(
+          read && read->owner == again[index].owner,
+          "a finished initialization did not keep the identities it found");
+    }
+    storage::testing::qualification_contract::released(budget);
+    co_return steps;
+}
+} // namespace
+
+// An initialization cut at every boundary, under each choice of what a crash
+// keeps, is finished by a re-run with the IDs it finds.
+SEASTAR_TEST_CASE(
+  local_store_initialization_cut_anywhere_finishes_with_its_ids) {
+    for (unsigned mask = 0; mask != 8; ++mask) {
+        const fake_crash_policy policy{
+          .data_percent = static_cast<std::uint8_t>((mask & 1U) ? 100 : 0),
+          .namespace_percent = static_cast<std::uint8_t>((mask & 2U) ? 100 : 0),
+          .eof_percent = static_cast<std::uint8_t>((mask & 4U) ? 100 : 0)};
+        std::size_t count = 0;
+        co_await with_store_environment(
+          config({.crash = policy}),
+          [&count](auto& env, auto& budget, auto drive) -> seastar::future<> {
+              count = co_await initialization_history(env, budget, drive, {});
+          });
+        require(count != 0, "an initialization crossed no boundary");
+        for (std::size_t cut = 0; cut <= count; ++cut) {
+            BOOST_TEST_CONTEXT("survival=" << mask << " cut=" << cut) {
+                co_await with_store_environment(
+                  config({.crash = policy}),
+                  [cut](
+                    auto& env, auto& budget, auto drive) -> seastar::future<> {
+                      static_cast<void>(co_await initialization_history(
+                        env, budget, drive, cut));
+                  });
+            }
+        }
+    }
+}
+
 SEASTAR_TEST_CASE(local_store_checks_all_devices_before_mutating_any) {
     co_await with_store_environment(
       config(), [](auto& env, auto& budget, auto drive) -> seastar::future<> {
@@ -128,12 +304,15 @@ SEASTAR_TEST_CASE(local_store_checks_all_devices_before_mutating_any) {
                 files,
                 owner,
                 specs,
-                {local_store_intent::create_or_resume, false},
+                {local_store_intent::create_or_resume},
                 budget,
                 limits(),
-                work));
+                work,
+                storage::testing::local_walks_here{}));
               BOOST_CHECK(result.failure.failed());
               BOOST_CHECK(!result.mutation_attempted);
+              BOOST_CHECK(result.failed_on == std::size_t{1});
+              BOOST_CHECK(result.reports[1].place == unknown);
               auto exists = take(
                 co_await drive.lifecycle(files.exists(
                   take(local_paths::make(a.root)).store().value())));
@@ -145,11 +324,13 @@ SEASTAR_TEST_CASE(local_store_checks_all_devices_before_mutating_any) {
                 files,
                 owner,
                 specs,
-                {local_store_intent::create_or_resume, false},
+                {local_store_intent::create_or_resume},
                 budget,
                 limits(),
-                work));
+                work,
+                storage::testing::local_walks_here{}));
               take(result.failure.outcome());
+              BOOST_CHECK(!result.failed_on);
           }
           const auto data_paths = take(local_paths::make(b.root));
           auto data_control = take(
@@ -163,10 +344,11 @@ SEASTAR_TEST_CASE(local_store_checks_all_devices_before_mutating_any) {
                 files,
                 owner,
                 specs,
-                {local_store_intent::must_exist, false},
+                {local_store_intent::must_exist},
                 budget,
                 limits(),
-                work));
+                work,
+                storage::testing::local_walks_here{}));
               take(result.failure.outcome());
               BOOST_CHECK(!result.mutation_attempted);
           }
@@ -175,13 +357,165 @@ SEASTAR_TEST_CASE(local_store_checks_all_devices_before_mutating_any) {
             files,
             owner,
             specs,
-            {local_store_intent::create_or_resume, false},
+            {local_store_intent::create_or_resume},
             budget,
             limits(),
-            work));
+            work,
+            storage::testing::local_walks_here{}));
           BOOST_CHECK(denied.failure.failed());
           BOOST_CHECK(!denied.mutation_attempted);
+          BOOST_CHECK(denied.failed_on == std::size_t{0});
       });
+}
+
+// A store is made, and then opened, on a budget of exactly what the call is
+// charged.
+SEASTAR_TEST_CASE(local_store_opens_within_its_charge) {
+    co_await with_store_environment(
+      config(), [](auto& env, auto& priced, auto drive) -> seastar::future<> {
+          auto& files = env.file_system();
+          const auto root = take(runtime::file_path::make("/kwaque/store"));
+          take(co_await drive.lifecycle(files.create_directories(root)));
+          stabilize(files, take(runtime::file_path::make("/kwaque")));
+          const std::array specs{specification(root, {1, 1})};
+          ownership_input owner{specs};
+          const auto charge = take(local_bootstrap_charge(priced, limits()));
+          workload_budget budget{
+            env.resource_manager().acquire_workload(
+              resource::workload_class::metadata),
+            {.tasks = static_cast<std::uint32_t>(charge.tasks),
+             .bytes = charge.bytes,
+             .handles = static_cast<std::uint32_t>(charge.handles)},
+            bytes::charge};
+          seastar::abort_source abort;
+          codec::cooperative_work work{codec::limits::defaults(), abort};
+          const auto open =
+            [&](local_store_intent intent) -> seastar::future<> {
+              const auto opened = co_await drive.lifecycle(
+                initialize_local_stores(
+                  files,
+                  owner,
+                  specs,
+                  {intent},
+                  budget,
+                  limits(),
+                  work,
+                  storage::testing::local_walks_here{}));
+              take(opened.failure.outcome());
+          };
+          co_await open(local_store_intent::create_or_resume);
+          co_await open(local_store_intent::must_exist);
+          const auto peak = budget.snapshot();
+          BOOST_CHECK_EQUAL(peak.rejected, 0U);
+          BOOST_CHECK_EQUAL(peak.tasks, 0U);
+          std::printf(
+            "opening a store: %llu tasks, %llu bytes, %llu handles at most, of "
+            "%llu, %llu, %llu\n",
+            static_cast<unsigned long long>(peak.peak_tasks),
+            static_cast<unsigned long long>(peak.peak_bytes),
+            static_cast<unsigned long long>(peak.peak_handles),
+            static_cast<unsigned long long>(charge.tasks),
+            static_cast<unsigned long long>(charge.bytes.value()),
+            static_cast<unsigned long long>(charge.handles));
+      });
+}
+
+// A store opened over a device whose contents cannot be read fails on that
+// device with nothing written anywhere, not even a temporary removed, so it
+// may be opened again without the device; and then it is, and the temporary is
+// removed.
+SEASTAR_TEST_CASE(local_store_failed_inspection_writes_nothing) {
+    // The shards of the second device, and how often they are listed before the
+    // opening, found by a run in which nothing fails.
+    std::uint64_t object = 0, listed = 0;
+    constexpr auto point = runtime::builtin_fault_point::directory_cursor_open;
+    for (const bool armed : {false, true}) {
+        std::vector<fault_rule> faults;
+        if (armed)
+            faults.push_back(fault_at(
+              1,
+              point,
+              runtime::fault_object_key::from_u64(object),
+              listed + 1,
+              runtime::fault_action::file_failure_before_effect));
+        co_await with_store_environment(
+          config({.faults = std::move(faults)}),
+          [&object, &listed, armed](
+            auto& env, auto& budget, auto drive) -> seastar::future<> {
+              auto& files = env.file_system();
+              const std::array specs{
+                specification(
+                  take(runtime::file_path::make("/kwaque/a")), {1, 1}),
+                specification(
+                  take(runtime::file_path::make("/kwaque/b")),
+                  {1, 2},
+                  0x44,
+                  local_device_role::data)};
+              ownership_input owner{specs};
+              for (const auto& spec : specs)
+                  take(
+                    co_await drive.lifecycle(
+                      files.create_directories(spec.root)));
+              stabilize(files, take(runtime::file_path::make("/kwaque")));
+              seastar::abort_source abort;
+              codec::cooperative_work work{codec::limits::defaults(), abort};
+              const auto open =
+                [&](local_store_intent intent, std::size_t devices) {
+                    return drive.lifecycle(initialize_local_stores(
+                      files,
+                      owner,
+                      std::span{specs}.first(devices),
+                      {intent},
+                      budget,
+                      limits(),
+                      work,
+                      storage::testing::local_walks_here{}));
+                };
+              const auto made = co_await open(
+                local_store_intent::create_or_resume, 2);
+              take(made.failure.outcome());
+              // What an interrupted publication of the first device's identity
+              // left.
+              const auto left = take(local_child_path(
+                specs[0].root,
+                take(local_temporary_name(
+                  take(runtime::file_name::make("store.meta")),
+                  take(local_publication_generation::make(1)),
+                  0))));
+              seed_bytes(files, left, "cut");
+              if (!armed) {
+                  const auto shards = take(
+                    fake_file_test_access::lookup(
+                      files,
+                      take(
+                        fake_file_test_access::resolve(
+                          files, specs[1].root.value() + "/shards"))));
+                  object = shards.value();
+                  listed = take(
+                    fake_file_test_access::occurrences(files, shards, point));
+              }
+              const auto opened = co_await open(
+                local_store_intent::must_exist, 2);
+              if (!armed) {
+                  take(opened.failure.outcome());
+                  BOOST_CHECK_EQUAL(opened.temporaries_removed, 1U);
+                  co_return;
+              }
+              BOOST_REQUIRE(opened.failure.error());
+              BOOST_CHECK(
+                runtime::file_detail(*opened.failure.error())
+                == runtime::file_failure_detail::device_io);
+              BOOST_CHECK(opened.failed_on == std::size_t{1});
+              BOOST_CHECK(!opened.mutation_attempted);
+              BOOST_CHECK_EQUAL(opened.temporaries_removed, 0U);
+              BOOST_CHECK(take(co_await drive.lifecycle(files.exists(left))));
+              const auto without = co_await open(
+                local_store_intent::must_exist, 1);
+              take(without.failure.outcome());
+              BOOST_CHECK_EQUAL(without.temporaries_removed, 1U);
+              BOOST_CHECK(!take(co_await drive.lifecycle(files.exists(left))));
+          });
+    }
 }
 
 // A used store gains a data device only by an intent that names it.
@@ -218,10 +552,11 @@ SEASTAR_TEST_CASE(local_store_adds_a_device_only_by_explicit_intent) {
                 files,
                 owner,
                 specs,
-                {intent, false, added},
+                {intent, added},
                 budget,
                 limits(),
-                work));
+                work,
+                storage::testing::local_walks_here{}));
           };
           {
               // Nothing to extend: adding is no way to a first store.
@@ -346,7 +681,14 @@ SEASTAR_TEST_CASE(local_store_knows_a_segment_being_removed_by_its_name) {
           codec::cooperative_work work{codec::limits::defaults(), abort};
           const auto open = [&](local_store_intent intent) {
               return drive.lifecycle(initialize_local_stores(
-                files, owns, devices, {intent, false}, budget, limits(), work));
+                files,
+                owns,
+                devices,
+                {intent},
+                budget,
+                limits(),
+                work,
+                storage::testing::local_walks_here{}));
           };
           take((co_await open(local_store_intent::create_or_resume))
                  .failure.outcome());
@@ -397,10 +739,11 @@ SEASTAR_TEST_CASE(local_store_access_failure_is_not_pristine) {
             files,
             owner,
             specs,
-            {local_store_intent::create_or_resume, false},
+            {local_store_intent::create_or_resume},
             budget,
             limits(),
-            work));
+            work,
+            storage::testing::local_walks_here{}));
           BOOST_REQUIRE(result.failure.error());
           BOOST_CHECK(result.failure.error()->code() == errc::fault_injected);
           BOOST_CHECK(!result.mutation_attempted);
@@ -669,23 +1012,19 @@ SEASTAR_TEST_CASE(local_store_rejects_persisted_identity_profile_mismatches) {
               const std::array specs{expected};
               ownership_input owner{specs};
               auto inspected = take(
-                co_await drive.lifecycle(inspect_local_store(
-                  files,
-                  owner,
-                  expected,
-                  {local_store_intent::must_exist, false},
-                  budget,
-                  limits(),
-                  work)));
+                co_await drive.lifecycle(
+                  storage::testing::inspect_local_store(
+                    files, owner, expected, budget, limits(), work)));
               BOOST_CHECK(inspected.state == local_store_state::corrupt);
               auto refused = co_await drive.lifecycle(initialize_local_stores(
                 files,
                 owner,
                 specs,
-                {local_store_intent::create_or_resume, false},
+                {local_store_intent::create_or_resume},
                 budget,
                 limits(),
-                work));
+                work,
+                storage::testing::local_walks_here{}));
               BOOST_CHECK(refused.failure.failed());
               BOOST_CHECK(!refused.mutation_attempted);
           }
@@ -1182,7 +1521,7 @@ SEASTAR_TEST_CASE(local_root_partial_open_refunds_admission_and_closes_file) {
             env.resource_manager().acquire_workload(
               resource::workload_class::metadata),
             {.tasks = 1, .bytes = byte_count{2_MiB}, .handles = 2},
-            bytes::testing::charge};
+            bytes::charge};
           seastar::abort_source abort;
           codec::cooperative_work work{codec::limits::defaults(), abort};
           auto rejected = co_await drive.lifecycle(
@@ -1640,9 +1979,12 @@ SEASTAR_TEST_CASE(local_parent_creation_requires_its_own_namespace_barrier) {
                     codec::limits::defaults(), abort};
                   const auto name = take(runtime::file_name::make("shards"));
                   const auto path = take(local_child_path(spec.root, name));
-                  // As the bootstrap, which shares no latch.
+                  // As the bootstrap, which shares no latch. Borrowed by the
+                  // coroutine until it is joined: a named object, never a
+                  // temporary that ends with this statement.
+                  const device_latch_ptr unlatched;
                   auto pending = storage::detail::ensure_local_directory(
-                    files, spec, spec.root, name, work, {});
+                    files, spec, spec.root, name, work, unlatched);
                   history_boundary boundary = history_boundary::stepped;
                   for (unsigned steps = 0; steps != 128; ++steps) {
                       boundary = co_await history_step(

@@ -342,15 +342,19 @@ public:
         assert_current();
         return flights_.watch(root.value(), watching);
     }
-    [[nodiscard]] std::optional<runtime::monotonic_time>
-    oldest_operation(const runtime::file_path& root) const noexcept {
-        assert_current();
-        return flights_.oldest(root.value());
-    }
     // The model schedules every device apart.
     [[nodiscard]] bool device_queue(std::uint64_t) const noexcept {
         assert_current();
         return true;
+    }
+    // When an open was first refused for want of descriptors since the last
+    // open that succeeded, in the scheduler's time; none once one has. An
+    // open is any operation that opens a descriptor: a file's open, a
+    // directory's cursor, listing or sync.
+    [[nodiscard]] std::optional<runtime::monotonic_time>
+    descriptor_short_since() const noexcept {
+        assert_current();
+        return descriptor_short_since_;
     }
 
 private:
@@ -1047,6 +1051,7 @@ private:
       global_occurrences_{};
     std::uint32_t pending_operations_{0};
     std::uint32_t parked_operations_{0};
+    std::optional<runtime::monotonic_time> descriptor_short_since_;
     std::uint32_t pending_reads_{0};
     std::uint32_t pending_writes_{0};
     byte_count pending_bytes_;

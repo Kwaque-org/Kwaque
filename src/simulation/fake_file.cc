@@ -1710,6 +1710,9 @@ seastar::future<runtime::result<void>> fake_file_system::crash() {
 void fake_file_system::power_on() noexcept {
     assert_current();
     down_ = false;
+    // Descriptors are a process's: the next start's process has met no
+    // refusal.
+    descriptor_short_since_.reset();
 }
 
 seastar::future<runtime::result<void>> fake_file_system::stop() {
@@ -5827,6 +5830,10 @@ fake_file_system::apply(pending_operation& operation) {
                     ? runtime::file_kind::regular
                     : runtime::file_kind::directory,
           .size = byte_count{size},
+          .device = config_.device_scope,
+          .inode = id->value(),
+          // The fake allocates a file's blocks as it is written or sized.
+          .allocated = byte_count{size},
         }};
     }
     case pending_kind::space: {
@@ -6235,6 +6242,30 @@ fake_file_system::apply(pending_operation& operation) {
     return runtime::failure(file_error(errc::invariant_violation));
 }
 
+namespace {
+// Whether what a listing or a directory sync failed with came after it opened
+// its directory, as the native one does first: not an open's own refusal, nor
+// an end before it ran.
+bool opened_first(const runtime::operation_error& error) noexcept {
+    const auto detail = runtime::file_detail(error).value_or(
+      runtime::file_failure_detail::unknown);
+    if (
+      detail == runtime::file_failure_detail::descriptor_limit
+      || detail == runtime::file_failure_detail::permission
+      || detail == runtime::file_failure_detail::admission_not_dispatched)
+        return false;
+    switch (error.code()) {
+    case errc::not_found:
+    case errc::not_a_directory:
+    case errc::aborted:
+    case errc::closed:
+        return false;
+    default:
+        return true;
+    }
+}
+} // namespace
+
 void fake_file_system::finish(
   pending_operation& operation,
   runtime::result<pending_value> result,
@@ -6294,6 +6325,19 @@ void fake_file_system::finish(
         collect_unreachable(*object);
     }
     release_sync_cover(cover);
+    if (
+      kind == pending_kind::open || kind == pending_kind::cursor_open
+      || kind == pending_kind::list || kind == pending_kind::sync_directory) {
+        const bool then_works = kind == pending_kind::list
+                                || kind == pending_kind::sync_directory;
+        if (result || (then_works && opened_first(result.error())))
+            descriptor_short_since_.reset();
+        else if (
+          !descriptor_short_since_
+          && runtime::file_detail(result.error())
+               == runtime::file_failure_detail::descriptor_limit)
+            descriptor_short_since_ = scheduler_->now();
+    }
     completion.set_value(std::move(result));
     if (
       state_ == fake_file_system_state::stopping && pending_operations_ == 0) {

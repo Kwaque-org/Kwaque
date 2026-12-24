@@ -23,7 +23,13 @@ using kwaque::storage::testing::encode_history;
 
 // `crashed_damaged` crashes with the requests it offered still being
 // written, each write the device takes laid with one bit flipped.
-constexpr std::array<std::string_view, 9> seeds{
+// `created_past_places` asks a third creation where two segments may be
+// written: it waits for a place until it is given up, and the next one takes
+// the place a seal frees. `created_past_unsealed` does where three segments two
+// restarts took in unsealed, and one more, take every place an unsealed one
+// has. `rotated_while_remade` rotates the WAL while the files it keeps are made
+// again. `full_device` is refused a creation for space, rotates and goes on.
+constexpr std::array<std::string_view, 13> seeds{
   "appended",
   "rolled",
   "removed",
@@ -32,7 +38,11 @@ constexpr std::array<std::string_view, 9> seeds{
   "rolled_crash_all",
   "removed_names",
   "appended_half",
-  "crashed_damaged"};
+  "crashed_damaged",
+  "created_past_places",
+  "created_past_unsealed",
+  "rotated_while_remade",
+  "full_device"};
 
 std::vector<std::uint8_t> seed(std::string_view name) {
     const auto* directory = std::getenv("TEST_SRCDIR");
@@ -83,6 +93,12 @@ SEASTAR_THREAD_TEST_CASE(storage_history_fuzz_every_seed_holds_and_repeats) {
             BOOST_CHECK_MESSAGE(
               again.end == history_case_end::held,
               again.word << " about " << again.about);
+            BOOST_CHECK_EQUAL(
+              once.given_up, name.starts_with("created_past") ? 1U : 0U);
+            BOOST_CHECK_EQUAL(again.given_up, once.given_up);
+            BOOST_CHECK_EQUAL(once.refused_space != 0, name == "full_device");
+            if (name == "rotated_while_remade" || name == "full_device")
+                BOOST_CHECK_GE(once.rotations, 1U);
             BOOST_CHECK_GE(once.lives, 1U);
             BOOST_CHECK_EQUAL(once.lives, again.lives);
         }

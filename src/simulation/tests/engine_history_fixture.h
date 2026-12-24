@@ -109,6 +109,37 @@ inline void digest(
         digest(folded, size);
     }
 }
+// The names a directory holds; none when it is not there.
+inline std::vector<std::string>
+names_in(fake_file_system& files, const std::string& directory) {
+    std::vector<std::string> names;
+    const auto at = fake_file_test_access::resolve(files, directory);
+    if (!at) return names;
+    const auto listed = fake_file_test_access::list(files, *at);
+    if (!listed) return names;
+    for (const auto& entry : *listed)
+        names.push_back(entry.name);
+    return names;
+}
+// The WAL files shard 0's store holds: its chain's and a successor's, under its
+// own name or a temporary one, and its spares.
+struct wal_names final {
+    std::vector<std::string> chain, spares;
+};
+inline wal_names
+wal_files(fake_file_system& files, const runtime::file_path& root) {
+    using storage::testing::store_contract::take;
+    const auto paths = take(storage::local_paths::make(root));
+    wal_names held;
+    const auto buckets
+      = take(paths.buckets(0, storage::local_bucket_kind::wal)).value();
+    for (const auto& bucket : names_in(files, buckets))
+        for (auto& name : names_in(files, buckets + "/" + bucket))
+            held.chain.push_back(std::move(name));
+    held.spares = names_in(
+      files, take(paths.spares(0, storage::local_spare_kind::wal)).value());
+    return held;
+}
 inline std::uint64_t image(fake_file_system& files) {
     std::uint64_t folded = UINT64_C(0xcbf29ce484222325);
     digest(files, "/kwaque", folded);
@@ -145,19 +176,32 @@ inline seastar::future<histories::history_report> run(
   bool long_run = false,
   histories::history_settings settings = {}) {
     using namespace local_store_fixture;
+    const auto capacity = history.header.room
+                              == storage::testing::history_room::tight
+                            ? histories::tight_history_device
+                            : default_fake_disk_capacity;
     histories::history_report report;
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [&](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) -> seastar::future<> {
           histories::history_hooks hooks;
           hooks.changes = [&files] {
               return fake_file_test_access::device_changes(files);
+          };
+          hooks.files = [&files, &spec] {
+              const auto held = wal_files(files, spec.root);
+              return static_cast<std::uint32_t>(
+                held.chain.size() + held.spares.size());
+          };
+          hooks.available = [&files, capacity]() -> std::optional<byte_count> {
+              if (files.pending_operations() != 0) return std::nullopt;
+              return byte_count{
+                capacity.value() - files.retained_capacity().value()};
           };
           hooks.before_crash = [&files, &looked](std::uint32_t life) {
               if (looked.crashing) looked.crashing(files, life);
@@ -185,8 +229,7 @@ inline seastar::future<histories::history_report> run(
             files,
             owner,
             spec,
-            budget,
-            reserve,
+            budgets,
             drive,
             timer,
             one_event{&drive.events},
@@ -196,7 +239,13 @@ inline seastar::future<histories::history_report> run(
             settings);
           if (looked.over) looked.over(files);
       },
-      {.crash = survival(history.header), .long_run = long_run});
+      // Room for the files of every segment a history may make, and for the
+      // events of 64 lives.
+      {.crash = survival(history.header),
+       .long_run = long_run,
+       .maximum_objects = 1024,
+       .total_events = 160'000,
+       .capacity = capacity});
     co_return report;
 }
 

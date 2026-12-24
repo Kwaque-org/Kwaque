@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/simulation/environment.h"
 #include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/scheduler_driver.h"
@@ -59,7 +59,7 @@ with_environment(environment_config configuration, Func function) {
           target->resource_manager().acquire_workload(
             resource::workload_class::metadata),
           {.tasks = 4, .bytes = byte_count{2_MiB}, .handles = 4},
-          bytes::testing::charge};
+          bytes::charge};
         co_await function(*target, budget, drive);
         const auto snapshot = take(
           fake_file_test_access::snapshot(target->file_system()));
@@ -160,9 +160,10 @@ SEASTAR_TEST_CASE(
     }
 }
 
-// A publication refused for want of space before it is written whole leaves
-// nothing visible and does not fence the publisher; one refused at its sync or
-// after the rename was attempted fences it.
+// A publication refused for want of space before it is written whole, or at a
+// rename that changed neither name, leaves nothing visible once its temporary
+// is unlinked and does not fence the publisher; one refused at its sync fences
+// it.
 SEASTAR_TEST_CASE(local_publication_space_refusal_fences_only_once_written) {
     for (const auto detail :
          {runtime::file_failure_detail::no_space,
@@ -174,7 +175,8 @@ SEASTAR_TEST_CASE(local_publication_space_refusal_fences_only_once_written) {
               runtime::builtin_fault_point::file_rename}) {
             const bool unwritten
               = point == runtime::builtin_fault_point::file_open
-                || point == runtime::builtin_fault_point::file_write;
+                || point == runtime::builtin_fault_point::file_write
+                || point == runtime::builtin_fault_point::file_rename;
             // An open fails for new files only: the opens that read back what
             // was published are of a file that exists.
             co_await with_environment(
@@ -219,12 +221,11 @@ SEASTAR_TEST_CASE(local_publication_space_refusal_fences_only_once_written) {
                       BOOST_CHECK(
                         runtime::file_detail(*result.failure.error())
                         == detail);
-                      // Uncertain once its rename was attempted.
-                      const auto disposition
-                        = point == runtime::builtin_fault_point::file_rename
-                            ? local_publication_disposition::uncertain
-                            : local_publication_disposition::untouched;
-                      BOOST_CHECK(result.disposition == disposition);
+                      // A rename refused with neither name changed is as
+                      // untouched as one never attempted.
+                      BOOST_CHECK(
+                        result.disposition
+                        == local_publication_disposition::untouched);
                       BOOST_CHECK_EQUAL(result.space_refused, unwritten);
                       BOOST_CHECK_EQUAL(publisher.fenced(), !unwritten);
                       // Reading a refusal for space allocates nothing, with the
@@ -265,10 +266,8 @@ SEASTAR_TEST_CASE(local_publication_space_refusal_fences_only_once_written) {
                       const auto temporary = take(local_child_path(
                         root,
                         take(local_temporary_name(name, generation(1), 0))));
-                      // Unlinked unless its rename was attempted.
-                      BOOST_CHECK_EQUAL(
-                        take(co_await drive.lifecycle(files.exists(temporary))),
-                        point == runtime::builtin_fault_point::file_rename);
+                      BOOST_CHECK(!take(
+                        co_await drive.lifecycle(files.exists(temporary))));
                       if (unwritten) {
                           auto again = co_await drive.lifecycle(
                             publisher.publish(
@@ -297,6 +296,58 @@ SEASTAR_TEST_CASE(local_publication_space_refusal_fences_only_once_written) {
               });
         }
     }
+}
+
+// A rename that changed a name and then answered that space ran out is no
+// refusal with nothing visible: the publisher is fenced, and the final name
+// holds what the rename moved there.
+SEASTAR_TEST_CASE(local_publication_rename_that_changed_a_name_fences) {
+    co_await with_environment(
+      config(
+        {.faults = {fault_at(
+           1,
+           runtime::builtin_fault_point::file_rename,
+           std::nullopt,
+           1,
+           runtime::fault_action::file_failure_after_effect,
+           runtime::file_failure_detail::no_space)}}),
+      [](auto& environment, auto& budget, auto drive) -> seastar::future<> {
+          auto& files = environment.file_system();
+          auto root = take(runtime::file_path::make("/kwaque/changed-rename"));
+          take(co_await drive.lifecycle(files.create_directories(root)));
+          stabilize_root(files);
+          const auto name = take(runtime::file_name::make("control"));
+          local_file_publisher<fake_file_system> publisher{
+            files,
+            budget,
+            {owner(),
+             root,
+             root,
+             name,
+             runtime::file_rename_policy::no_replace,
+             {}}};
+          runtime::first_failure first;
+          try {
+              seastar::abort_source abort;
+              codec::cooperative_work work{codec::limits::defaults(), abort};
+              auto result = co_await drive.lifecycle(publisher.publish(
+                {owner(), generation(1), {}}, payload('r'), work));
+              BOOST_REQUIRE(result.failure.error());
+              BOOST_CHECK(
+                runtime::file_detail(*result.failure.error())
+                == runtime::file_failure_detail::no_space);
+              BOOST_CHECK(!result.space_refused);
+              BOOST_CHECK(
+                result.disposition == local_publication_disposition::uncertain);
+              BOOST_CHECK(publisher.fenced());
+          } catch (...) {
+              first.observe(std::current_exception());
+          }
+          take(co_await drive.lifecycle(publisher.close()));
+          take(first.outcome());
+          co_await check_contents(
+            files, take(local_child_path(root, name)), drive, 'r');
+      });
 }
 
 SEASTAR_TEST_CASE(

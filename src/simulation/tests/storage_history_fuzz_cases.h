@@ -31,6 +31,10 @@ struct history_case_result final {
     std::string word{"holds"};
     std::string about;
     std::uint32_t lives{0};
+    // Creations given up while they waited for a place, and those refused for
+    // space; and the WAL's rotations.
+    std::uint32_t given_up{0}, refused_space{0};
+    std::uint64_t rotations{0};
 };
 
 // Runs one input as a history of one shard's storage over a store of its own;

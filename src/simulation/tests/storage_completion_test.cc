@@ -1,4 +1,5 @@
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/simulation/environment.h"
 #include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/scheduler_driver.h"
@@ -150,6 +151,15 @@ seastar::future<> run_contract(
 
 SEASTAR_TEST_CASE(storage_completion_survives_environment_abort_and_pressure) {
     co_await run_contract(std::nullopt);
+}
+
+// The largest alignment whose scratch one allocation serves: the reserve takes
+// its whole largest charge.
+SEASTAR_TEST_CASE(storage_completion_accepts_the_widest_dma_alignment) {
+    co_await run_contract(
+      std::nullopt,
+      std::nullopt,
+      bytes::native_charge_profile ? 131'072 : 65'536);
 }
 
 SEASTAR_TEST_CASE(storage_completion_accepts_sub_pointer_dma_alignment) {
