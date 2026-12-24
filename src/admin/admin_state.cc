@@ -6,10 +6,13 @@
 
 #include <seastar/core/smp.hh>
 
+#include <bit>
 #include <chrono>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -40,43 +43,103 @@ const metric_descriptor& metric(metric_id id) {
 
 } // namespace
 
-readiness_owner::readiness_owner(unsigned shard_count)
+readiness_owner::readiness_owner(
+  unsigned shard_count, runtime::monotonic_duration delay)
   : held_(shard_count, 0)
-  , sequences_(shard_count, 0) {}
+  , devices_(shard_count)
+  , sequences_(shard_count, 0)
+  , delay_(delay) {}
 
 std::optional<readiness_owner::broadcast> readiness_owner::apply(
-  unsigned shard, readiness_reasons reasons, std::uint64_t sequence) noexcept {
+  unsigned shard,
+  readiness_reasons reasons,
+  std::uint64_t sequence,
+  const device_sets& devices,
+  runtime::monotonic_time now) noexcept {
     if (shard >= held_.size() || sequence <= sequences_[shard]) {
         return std::nullopt;
     }
     sequences_[shard] = sequence;
     const auto before = held_[shard];
     held_[shard] = reasons;
-    readiness_reasons combined = 0;
     for (std::size_t bit = 0; bit < reason_bits; ++bit) {
         const auto mask = static_cast<readiness_reasons>(1U << bit);
+        devices_[shard][bit] = (reasons & mask) != 0 ? devices[bit] : 0;
         if ((before & mask) != 0 && (reasons & mask) == 0) {
-            --holders_[bit];
+            // The last shard to release it starts its delay.
+            if (--holders_[bit] == 0 && delay_.nanoseconds() != 0) {
+                released_[bit] = now;
+            }
         } else if ((before & mask) == 0 && (reasons & mask) != 0) {
             ++holders_[bit];
-        }
-        if (holders_[bit] != 0) {
-            combined |= mask;
+            released_[bit].reset();
         }
     }
-    if (combined == reasons_) {
-        return std::nullopt;
-    }
-    reasons_ = combined;
-    ++version_;
-    return broadcast{.reasons = reasons_, .version = version_};
+    return publish(now);
 }
 
-admin_state::admin_state() {
+std::optional<readiness_owner::broadcast>
+readiness_owner::restore(runtime::monotonic_time now) noexcept {
+    return publish(now);
+}
+
+std::optional<runtime::monotonic_time>
+readiness_owner::next_restore() const noexcept {
+    std::optional<runtime::monotonic_time> next;
+    for (const auto& released : released_) {
+        if (!released) {
+            continue;
+        }
+        const auto due = released->checked_add(delay_).value_or(
+          runtime::monotonic_time{std::numeric_limits<std::uint64_t>::max()});
+        if (!next || due < *next) {
+            next = due;
+        }
+    }
+    return next;
+}
+
+std::optional<readiness_owner::broadcast>
+readiness_owner::publish(runtime::monotonic_time now) noexcept {
+    broadcast next{.reasons = 0, .version = published_.version};
+    for (std::size_t bit = 0; bit < reason_bits; ++bit) {
+        const auto mask = static_cast<readiness_reasons>(1U << bit);
+        if (holders_[bit] != 0) {
+            next.reasons |= mask;
+            for (const auto& held : devices_) {
+                next.devices[bit] |= held[bit];
+            }
+            continue;
+        }
+        if (!released_[bit]) {
+            continue;
+        }
+        // A delay ends at its time, never sooner; one past the clock's range
+        // never ends, as next_restore() answers.
+        const auto due = released_[bit]->checked_add(delay_);
+        if (!due || now < *due) {
+            next.reasons |= mask;
+            next.restoring |= mask;
+            next.devices[bit] = published_.devices[bit];
+        } else {
+            released_[bit].reset();
+        }
+    }
+    next.version = published_.version;
+    if (next == published_) {
+        return std::nullopt;
+    }
+    ++next.version;
+    published_ = next;
+    return published_;
+}
+
+admin_state::admin_state(readiness_restores restores) {
     // The owner keeps every shard's statement from construction, so a reason
     // held while the broker starts keeps it unready after the start.
     if (owner().value() == 0) {
-        owner_.emplace(seastar::this_smp_shard_count());
+        owner_.emplace(seastar::this_smp_shard_count(), restores.delay);
+        deadlines_ = restores.deadlines;
     }
 }
 
@@ -130,6 +193,11 @@ void admin_state::register_metrics() {
         const metrics::label revision{"revision"};
         const metrics::label build_mode{"build_mode"};
         const metrics::label dirty{"dirty"};
+        constexpr std::string_view is_dirty = "true";
+        constexpr std::string_view is_clean = "false";
+        static_assert(
+          is_dirty.size() <= build_info::maximum_git_dirty_bytes
+          && is_clean.size() <= build_info::maximum_git_dirty_bytes);
         metrics_->add_group(
           "build",
           {metrics::make_gauge(
@@ -140,7 +208,7 @@ void admin_state::register_metrics() {
              {version(std::string{build_info::version()}),
               revision(std::string{build_info::git_revision()}),
               build_mode(std::string{build_info::build_mode()}),
-              dirty(build_info::git_dirty() ? "true" : "false")})
+              dirty(build_info::git_dirty() ? is_dirty : is_clean)})
              .aggregate(aggregate)});
     } catch (...) {
         metrics_.reset();
@@ -175,6 +243,8 @@ void admin_state::begin_shutdown() {
 seastar::future<> admin_state::stop() {
     assert_current();
     lifecycle_ = lifecycle::stopped;
+    static_cast<void>(restore_.cancel());
+    deadlines_.reset();
     metrics_.reset();
     observer_ = nullptr;
     observed_.reset();
@@ -185,15 +255,19 @@ seastar::future<> admin_state::stop() {
     return messages_.close();
 }
 
-void admin_state::report(readiness_reason reason, bool held) noexcept {
+void admin_state::report(
+  readiness_reason reason, bool held, readiness_devices devices) noexcept {
     assert_current();
     const auto bit = readiness_bit(reason);
     const auto next = static_cast<readiness_reasons>(
       held ? held_ | bit : held_ & ~bit);
-    if (next == held_) {
+    const auto slot = static_cast<std::size_t>(std::countr_zero(bit));
+    const auto named = held ? devices : readiness_devices{0};
+    if (next == held_ && held_devices_[slot] == named) {
         return;
     }
     held_ = next;
+    held_devices_[slot] = named;
     ++statement_;
     if (!statement_in_flight_) {
         send_statement();
@@ -205,18 +279,18 @@ void admin_state::send_statement() noexcept {
         return;
     }
     statement_in_flight_ = true;
-    const auto shard = static_cast<unsigned>(owner().value());
-    const auto reasons = held_;
-    const auto sequence = statement_;
+    const statement stated{
+      .shard = static_cast<unsigned>(owner().value()),
+      .reasons = held_,
+      .sequence = statement_,
+      .devices = held_devices_};
     static_cast<void>(
-      seastar::with_gate(messages_, [this, shard, reasons, sequence] {
+      seastar::with_gate(messages_, [this, stated] {
           return container()
             .invoke_on(
               0,
-              [shard, reasons, sequence](admin_state& owner) {
-                  owner.apply_statement(shard, reasons, sequence);
-              })
-            .then([this, sequence] {
+              [stated](admin_state& owner) { owner.apply_statement(stated); })
+            .then([this, sequence = stated.sequence] {
                 statement_in_flight_ = false;
                 if (statement_ != sequence) {
                     send_statement();
@@ -230,7 +304,8 @@ admin_state::statement admin_state::latest_statement() const {
     return statement{
       .shard = static_cast<unsigned>(owner().value()),
       .reasons = held_,
-      .sequence = statement_};
+      .sequence = statement_,
+      .devices = held_devices_};
 }
 
 readiness_owner::broadcast
@@ -239,28 +314,68 @@ admin_state::settle(std::span<const statement> statements) {
     if (!owner_) {
         throw std::logic_error("readiness is settled on shard 0");
     }
+    const auto at = now();
     for (const auto& latest : statements) {
-        static_cast<void>(
-          owner_->apply(latest.shard, latest.reasons, latest.sequence));
+        static_cast<void>(owner_->apply(
+          latest.shard, latest.reasons, latest.sequence, latest.devices, at));
     }
-    return {.reasons = owner_->reasons(), .version = owner_->version()};
+    arm_restore();
+    return owner_->published();
 }
 
 void admin_state::observe_readiness(readiness_observer observer) {
     assert_current();
     observer_ = std::move(observer);
-    observed_ = std::pair{ready(), reasons_};
+    observed_ = std::pair{ready(), reasons_.reasons};
 }
 
-void admin_state::apply_statement(
-  unsigned shard, readiness_reasons reasons, std::uint64_t sequence) {
+runtime::monotonic_time admin_state::now() const noexcept {
+    return deadlines_ ? deadlines_->now() : runtime::monotonic_time{};
+}
+
+void admin_state::apply_statement(const statement& stated) {
     assert_current();
-    if (
-      !owner_ || !owner_->apply(shard, reasons, sequence)
-      || broadcast_in_flight_) {
+    if (!owner_) {
+        return;
+    }
+    published(owner_->apply(
+      stated.shard, stated.reasons, stated.sequence, stated.devices, now()));
+}
+
+void admin_state::published(
+  const std::optional<readiness_owner::broadcast>& update) {
+    arm_restore();
+    if (!update || broadcast_in_flight_) {
         return;
     }
     send_broadcast();
+}
+
+void admin_state::arm_restore() noexcept {
+    if (!deadlines_ || !owner_) {
+        return;
+    }
+    const auto next = owner_->next_restore();
+    if (!next) {
+        static_cast<void>(restore_.cancel());
+        return;
+    }
+    static_cast<void>(restore_.cancel());
+    if (
+      deadlines_->arm(
+        restore_, *next, runtime::deadline_wheel::precision::exact)
+      == runtime::deadline_wheel::insertion::due) {
+        // Its time has passed: restored now, and the next one armed.
+        restore_due(restore_);
+    }
+}
+
+void admin_state::restore_due(runtime::wheel_entry& entry) noexcept {
+    auto& state = *static_cast<restore_entry&>(entry).owner;
+    if (!state.owner_) {
+        return;
+    }
+    state.published(state.owner_->restore(state.now()));
 }
 
 void admin_state::send_broadcast() noexcept {
@@ -268,32 +383,30 @@ void admin_state::send_broadcast() noexcept {
         return;
     }
     broadcast_in_flight_ = true;
-    const readiness_owner::broadcast update{
-      .reasons = owner_->reasons(), .version = owner_->version()};
-    static_cast<void>(seastar::with_gate(messages_, [this, update] {
-                          return container()
-                            .invoke_on_all([update](admin_state& state) {
-                                state.apply_reasons(
-                                  update.reasons, update.version);
-                            })
-                            .then([this, version = update.version] {
-                                broadcast_in_flight_ = false;
-                                if (owner_->version() != version) {
-                                    send_broadcast();
-                                }
-                            });
+    static_cast<void>(seastar::with_gate(messages_, [this] {
+                          return broadcast();
                       }).handle_exception(&message_failed));
 }
 
-void admin_state::apply_reasons(
-  readiness_reasons reasons, std::uint64_t version) {
+// Sends what is published until nothing newer was while it was sent.
+seastar::future<> admin_state::broadcast() {
+    std::uint64_t sent = 0;
+    do {
+        const auto update = owner_->published();
+        sent = update.version;
+        co_await container().invoke_on_all(
+          [update](admin_state& state) { state.apply_reasons(update); });
+    } while (owner_->version() != sent && !messages_.is_closed());
+    broadcast_in_flight_ = false;
+}
+
+void admin_state::apply_reasons(const readiness_owner::broadcast& update) {
     assert_current();
     // A broadcast that arrives after a newer one changes nothing.
-    if (version <= reasons_version_) {
+    if (update.version <= reasons_.version) {
         return;
     }
-    reasons_ = reasons;
-    reasons_version_ = version;
+    reasons_ = update;
     notify_if_changed();
 }
 
@@ -301,7 +414,7 @@ void admin_state::notify_if_changed() {
     if (!observer_) {
         return;
     }
-    const std::pair current{ready(), reasons_};
+    const std::pair current{ready(), reasons_.reasons};
     if (observed_ == current) {
         return;
     }
@@ -322,17 +435,27 @@ bool admin_state::started() const {
 
 bool admin_state::ready() const {
     assert_current();
-    return lifecycle_ == lifecycle::started && reasons_ == 0;
+    return lifecycle_ == lifecycle::started && reasons_.reasons == 0;
 }
 
 readiness_reasons admin_state::reasons() const {
     assert_current();
-    return reasons_;
+    return reasons_.reasons;
+}
+
+readiness_reasons admin_state::restoring() const {
+    assert_current();
+    return reasons_.restoring;
+}
+
+const readiness_owner::device_sets& admin_state::devices() const {
+    assert_current();
+    return reasons_.devices;
 }
 
 std::uint64_t admin_state::reasons_version() const {
     assert_current();
-    return reasons_version_;
+    return reasons_.version;
 }
 
 bool admin_state::draining() const {

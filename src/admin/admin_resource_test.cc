@@ -1,16 +1,22 @@
 #include "src/admin/admin_limits.h"
 #include "src/admin/admin_server.h"
 #include "src/admin/admin_server_test_support.h"
+#include "src/base/metric_schema.h"
 #include "src/base/readiness.h"
 #include "src/base/units.h"
+#include "src/runtime/deadlines.h"
+#include "src/runtime/testing/contracts/hand_alarm.h"
+#include "src/runtime/time.h"
 
 #include <seastar/core/coroutine.hh>
+#include <seastar/core/file.hh>
 #include <seastar/core/iostream.hh>
 #include <seastar/core/memory.hh>
 #include <seastar/core/metrics_api.hh>
 #include <seastar/core/metrics_registration.hh>
 #include <seastar/core/preempt.hh>
 #include <seastar/core/prometheus.hh>
+#include <seastar/core/scheduling.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/shard_id.hh>
@@ -18,6 +24,8 @@
 #include <seastar/core/sleep.hh>
 #include <seastar/core/smp.hh>
 #include <seastar/core/sstring.hh>
+#include <seastar/core/temporary_buffer.hh>
+#include <seastar/core/with_scheduling_group.hh>
 #include <seastar/http/function_handlers.hh>
 #include <seastar/http/httpd.hh>
 #include <seastar/net/api.hh>
@@ -33,11 +41,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -57,6 +68,9 @@ struct prometheus_test_fixture {
 };
 
 namespace {
+using kwaque::admin::detail::restore_deadlines;
+using kwaque::admin::detail::restore_now;
+using kwaque::admin::detail::restores_on;
 using kwaque::literals::operator""_KiB;
 using kwaque::literals::operator""_MiB;
 
@@ -406,10 +420,14 @@ TEST(
 TEST(
   AdminResourceTest,
   ConcurrentScrapesStayWithinReservationAndReleaseSourceQuota) {
+    // What a broker shard may register at most, its components' own memory.
+    metrics::metric_groups registered;
+    kwaque::admin::detail::register_metric_budgets(
+      registered, kwaque::admin::detail::metrics_registered());
     const auto before = seastar::memory::stats().free_memory();
     server_fixture fixture;
     seastar::prometheus::config config;
-    config.snapshot_bounds.emplace();
+    config.snapshot_bounds = kwaque::admin::detail::snapshot_limits();
     seastar::prometheus::add_prometheus_routes(fixture.server, config).get();
     std::vector<std::unique_ptr<client>> clients;
     for (std::size_t index = 0; index < kwaque::admin::connections_per_shard;
@@ -505,6 +523,7 @@ TEST(AdminResourceTest, QueuedSnapshotAdmissionWaitsForTheShardSlot) {
 
 TEST(AdminResourceTest, HealthRoutesFollowTheLifecycleOverHttp) {
     const auto endpoint = kwaque::admin::detail::lease_loopback_endpoint();
+    restore_deadlines deadlines{256};
     kwaque::admin::admin_server server;
     const auto request = [&endpoint](std::string_view line) {
         client connection(endpoint.socket());
@@ -515,7 +534,10 @@ TEST(AdminResourceTest, HealthRoutesFollowTheLifecycleOverHttp) {
     try {
         server
           .start(
-            endpoint.address, endpoint.port, seastar::this_smp_shard_count())
+            endpoint.address,
+            endpoint.port,
+            seastar::this_smp_shard_count(),
+            restores_on(deadlines))
           .get();
         EXPECT_NE(
           request("GET /v1/health/live").find("200 OK"), std::string::npos);
@@ -558,6 +580,7 @@ TEST(AdminResourceTest, ReadinessIsWithdrawnAndRestoredAcrossShards) {
     using access = kwaque::admin::detail::admin_server_test_access;
     ASSERT_EQ(seastar::this_smp_shard_count(), 2U);
     const auto endpoint = kwaque::admin::detail::lease_loopback_endpoint();
+    restore_deadlines deadlines{256};
     kwaque::admin::admin_server server;
     const auto request = [&endpoint](std::string_view line) {
         client connection(endpoint.socket());
@@ -586,16 +609,24 @@ TEST(AdminResourceTest, ReadinessIsWithdrawnAndRestoredAcrossShards) {
     try {
         server
           .start(
-            endpoint.address, endpoint.port, seastar::this_smp_shard_count())
+            endpoint.address,
+            endpoint.port,
+            seastar::this_smp_shard_count(),
+            // Restored at once, so each shard's release shows; the delay has
+            // its own case.
+            kwaque::admin::readiness_restores{
+              .deadlines = kwaque::runtime::deadlines_handle{deadlines},
+              .delay = {}})
           .get();
         server.observe_readiness(
           [&seen](bool ready, readiness_reasons reasons) {
               seen.emplace_back(ready, reasons);
           });
         const auto reporter = server.reporter();
-        // Shard 1 holds a reason before the start finishes.
+        // Shard 1 holds a reason for device 1 before the start finishes; the
+        // start's settled publication keeps its device.
         seastar::smp::submit_to(1, [reporter] {
-            reporter(readiness_reason::no_space, true);
+            reporter(readiness_reason::no_space, true, 0b10);
         }).get();
         server.mark_started(std::chrono::seconds{1}).get();
         EXPECT_TRUE(settle(false, space));
@@ -604,22 +635,123 @@ TEST(AdminResourceTest, ReadinessIsWithdrawnAndRestoredAcrossShards) {
         EXPECT_NE(
           withdrawn.find(R"("reasons":["no_space"])"), std::string::npos);
         EXPECT_NE(
+          withdrawn.find(R"("devices":{"no_space":[1]})"), std::string::npos);
+        EXPECT_NE(
           request("GET /v1/health/live").find("200 OK"), std::string::npos);
 
         // Shard 0 holds another; shard 1's restore keeps it unready.
-        reporter(readiness_reason::wal_ceiling, true);
+        reporter(readiness_reason::wal_ceiling, true, 0);
         EXPECT_TRUE(settle(false, static_cast<readiness_reasons>(wal | space)));
         seastar::smp::submit_to(1, [reporter] {
-            reporter(readiness_reason::no_space, false);
+            reporter(readiness_reason::no_space, false, 0);
         }).get();
         EXPECT_TRUE(settle(false, wal));
-        reporter(readiness_reason::wal_ceiling, false);
+        reporter(readiness_reason::wal_ceiling, false, 0);
         EXPECT_TRUE(settle(true, 0));
         EXPECT_NE(
           request("GET /v1/health/ready").find("200 OK"), std::string::npos);
         const std::vector<std::pair<bool, readiness_reasons>> expected{
           {false, space},
           {false, static_cast<readiness_reasons>(wal | space)},
+          {false, wal},
+          {true, 0},
+        };
+        EXPECT_EQ(seen, expected);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    server.stop().get();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
+// A reason released by the last shard keeps the endpoint at 503, naming it
+// restoring and its devices, until 10 s after the release; then one restore.
+TEST(AdminResourceTest, AReleasedReasonIsRestoredOnlyAfterItsDelay) {
+    using access = kwaque::admin::detail::admin_server_test_access;
+    using kwaque::readiness_bit;
+    using kwaque::readiness_reason;
+    using kwaque::readiness_reasons;
+    const auto endpoint = kwaque::admin::detail::lease_loopback_endpoint();
+    restore_now = kwaque::runtime::monotonic_time{1'000'000'000};
+    restore_deadlines deadlines{256};
+    kwaque::admin::admin_server server;
+    const auto request = [&endpoint](std::string_view line) {
+        client connection(endpoint.socket());
+        connection.send(std::string{line} + " HTTP/1.1\r\n\r\n");
+        return connection.response();
+    };
+    const auto settle = [&server](bool ready, readiness_reasons reasons) {
+        for (int attempt = 0; attempt < 1'000; ++attempt) {
+            const auto shards = access::readiness_by_shard(server).get();
+            if (std::ranges::all_of(shards, [&](const auto& shard) {
+                    return shard.first == ready && shard.second == reasons;
+                })) {
+                return true;
+            }
+            seastar::yield().get();
+        }
+        return false;
+    };
+    const auto wal = readiness_bit(readiness_reason::wal_ceiling);
+    std::vector<std::pair<bool, readiness_reasons>> seen;
+    std::exception_ptr failure;
+    try {
+        server
+          .start(
+            endpoint.address,
+            endpoint.port,
+            seastar::this_smp_shard_count(),
+            restores_on(deadlines))
+          .get();
+        server.observe_readiness(
+          [&seen](bool ready, readiness_reasons reasons) {
+              seen.emplace_back(ready, reasons);
+          });
+        server.mark_started(std::chrono::seconds{1}).get();
+        const auto reporter = server.reporter();
+        // Shard 1 holds the ceiling for device 2.
+        seastar::smp::submit_to(1, [reporter] {
+            reporter(readiness_reason::wal_ceiling, true, 0b100);
+        }).get();
+        EXPECT_TRUE(settle(false, wal));
+        const auto held = request("GET /v1/health/ready");
+        EXPECT_NE(held.find(R"("reasons":["wal_ceiling"])"), std::string::npos);
+        EXPECT_NE(
+          held.find(R"("devices":{"wal_ceiling":[2]})"), std::string::npos);
+        EXPECT_EQ(held.find("restoring"), std::string::npos);
+        seastar::smp::submit_to(1, [reporter] {
+            reporter(readiness_reason::wal_ceiling, false, 0);
+        }).get();
+        // The release reaches every shard as restoring, still unready.
+        for (int attempt = 0; attempt != 1'000; ++attempt) {
+            if (
+              request("GET /v1/health/ready")
+                .find(R"("restoring":["wal_ceiling"])")
+              != std::string::npos)
+                break;
+            seastar::yield().get();
+        }
+        const auto restoring = request("GET /v1/health/ready");
+        EXPECT_NE(restoring.find("503"), std::string::npos);
+        EXPECT_NE(
+          restoring.find(R"("restoring":["wal_ceiling"])"), std::string::npos);
+        EXPECT_NE(
+          restoring.find(R"("devices":{"wal_ceiling":[2]})"),
+          std::string::npos);
+        const auto released = restore_now.nanoseconds();
+        kwaque::runtime::testing::pass_until(
+          deadlines, restore_now, released + 10'000'000'000 - 1);
+        EXPECT_TRUE(settle(false, wal));
+        // An exact deadline ends within one 1 ms tick of the wheel.
+        kwaque::runtime::testing::pass_until(
+          deadlines, restore_now, released + 10'001'000'000);
+        EXPECT_TRUE(settle(true, 0));
+        EXPECT_NE(
+          request("GET /v1/health/ready").find("200 OK"), std::string::npos);
+        const std::vector<std::pair<bool, readiness_reasons>> expected{
+          {true, 0},
           {false, wal},
           {true, 0},
         };
@@ -701,6 +833,76 @@ TEST(AdminResourceTest, SnapshotByteCapChargesDequeBlocksBeforeSampling) {
     static_cast<void>(before);
 #endif
     accepted.destroy().get();
+}
+
+// The snapshot's byte bounds hold every family and series the metric budgets
+// let a broker shard register, each at its longest.
+// The I/O queue's share of a shard's metrics, at its most and with every
+// mount point at the longest the broker starts with, is held by the prices the
+// admin gives it: the case fails if its bound or its prices are too small.
+TEST(AdminResourceTest, ASnapshotHoldsTheIoQueuesAtTheirBound) {
+    constexpr int handle = 20;
+    metrics::metric_groups group{handle};
+    kwaque::admin::detail::register_io_queue_share(group);
+    const auto registered = kwaque::admin::detail::metrics_registered(handle);
+    ASSERT_EQ(registered.families, kwaque::metric_io_queue_families);
+    ASSERT_EQ(registered.series, kwaque::metric_io_queue_series);
+    metrics::impl::snapshot_limits limits;
+    limits.families = kwaque::metric_io_queue_families;
+    limits.series = kwaque::metric_io_queue_series;
+    limits.metadata_bytes
+      = kwaque::admin::metrics_snapshot_registry_metadata_bytes
+        + kwaque::metric_io_queue_families
+            * kwaque::admin::metrics_snapshot_io_queue_family_metadata_bytes
+        + kwaque::metric_io_queue_series
+            * kwaque::admin::metrics_snapshot_io_queue_series_metadata_bytes;
+    limits.value_bytes
+      = kwaque::admin::metrics_snapshot_registry_value_bytes
+        + kwaque::metric_io_queue_families
+            * kwaque::admin::metrics_snapshot_io_queue_family_value_bytes;
+    auto accepted = metrics::impl::get_values(handle, limits);
+    accepted.destroy().get();
+}
+
+// The build information's series, its labels at their bounds, is held by the
+// price the admin gives it: the case fails if that price is too small.
+TEST(AdminResourceTest, ASnapshotHoldsTheBuildInformationAtItsBounds) {
+    constexpr int handle = 21;
+    metrics::metric_groups group{handle};
+    kwaque::admin::detail::register_build_info_at_bounds(group);
+    const auto registered = kwaque::admin::detail::metrics_registered(handle);
+    ASSERT_EQ(registered.families, kwaque::metric_build_info_families);
+    ASSERT_EQ(registered.series, kwaque::metric_build_info_series);
+    metrics::impl::snapshot_limits limits;
+    limits.families = kwaque::metric_build_info_families;
+    limits.series = kwaque::metric_build_info_series;
+    limits.metadata_bytes
+      = kwaque::admin::metrics_snapshot_registry_metadata_bytes
+        + kwaque::admin::metrics_snapshot_family_metadata_bytes
+        + kwaque::admin::metrics_snapshot_build_info_series_metadata_bytes;
+    limits.value_bytes = kwaque::admin::metrics_snapshot_registry_value_bytes
+                         + kwaque::admin::metrics_snapshot_family_value_bytes;
+    auto accepted = metrics::impl::get_values(handle, limits);
+    accepted.destroy().get();
+}
+
+TEST(AdminResourceTest, ASnapshotHoldsEverythingTheMetricBudgetsAllow) {
+    constexpr int handle = 19;
+    metrics::metric_groups group{handle};
+    kwaque::admin::detail::register_io_queue_share(group);
+    kwaque::admin::detail::register_build_info_at_bounds(group);
+    kwaque::admin::detail::register_metric_budgets(
+      group, kwaque::admin::detail::metrics_registered(handle));
+    const auto registered = kwaque::admin::detail::metrics_registered(handle);
+    ASSERT_EQ(registered.families, kwaque::metric_shard_families_cap);
+    ASSERT_EQ(registered.series, kwaque::metric_shard_series_cap);
+    auto accepted = metrics::impl::get_values(
+      handle, kwaque::admin::detail::snapshot_limits());
+    accepted.destroy().get();
+    // Seastar's own bounds hold no such shard: the admin's are its own.
+    EXPECT_THROW(
+      metrics::impl::get_values(handle, metrics::impl::snapshot_limits{}),
+      std::length_error);
 }
 
 TEST(AdminResourceTest, BoundedSnapshotReplacesCleanUnboundedCacheCapacity) {
@@ -1037,6 +1239,7 @@ TEST(AdminResourceTest, AdminStopDrainsParkedExporterAndForeignSnapshots) {
     ASSERT_GE(seastar::this_smp_shard_count(), 2U);
     seastar::sharded<snapshot_source> sources;
     sources.start(metrics::impl::default_handle()).get();
+    restore_deadlines deadlines{256};
     kwaque::admin::admin_server server;
     std::exception_ptr failure;
     try {
@@ -1044,7 +1247,10 @@ TEST(AdminResourceTest, AdminStopDrainsParkedExporterAndForeignSnapshots) {
         const auto endpoint = kwaque::admin::detail::lease_loopback_endpoint();
         server
           .start(
-            endpoint.address, endpoint.port, seastar::this_smp_shard_count())
+            endpoint.address,
+            endpoint.port,
+            seastar::this_smp_shard_count(),
+            restores_on(deadlines))
           .get();
         client connection(endpoint.socket());
         const int receive_bytes = 1024;
@@ -1239,13 +1445,82 @@ TEST(AdminResourceTest, AggregationRejectsExcessDistinctRetainedGroups) {
     snapshot.destroy().get();
 }
 
+// The admin's start keeps the I/O queue's families an operator reads and drops
+// every other by name: each scheduling group that issues I/O on a queue then
+// has a series of each kept per-class family there, the queue one of its own,
+// and no other I/O-queue series is enabled.
+TEST(AdminResourceTest, TheIoQueueKeepsTheFamiliesAnOperatorReads) {
+    namespace metrics = seastar::metrics;
+    kwaque::admin::admin_server server;
+    restore_deadlines deadlines{256};
+    server
+      .start(
+        "127.0.0.1", 0, seastar::this_smp_shard_count(), restores_on(deadlines))
+      .get();
+    constexpr std::size_t groups_writing = 3;
+    std::vector<seastar::scheduling_group> groups;
+    for (std::size_t i = 0; i != groups_writing; ++i)
+        groups.push_back(
+          seastar::create_scheduling_group("io_kept_" + std::to_string(i), 100)
+            .get());
+    const auto* directory = std::getenv("TEST_TMPDIR");
+    ASSERT_NE(directory, nullptr);
+    const auto path = std::filesystem::path{directory} / "io-queue-kept";
+    auto file = seastar::open_file_dma(
+                  path.string(),
+                  seastar::open_flags::rw | seastar::open_flags::create)
+                  .get();
+    auto block = seastar::temporary_buffer<char>::aligned(4096, 4096);
+    std::fill_n(block.get_write(), block.size(), 'k');
+    for (const auto group : groups)
+        seastar::with_scheduling_group(group, [&file, &block] {
+            return file.dma_write(0, block.get(), block.size())
+              .discard_result();
+        }).get();
+    file.close().get();
+    std::filesystem::remove(path);
+    std::set<std::string, std::less<>> families;
+    std::size_t per_class = 0;
+    std::size_t per_queue = 0;
+    for (const auto& [name, family] : metrics::impl::get_value_map()) {
+        if (!name.starts_with("io_queue_")) continue;
+        for (const auto& [identity, metric] : family) {
+            if (!metric || !metric->is_enabled()) continue;
+            families.insert(std::string{name});
+            if (identity.labels().contains("class"))
+                ++per_class;
+            else
+                ++per_queue;
+        }
+    }
+    const std::set<std::string, std::less<>> kept{
+      kwaque::metric_io_queue_kept.begin(), kwaque::metric_io_queue_kept.end()};
+    EXPECT_EQ(families, kept);
+    // Every group that wrote, on the one queue the test's files are on, and
+    // the queue's own: within the bound a broker reserves.
+    EXPECT_GE(per_class, 2 * groups_writing);
+    EXPECT_GE(per_queue, 1U);
+    EXPECT_LE(per_class + per_queue, kwaque::metric_io_queue_series);
+    server.begin_shutdown().get();
+    server.stop().get();
+    for (const auto group : groups)
+        seastar::destroy_scheduling_group(group).get();
+}
+
 TEST(
   AdminResourceTest, LifecycleRejectsMissingReserveAndReleasesSchedulingGroup) {
+    restore_deadlines deadlines{256};
     {
         kwaque::admin::admin_server invalid;
         EXPECT_THROW(
           invalid
-            .start("127.0.0.1", 0, seastar::this_smp_shard_count(), nullptr, 0)
+            .start(
+              "127.0.0.1",
+              0,
+              seastar::this_smp_shard_count(),
+              restores_on(deadlines),
+              nullptr,
+              0)
             .get(),
           std::invalid_argument);
         invalid.stop().get();
@@ -1253,7 +1528,13 @@ TEST(
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         EXPECT_EQ(admin_group_metrics(), 0U);
         kwaque::admin::admin_server server;
-        server.start("127.0.0.1", 0, seastar::this_smp_shard_count()).get();
+        server
+          .start(
+            "127.0.0.1",
+            0,
+            seastar::this_smp_shard_count(),
+            restores_on(deadlines))
+          .get();
         EXPECT_GT(admin_group_metrics(), 0U);
         server.begin_shutdown().get();
         server.stop().get();

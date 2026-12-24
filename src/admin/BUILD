@@ -12,7 +12,10 @@ kwaque_cc_library(
         "//src/base:invariant",
         "//src/base:metric_schema",
         "//src/base:readiness",
+        "//src/runtime:deadline_wheel",
+        "//src/runtime:deadlines",
         "//src/runtime:shard_affinity",
+        "//src/runtime:time",
         "@seastar",
     ],
 )
@@ -33,7 +36,9 @@ kwaque_cc_library(
     visibility = ["//src/broker:__pkg__"],
     deps = [
         "//src/base",
+        "//src/base:build_info",
         "//src/base:metric_schema",
+        "@seastar",
     ],
 )
 
@@ -47,6 +52,7 @@ kwaque_cc_library(
         ":admin_responses",
         ":admin_state",
         "//src/base:invariant",
+        "//src/base:metric_schema",
         "//src/base:readiness",
         "//src/runtime:shard_affinity",
         "@seastar",
@@ -64,6 +70,7 @@ kwaque_cc_seastar_gtest(
         ":admin_server",
         ":admin_server_test_support",
         "//src/base",
+        "//src/base:metric_schema",
     ],
 )
 
@@ -71,8 +78,17 @@ kwaque_cc_library(
     name = "admin_server_test_support",
     testonly = True,
     hdrs = ["admin_server_test_support.h"],
+    visibility = ["//src/broker:__pkg__"],
     deps = [
+        ":admin_limits",
         ":admin_server",
+        ":admin_state",
+        "//src/base:build_info",
+        "//src/base:metric_schema",
+        "//src/base:readiness",
+        "//src/runtime:deadlines",
+        "//src/runtime:time",
+        "//src/runtime/testing/contracts:hand_alarm",
         "@seastar",
     ],
 )
@@ -90,7 +106,11 @@ kwaque_cc_seastar_gtest(
         ":admin_server",
         ":admin_server_test_support",
         "//src/base",
+        "//src/base:metric_schema",
         "//src/base:readiness",
+        "//src/runtime:deadlines",
+        "//src/runtime:time",
+        "//src/runtime/testing/contracts:hand_alarm",
     ],
 )
 
@@ -100,8 +120,11 @@ kwaque_cc_seastar_gtest(
     cpu = 1,
     memory = "128MiB",
     deps = [
+        ":admin_server_test_support",
         ":admin_state",
         "//src/base:build_info",
+        "//src/base:readiness",
+        "//src/runtime:time",
     ],
 )
 

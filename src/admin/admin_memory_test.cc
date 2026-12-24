@@ -1,6 +1,7 @@
 #include "src/admin/admin_limits.h"
 #include "src/admin/admin_server.h"
 #include "src/admin/admin_server_test_support.h"
+#include "src/base/metric_schema.h"
 #include "src/base/units.h"
 
 #include <seastar/core/coroutine.hh>
@@ -9,7 +10,6 @@
 #include <seastar/core/metrics_registration.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/sharded.hh>
-#include <seastar/core/sstring.hh>
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/net/api.hh>
 #include <seastar/net/inet_address.hh>
@@ -20,8 +20,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -51,51 +53,40 @@ public:
         fallbacks_ = stats.fallback_allocations();
     }
 
-    seastar::future<> fill_metric_families() {
+    // What the metric budgets let a broker shard register beside the `admin`
+    // families the server registers itself, each at its longest: its
+    // components' memory, not the admin's, so before the ballast.
+    void register_families(kwaque::admin::detail::registered_metrics admin) {
+        kwaque::admin::detail::register_metric_budgets(families_, admin);
+    }
+
+    // A snapshot of them under the server's own bounds, twice: the second
+    // verifies the first's release and the cache's reuse.
+    seastar::future<> snapshot() {
         namespace metrics = seastar::metrics;
-        metrics::impl::snapshot_limits limits;
-        const auto initial_families = metrics::impl::get_value_map().size();
-        if (initial_families >= limits.families) {
+        const auto registered = kwaque::admin::detail::metrics_registered();
+        if (
+          registered.families != kwaque::metric_shard_families_cap
+          || registered.series != kwaque::metric_shard_series_cap) {
             throw std::runtime_error(
-              "no metric family capacity remains for the boundary fixture");
+              "the shard did not register what its budgets allow");
         }
-        // Register before sampling, then approach the byte boundary from above.
-        for (std::size_t index = initial_families; index < limits.families;
-             ++index) {
-            boundary_groups_.emplace_back();
-            boundary_groups_.back().add_group(
-              "admin_boundary_" + seastar::to_sstring(index),
-              {metrics::make_gauge("value", [] { return 1; })});
-            co_await seastar::maybe_yield();
+        for (int round = 0; round != 2; ++round) {
+            auto taken = metrics::impl::get_values(
+              metrics::impl::default_handle(),
+              kwaque::admin::detail::snapshot_limits());
+            least_free_ = std::min(
+              least_free_, seastar::memory::stats().free_memory());
+            co_await taken.destroy();
         }
-        bool reached_limit = false;
-        while (!boundary_groups_.empty()) {
-            try {
-                auto snapshot = metrics::impl::get_values(
-                  metrics::impl::default_handle(), limits);
-                co_await snapshot.destroy();
-                break;
-            } catch (const std::length_error& error) {
-                const std::string_view reason{error.what()};
-                if (
-                  reason != "metrics metadata limit exceeded"
-                  && reason != "metrics snapshot value limit exceeded") {
-                    throw;
-                }
-                boundary_groups_.pop_back();
-                reached_limit = true;
-            }
-            co_await seastar::maybe_yield();
-        }
-        if (!reached_limit || boundary_groups_.empty()) {
-            throw std::runtime_error(
-              "metric family byte boundary was not exercised");
-        }
-        // The first accepted shape was built under ballast. Repeat it under
-        // the same cap to verify snapshot release and clean cache reuse.
-        auto accepted = metrics::impl::get_values(
-          metrics::impl::default_handle(), limits);
-        co_await accepted.destroy();
+        std::printf(
+          "admin memory: %zu families, %zu series, a snapshot left %llu of "
+          "%llu bytes free\n",
+          registered.families,
+          registered.series,
+          static_cast<unsigned long long>(least_free_),
+          static_cast<unsigned long long>(
+            kwaque::admin::admin_reservation_bytes));
         verify();
     }
 
@@ -110,14 +101,15 @@ public:
     }
 
     seastar::future<> stop() {
-        boundary_groups_.clear();
+        families_.clear();
         ballast_.clear();
         return seastar::make_ready_future<>();
     }
 
 private:
     std::deque<seastar::temporary_buffer<char>> ballast_;
-    std::deque<seastar::metrics::metric_groups> boundary_groups_;
+    seastar::metrics::metric_groups families_;
+    std::uint64_t least_free_{std::numeric_limits<std::uint64_t>::max()};
     std::uint64_t failures_{0};
     std::uint64_t fallbacks_{0};
 };
@@ -234,15 +226,44 @@ TEST(AdminMemoryTest, NativeReservationContainsStartupScrapesAndShutdown) {
     const auto endpoint = kwaque::admin::detail::lease_loopback_endpoint();
     seastar::sharded<shard_pressure> pressure;
     pressure.start().get();
+    kwaque::admin::detail::restore_deadlines deadlines{256};
     kwaque::admin::admin_server server;
     std::exception_ptr failure;
     try {
+        // What the server registers itself, counted on one that is stopped
+        // again before anything is filled.
+        std::vector<kwaque::admin::detail::registered_metrics> own;
+        {
+            kwaque::admin::admin_server counted;
+            counted
+              .start(
+                endpoint.address,
+                endpoint.port,
+                seastar::this_smp_shard_count(),
+                kwaque::admin::detail::restores_on(deadlines))
+              .get();
+            own = pressure
+                    .map([](shard_pressure&) {
+                        return kwaque::admin::detail::metrics_registered();
+                    })
+                    .get();
+            counted.begin_shutdown().get();
+            counted.stop().get();
+        }
+        pressure
+          .invoke_on_all([&own](shard_pressure& shard) {
+              shard.register_families(own[seastar::this_shard_id()]);
+          })
+          .get();
         pressure.invoke_on_all(&shard_pressure::fill).get();
         server
           .start(
-            endpoint.address, endpoint.port, seastar::this_smp_shard_count())
+            endpoint.address,
+            endpoint.port,
+            seastar::this_smp_shard_count(),
+            kwaque::admin::detail::restores_on(deadlines))
           .get();
-        pressure.invoke_on_all(&shard_pressure::fill_metric_families).get();
+        pressure.invoke_on_all(&shard_pressure::snapshot).get();
         exercise(endpoint.socket());
         // Leave partial headers parked while the actual admin owner drains its
         // listener, cross-shard state, and scheduling group under the same cap.

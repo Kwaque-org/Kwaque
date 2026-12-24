@@ -3,6 +3,8 @@
 #include "src/base/build_info.h"
 
 #include <algorithm>
+#include <bit>
+#include <cstddef>
 #include <string>
 #include <utility>
 
@@ -93,18 +95,22 @@ json_response liveness_response(bool live) {
       .body = R"({"status":"live"})"};
 }
 
-json_response readiness_response(bool ready, readiness_reasons held) {
+json_response readiness_response(
+  bool ready,
+  readiness_reasons held,
+  readiness_reasons restoring,
+  std::span<const readiness_devices> devices) {
     if (!ready) {
         auto body = problem_json(
           503,
           "broker_not_ready",
           held != 0 ? "broker withdrew its readiness" : "broker is not ready");
-        if (held != 0) {
-            body.pop_back();
-            body += R"(,"reasons":[)";
+        // Each named reason in `of`, in reason order.
+        const auto names = [&body](readiness_reasons of) {
+            body.push_back('[');
             bool first = true;
             for (const auto reason : readiness_reason_values) {
-                if ((held & readiness_bit(reason)) == 0) {
+                if ((of & readiness_bit(reason)) == 0) {
                     continue;
                 }
                 if (!first) {
@@ -113,7 +119,48 @@ json_response readiness_response(bool ready, readiness_reasons held) {
                 first = false;
                 append_json_string(body, readiness_reason_name(reason), 64);
             }
-            body += "]}";
+            body.push_back(']');
+        };
+        if (held != 0) {
+            body.pop_back();
+            body += R"(,"reasons":)";
+            names(held);
+            if ((restoring & held) != 0) {
+                body += R"(,"restoring":)";
+                names(static_cast<readiness_reasons>(restoring & held));
+            }
+            bool any = false;
+            for (const auto reason : readiness_reason_values) {
+                const auto bit = readiness_bit(reason);
+                const auto slot = static_cast<std::size_t>(
+                  std::countr_zero(bit));
+                if (
+                  (held & bit) == 0 || slot >= devices.size()
+                  || devices[slot] == 0) {
+                    continue;
+                }
+                body += any ? "," : R"(,"devices":{)";
+                any = true;
+                append_json_string(body, readiness_reason_name(reason), 64);
+                body += ":[";
+                bool first = true;
+                for (std::size_t device = 0; device < readiness_device_count;
+                     ++device) {
+                    if ((devices[slot] & (1U << device)) == 0) {
+                        continue;
+                    }
+                    if (!first) {
+                        body.push_back(',');
+                    }
+                    first = false;
+                    body += std::to_string(device);
+                }
+                body.push_back(']');
+            }
+            if (any) {
+                body.push_back('}');
+            }
+            body.push_back('}');
         }
         return {
           .status = 503,
