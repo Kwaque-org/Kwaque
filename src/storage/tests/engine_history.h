@@ -32,11 +32,17 @@ enum class history_survival : std::uint8_t {
     damaged,
 };
 inline constexpr std::uint8_t history_survival_count = 5;
-// Its first byte is the survival; the seven after it are the mask of names,
-// the lowest byte first.
+// The room the store's device has: more than any history needs, or what its WAL
+// holds and a few segments' first steps, so that creations and steps are
+// refused for space.
+enum class history_room : std::uint8_t { ample, tight };
+inline constexpr std::uint8_t history_room_count = 2;
+// Its first byte is the survival and, in what that leaves of it, the room; the
+// seven after it are the mask of names, the lowest byte first.
 struct history_header final {
     history_survival survival{history_survival::none};
     std::uint64_t names{0};
+    history_room room{history_room::ample};
     bool operator==(const history_header&) const = default;
 };
 
@@ -54,6 +60,8 @@ enum class history_op : std::uint8_t {
     settle,
     // Reads the `a`-th segment that is under its own name back.
     read,
+    // Creates the next segment. With the bit of `c` below its high one, it is
+    // prepared first, and then activated.
     create,
     // Seals the `a`-th segment that takes appends.
     seal,
@@ -88,6 +96,8 @@ decode_history(std::span<const std::uint8_t> bytes) {
     };
     decoded.header.survival = static_cast<history_survival>(
       at(0) % history_survival_count);
+    decoded.header.room = static_cast<history_room>(
+      at(0) / history_survival_count % history_room_count);
     for (std::size_t i = 1; i != history_header_bytes; ++i)
         decoded.header.names |= std::uint64_t{at(i)} << ((i - 1) * 8U);
     const auto whole = bytes.size() > history_header_bytes
@@ -115,7 +125,9 @@ encode_history(const engine_history& history) {
       history_header_bytes
         + history.operations.size() * history_operation_bytes,
       std::uint8_t{0});
-    bytes[0] = static_cast<std::uint8_t>(history.header.survival);
+    bytes[0] = static_cast<std::uint8_t>(
+      static_cast<unsigned>(history.header.room) * history_survival_count
+      + static_cast<unsigned>(history.header.survival));
     for (std::size_t i = 1; i != history_header_bytes; ++i)
         bytes[i] = static_cast<std::uint8_t>(
           history.header.names >> ((i - 1) * 8U));

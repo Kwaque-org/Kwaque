@@ -1,6 +1,7 @@
 #include "src/storage/tests/segment_bench_fixture.h"
 
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/tests/benchmark_buffer.h"
 #include "src/codec/transaction.h"
 #include "src/codec/xxh3.h"
@@ -21,7 +22,7 @@
 
 namespace kwaque::storage::testing::segment_bench_support {
 namespace {
-using bytes::testing::charge;
+using bytes::charge;
 using store_contract::require;
 static_assert(sizeof(group_input) <= 4_KiB);
 #if defined(_LIBCPP_ABI_USE_SMALL_DEQUE_BLOCK_SIZE)

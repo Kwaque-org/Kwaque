@@ -1,12 +1,15 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/codec/limits.h"
+#include "src/storage/local_discovery.h"
 #include "src/storage/page_internal.h"
 #include "src/storage/recovery_cases.h"
 #include "src/storage/recovery_tail.h"
 #include "src/storage/retained_wal.h"
 #include "src/storage/segment_scan.h"
 #include "src/storage/segment_writer_state.h"
+#include "src/storage/storage_scan.h"
 #include "src/storage/table_view.h"
 #include "src/storage/wal_scan.h"
 
@@ -81,9 +84,11 @@ struct recovery_segment_report final {
     std::optional<segment_scan_boundary> boundary;
     // False for a sealed target, whose extent is cold and not read here.
     bool scanned{false};
-    // Where the walk ended, and where it first met bytes it could not read.
+    // Where the walk ended: the end of the last object it verified or filled.
+    // What stops the segment for corruption begins there.
     runtime::file_position content_end;
-    std::optional<runtime::file_position> first_damage;
+    // The lowest slots among `conflicts` and among `misplaced`.
+    std::optional<runtime::file_position> first_conflict, first_misplaced;
     std::uint64_t file_bytes{0};
     segment_scan_stop stop{segment_scan_stop::end};
     // Corrupt when the boundary does not reach what the segment proves
@@ -194,13 +199,13 @@ struct recovery_merge_limits final {
     // for each pass. Never changes what is classified or written.
     byte_count tail_window{detail::recovery_tail_window};
 
+    bool operator==(const recovery_merge_limits&) const noexcept = default;
     [[nodiscard]] runtime::result<void> validate() const noexcept;
 };
 
-namespace detail {
-// Whether `bytes` may bound the one write a recovery walk joins.
-[[nodiscard]] bool valid_recovery_write_bytes(byte_count bytes) noexcept;
-} // namespace detail
+// Has the passes over `tails` run under the merge's own bounds.
+void bound_tails(
+  recovery_tails& tails, const recovery_merge_limits& limits) noexcept;
 
 namespace detail {
 // No record: the end of a list of them.
@@ -253,7 +258,11 @@ struct recovery_run final {
     std::optional<recovery_tail_span> prepares;
     std::uint32_t identical{0}, differing{0}, misplaced{0}, filled{0},
       unnamed{0};
-    std::optional<runtime::file_position> begin, end;
+    // Where the first lies, once one was counted, and then the last.
+    std::optional<runtime::file_position> begin;
+    runtime::file_position end;
+    // The lowest slot differing or misplaced.
+    std::optional<runtime::file_position> first_conflict;
     [[nodiscard]] bool folded() const noexcept { return begin.has_value(); }
 };
 
@@ -288,30 +297,30 @@ struct recovery_segment_state final {
     // The first of its obligation rows, one for each WAL file its PREPAREs
     // lie in; each names the next.
     std::uint32_t rows{recovery_no_row};
+    // While its walk is open, the merge's cursor it is open in.
+    std::uint8_t cursor{recovery_no_cursor};
+    // A writing merge: whether the run being walked is all blocks found
+    // identical to their PREPAREs.
+    bool writable{true};
+    bool reported{false}, stopped{false};
     // Once the walk has stopped: the span of the PREPAREs after its newest
     // verified footer, which restart fills.
     std::optional<recovery_tail_span> tail;
     // Its tail, once handed to the proving tail pass, whose walk then settles
     // its waiting slots.
     recovery_tail* walked{nullptr};
-    bool reported{false};
     // The most certified end the WAL's PREPAREs naming it carry.
     runtime::file_position proven;
     // The newest verified footer, else the pin.
     std::optional<local_footer_reference> resume;
     // Where a walk another closed resumes, with nothing read again.
     std::optional<segment_scan_position> suspended;
-    // While its walk is open, the merge's cursor it is open in.
-    std::uint8_t cursor{recovery_no_cursor};
-    // A writing merge: whether the run being walked is all blocks found
-    // identical to their PREPAREs; where its bytes are written through; and the
+    // A writing merge: where the walk's bytes are written through, and the
     // segment's first write failure, after which none is made.
-    bool writable{true};
     runtime::file_position written;
     std::optional<runtime::operation_error> write_failure;
     // The end of the last object the merge processed.
     runtime::file_position processed;
-    bool stopped{false};
     // Once stopped: where and why the walk ended.
     segment_scan_report ended;
     recovery_segment_report report;
@@ -337,15 +346,6 @@ struct recovery_obligation_row final {
 // canonical order (segments_distinct()), which each caller keeps.
 [[nodiscard]] runtime::result<void>
   validate_recovery_targets(table_view<recovery_target>) noexcept;
-// Whether `order`, indices sorted by the canonical order of the segment
-// `segment_of(index)` names, names each segment once.
-template<typename Order, typename SegmentOf>
-[[nodiscard]] bool
-segments_distinct(const Order& order, const SegmentOf& segment_of) noexcept {
-    for (std::size_t i = 1; i < order.size(); ++i)
-        if (segment_of(order[i - 1]) == segment_of(order[i])) return false;
-    return true;
-}
 // The resume binding: the control's WAL head and checkpoint, the cutoff, every
 // target, and the bounds that decide where slots fall in the enumeration.
 [[nodiscard]] codec::content_digest recovery_binding(
@@ -361,7 +361,72 @@ footer_end(const local_footer_reference&) noexcept;
 // data start.
 [[nodiscard]] runtime::file_position
 certified_end(const recovery_segment_state&) noexcept;
-void count_slot(recovery_segment_report&, recovery_classification) noexcept;
+// Keeps the lower of `kept`, once there is one, and `at`.
+void keep_lowest(
+  std::optional<runtime::file_position>& kept,
+  runtime::file_position at) noexcept;
+// Counts one classified slot at `at`.
+void count_slot(
+  recovery_segment_report&,
+  recovery_classification,
+  runtime::file_position at) noexcept;
+// One segment walk of a merge while it is open, and in a writing merge the
+// write it assembles.
+struct recovery_merge_cursor final {
+    std::optional<workload_reservation> handle;
+    std::optional<runtime::file> file;
+    std::unique_ptr<segment_scanner> scanner;
+    // Borrowed from the scanner until its next call.
+    std::optional<segment_scanned_object> current;
+    std::optional<recovery_run_writer> writer;
+    std::uint64_t used{0};
+    // The target whose walk is open in it; none while it is free.
+    std::optional<std::uint32_t> target;
+};
+// A change here changes what every open walk costs, and is seen here.
+// Seastar's debug build lists the holders of the file's gate
+// (SEASTAR_GATE_HOLDER_DEBUG), 24 bytes more.
+#if defined(SEASTAR_DEBUG)
+static_assert(sizeof(recovery_merge_cursor) == 1128);
+#else
+static_assert(sizeof(recovery_merge_cursor) == 1104);
+#endif
+// What a merge over `count` targets reserves when it prepares: a catalog
+// entry and a state for each target, its cursors, and the record pool and its
+// WAL files at their most.
+[[nodiscard]] inline runtime::result<byte_count> recovery_merge_tables(
+  const workload_budget& budget,
+  const recovery_merge_limits& limits,
+  std::size_t count) {
+    return chunked_tables_charge(
+      budget,
+      {{count, sizeof(local_wal_target_entry)},
+       {count, sizeof(recovery_segment_state)},
+       {limits.cursors, sizeof(recovery_merge_cursor)},
+       {limits.records, sizeof(recovery_record)},
+       {maximum_recovery_record_files, sizeof(model::wal_incarnation_id)}});
+}
+// What the obligation rows a merge has grown to `rows` hold of `budget`:
+// whole fragments, charged into one reservation as each is begun.
+[[nodiscard]] inline runtime::result<workload_charge>
+recovery_obligation_rows_charge(
+  const workload_budget& budget, std::size_t rows) {
+    if (rows == 0) return workload_charge{};
+    const auto fragment = chunked_fragment_elements(
+      sizeof(recovery_obligation_row));
+    const auto grown = chunked_allocation_charge(
+      budget,
+      (rows + fragment - 1) / fragment * fragment,
+      sizeof(recovery_obligation_row));
+    if (!grown) return runtime::failure(grown.error());
+    return reservation_units(budget, *grown);
+}
+// What the proving pass's member table holds for `count` members.
+[[nodiscard]] inline runtime::result<byte_count>
+recovery_tail_members_bytes(const workload_budget& budget, std::size_t count) {
+    return chunked_allocation_charge(
+      budget, count, sizeof(recovery_tail_member));
+}
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
@@ -401,7 +466,7 @@ public:
     seastar::future<runtime::result<recovery_merge_result>> run(
       const local_shard_control& control,
       std::optional<local_wal_cursor> cutoff) {
-        auto prepared = prepare();
+        auto prepared = co_await prepare();
         if (!prepared) co_return runtime::failure(prepared.error());
         tails_.control = control;
         runtime::first_failure failed;
@@ -435,27 +500,7 @@ public:
 
 private:
     using catalog_type = local_wal_target_catalog<Backend, Owner>;
-    // One segment walk while it is open, and in a writing merge the write it
-    // assembles.
-    struct cursor final {
-        std::optional<workload_reservation> handle;
-        std::optional<runtime::file> file;
-        std::unique_ptr<segment_scanner> scanner;
-        // Borrowed from the scanner until its next call.
-        std::optional<segment_scanned_object> current;
-        std::optional<recovery_run_writer> writer;
-        std::uint64_t used{0};
-        // The target whose walk is open in it; none while it is free.
-        std::optional<std::uint32_t> target;
-    };
-    // A change here changes what every open walk costs, and is seen here.
-    // Seastar's debug build lists the holders of the file's gate
-    // (SEASTAR_GATE_HOLDER_DEBUG), 24 bytes more.
-#if defined(SEASTAR_DEBUG)
-    static_assert(sizeof(cursor) == 1128);
-#else
-    static_assert(sizeof(cursor) == 1104);
-#endif
+    using cursor = recovery_merge_cursor;
     // The proving tail pass's handler: what each tail walk settles goes to the
     // visitor as the merge's own walks' does.
     struct proving final {
@@ -521,71 +566,38 @@ private:
         }
     };
 
-    runtime::result<void> prepare() {
-        if (auto valid = limits_.validate(); !valid) return valid;
+    seastar::future<runtime::result<void>> prepare() {
+        if (auto valid = limits_.validate(); !valid) co_return valid;
         if (auto valid = validate_recovery_targets(targets_); !valid)
-            return valid;
+            co_return valid;
         const auto count = targets_.size();
-        byte_count total;
         // The record pool and its WAL files are charged here once at their
         // most; the obligation rows are charged as they grow.
-        for (const auto& [elements, element] :
-             {std::pair{count, sizeof(typename catalog_type::entry)},
-              std::pair{count, sizeof(recovery_segment_state)},
-              std::pair{std::size_t{limits_.cursors}, sizeof(cursor)},
-              std::pair{count, sizeof(std::uint32_t)},
-              std::pair{std::size_t{limits_.records}, sizeof(recovery_record)},
-              std::pair{
-                maximum_recovery_record_files,
-                sizeof(model::wal_incarnation_id)}}) {
-            auto charged = chunked_allocation_charge(
-              budget_, elements, element);
-            if (!charged) return runtime::failure(charged.error());
-            auto next = total.checked_add(*charged);
-            if (!next)
-                return runtime::failure(detail::path_error(errc::out_of_range));
-            total = *next;
-        }
-        auto held = budget_.try_reserve(total);
-        if (!held) return runtime::failure(held.error());
+        const auto total = recovery_merge_tables(budget_, limits_, count);
+        if (!total) co_return runtime::failure(total.error());
+        auto held = budget_.try_reserve(*total);
+        if (!held) co_return runtime::failure(held.error());
         held_.emplace(std::move(*held));
         entries_.reserve(count);
         segments_.reserve(count);
         cursors_.reserve(limits_.cursors);
-        order_index_.reserve(count);
         // The first fragments whole, so that no record or file moves.
         records_.reserve(
           std::min<std::size_t>(
             limits_.records,
             chunked_fragment_elements(sizeof(recovery_record))));
         incarnations_.reserve(maximum_recovery_record_files);
+        // A state is close to 2 KiB, so a whole catalog's are made with yields
+        // between them.
         for (const auto& target : targets_) {
             entries_.push_back({target.descriptor, target.header});
             segments_.emplace_back(target);
-            order_index_.push_back(
-              static_cast<std::uint32_t>(order_index_.size()));
+            if (auto ready = co_await path_checkpoint(work_); !ready)
+                co_return ready;
         }
         for (std::uint32_t i = 0; i < limits_.cursors; ++i)
             cursors_.emplace_back();
-        // Each target's place in its segment's canonical order, for lookup:
-        // two targets of one segment lie side by side there.
-        std::sort(
-          order_index_.begin(),
-          order_index_.end(),
-          [this](std::uint32_t a, std::uint32_t b) {
-              return targets_[a].descriptor.segment.canonical_less(
-                targets_[b].descriptor.segment);
-          });
-        if (!segments_distinct(
-              order_index_,
-              [this](std::uint32_t index) -> const segment_context& {
-                  return targets_[index].descriptor.segment;
-              }))
-            return runtime::failure(detail::path_error(errc::invalid_argument));
-        tails_.wal = limits_.wal;
-        tails_.segment = limits_.segment;
-        tails_.write_bytes = limits_.write_bytes;
-        tails_.window = limits_.tail_window;
+        bound_tails(tails_, limits_);
         auto made = catalog_type::make(
           files_,
           ownership_,
@@ -595,13 +607,13 @@ private:
           budget_,
           limits_.wal.metadata,
           work_);
-        if (!made) return runtime::failure(made.error());
+        if (!made) co_return runtime::failure(made.error());
         catalog_ = std::move(*made);
         for (std::size_t i = 0; i < count; ++i)
             if (const auto& placement = targets_[i].placement)
                 if (auto taken = catalog_->located(i, *placement); !taken)
-                    return taken;
-        return {};
+                    co_return taken;
+        co_return co_await path_checkpoint(work_);
     }
 
     seastar::future<runtime::result<void>> merge(
@@ -611,6 +623,7 @@ private:
         // The head is read on after its content for what its stamps prove.
         auto wal = limits_.wal;
         wal.prove = true;
+        std::optional<model::wal_incarnation_id> reading;
         auto scanned = co_await scan_local_wal(
           files_,
           ownership_,
@@ -625,8 +638,13 @@ private:
           [this](const wal_scanned_prepare& value) {
               return on_prepare(value);
           },
-          [this](const wal_file_scan& value) { return on_file(value); });
-        if (!scanned) co_return runtime::failure(scanned.error());
+          [this](const wal_file_scan& value) { return on_file(value); },
+          {},
+          &reading);
+        if (!scanned) {
+            if (!tails_.walk_failure) tails_.wal_failure = reading;
+            co_return runtime::failure(scanned.error());
+        }
         output.wal = *scanned;
         if (stopped_) co_return runtime::result<void>{};
         for (std::size_t i = 0; i < segments_.size(); ++i) {
@@ -669,8 +687,7 @@ private:
         for (const auto& state : segments_)
             if (state.walked || state.reported) ++count;
         if (count == 0) co_return true;
-        auto charged = chunked_allocation_charge(
-          budget_, count, sizeof(recovery_tail_member));
+        auto charged = recovery_tail_members_bytes(budget_, count);
         if (!charged) co_return runtime::failure(charged.error());
         auto held = budget_.try_reserve(*charged);
         if (!held) co_return runtime::failure(held.error());
@@ -723,21 +740,6 @@ private:
         ++delivered_;
         if (!*proceed) stopped_ = true;
         co_return *proceed;
-    }
-
-    std::optional<std::size_t> find(const segment_context& segment) const {
-        const auto at = std::lower_bound(
-          order_index_.begin(),
-          order_index_.end(),
-          segment,
-          [this](std::uint32_t index, const segment_context& wanted) {
-              return targets_[index].descriptor.segment.canonical_less(wanted);
-          });
-        if (
-          at == order_index_.end()
-          || targets_[*at].descriptor.segment != segment)
-            return std::nullopt;
-        return std::size_t{*at};
     }
 
     // Placement comes from the catalog's verified header and device, never
@@ -858,8 +860,7 @@ private:
                 if (matches(rows_[at])) return at;
         }
         if (rows_.size() == limits_.obligations)
-            return runtime::failure(
-              detail::path_error(errc::resource_exhausted));
+            return runtime::failure(detail::bound_error(limits_.obligations));
         if (auto room = row_room(); !room)
             return runtime::failure(room.error());
         try {
@@ -928,7 +929,7 @@ private:
         auto& state = segments_[index];
         const auto parameters = batch_parameters(evidence);
         const auto& matched = classify_recovery(parameters);
-        count_slot(state.report, matched.classification);
+        count_slot(state.report, matched.classification, position);
         // A slot found intact in a run restart writes again.
         if (
           rewrite
@@ -1025,7 +1026,7 @@ private:
             co_return runtime::failure(
               detail::path_error(errc::invariant_violation));
         recovery_run_report counted{
-          state.target->descriptor.segment, *run.begin, *run.end};
+          state.target->descriptor.segment, *run.begin, run.end};
         counted.satisfied = covered ? run.identical : 0;
         counted.candidates = covered ? 0 : run.identical;
         counted.conflicts = run.differing + run.misplaced;
@@ -1036,6 +1037,8 @@ private:
         report.satisfied += counted.satisfied;
         report.candidates += counted.candidates;
         report.conflicts += counted.conflicts;
+        if (run.first_conflict)
+            keep_lowest(report.first_conflict, *run.first_conflict);
         report.footer_only += counted.footer_only;
         report.suffix += counted.suffix;
         report.rewritten += counted.rewritten;
@@ -1138,7 +1141,7 @@ private:
         auto& state = segments_[index];
         auto& run = state.run;
         recovery_run_report counted{
-          state.target->descriptor.segment, *run.begin, *run.end};
+          state.target->descriptor.segment, *run.begin, run.end};
         const bool covered = intact.has_value();
         const bool found = intact.value_or(false);
         const auto add = [&](
@@ -1222,7 +1225,6 @@ private:
         tail.rewritten = outcome.rewritten;
         report.boundary = outcome.boundary;
         report.content_end = outcome.content_end;
-        report.first_damage = outcome.first_damage;
         report.file_bytes = outcome.file_bytes;
         report.stop = outcome.stop;
         report.verdict = outcome.verdict;
@@ -1285,10 +1287,13 @@ private:
                 ++run.identical;
             else if (tail && !waiting.block)
                 ++run.filled;
-            else if (waiting.block)
-                ++run.differing;
-            else
-                ++run.misplaced;
+            else {
+                if (waiting.block)
+                    ++run.differing;
+                else
+                    ++run.misplaced;
+                keep_lowest(run.first_conflict, waiting.position);
+            }
             auto row = row_for(
               incarnations_[waiting.file],
               state.target->descriptor.segment,
@@ -1714,7 +1719,7 @@ private:
         // An intact PREPARE after the head's content: its target's stamp is
         // evidence, nothing else of it.
         if (value.survival) {
-            if (auto index = find(value.claims.target)) {
+            if (auto index = catalog_->find(value.claims.target)) {
                 auto& proven = segments_[*index].proven;
                 proven = std::max(proven, stamps.target_certified_end);
             }
@@ -1723,12 +1728,14 @@ private:
         const auto order = order_++;
         if (value.resolution != wal_target_resolution::resolved) {
             const auto& claims = value.claims;
-            const auto index = find(claims.target);
+            const auto index = catalog_->find(claims.target);
             if (index) {
                 auto& report = segments_[*index].report;
                 ++report.unresolved;
-                if (value.resolution == wal_target_resolution::misplaced)
+                if (value.resolution == wal_target_resolution::misplaced) {
                     ++report.misplaced;
+                    keep_lowest(report.first_misplaced, claims.target_position);
+                }
             }
             auto row = row_for(value.begin.incarnation(), claims.target, index);
             if (!row) co_return runtime::failure(row.error());
@@ -1743,7 +1750,7 @@ private:
         }
         const auto& prepare = *value.prepare;
         const auto placement = prepare.target();
-        const auto index = find(placement.segment());
+        const auto index = catalog_->find(placement.segment());
         if (!index)
             co_return runtime::failure(
               detail::path_error(errc::invariant_violation));
@@ -2157,8 +2164,6 @@ private:
         report.file_bytes = ended.file_bytes;
         report.stop = ended.stop;
         report.verdict = ended.verdict;
-        if (ended.stop != segment_scan_stop::end)
-            report.first_damage = ended.content_end;
         if (certified_end(state) < report.proven_end)
             report.verdict = segment_scan_verdict::corrupt;
         if (ended.stop != segment_scan_stop::end) {
@@ -2201,14 +2206,12 @@ private:
     recovery_writes writes_;
     // The fixed tables, and what the obligation rows grew to.
     std::optional<workload_reservation> held_, grown_;
-    seastar::chunked_vector<typename catalog_type::entry> entries_;
+    seastar::chunked_vector<local_wal_target_entry> entries_;
     std::unique_ptr<catalog_type> catalog_;
     seastar::chunked_vector<recovery_segment_state> segments_;
     // The walks open at once: a target names its cursor while its walk is
     // open (walk_of()).
     seastar::chunked_vector<cursor> cursors_;
-    // Targets in their segments' canonical order: see find().
-    seastar::chunked_vector<std::uint32_t> order_index_;
     seastar::chunked_vector<recovery_obligation_row> rows_;
     // The pool every segment's queue and waiting slots take their records
     // from, the first free one, and how many wait; and the WAL files they
@@ -2222,6 +2225,90 @@ private:
     bool stopped_{false};
 };
 } // namespace detail
+
+// What a restart's merge works over: its targets, of them those not sealed
+// (only they are walked or have a tail), the WAL files its chain may hold, and
+// the obligation rows it may rebuild (recovery_merge_limits::obligations at
+// most).
+struct recovery_merge_shape final {
+    std::size_t targets{0}, unsealed{0};
+    std::uint64_t files{0};
+    std::size_t rows{0};
+};
+// The most reconcile_local_recovery() holds of `budget` at once over `shape`
+// with `limits` over objects no larger than `objects`, beside what its
+// visitor holds: its
+// tables and catalog, its obligation rows and the tails it keeps for its
+// caller, and the larger of its WAL scan, with a walk open in each cursor
+// and either one PREPARE read again to name a difference or one target
+// resolved, and its proving pass (by then every walk has ended and the scan
+// is closed).
+[[nodiscard]] inline runtime::result<workload_charge> recovery_merge_charge(
+  const workload_budget& budget,
+  const recovery_merge_limits& limits,
+  byte_count objects,
+  const recovery_merge_shape& shape,
+  recovery_writes writes) {
+    if (auto valid = limits.validate(); !valid)
+        return runtime::failure(valid.error());
+    const auto tables = detail::recovery_merge_tables(
+      budget, limits, shape.targets);
+    const auto catalog = local_wal_target_catalog_bytes(budget, shape.targets);
+    const auto members = detail::recovery_tail_members_bytes(
+      budget, shape.unsealed);
+    if (!tables) return runtime::failure(tables.error());
+    if (!catalog) return runtime::failure(catalog.error());
+    if (!members) return runtime::failure(members.error());
+    const auto held = reservation_units(budget, *tables);
+    const auto listed = reservation_units(budget, *catalog);
+    const auto rows = detail::recovery_obligation_rows_charge(
+      budget, std::min<std::size_t>(shape.rows, limits.obligations));
+    const auto kept = recovery_tails::charge(
+      budget, shape.unsealed, shape.files, shape.unsealed);
+    auto wal = limits.wal;
+    wal.prove = true;
+    const auto scan = wal_scan_charge(budget, wal, objects, shape.files);
+    const auto walk = segment_walk_charge(budget, limits.segment, objects);
+    const auto run = writes == recovery_writes::rewrite
+                       ? detail::recovery_run_writer::charge(
+                           budget, limits.write_bytes)
+                       : runtime::result<workload_charge>{workload_charge{}};
+    const auto difference = detail::difference_from_wal_charge(
+      budget, limits.wal, objects);
+    const auto resolve = resolve_segment_charge(budget, limits.wal.metadata);
+    const auto table = reservation_units(budget, *members);
+    recovery_tails tails;
+    bound_tails(tails, limits);
+    const auto pass = detail::recovery_tail_pass_charge(
+      budget,
+      tails,
+      objects,
+      shape.unsealed,
+      shape.files,
+      recovery_writes::none);
+    for (const auto* part :
+         {&held,
+          &listed,
+          &rows,
+          &kept,
+          &scan,
+          &walk,
+          &run,
+          &difference,
+          &resolve,
+          &table,
+          &pass})
+        if (!*part) return runtime::failure(part->error());
+    // Only a target not sealed is walked; a PREPARE is read again for one
+    // walked, and a target resolved for a PREPARE that names one.
+    const auto walks = std::min<std::uint64_t>(limits.cursors, shape.unsealed);
+    const auto aside = shape.unsealed != 0 ? either({*difference, *resolve})
+                                           : *resolve;
+    const auto scanning = *scan + walks * (*walk + *run) + aside;
+    const auto proving = shape.unsealed != 0 ? *table + *pass
+                                             : workload_charge{};
+    return *held + *listed + *rows + *kept + either({scanning, proving});
+}
 
 // Reconciles every resolved PREPARE with its segment's surviving copy in one
 // pass over the WAL. Formation submits one group at a time, so within a segment

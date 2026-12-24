@@ -123,6 +123,37 @@ runtime::result<void> segment_scan_limits::validate() const noexcept {
     return {};
 }
 
+runtime::result<workload_charge> segment_scanner::charge(
+  const workload_budget& budget,
+  const segment_scan_limits& limits,
+  byte_count objects) {
+    if (auto valid = limits.validate(); !valid)
+        return runtime::failure(valid.error());
+    const auto bytes = scan_working_bytes(
+      limits.working_bytes, limits.decode_metadata_bytes);
+    if (!bytes) return runtime::failure(bytes.error());
+    const auto working = reservation_units(budget, *bytes);
+    const auto reader = scan_reader::charge(budget, limits.reader);
+    const auto object = scan_reader::object_charge(
+      budget, limits.reader, objects);
+    if (!working) return runtime::failure(working.error());
+    if (!reader) return runtime::failure(reader.error());
+    if (!object) return runtime::failure(object.error());
+    return *working + *reader + *object;
+}
+
+runtime::result<workload_charge> segment_walk_charge(
+  const workload_budget& budget,
+  const segment_scan_limits& limits,
+  byte_count objects) {
+    const auto handle = reservation_units(
+      budget, limits.metadata.execution_bytes, 1);
+    const auto scanner = segment_scanner::charge(budget, limits, objects);
+    if (!handle) return runtime::failure(handle.error());
+    if (!scanner) return runtime::failure(scanner.error());
+    return *handle + *scanner;
+}
+
 segment_scanner::segment_scanner(
   runtime::file& data,
   workload_budget& budget,
@@ -166,9 +197,10 @@ segment_scanner::make(
        && (integrity != extent_integrity::crc32c_and_digest || pin))
       || (end && (*end < history.data_start || !history.alignment.aligned(*end))))
         co_return runtime::failure(path_error(errc::invalid_argument));
-    auto working = budget.try_reserve(
-      byte_count{
-        limits.working_bytes.value() + limits.decode_metadata_bytes.value()});
+    const auto reserved = scan_working_bytes(
+      limits.working_bytes, limits.decode_metadata_bytes);
+    if (!reserved) co_return runtime::failure(reserved.error());
+    auto working = budget.try_reserve(*reserved);
     if (!working) co_return runtime::failure(working.error());
     auto output = std::unique_ptr<segment_scanner>(
       new segment_scanner(data, budget, history, limits, std::move(*working)));
@@ -249,9 +281,10 @@ segment_scanner::make(
       history, at.verified, work.policy());
     if (!verifier)
         co_return runtime::failure(path_error(verifier.error().code()));
-    auto working = budget.try_reserve(
-      byte_count{
-        limits.working_bytes.value() + limits.decode_metadata_bytes.value()});
+    const auto reserved = scan_working_bytes(
+      limits.working_bytes, limits.decode_metadata_bytes);
+    if (!reserved) co_return runtime::failure(reserved.error());
+    auto working = budget.try_reserve(*reserved);
     if (!working) co_return runtime::failure(working.error());
     auto output = std::unique_ptr<segment_scanner>(
       new segment_scanner(data, budget, history, limits, std::move(*working)));

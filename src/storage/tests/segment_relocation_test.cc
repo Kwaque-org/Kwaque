@@ -47,7 +47,18 @@ TEST(SegmentRelocationTest, SparseAndDenseRelocationPreserveOriginalIdentity) {
                              .get();
             ASSERT_TRUE(decoded.has_value());
             EXPECT_TRUE(input.at_end());
-            EXPECT_EQ(decoded->value.descriptor(), descriptor);
+            // Read back by its checksums: the same facts, its digest carried.
+            EXPECT_EQ(
+              decoded->value.descriptor().batch().verification,
+              model::batch_fingerprint_verification::carried);
+            auto read_back = descriptor.batch();
+            read_back.verification
+              = model::batch_fingerprint_verification::carried;
+            EXPECT_EQ(decoded->value.descriptor().batch(), read_back);
+            EXPECT_EQ(
+              decoded->value.descriptor().coverage(), descriptor.coverage());
+            EXPECT_EQ(
+              decoded->value.descriptor().stamps(), descriptor.stamps());
             EXPECT_EQ(
               decoded->value.descriptor()
                 .batch()

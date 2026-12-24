@@ -2,8 +2,8 @@
 
 #include "src/base/error.h"
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer.h"
-#include "src/bytes/test_allocation_profile.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/limits.h"
 #include "src/model/position.h"
@@ -12,11 +12,13 @@
 #include "src/runtime/file_flight.h"
 #include "src/runtime/file_position.h"
 #include "src/runtime/first_failure.h"
+#include "src/runtime/stall_watch.h"
 #include "src/runtime/time.h"
 #include "src/runtime/waiting.h"
 #include "src/storage/device_placement.h"
 #include "src/storage/footer_format.h"
 #include "src/storage/format_context.h"
+#include "src/storage/idle_probe.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_generation.h"
 #include "src/storage/local_paths.h"
@@ -43,7 +45,9 @@
 #include "src/storage/tests/segment_table_test_access.h"
 #include "src/storage/tests/segment_writer_contract.h"
 #include "src/storage/tests/sparse_index_contract.h"
+#include "src/storage/tests/uniform_shares.h"
 #include "src/storage/workload_budget.h"
+#include "src/storage/zero_fill.h"
 
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/future.hh>
@@ -144,6 +148,21 @@ creation(const local_device_spec& spec, std::uint64_t generation) {
     auto writer = segments::configuration();
     writer.admission.working_bytes = byte_count{1_MiB};
     return {described, segments::logical_origin(), spec.owner.device(), writer};
+}
+// A creation the device table places.
+inline segment_creation
+unplaced_creation(const local_device_spec& spec, std::uint64_t generation) {
+    auto made = creation(spec, generation);
+    made.device.reset();
+    return made;
+}
+// creation() with its whole bound promised at once (segments::whole_bound()).
+inline segment_creation
+whole_bound_creation(const local_device_spec& spec, std::uint64_t generation) {
+    auto made = creation(spec, generation);
+    made.writer.preallocation_bytes = {};
+    made.writer.preallocation_extension_bytes = {};
+    return made;
 }
 // What a start hands the table of a segment it found unsealed: it is taken
 // in and removed, never sealed.
@@ -455,6 +474,8 @@ struct placed_table_options final {
     // Decisions the shard's decision log has room for.
     std::uint32_t decided{16};
     appends::tolerated_close tolerate_close{appends::tolerated_close::none};
+    // The segments the append owner attaches at once.
+    std::uint32_t slots{64};
 };
 
 // The append path of one shard with no segment yet, a cache, and a table of
@@ -492,7 +513,8 @@ seastar::future<> with_placed_table(
        .hold = options.hold,
        .requests = options.admission.value() == 0 ? 64U
                                                   : placed_admitted_requests,
-       .admission = options.admission},
+       .admission = options.admission,
+       .slots = options.slots},
       [&](
         auto& append, auto&, auto&, auto&, auto& work, auto& control, auto& ids)
         -> seastar::future<> {
@@ -502,11 +524,16 @@ seastar::future<> with_placed_table(
           sparse_index_residency residency{
             2 * config.maximum_open_sealed, config.readers};
           sparse_index_rebuild_limit rebuilds;
-          auto cache = take(
-            page_cache::make(
-              budget,
-              {.capacity = byte_count{2_MiB},
-               .load_slots = options.load_slots}));
+          // The cache and the table each reserve exactly their static
+          // charge, as a shard's plan counts them.
+          const page_cache_config cached{
+            .capacity = byte_count{2_MiB}, .load_slots = options.load_slots};
+          auto before = budget.snapshot().bytes;
+          auto cache = take(page_cache::make(budget, cached));
+          require(
+            budget.snapshot().bytes - before
+              == take(page_cache::charge(budget, cached)).value(),
+            "a page cache reserved other than its charge");
           auto decisions = take(
             recovery_decision_log<Backend, Owner>::make(
               files,
@@ -516,9 +543,11 @@ seastar::future<> with_placed_table(
               ids,
               budget,
               {store_contract::limits(), options.decided}));
+          const auto zeros = take(zero_chunk::make(budget));
           std::unique_ptr<table_type> table;
           runtime::first_failure failed;
           try {
+              before = budget.snapshot().bytes;
               table = take(
                 table_type::make(
                   {files,
@@ -536,8 +565,15 @@ seastar::future<> with_placed_table(
                    budget,
                    placement,
                    &control,
-                   decisions.get()},
+                   decisions.get(),
+                   zeros},
                   config));
+              const auto charged = take(
+                table_type::charge(budget, budget, config));
+              require(
+                budget.snapshot().bytes - before
+                  == charged.writing.value() + charged.reading.value(),
+                "a segment table reserved other than its charge");
               co_await body(*table, append, work);
           } catch (...) {
               failed.observe(std::current_exception());
@@ -1939,7 +1975,7 @@ seastar::future<> idle_cost(
           }
           // The target is the native allocator's; the system allocator's
           // model prices every allocation above it.
-          if (bytes::testing::native_charge_profile) {
+          if (bytes::native_charge_profile) {
               auto large = creation(spec, segments + 2);
               large.descriptor.maximum_data_bytes = byte_count{1_GiB};
               const auto before = budget.snapshot();
@@ -1950,6 +1986,8 @@ seastar::future<> idle_cost(
                 each.bytes <= 128_KiB && after.bytes - before.bytes <= 128_KiB,
                 "an idle segment costs more than its 128 KiB target");
           }
+          // The broker's window, 8 MiB where the fixtures' is 1 MiB and
+          // 64 KiB, costs as much.
           auto defaults = creation(spec, segments + 1);
           defaults.writer = segments::with_defaults();
           const auto before = budget.snapshot();
@@ -1960,7 +1998,7 @@ seastar::future<> idle_cost(
           require(
             extended.bytes == before.bytes + each.bytes
               && extended.tasks == before.tasks + each.tasks
-              && extended.handles == before.handles + each.handles + 1,
+              && extended.handles == before.handles + each.handles,
             "an idle segment at the writer's defaults held its window's zero "
             "chunk, or more than one segment more does");
           co_await append_one<Clock>(
@@ -2020,8 +2058,70 @@ seastar::future<> idle_cost(
       {.placed_below = byte_count{0}});
 }
 
-// A watched device's operations in flight are kept in start order by the
-// file system that owns them.
+// The stall judge's idle probe overwrites its block through the device's
+// flight, so a device with no write-side traffic is watched, and another
+// shard's write-side operation on the device leaves it unprobed.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> idle_probe_watched(
+  Backend& files,
+  Owner&,
+  const local_device_spec& spec,
+  workload_budget&,
+  Driver drive,
+  Timer&) {
+    // The file system writes through these until it is destroyed, which is
+    // after this case has returned.
+    static runtime::stall_stamps stamps{2};
+    take(files.watch_device(
+      spec.root,
+      runtime::file_flight_watch{
+        []() noexcept { return Clock::now(); }, stamps.at(0, 0)}));
+    const auto path = take(local_child_path(
+      spec.root, take(runtime::file_name::make(local_deployment_probe_name))));
+    auto probe = take(
+      co_await drive.lifecycle(
+        idle_probe::make(files, path, byte_count{4096})));
+    runtime::first_failure failed;
+    try {
+        require(
+          !device_written(stamps, 0),
+          "a made probe left a write-side operation in flight");
+        auto touching = probe.touch();
+        const bool written = device_written(stamps, 0);
+        take(co_await drive.lifecycle(std::move(touching)));
+        require(
+          written && !device_written(stamps, 0),
+          "the idle probe's overwrite was not in its device's flight, or "
+          "stayed in it");
+        stamps.at(1, 0)->start.store(1);
+        const bool other = device_written(stamps, 0);
+        stamps.at(1, 0)->start.store(runtime::no_file_operation_in_flight);
+        require(
+          other && !device_written(stamps, 1),
+          "another shard's write-side operation did not mark the device "
+          "written");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    try {
+        failed.observe(co_await drive.lifecycle(probe.close()));
+        failed.observe(co_await drive.lifecycle(files.remove_file(path)));
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    take(failed.outcome());
+}
+
+// A watched device's write-side operations in flight are kept in start order
+// by the file system that owns them; reads, stats and closes are not, so a
+// read held by one bad sector ends nothing while a held write does. Each
+// native request of a write, and each flush, the device completes is its
+// progress; what only the file system answers is not.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2037,7 +2137,7 @@ seastar::future<> device_watched(
   Timer&) {
     // The file system writes through the stamp until it is destroyed, which
     // is after this case has returned.
-    static std::atomic<std::uint64_t> stamp{0};
+    static runtime::file_flight_stamp stamp;
     const runtime::file_flight_watch watching{
       []() noexcept { return Clock::now(); }, &stamp};
     take(files.watch_device(spec.root, watching));
@@ -2045,8 +2145,7 @@ seastar::future<> device_watched(
         const auto twice = files.watch_device(spec.root, watching);
         require(
           !twice && twice.error().code() == errc::already_exists
-            && !files.oldest_operation(spec.root)
-            && stamp.load() == runtime::no_file_operation_in_flight,
+            && stamp.start.load() == runtime::no_file_operation_in_flight,
           "a device was watched twice, or an idle one has an operation in "
           "flight");
     }
@@ -2061,41 +2160,915 @@ seastar::future<> device_watched(
     runtime::first_failure failed;
     try {
         require(
-          !files.oldest_operation(spec.root)
-            && stamp.load() == runtime::no_file_operation_in_flight,
-          "an open that ended is still in flight");
+          stamp.start.load() == runtime::no_file_operation_in_flight
+            && stamp.progress.load() == 0,
+          "an open that ended is still in flight, or is the device's progress");
         const std::string bytes(4096, 'k');
         auto data = take(
           kwaque::bytes::fragmented_buffer::copy_of(
             std::span<const char>{bytes}));
         const auto began = Clock::now();
         auto writing = file.write(runtime::file_position{}, std::move(data));
-        const auto oldest = files.oldest_operation(spec.root);
-        const auto shown = stamp.load();
+        const auto shown = stamp.start.load();
         const auto written = co_await drive.lifecycle(std::move(writing));
         require(
-          oldest && *oldest == began && shown == began.nanoseconds(),
+          shown == began.nanoseconds(),
           "an admitted write is not its device's oldest operation in "
-          "flight, or its start is not what the stamp holds");
+          "flight: its start is not what the stamp holds");
         take(written);
         require(
-          !files.oldest_operation(spec.root)
-            && stamp.load() == runtime::no_file_operation_in_flight,
-          "a write that ended is still in flight");
+          stamp.start.load() == runtime::no_file_operation_in_flight
+            && stamp.progress.load() == 1,
+          "a write that ended is still in flight, or is not one request of "
+          "progress");
+        const std::string longer(1_MiB, 'k');
+        take(
+          co_await drive.lifecycle(file.write(
+            runtime::file_position{4096},
+            take(
+              kwaque::bytes::fragmented_buffer::copy_of(
+                std::span<const char>{longer})))));
+        // At most the append chunk a request.
+        const auto requests = take(file.geometry()).append_chunk_bytes();
+        const auto after = stamp.progress.load();
+        require(
+          after >= 1 + (1_MiB + requests.value() - 1) / requests.value(),
+          "a long write's requests are not each its device's progress");
+        take(co_await drive.lifecycle(file.flush()));
+        require(
+          stamp.progress.load() == after + 1,
+          "a flush is not its device's progress");
+        take(co_await drive.lifecycle(file.truncate(8192)));
+        require(
+          stamp.progress.load() == after + 1,
+          "a truncation is the device's progress");
+        // One request at a time, each past what the one before it wrote, a
+        // block that is read and written back, and a flush on a reservation.
+        take(file.limit_write_concurrency(1));
+        const auto buffer = [](std::size_t size) {
+            return take(
+              kwaque::bytes::fragmented_buffer::copy_of(
+                std::span<const char>{std::string(size, 's')}));
+        };
+        take(
+          co_await drive.lifecycle(
+            file.write(runtime::file_position{8192}, buffer(1_MiB))));
+        const auto alone = stamp.progress.load();
+        require(
+          alone >= after + 1 + 1_MiB / requests.value(),
+          "a write of one request at a time is not its device's progress");
+        take(
+          co_await drive.lifecycle(
+            file.write(runtime::file_position{8200}, buffer(100))));
+        require(
+          stamp.progress.load() == alone + 1,
+          "a block written back is not its device's progress");
+        {
+            auto reserved = take(file.try_reserve_metadata());
+            take(co_await drive.lifecycle(file.flush(reserved)));
+        }
+        const auto flushed = stamp.progress.load();
+        require(
+          flushed == alone + 2,
+          "a flush on a reservation is not its device's progress");
+        auto reading = file.read(runtime::file_position{}, byte_count{4096});
+        auto stating = files.stat(path);
+        const bool idle = stamp.start.load()
+                          == runtime::no_file_operation_in_flight;
+        const auto read = co_await drive.lifecycle(std::move(reading));
+        const auto stated = co_await drive.lifecycle(std::move(stating));
+        require(
+          idle && read && stated && stamp.progress.load() == flushed,
+          "a read or a stat in flight entered its device's flight, or failed, "
+          "or is the device's progress");
     } catch (...) {
         failed.observe(std::current_exception());
     }
     try {
-        failed.observe(co_await drive.lifecycle(file.close()));
+        // A close waits for the read still in flight, and neither is in the
+        // flight while it does.
+        auto reading = file.read(runtime::file_position{}, byte_count{4096});
+        auto closing = file.close();
+        const bool idle = stamp.start.load()
+                          == runtime::no_file_operation_in_flight;
+        const auto read = co_await drive.lifecycle(std::move(reading));
+        failed.observe(co_await drive.lifecycle(std::move(closing)));
+        if (!failed.failed())
+            require(
+              idle && read,
+              "a close waiting for a read entered its device's flight, or the "
+              "read failed");
     } catch (...) {
         failed.observe(std::current_exception());
     }
     take(failed.outcome());
 }
 
-// A new segment goes where the shard's device table places it, and only
-// while the shard's share of the filesystem covers the segment's whole
-// bound.
+// A segment that extends its zero-written window is promised its space a
+// step at a time: its creation takes its first step and the seal bytes that
+// step's facts can need, a group that would write past the granted extent
+// first takes the next step from the share, and a step the share cannot
+// cover rolls the segment inside its promise, the next creation then refused
+// for space. A share far below the whole bound still creates it.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> promised_a_step_at_a_time(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    using table_type = segment_table<Backend, Owner, Clock>;
+    using writer_type = typename table_type::writer_type;
+    using access = segment_table_test_access;
+    told heard;
+    const std::array devices{spec};
+    const auto device = spec.owner.device();
+    co_await with_shares<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      configuration(),
+      [&](auto& placement, auto& hand, auto& table, auto& append, auto& work)
+        -> seastar::future<> {
+          take(table.report_rolls(
+            runtime::deadlines_handle{timer.deadlines()}, heard.sink()));
+          const auto stepped = [&](std::uint64_t generation) {
+              auto made = unplaced_creation(spec, generation);
+              made.writer.preallocation_bytes = byte_count{1_MiB};
+              made.writer.preallocation_extension_bytes = byte_count{1_MiB};
+              return made;
+          };
+          const auto probe = stepped(1);
+          const auto whole
+            = take(writer_type::disk_bound(probe.descriptor, probe.writer))
+                .value();
+          // The cut never goes below the least step, which is above the
+          // configured 1 MiB: the first window is the least step.
+          const auto least = writer_type::minimum_step(
+            probe.descriptor, probe.writer);
+          const auto extent = take(
+            writer_type::first_extent(probe.descriptor, probe.writer, least));
+          const auto first
+            = take(writer_type::promise(probe.descriptor, probe.writer, extent))
+                .value();
+          require(
+            first > extent.value() && 4 * first < whole,
+            "a first step's promise holds no seal bytes, or is not far "
+            "below the whole bound");
+          // What a 64 GiB share promises segments of the default 1 GB bound,
+          // counted on a device table alone: 4,096 first steps of the default
+          // window, each cut as a creation cuts it, where whole bounds run out
+          // after about 60.
+          {
+              auto large = probe.descriptor;
+              large.maximum_data_bytes = byte_count{1'000'000'000};
+              const auto defaults = segments::with_defaults();
+              const auto places = [&](bool steps) {
+                  auto alone = take(device_table::make(devices, {}));
+                  alone->sampled(
+                    uniform_shares(*alone, byte_count{64_GiB}), Clock::now());
+                  std::uint32_t placed = 0;
+                  while (placed != 4'096) {
+                      const auto each = take(
+                        steps ? writer_type::promise(
+                                  large,
+                                  defaults,
+                                  take(
+                                    writer_type::first_extent(
+                                      large,
+                                      defaults,
+                                      alone->step(
+                                        device,
+                                        defaults.preallocation_bytes,
+                                        least))))
+                              : writer_type::disk_bound(large, defaults));
+                      const auto chosen = alone->choose(each, Clock::now());
+                      if (!chosen) break;
+                      alone->placed(*chosen, each);
+                      ++placed;
+                  }
+                  return placed;
+              };
+              const auto stepped_places = places(true);
+              const auto whole_places = places(false);
+              require(
+                stepped_places == 4'096 && whole_places >= 55
+                  && whole_places <= 70,
+                "a 64 GiB share did not hold 4,096 first steps, or whole "
+                "bounds did not run out near 60");
+          }
+          // Room for the first step, a quarter of the whole bound: a whole
+          // bound promised at once would refuse it.
+          const auto share = whole / 4;
+          hand(share);
+          const auto a = appends::context(1);
+          const auto target = take(
+            co_await drive.lifecycle(table.create(stepped(1), work)));
+          const auto made = access::granted(table, a);
+          require(
+            made && made->extent == extent.value()
+              && placement.share(device).value() == share - first
+              && table.owed()[0].value() == first - extent.value(),
+            "a creation was not promised its first step and that step's "
+            "seal bytes, or owes what it does not");
+          // Groups written past the first extent take steps, each from the
+          // share, never one past the granted extent.
+          constexpr std::size_t block = 64_KiB;
+          std::uint64_t logical = 100;
+          const auto put = [&]() -> seastar::future<local_append_acceptance> {
+              auto stages = append.append(
+                target,
+                co_await appends::request(
+                  sized_wire(logical, block, 1),
+                  budget,
+                  work,
+                  appends::large_width),
+                work);
+              const auto decided = co_await drive.lifecycle(
+                std::move(stages.accepted));
+              const auto outcome = co_await drive.lifecycle(
+                std::move(stages.result));
+              if (decided.accepted()) {
+                  ++logical;
+                  require(
+                    outcome.status == local_append_status::durable,
+                    "an accepted request did not become durable");
+                  co_await appends::covered<Clock>(append, drive, timer);
+              }
+              co_return decided;
+          };
+          for (unsigned i = 0; i != 96; ++i) {
+              require(
+                (co_await put()).accepted(),
+                "a group within the share was refused");
+              const auto now = access::granted(table, a);
+              if (now && now->extent > extent.value() + 2_MiB) break;
+          }
+          const auto grown = access::granted(table, a);
+          require(
+            grown && grown->extent > extent.value() + 2_MiB
+              && placement.share(device).value() < share - first,
+            "groups past the first extent took no step, or a step was not "
+            "taken from the share");
+          // The steps follow what was written past the first: each of them
+          // needed, and at most one ahead.
+          const auto past = grown->reserved - extent.value();
+          const auto needed = (past + least.value() - 1) / least.value();
+          const auto steps = (grown->extent - extent.value()) / least.value();
+          require(
+            steps >= needed && steps <= needed + 1,
+            "a segment took more steps than what it wrote needs");
+          // A share below one step: the group that would pass the granted
+          // extent rolls the segment inside its promise.
+          hand(64_KiB);
+          bool rolled = false;
+          for (unsigned i = 0; i != 64 && !rolled; ++i) {
+              const auto decided = co_await put();
+              if (decided.accepted()) continue;
+              rolled = decided.capacity
+                       == segment_capacity_decision::roll_required;
+              require(rolled, "a group was refused for another reason");
+          }
+          const auto last = access::granted(table, a);
+          require(
+            rolled && last && last->extent == grown->extent
+              && co_await eventually<Clock>(
+                drive,
+                timer,
+                [&] {
+                    return heard.count(a, segment_roll_reason::device) != 0;
+                }),
+            "a step the share could not cover did not roll the segment");
+          // Its last granted extent holds every group it took.
+          const auto refused = co_await drive.lifecycle(
+            table.create(stepped(2), work));
+          require(
+            !refused && refused.error().code() == errc::resource_exhausted,
+            "a creation was not refused for space after a step was");
+          take((co_await drive.lifecycle(table.seal(a))).failure.outcome());
+      },
+      {});
+}
+
+// A share that cuts the configured step limits what a writer is promised
+// ahead of what it writes: one cut step, never the whole configured step
+// taken a cut step at a time.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> steps_cut_by_the_share(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    using table_type = segment_table<Backend, Owner, Clock>;
+    using writer_type = typename table_type::writer_type;
+    using access = segment_table_test_access;
+    const std::array devices{spec};
+    const auto placement = take(device_table::make(devices, {}));
+    co_await with_placed_table<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      configuration(),
+      [&](auto& table, auto& append, auto& work) -> seastar::future<> {
+          auto made = unplaced_creation(spec, 1);
+          made.writer.preallocation_bytes = byte_count{8_MiB};
+          made.writer.preallocation_extension_bytes = byte_count{8_MiB};
+          const auto least
+            = writer_type::minimum_step(made.descriptor, made.writer).value();
+          // A share of six least steps: halved for the one writable segment,
+          // each step is three least steps, under the configured 8 MiB.
+          const auto share = 6 * least;
+          placement->sampled(
+            uniform_shares(*placement, byte_count{share}), Clock::now());
+          const auto a = appends::context(1);
+          const auto target = take(
+            co_await drive.lifecycle(table.create(made, work)));
+          const auto data_start = segment_data_start(
+            made.descriptor.alignment, made.writer.policy);
+          require(data_start.has_value(), "a segment has no data start");
+          const auto start = data_start->value();
+          const auto first = access::granted(table, a);
+          require(
+            first && first->extent < start + 8_MiB,
+            "a share that cuts the step did not cut the first one");
+          constexpr std::size_t block = 64_KiB;
+          std::uint64_t written = 0;
+          for (std::uint64_t logical = 100; written < 2 * least;
+               ++logical, written += block) {
+              auto stages = append.append(
+                target,
+                co_await appends::request(
+                  sized_wire(logical, block, 1),
+                  budget,
+                  work,
+                  appends::large_width),
+                work);
+              const auto decided = co_await drive.lifecycle(
+                std::move(stages.accepted));
+              static_cast<void>(
+                co_await drive.lifecycle(std::move(stages.result)));
+              require(
+                decided.accepted(), "a group within the share was refused");
+              co_await appends::covered<Clock>(append, drive, timer);
+              // Its zeros run one cut step ahead, at most half the share
+              // as the segment found it: never the configured 8 MiB.
+              const auto now = access::granted(table, a);
+              require(
+                now && now->extent <= now->reserved + share / 2 + least / 2,
+                "a writer was promised more than one cut step ahead of what "
+                "it wrote");
+          }
+          take((co_await drive.lifecycle(table.seal(a))).failure.outcome());
+      },
+      {.placement = placement.get()});
+}
+
+// The table of segments over a device table of one device, whose share the body
+// hands: hand(share) is one sample. `options` are the placed table's, the
+// device table set here.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Body>
+seastar::future<> with_shares(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  segment_table_config config,
+  Body body,
+  placed_table_options options) {
+    using table_type = segment_table<Backend, Owner, Clock>;
+    table_type* watched = nullptr;
+    const std::array devices{spec};
+    const auto placement = take(
+      device_table::make(
+        devices, {}, [&](const device_report& report) noexcept {
+            if (watched) watched->device_changed(report);
+        }));
+    const auto hand = [&](std::uint64_t share) {
+        placement->sampled(
+          uniform_shares(*placement, byte_count{share}), Clock::now());
+    };
+    options.placement = placement.get();
+    co_await with_placed_table<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      config,
+      [&](auto& table, auto& append, auto& work) -> seastar::future<> {
+          watched = &table;
+          std::exception_ptr failed;
+          try {
+              co_await body(*placement, hand, table, append, work);
+          } catch (...) {
+              failed = std::current_exception();
+          }
+          watched = nullptr;
+          if (failed) std::rethrow_exception(failed);
+      },
+      options);
+}
+// A request whose block is `bytes` long, and what its segment decided of it:
+// durable, with every barrier owed run, when it was accepted.
+template<
+  runtime::monotonic_clock Clock,
+  typename Append,
+  typename Driver,
+  typename Timer>
+seastar::future<local_append_acceptance> append_sized(
+  Append& append,
+  local_append_target target,
+  std::string wire,
+  workload_budget& budget,
+  codec::cooperative_work& work,
+  Driver drive,
+  Timer& timer) {
+    auto stages = append.append(
+      target,
+      co_await appends::large_request(std::move(wire), budget, work),
+      work);
+    auto decided = co_await drive.lifecycle(std::move(stages.accepted));
+    const auto outcome = co_await drive.lifecycle(std::move(stages.result));
+    if (decided.accepted()) {
+        require(
+          outcome.status == local_append_status::durable,
+          "an accepted request did not become durable");
+        co_await appends::covered<Clock>(append, drive, timer);
+    }
+    co_return decided;
+}
+
+// What a shard owes for a segment made on a spare larger than its first step:
+// the bytes its seal writes beside its data file, which no spare holds, and
+// nothing for the data the spare holds already. A step inside the spare takes
+// only what it adds to them, so between two samples the share falls by what the
+// shard owes more. Created at once, or prepared and then activated.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Watch = store_contract::unwatched_writes>
+seastar::future<> spare_beyond_its_first_step(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  bool ahead,
+  Watch watch = {}) {
+    using writer_type =
+      typename segment_table<Backend, Owner, Clock>::writer_type;
+    using access = segment_table_test_access;
+    co_await with_shares<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      configuration(),
+      [&](auto& placement, auto& hand, auto& table, auto& append, auto& work)
+        -> seastar::future<> {
+          constexpr std::uint64_t room = 256_MiB;
+          constexpr std::size_t block = 64_KiB;
+          const auto device = spec.owner.device();
+          const auto data = [&](std::uint64_t generation) {
+              const auto of = appends::context(generation);
+              return take(take(local_paths::make(spec.root))
+                            .segment_file(
+                              0,
+                              {of.segment(), of.generation()},
+                              local_segment_file::data));
+          };
+          const auto fill = [&](
+                              local_append_target target,
+                              std::uint64_t generation,
+                              std::uint64_t from,
+                              std::uint64_t blocks) -> seastar::future<> {
+              for (std::uint64_t i = 0; i != blocks; ++i)
+                  require(
+                    (co_await append_sized<Clock>(
+                       append,
+                       target,
+                       sized_wire(from + i, block, generation),
+                       budget,
+                       work,
+                       drive,
+                       timer))
+                      .accepted(),
+                    "a group within the share was refused");
+          };
+          // A spare of three steps: a segment that wrote them, sealed and
+          // removed.
+          constexpr std::uint64_t first = 100, blocks = 48;
+          hand(room);
+          const auto a = appends::context(1);
+          const auto old = take(
+            co_await drive.lifecycle(
+              table.create(unplaced_creation(spec, 1), work)));
+          co_await fill(old, 1, first, blocks);
+          const auto sealed = co_await drive.lifecycle(table.seal(a));
+          take(sealed.failure.outcome());
+          hand(room);
+          const auto gone = co_await drive.lifecycle(
+            table.remove({a, *sealed.extent}));
+          take(gone.failure.outcome());
+          const auto spare = sealed.extent->file_end.value();
+          require(
+            gone.recycled == 1 && table.spares(device) == 1
+              && spare > 2 * segments::fixture_step.value(),
+            "a removed segment of three steps left no spare of them");
+
+          const auto b = appends::context(2);
+          const auto asked = unplaced_creation(spec, 2);
+          const auto seal_bytes = [&](std::uint64_t extent) {
+              return take(
+                       writer_type::promise(
+                         asked.descriptor, asked.writer, byte_count{extent}))
+                       .value()
+                     - extent;
+          };
+          std::optional<local_append_target> target;
+          hand(room);
+          if (ahead) {
+              take(co_await drive.lifecycle(table.prepare(asked, work)));
+              require(
+                placement.share(device).value() == room
+                  && table.owed()[0].value() == 0,
+                "a segment prepared on a spare that holds its files took "
+                "space for them");
+              target = take(
+                co_await drive.lifecycle(table.activate(
+                  b, {.logical_origin = segments::logical_origin()}, work)));
+          } else {
+              target = take(
+                co_await drive.lifecycle(table.create(asked, work)));
+          }
+          require(table.spares(device) == 0, "a segment left the spare unused");
+          // What it was granted, every byte of it held by the spare.
+          const auto extent = access::granted(table, b)->extent;
+          const auto owes = [&] {
+              const auto now = access::granted(table, b)->extent;
+              return table.owed()[0].value() == seal_bytes(now)
+                     && placement.share(device).value()
+                          == room - seal_bytes(now);
+          };
+          require(
+            extent <= spare && (ahead || extent < spare) && owes(),
+            "a segment made on a larger spare does not owe its seal's bytes, "
+            "or took space for what the spare holds");
+          // Steps within the spare: the file does not grow.
+          watch.watch(data(2), spare);
+          co_await fill(*target, 2, first, 24);
+          require(
+            owes() && watch.beyond().value_or(0) == 0
+              && (ahead || access::granted(table, b)->extent > extent),
+            "a step inside a spare took space the spare holds, or grew it");
+          // Past it, what it takes is what it owes more.
+          co_await fill(*target, 2, first + 24, 40);
+          require(
+            co_await eventually<Clock>(
+              drive, timer, [&] { return access::extensions(table) == 0; }),
+            "a segment's zero-written window did not end its extension");
+          const auto grown = co_await drive.lifecycle(files.stat(data(2)));
+          require(
+            grown && grown->size.value() > spare
+              && placement.share(device).value() + table.owed()[0].value()
+                     + (grown->size.value() - spare)
+                   == room,
+            "what a segment took past its spare is not what it wrote there "
+            "and still owes");
+          take((co_await drive.lifecycle(table.seal(b))).failure.outcome());
+          require(
+            table.owed()[0].value() == 0, "a sealed segment is still owed");
+      },
+      {.placed_below = byte_count{0}});
+}
+
+// A segment being prepared is owed until its files are made: the bytes a
+// prepare took of the share are in no file yet, so an answer asked meanwhile
+// that left them out would have them promised again.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> prepared_is_owed_until_made(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    co_await with_shares<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      configuration(),
+      [&](auto& placement, auto& hand, auto& table, auto& append, auto& work)
+        -> seastar::future<> {
+          constexpr std::uint64_t room = 64_MiB;
+          const auto device = spec.owner.device();
+          const auto a = appends::context(1);
+          hand(room);
+          auto making = table.prepare(unplaced_creation(spec, 1), work);
+          std::exception_ptr failed;
+          try {
+              co_await appends::yield_until(
+                [&] {
+                    return making.available()
+                           || placement.share(device).value() != room;
+                },
+                "a prepare took nothing of the share");
+              require(
+                !making.available() && table.life(a) == segment_life::prepared,
+                "a prepare was made before anything of it was written");
+              require(
+                placement.share(device).value() + table.owed()[0].value()
+                  == room,
+                "what a prepare took of the share is owed by nobody while its "
+                "files are made");
+          } catch (...) {
+              failed = std::current_exception();
+          }
+          const auto made = co_await drive.lifecycle(std::move(making));
+          if (failed) std::rethrow_exception(failed);
+          take(made);
+          require(
+            table.owed()[0].value() == 0
+              && placement.share(device).value() < room,
+            "a prepared segment is still owed once its files are there");
+          const auto taken = room - placement.share(device).value();
+          const auto target = take(
+            co_await drive.lifecycle(table.activate(
+              a, {.logical_origin = segments::logical_origin()}, work)));
+          require(
+            placement.share(device).value() + table.owed()[0].value() + taken
+              == room,
+            "an activation took other than what the segment owes since");
+          co_await append_one<Clock>(
+            append, target, 100, 1, budget, work, drive, timer);
+          take((co_await drive.lifecycle(table.seal(a))).failure.outcome());
+      },
+      {.placed_below = byte_count{0}});
+}
+
+// Two creations on a share that holds both, each cut to half of it: the one
+// that reads the share second finds the first's bytes gone, and is cut again
+// instead of refused, so no pool is lowered for a bound nobody asks any more.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> creations_on_one_short_share(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    using writer_type =
+      typename segment_table<Backend, Owner, Clock>::writer_type;
+    auto config = configuration();
+    config.maximum_creations = 2;
+    co_await with_shares<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      config,
+      [&](auto& placement, auto& hand, auto& table, auto&, auto& work)
+        -> seastar::future<> {
+          const auto device = spec.owner.device();
+          const auto asked = [&](std::uint64_t generation) {
+              auto made = unplaced_creation(spec, generation);
+              made.writer.preallocation_bytes = byte_count{8_MiB};
+              made.writer.preallocation_extension_bytes = byte_count{8_MiB};
+              return made;
+          };
+          const auto probe = asked(1);
+          const auto least = take(
+                               writer_type::promise(
+                                 probe.descriptor,
+                                 probe.writer,
+                                 take(
+                                   writer_type::first_extent(
+                                     probe.descriptor,
+                                     probe.writer,
+                                     writer_type::minimum_step(
+                                       probe.descriptor, probe.writer)))))
+                               .value();
+          // Half of it and that half's seal bytes leave the second less than
+          // a half, and more than a least step.
+          const auto share = 6 * least;
+          hand(share);
+          // Both wait for one sample's shares, so both read the same share.
+          placement.await_shares();
+          seastar::abort_source other_abort;
+          codec::cooperative_work other{codec::limits::defaults(), other_abort};
+          auto one = table.create(asked(1), work);
+          auto two = table.create(asked(2), other);
+          hand(share);
+          const auto first = co_await drive.lifecycle(std::move(one));
+          const auto second = co_await drive.lifecycle(std::move(two));
+          require(
+            first && second,
+            "a creation that met another's on one share was refused though "
+            "a smaller step fits");
+          const auto left = placement.share(device).value();
+          hand(left);
+          require(
+            placement.state(device, Clock::now()) == device_state::healthy,
+            "a device is short for a creation that was made");
+      },
+      {.placed_below = byte_count{0}});
+}
+
+// A group that needs more than a step asks the share once for all of it, and
+// takes nothing when the share does not cover it. Refused by a segment that
+// holds nothing, it is refused for space, since the next segment could take it
+// no better; refused by one that holds groups, it rolls the segment. Either way
+// the device is short until its share covers what the group needs.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> group_beyond_a_step(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    using writer_type =
+      typename segment_table<Backend, Owner, Clock>::writer_type;
+    using access = segment_table_test_access;
+    co_await with_shares<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      configuration(),
+      [&](auto& placement, auto& hand, auto& table, auto& append, auto& work)
+        -> seastar::future<> {
+          const auto device = spec.owner.device();
+          const auto a = appends::context(1);
+          constexpr std::uint32_t records = 3;
+          constexpr std::size_t value = 900_KiB;
+          const auto asked = unplaced_creation(spec, 1);
+          const auto least
+            = writer_type::minimum_step(asked.descriptor, asked.writer).value();
+          hand(64_MiB);
+          const auto target = take(
+            co_await drive.lifecycle(table.create(asked, work)));
+          const auto granted = access::granted(table, a)->extent;
+          const auto large = [&](std::uint64_t logical) {
+              return append_sized<Clock>(
+                append,
+                target,
+                appends::records_wire(logical, records, value),
+                budget,
+                work,
+                drive,
+                timer);
+          };
+          const auto short_of = [&](std::uint64_t share) {
+              return access::granted(table, a)->extent == granted
+                     && placement.share(device).value() == share;
+          };
+          // Room for one step, where the group needs most of two.
+          const std::uint64_t one_step = least + least / 2;
+          hand(one_step);
+          const auto refused = co_await large(100);
+          require(
+            !refused.accepted() && refused.failure.error()
+              && refuses_space(*refused.failure.error()),
+            "a first group no share covers was not refused for space");
+          require(
+            short_of(one_step) && table.life(a) == segment_life::writable,
+            "a group that was refused left a step promised to its segment");
+          hand(one_step);
+          require(
+            placement.state(device, Clock::now()) == device_state::low,
+            "a device whose share does not cover a refused group is not "
+            "short");
+          hand(64_MiB);
+          require(
+            placement.state(device, Clock::now()) == device_state::healthy
+              && (co_await large(100)).accepted()
+              && access::granted(table, a)->extent > granted,
+            "a group the share covers was refused, or took no step");
+          // A second one, to a segment that holds the first.
+          const auto held = access::granted(table, a)->extent;
+          hand(one_step);
+          const auto rolled = co_await large(100 + records);
+          require(
+            rolled.capacity == segment_capacity_decision::roll_required
+              && !rolled.failure.failed()
+              && access::granted(table, a)->extent == held
+              && placement.share(device).value() == one_step,
+            "a group no share covers did not roll a segment that holds "
+            "others, or left it a step");
+          take((co_await drive.lifecycle(table.seal(a))).failure.outcome());
+      },
+      {.placed_below = byte_count{0}});
+}
+
+// A new segment takes no less than its device's segment alignment, created at
+// once or prepared; refused, it leaves nothing and takes none of the share.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> aligned_to_its_device(
+  Backend& files,
+  Owner&,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    auto coarse = spec;
+    coarse.segment_alignment
+      = storage_alignment::make(byte_count{16_KiB}).value();
+    const std::array specs{coarse};
+    store_contract::ownership_input owner{specs};
+    co_await with_shares<Clock>(
+      files,
+      owner,
+      specs[0],
+      budget,
+      drive,
+      timer,
+      configuration(),
+      [&](auto& placement, auto& hand, auto& table, auto&, auto& work)
+        -> seastar::future<> {
+          constexpr std::uint64_t room = 64_MiB;
+          hand(room);
+          auto asked = unplaced_creation(specs[0], 1);
+          const auto created = co_await drive.lifecycle(
+            table.create(asked, work));
+          const auto prepared = co_await drive.lifecycle(
+            table.prepare(asked, work));
+          require(
+            !created && created.error().code() == errc::invalid_argument
+              && !prepared && prepared.error().code() == errc::invalid_argument
+              && table.size() == 0
+              && placement.share(spec.owner.device()).value() == room,
+            "a segment aligned below its device was made, or left something");
+          asked.descriptor.alignment = coarse.segment_alignment;
+          static_cast<void>(
+            take(co_await drive.lifecycle(table.create(asked, work))));
+      },
+      {.placed_below = byte_count{0}});
+}
+
+// A segment that takes no steps goes where the shard's device table places it,
+// and only while the shard's share of the filesystem covers its whole bound.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2123,8 +3096,7 @@ seastar::future<> placed_by_share(
         }));
     const auto device = spec.owner.device();
     const auto hand = [&](std::uint64_t share) {
-        std::array<device_pool_share, device_table::maximum_devices> shares{};
-        shares[0] = {true, false, byte_count{share}};
+        const auto shares = uniform_shares(*placement, byte_count{share});
         placement->sampled(shares, Clock::now());
     };
     co_await with_placed_table<Clock>(
@@ -2142,7 +3114,7 @@ seastar::future<> placed_by_share(
           const auto a = appends::context(1);
           const auto b = appends::context(2);
           const auto unnamed = [&](std::uint64_t generation) {
-              auto made = creation(spec, generation);
+              auto made = whole_bound_creation(spec, generation);
               made.device.reset();
               return made;
           };
@@ -2504,34 +3476,21 @@ template<
   typename Backend,
   typename Owner,
   typename Driver,
-  typename Timer,
-  typename Watch = store_contract::unwatched_writes>
+  typename Timer>
 seastar::future<> recycled_on_removal(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
   workload_budget& budget,
   Driver drive,
-  Timer& timer,
-  Watch watch = {}) {
+  Timer& timer) {
     using table_type = segment_table<Backend, Owner, Clock>;
-    table_type* watched = nullptr;
-    const std::array devices{spec};
-    const auto placement = take(
-      device_table::make(
-        devices, {}, [&](const device_report& report) noexcept {
-            if (watched) watched->device_changed(report);
-        }));
+    using writer_type = typename table_type::writer_type;
+    using segments::fixture_step;
     const auto device = spec.owner.device();
-    const auto hand = [&](std::uint64_t share) {
-        std::array<device_pool_share, device_table::maximum_devices> shares{};
-        shares[0] = {true, false, byte_count{share}};
-        placement->sampled(shares, Clock::now());
-    };
-    const auto refresh = [&] { hand(placement->share(device).value()); };
     auto config = configuration();
     config.maximum_creations = 1;
-    co_await with_placed_table<Clock>(
+    co_await with_shares<Clock>(
       files,
       owner,
       spec,
@@ -2539,18 +3498,24 @@ seastar::future<> recycled_on_removal(
       drive,
       timer,
       config,
-      [&](auto& table, auto& append, auto& work) -> seastar::future<> {
-          watched = &table;
+      [&](auto& placement, auto& hand, auto& table, auto& append, auto& work)
+        -> seastar::future<> {
+          const auto refresh = [&] { hand(placement.share(device).value()); };
           const auto unnamed = [&](std::uint64_t generation) {
-              auto made = creation(spec, generation);
-              made.device.reset();
-              return made;
+              return unplaced_creation(spec, generation);
           };
-          const auto bound = take(
-                               table_type::writer_type::disk_bound(
-                                 unnamed(1).descriptor, unnamed(1).writer))
-                               .value();
-          hand(8 * bound);
+          // A segment's first step and its promise.
+          const auto extent
+            = take(
+                writer_type::first_extent(
+                  unnamed(1).descriptor, unnamed(1).writer, fixture_step))
+                .value();
+          const auto promised
+            = take(
+                writer_type::promise(
+                  unnamed(1).descriptor, unnamed(1).writer, byte_count{extent}))
+                .value();
+          hand(64 * promised);
           const auto paths = take(local_paths::make(spec.root));
           const auto data = [&](std::uint64_t generation) {
               const auto of = appends::context(generation);
@@ -2627,38 +3592,38 @@ seastar::future<> recycled_on_removal(
             "changed");
 
           refresh();
-          const auto before = placement->share(device);
+          const auto before = placement.share(device);
           take(co_await drive.lifecycle(table.prepare(unnamed(2), work)));
           const auto made = co_await store_contract::read_all_bytes(
             files, data(2), drive);
           require(
             table.life(appends::context(2)) == segment_life::prepared
               && table.spares(device) == 1 && !take(co_await there(spare(1)))
-              && take(co_await there(spare(3))) && made.size() == kept.size()
+              && take(co_await there(spare(3))) && kept.size() < extent
+              && made.size() == extent
               && made.substr(0, 8192) != kept.substr(0, 8192)
-              && made.substr(8192) == kept.substr(8192)
-              && placement->share(device) == before,
+              && made.substr(8192, kept.size() - 8192) == kept.substr(8192)
+              && made.find_first_not_of('\0', kept.size()) == std::string::npos
+              && placement.share(device).value()
+                   == before.value() - (extent - kept.size()),
             "a prepare did not make its data file of the oldest spare, or "
-            "took space for it");
+            "took more of the share than the spare was short of");
           refresh();
-          const auto placed = placement->share(device).value();
-          const auto held = kept.size() / 8192 * 8192;
+          const auto placed = placement.share(device).value();
           const auto target = take(
             co_await drive.lifecycle(table.activate(
               appends::context(2),
               {.logical_origin = segments::logical_origin()},
               work)));
           require(
-            placement->share(device).value() == placed - (bound - held),
-            "an activation placed more than what the spare did not hold");
-          watch.watch(data(2), kept.size());
+            placement.share(device).value() == placed - (promised - extent)
+              && table.owed()[0].value() == promised - extent,
+            "an activation took more of the share than the seal's bytes of "
+            "what its files hold, or owes other than those");
           co_await append_one<Clock>(
             append, target, 100, 2, budget, work, drive, timer);
           const auto appended = co_await store_contract::read_all_bytes(
             files, data(2), drive);
-          require(
-            appended.size() == kept.size() && watch.beyond().value_or(0) == 0,
-            "an append to a segment made of a spare grew its file");
           {
               auto session = take(
                 co_await drive.lifecycle(table.open_session(
@@ -2699,9 +3664,8 @@ seastar::future<> recycled_on_removal(
               && !take(co_await there(spare(4)))
               && !take(co_await there(data(4))),
             "a removal on a device with no room left kept its data file");
-          watched = nullptr;
       },
-      {.placement = placement.get()});
+      {});
 }
 
 // One data file made into a hundred segments in turn, each removed and
@@ -2721,17 +3685,10 @@ seastar::future<> recycled_hundred_times(
   Driver drive,
   Timer& timer) {
     using table_type = segment_table<Backend, Owner, Clock>;
-    table_type* watched = nullptr;
-    const std::array devices{spec};
-    const auto placement = take(
-      device_table::make(
-        devices, {}, [&](const device_report& report) noexcept {
-            if (watched) watched->device_changed(report);
-        }));
     const auto device = spec.owner.device();
     auto config = configuration();
     config.maximum_creations = 1;
-    co_await with_placed_table<Clock>(
+    co_await with_shares<Clock>(
       files,
       owner,
       spec,
@@ -2739,22 +3696,19 @@ seastar::future<> recycled_hundred_times(
       drive,
       timer,
       config,
-      [&](auto& table, auto& append, auto& work) -> seastar::future<> {
-          watched = &table;
+      [&](auto& placement, auto&, auto& table, auto& append, auto& work)
+        -> seastar::future<> {
           const auto unnamed = [&](std::uint64_t generation) {
-              auto made = creation(spec, generation);
-              made.device.reset();
-              return made;
+              return unplaced_creation(spec, generation);
           };
           const auto bound = take(
                                table_type::writer_type::disk_bound(
                                  unnamed(1).descriptor, unnamed(1).writer))
                                .value();
           const auto refresh = [&] {
-              std::array<device_pool_share, device_table::maximum_devices>
-                shares{};
-              shares[0] = {true, false, byte_count{8 * bound}};
-              placement->sampled(shares, Clock::now());
+              const auto shares = uniform_shares(
+                placement, byte_count{8 * bound});
+              placement.sampled(shares, Clock::now());
           };
           const auto first = segments::logical_origin().value();
           // A seeded stream of the case's own: a failing round is the same
@@ -2851,9 +3805,8 @@ seastar::future<> recycled_hundred_times(
                 gone.gone && gone.recycled == 1 && table.spares(device) == 1,
                 "a removed segment's data file was not kept as a spare");
           }
-          watched = nullptr;
       },
-      {.placement = placement.get()});
+      {});
 }
 
 // A segment's failure is of the kind its cause makes it. Whatever the
@@ -4017,9 +4970,11 @@ seastar::future<> running_seal_of_held(
               .segment_file(
                 0, {a.segment(), a.generation()}, local_segment_file::data));
           const auto unit = segments::descriptor().alignment.bytes().value();
+          const auto begun = co_await store_contract::read_all_bytes(
+            files, data, drive);
           require(
-            (co_await store_contract::read_all_bytes(files, data, drive)).size()
-              <= unit,
+            begun.size() > unit
+              && begun.find_first_not_of('\0', unit) == std::string::npos,
             "a held group was written to its segment");
           const bool armed = ready(data);
           runtime::first_failure memory;
@@ -4098,6 +5053,16 @@ seastar::future<> running_seal_without_room(
             take(local_paths::make(spec.root))
               .segment_file(
                 0, {a.segment(), a.generation()}, local_segment_file::data));
+          // Its next write is the second group's: the step its first one had it
+          // zero-write ahead is written.
+          require(
+            co_await eventually<Clock>(
+              drive,
+              timer,
+              [&] {
+                  return segment_table_test_access::extensions(table) == 0;
+              }),
+            "a segment's zero-written window did not end its extension");
           const bool armed = ready(data);
           const auto second = co_await appends::settle(
             append.append(
@@ -4154,8 +5119,8 @@ seastar::future<> running_seal_without_room(
       {.placed_below = byte_count{0}});
 }
 
-// Sixty-four writable segments, as many as the table takes, each holding two
-// handle credits and none of a seal's grants.
+// Sixty-four writable segments, as many as the table takes, each holding its
+// writer's handle credits and none of a seal's grants.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4191,10 +5156,11 @@ seastar::future<> writable_footprint(
           const auto slot = 3 * limits.operation_bytes.value()
                             + 2 * limits.execution_bytes.value() + 32_KiB;
           require(
-            after.handles - before.handles == 2 * writable
+            after.handles - before.handles
+                == writable * segment_writer_handles(creation(spec, 1).writer)
               && (after.bytes - before.bytes) / writable < slot,
-            "a writable segment held more than its data file's and its "
-            "completion's credits, or a seal's memory");
+            "a writable segment held more than its writer's handle credits, "
+            "or a seal's memory");
       });
 }
 
@@ -4919,9 +5885,12 @@ seastar::future<> removal_against_failure_seal(
       });
 }
 
-// A failure seal that fails once it has begun to publish its sealed
-// pointer leaves the segment failed and not known to be either sealed or
-// not on its device. The same seal asked again seals it.
+// A failure seal whose sealed pointer's rename is refused for space, with
+// both names read unchanged after it, published nothing: the segment stays
+// failed, and the same seal asked again seals it. One whose rename changed
+// a name before it answered (`changed`) may have published its pointer: the
+// segment is failed and known neither sealed nor not, so a removal as not
+// sealed is not authorized.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4936,7 +5905,8 @@ seastar::future<> failure_seal_pointer_uncertain(
   workload_budget& budget,
   Driver drive,
   Timer& timer,
-  Find find) {
+  Find find,
+  bool changed = false) {
     co_await with_segment_table<Clock>(
       files,
       owner,
@@ -4971,13 +5941,16 @@ seastar::future<> failure_seal_pointer_uncertain(
               && table.life(a) == segment_life::failed,
             "a failure seal whose sealed pointer's rename failed did not "
             "fail");
-          const auto removal = co_await drive.lifecycle(
-            table.remove({a, std::nullopt}));
-          require(
-            removal.verdict == authorization_verdict::unknown && !removal.gone
-              && table.life(a) == segment_life::failed,
-            "a removal as not sealed of a segment whose failure seal may "
-            "have published its sealed pointer was authorized");
+          if (changed) {
+              const auto removal = co_await drive.lifecycle(
+                table.remove({a, std::nullopt}));
+              require(
+                removal.verdict == authorization_verdict::unknown
+                  && !removal.gone && table.life(a) == segment_life::failed,
+                "a removal as not sealed of a segment whose failure seal may "
+                "have published its sealed pointer was authorized");
+              co_return;
+          }
           const auto sealed = co_await drive.lifecycle(
             table.seal_failed(a, end, 1));
           take(sealed.failure.outcome());
@@ -5435,6 +6408,9 @@ seastar::future<> recovering_bound(
             static_cast<bool>(table.fail(
               appends::context(2), failure_of(errc::resource_exhausted))),
             "a writable segment was not failed");
+          // Its writable place comes back once it has left the append owner.
+          co_await left_append_owner<Clock>(
+            table, appends::context(2), drive, timer);
           const auto refused = table.adopt_recovered(
             recovered_segment(spec, 13), {});
           seastar::abort_source never;
@@ -7817,6 +8793,154 @@ seastar::future<> read_fan_out(
           take(failed.outcome());
       },
       {.load_slots = slots});
+}
+
+// The append owner has a slot for each writable place, and a failed segment
+// keeps its place while its slot is attached: a creation asked for meanwhile
+// waits until the failed segment has left the append owner, then attaches.
+// `ready` is told the failed segment's data file before its request is made;
+// true, that request's write is held in flight past the creation's own work.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Ready>
+seastar::future<> failed_slot_keeps_its_place(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer,
+  Ready ready) {
+    auto bounded = configuration();
+    bounded.maximum_writable = 2;
+    co_await with_placed_table<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      bounded,
+      [&](auto& table, auto& append, auto& work) -> seastar::future<> {
+          using access = segment_table_test_access;
+          const auto a = appends::context(1);
+          const auto c = appends::context(3);
+          const auto target = take(
+            co_await drive.lifecycle(table.create(creation(spec, 1), work)));
+          static_cast<void>(take(
+            co_await drive.lifecycle(table.create(creation(spec, 2), work))));
+          const auto paths = take(local_paths::make(spec.root));
+          const bool held = ready(take(paths.segment_file(
+            0, {a.segment(), a.generation()}, local_segment_file::data)));
+          seastar::abort_source abort;
+          auto pending = co_await offer_one(
+            append, target, 100, 1, budget, abort);
+          require(
+            (co_await drive.lifecycle(std::move(pending.accepted))).accepted(),
+            "a writable segment refused a request");
+          runtime::first_failure why;
+          why.observe(detail::path_error(errc::io_failure));
+          require(
+            table.fail(a, why).has_value(), "a writable segment did not fail");
+          codec::cooperative_work own{codec::limits::defaults(), abort};
+          auto making = table.create(creation(spec, 3), own);
+          // Read before anything runs: a creation that waits for a writable
+          // place has enlisted for it by now.
+          const bool waited = access::waiters(table, access::bound::writable)
+                              == 1;
+          const auto created = co_await drive.lifecycle(std::move(making));
+          static_cast<void>(
+            co_await drive.lifecycle(std::move(pending.result)));
+          succeeded(
+            "a creation given the place of a failed segment still attached "
+            "to the append owner",
+            created ? runtime::result<void>{}
+                    : runtime::result<void>{runtime::failure(created.error())});
+          require(
+            !held || waited,
+            "a creation took the place of a failed segment before it left "
+            "the append owner");
+          require(
+            table.life(c) == segment_life::writable && table.target(c),
+            "a creation that waited for a failed segment's place was not "
+            "writable");
+          co_await left_append_owner<Clock>(table, a, drive, timer);
+      },
+      {.placed_below = byte_count{0}, .slots = 2});
+}
+
+// A slot whose segment detached is attached again only once no request of
+// that attachment still holds its order: a creation given the segment's
+// writable place meanwhile waits for the slot instead of being refused.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> creation_waits_for_its_slot(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Timer& timer) {
+    auto bounded = configuration();
+    bounded.maximum_writable = 2;
+    co_await with_placed_table<Clock>(
+      files,
+      owner,
+      spec,
+      budget,
+      drive,
+      timer,
+      bounded,
+      [&](auto& table, auto& append, auto& work) -> seastar::future<> {
+          using access = local_append_test_access;
+          const auto a = appends::context(1);
+          const auto c = appends::context(3);
+          const auto target = take(
+            co_await drive.lifecycle(table.create(creation(spec, 1), work)));
+          static_cast<void>(take(
+            co_await drive.lifecycle(table.create(creation(spec, 2), work))));
+          const auto slot = access::slot_of(target);
+          // A request of the attachment heads its order, as one that waits
+          // for a forming place does.
+          auto head = co_await access::hold_order(append, target);
+          runtime::first_failure why;
+          why.observe(detail::path_error(errc::io_failure));
+          require(
+            table.fail(a, why).has_value(), "a writable segment did not fail");
+          co_await left_append_owner<Clock>(table, a, drive, timer);
+          require(
+            !access::slot_free(append, slot),
+            "a slot whose order a request holds was free for an attach");
+          seastar::abort_source never;
+          codec::cooperative_work own{codec::limits::defaults(), never};
+          auto making = table.create(creation(spec, 3), own);
+          co_await pass<Clock>(drive, timer, 8);
+          const bool waited = !making.available();
+          head.reset();
+          const auto created = co_await drive.lifecycle(std::move(making));
+          succeeded(
+            "a creation given a writable place while its slot's last request "
+            "held its order",
+            created ? runtime::result<void>{}
+                    : runtime::result<void>{runtime::failure(created.error())});
+          require(
+            waited,
+            "a creation attached before its slot's last request let go of its "
+            "order");
+          require(
+            table.life(c) == segment_life::writable
+              && access::slot_of(*created) == slot,
+            "a creation did not take the slot the failed segment left");
+      },
+      {.slots = 2});
 }
 
 } // namespace kwaque::storage::testing::segment_lifecycle_contract

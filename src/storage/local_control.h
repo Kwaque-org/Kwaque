@@ -4,6 +4,7 @@
 #include "src/storage/device_latch.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/local_store_bootstrap.h"
+#include "src/storage/workload_budget.h"
 
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/shared_future.hh>
@@ -75,11 +76,65 @@ struct unchanged_control_dependencies final {
 };
 } // namespace detail
 
+// The file the control record pins that its open failed on, if it was one.
+struct local_control_pin final {
+    std::optional<model::wal_incarnation_id> wal_head;
+    std::optional<local_object_sequence> checkpoint;
+};
 // One per mutable control target. The directory owner and workload outlive
-// it and its outcomes; join it in the enclosing operation_scope.
+// it and its outcomes; its owner joins close() after every owner that holds
+// it, as the engine's stop does.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 class local_control_owner final : public runtime::shard_affine {
 public:
+    // What open() holds of `budget` while the owner lives: the reservation
+    // for its own work.
+    [[nodiscard]] static runtime::result<workload_charge>
+    charge(const workload_budget& budget) {
+        return reservation_units(budget, owner_bytes);
+    }
+    // The most open() holds of `budget` at once under `limits`: its own
+    // reservation, its record, and beside them one more read at a time (the
+    // store's identity before the record, the WAL head, the checkpoint's
+    // root) or the record's confirmation.
+    [[nodiscard]] static runtime::result<workload_charge> opening_charge(
+      const workload_budget& budget, const local_store_io_limits& limits) {
+        const auto held = charge(budget);
+        const auto read = local_metadata_read_charge(budget, limits);
+        const auto confirmed = detail::confirm_local_metadata_charge(
+          budget, limits);
+        if (!held) return runtime::failure(held.error());
+        if (!read) return runtime::failure(read.error());
+        if (!confirmed) return runtime::failure(confirmed.error());
+        return *held + *read + either({*read, *confirmed});
+    }
+    // The most one update holds of `budget` at once under `limits`: its own
+    // reservation, beside the new WAL head's or checkpoint root's read, or
+    // beside the record's publication (encoded within the operation bytes).
+    // A waiter holds its own reservation only; the outcome returned keeps
+    // one of the two (kept_charge()).
+    [[nodiscard]] static runtime::result<workload_charge> update_charge(
+      const workload_budget& budget, const local_store_io_limits& limits) {
+        const auto held = reservation_units(budget, update_bytes(limits));
+        const auto read = local_metadata_read_charge(budget, limits);
+        const auto published = local_publish_charge(
+          budget, limits.operation_bytes);
+        if (!held) return runtime::failure(held.error());
+        if (!read) return runtime::failure(read.error());
+        if (!published) return runtime::failure(published.error());
+        return *held + either({*read, *published});
+    }
+    // What an update's outcome keeps of `budget` for its caller until it is
+    // dropped: the update's own reservation, or the publication's.
+    [[nodiscard]] static runtime::result<workload_charge> kept_charge(
+      const workload_budget& budget, const local_store_io_limits& limits) {
+        const auto held = reservation_units(budget, update_bytes(limits));
+        const auto published = local_publication_held(
+          budget, limits.operation_bytes);
+        if (!held) return runtime::failure(held.error());
+        if (!published) return runtime::failure(published.error());
+        return either({*held, *published});
+    }
     [[nodiscard]] static seastar::future<
       runtime::result<std::unique_ptr<local_control_owner>>>
     open(
@@ -90,7 +145,8 @@ public:
       bool require_head,
       workload_budget& budget,
       local_store_io_limits limits,
-      codec::cooperative_work& work) {
+      codec::cooperative_work& work,
+      local_control_pin* reading = nullptr) {
         if (auto valid = validate_local_device_spec(spec); !valid)
             co_return runtime::failure(valid.error());
         if (auto valid = limits.validate(); !valid)
@@ -98,7 +154,7 @@ public:
         if (!spec.controls() || shard >= spec.identity.shard_count)
             co_return runtime::failure(
               detail::path_error(errc::invalid_argument));
-        auto held = budget.try_reserve(byte_count{32_KiB});
+        auto held = budget.try_reserve(owner_bytes);
         if (!held) co_return runtime::failure(held.error());
         auto ownership = co_await owner.validate(spec);
         if (!ownership) co_return runtime::failure(ownership.error());
@@ -129,13 +185,20 @@ public:
         if (fields.wal_head) {
             auto head = co_await load_local_wal_head(
               files, spec, shard, *fields.wal_head, budget, limits, work);
-            if (!head) co_return runtime::failure(head.error());
+            if (!head) {
+                if (reading) reading->wal_head = fields.wal_head->incarnation;
+                co_return runtime::failure(head.error());
+            }
         }
         std::optional<local_wal_cursor> checkpoint_end;
         if (fields.checkpoint) {
             auto root = co_await load_local_checkpoint_root(
               files, spec, shard, *fields.checkpoint, budget, limits, work);
-            if (!root) co_return runtime::failure(root.error());
+            if (!root) {
+                if (reading)
+                    reading->checkpoint = fields.checkpoint->sequence();
+                co_return runtime::failure(root.error());
+            }
             checkpoint_end
               = std::get<local_checkpoint_root>(root->value.payload()).end;
         }
@@ -237,9 +300,7 @@ public:
               runtime::make_file_error(
                 errc::queue_full,
                 runtime::file_failure_detail::admission_not_dispatched));
-        auto reservation = budget_.try_reserve(
-          byte_count{
-            limits_.operation_bytes.value() + limits_.execution_bytes.value()});
+        auto reservation = budget_.try_reserve(update_bytes(limits_));
         if (!reservation) return reject(reservation.error());
         if (turn)
             return update_owned(
@@ -291,8 +352,8 @@ public:
     }
     // Gives the reserve up for a publication refused for space with nothing
     // visible: unlinked and its directory synced. True when its bytes were
-    // given back, here or by a joined release; only the next start makes it
-    // again.
+    // given back, here or by a joined release; the WAL makes it again at the
+    // first sample with room (wal_writer::remake_held()) or the next start.
     [[nodiscard]] seastar::future<bool> release_reserve() {
         assert_current();
         if (releasing_) co_return co_await releasing_->get_shared_future();
@@ -360,6 +421,13 @@ public:
     }
 
 private:
+    static constexpr byte_count owner_bytes{32_KiB};
+    // What an update reserves for its own work while it waits and runs.
+    [[nodiscard]] static byte_count
+    update_bytes(const local_store_io_limits& limits) noexcept {
+        return byte_count{
+          limits.operation_bytes.value() + limits.execution_bytes.value()};
+    }
     friend class local_id_allocator<Backend, Owner>;
     friend class wal_writer<Backend, Owner>;
     // Where the reserve is: beside this record, in the shard's directory.

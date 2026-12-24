@@ -65,9 +65,7 @@ seastar::future<codec::result<void>> read_fixed(
     if (output.size() > input.bytes_remaining().value())
         co_return codec::failure(at(errc::malformed_data, context));
     const auto quantum = std::min(
-      {std::uint64_t{32},
-       work.byte_quantum().value() / 4U,
-       work.item_quantum().value() / 2U});
+      work.byte_quantum().value() / 4U, work.item_quantum().value() / 2U);
     if (quantum == 0)
         co_return codec::failure(at(errc::resource_exhausted, context));
     while (!output.empty()) {
@@ -122,6 +120,21 @@ seastar::future<codec::result<void>> read_padding(
           "admitted padding read failed");
     }
     co_return work.poll(at(errc::success, context));
+}
+
+seastar::future<codec::result<void>> check_padding_after(
+  kwaque::bytes::fragmented_buffer_parser& input,
+  byte_count before,
+  byte_count padding,
+  codec::cooperative_work& work,
+  codec::field_context context) {
+    const auto depth = input.checkpoint_depth();
+    if (!input.push_checkpoint())
+        co_return codec::failure(at(errc::resource_exhausted, context));
+    const codec::detail::parser_transaction_guard rewind{input, depth};
+    if (!input.skip(before))
+        co_return codec::failure(at(errc::malformed_data, context));
+    co_return co_await read_padding(input, padding, work, context);
 }
 
 namespace {

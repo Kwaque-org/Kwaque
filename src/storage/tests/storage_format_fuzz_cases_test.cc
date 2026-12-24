@@ -29,6 +29,33 @@ TEST(StorageFuzzCasesTest, AWriteMemberBeforeItsLastIsUnpadded) {
             seastar::thread::maybe_yield();
         }
 }
+// A byte of a block's or a WAL PREPARE's child body flipped under the
+// container's rewritten checksums is corrupt, whatever the headers' lengths.
+TEST(StorageFuzzCasesTest, AChildBodyFlippedUnderRepairedSumsIsCorrupt) {
+    for (const auto kind : std::array<std::uint8_t, 2>{1, 2})
+        for (const auto variant : std::array<std::uint8_t, 3>{0, 20, 40}) {
+            const std::size_t outer = (variant & 8U) != 0   ? 4096U
+                                      : (variant & 4U) != 0 ? 40U
+                                                            : 32U;
+            const std::size_t inner = (variant & 32U) != 0   ? 4096U
+                                      : (variant & 16U) != 0 ? 40U
+                                                             : 32U;
+            const auto at = outer + (kind == 2 ? 168U : 144U) + inner + 100U;
+            for (std::uint8_t bit = 0; bit != 8; ++bit) {
+                const std::array<std::uint8_t, 8> script{
+                  kind,
+                  0,
+                  0,
+                  3,
+                  static_cast<std::uint8_t>(at & 255U),
+                  static_cast<std::uint8_t>(at >> 8U),
+                  bit,
+                  variant};
+                exercise_storage_case(script);
+            }
+            seastar::thread::maybe_yield();
+        }
+}
 TEST(StorageFuzzCasesTest, ResourceFailuresCancellationMarksAndTerminalOrigin) {
     for (std::uint8_t kind = 0; kind < 6; ++kind) {
         for (const auto flags :

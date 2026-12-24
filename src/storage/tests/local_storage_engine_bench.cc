@@ -518,7 +518,12 @@ segment_creation creation(
         made.writer.preallocation_bytes = defaults.preallocation_bytes;
         made.writer.preallocation_extension_bytes
           = defaults.preallocation_extension_bytes;
-    } else if (planned.synchronized) {
+        return made;
+    }
+    // A fixed window of everything the run writes to it, or none.
+    made.writer.preallocation_bytes = {};
+    made.writer.preallocation_extension_bytes = {};
+    if (planned.synchronized) {
         const std::uint64_t each = std::max<std::uint64_t>(
                                      planned.payload, 4_KiB)
                                    + 16_KiB;
@@ -548,7 +553,9 @@ seastar::future<local_append_request> stream_request(
   codec::cooperative_work& work) {
     if (planned.payload == 0)
         co_return co_await appends::request(
-          appends::child_wire(logical, generation), store.appends, work);
+          appends::child_wire(logical, generation),
+          store.budgets.appends,
+          work);
     const fixture::shape sized{
       .name = "sized", .payload_bytes = planned.payload, .exact = true};
     auto batch = co_await fixture::make_batch(
@@ -557,7 +564,8 @@ seastar::future<local_append_request> stream_request(
       model::range_logical_end{logical},
       logical - (first_logical - 1),
       work);
-    auto backing = take(store.appends.try_reserve_buffer(batch.bytes()));
+    auto backing = take(
+      store.budgets.appends.try_reserve_buffer(batch.bytes()));
     co_return local_append_request{
       std::move(batch),
       std::move(backing),
@@ -611,7 +619,7 @@ fill(bench_store& store, local_append_target target, std::uint64_t generation) {
               making);
             bytes += batch.bytes().size().value();
             auto backing = take(
-              store.appends.try_reserve_buffer(batch.bytes()));
+              store.budgets.appends.try_reserve_buffer(batch.bytes()));
             requests.push_back(
               local_append_request{
                 std::move(batch),

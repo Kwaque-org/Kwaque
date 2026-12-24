@@ -1,10 +1,14 @@
 #pragma once
 
-#include "src/bytes/test_allocation_profile.h"
+#include "src/base/allocation.h"
+#include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/storage/local_control.h"
 #include "src/storage/tests/local_metadata_fixture.h"
 #include "src/storage/tests/local_publication_contract.h"
+#include "src/storage/tests/local_store_walks.h"
 #include "src/storage/tests/retry_test_support.h"
+#include "src/storage/zero_fill.h"
 
 #include <algorithm>
 #include <array>
@@ -17,8 +21,40 @@ namespace kwaque::storage::testing::store_contract {
 using publication_contract::identity;
 using publication_contract::require;
 using publication_contract::take;
-inline local_store_io_limits limits() {
-    return {.charge = bytes::testing::charge};
+inline local_store_io_limits limits() { return {.charge = bytes::charge}; }
+// The read window every read-back path of this build reads, as the fitting
+// caps it: the largest power of two from the contiguous ceiling whose served
+// charge fits the ceiling (largest_chargeable()), 128 KiB natively and 64 KiB
+// under the system allocator's charge.
+inline byte_count chargeable_window() noexcept {
+    auto window = maximum_contiguous_allocation_bytes;
+    while (bytes::charge(byte_count{window}).value()
+           > maximum_contiguous_allocation_bytes)
+        window /= 2;
+    return byte_count{window};
+}
+// Whether `refused` is a fixed bound of `limit`: the code and the kind a
+// budget's own refusal has, with the bound named.
+inline bool
+refused_at(const runtime::operation_error& refused, std::uint64_t limit) {
+    if (
+      refused.code() != errc::resource_exhausted
+      || refused.operation() != runtime::operation_kind::resource)
+        return false;
+    for (std::size_t i = 0; i != refused.context_size(); ++i)
+        if (refused.context_at(i)->key == runtime::operation_context_key::limit)
+            return refused.context_at(i)->value == limit;
+    return false;
+}
+// `config`, a WAL's or a segment writer's, with zeros of `budget`'s as a shard
+// lends them to its writers. One that writes none is left without.
+template<typename Config>
+Config zeros_lent(Config config, workload_budget& budget) {
+    bool writes = config.preallocation_bytes.value() != 0;
+    if constexpr (requires { config.control_reserve_bytes; })
+        writes = writes || config.control_reserve_bytes.value() != 0;
+    if (writes) config.zeros = take(zero_chunk::make(budget));
+    return config;
 }
 inline local_device_spec specification(
   runtime::file_path root,
@@ -35,7 +71,8 @@ inline local_device_spec specification(
         local_store_shard)
         .value(),
       {1, storage_alignment::make(byte_count{4096}).value(), shards, role},
-      directory};
+      directory,
+      storage_alignment::make(byte_count{4096}).value()};
 }
 // Supplied ownership facts only. No fake host flock or synthetic mount probe.
 struct ownership_input final {
@@ -174,6 +211,167 @@ seastar::future<> write_bytes(
           split == 0 ? "/" : path.value().substr(0, split))))));
 }
 
+// What a start reads before it trusts any identity. lost+found and the
+// broker's named entries leave a root pristine; a store.meta temporary, cut
+// in its write or whole, is never read, so an initialization that wrote it is
+// finished and the next open removes it; an identity is read as found only
+// from a published store.meta, and one that does not decode, or declares more
+// than a metadata file holds, is refused as malformed or corrupt. `spare` is a
+// second empty root, outside `spec`'s.
+template<
+  runtime::file_system_backend Backend,
+  local_directory_owner Owner,
+  typename Driver>
+seastar::future<> found_identity(
+  Backend& files,
+  Owner& ownership,
+  const local_device_spec& spec,
+  const runtime::file_path& spare,
+  workload_budget& budget,
+  Driver drive) {
+    const std::array specs{spec};
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    const auto child = [](const runtime::file_path& root, std::string name) {
+        return take(local_child_path(
+          root, take(runtime::file_name::make(std::move(name)))));
+    };
+    const auto temporary =
+      [](const runtime::file_path& root, std::uint8_t attempt) {
+          const auto name = take(local_temporary_name(
+            take(runtime::file_name::make("store.meta")),
+            local_publication_generation::make(1).value(),
+            attempt));
+          return take(local_child_path(root, name));
+      };
+    const auto find = [&](const runtime::file_path& root) {
+        return drive.lifecycle(
+          find_local_identity(files, root, budget, limits(), work));
+    };
+    take(
+      co_await drive.lifecycle(
+        files.create_directories(child(spec.root, "lost+found"))));
+    take(
+      co_await drive.lifecycle(
+        files.create_directories(child(spec.root, "crash_reports"))));
+    co_await write_bytes(
+      files,
+      child(spec.root, ".kwaque-crash-loop"),
+      std::string(64, 'c'),
+      drive);
+    co_await write_bytes(
+      files, temporary(spec.root, 0), std::string(100, 'x'), drive);
+    {
+        const auto report = take(
+          co_await drive.lifecycle(inspect_local_store(
+            files, ownership, spec, budget, limits(), work)));
+        require(
+          report.state == local_store_state::pristine
+            && report.bootstrap_compatible,
+          "the broker's entries or a torn identity temporary left the root "
+          "unpristine");
+        const auto found = take(co_await find(spec.root));
+        require(!found, "a torn identity temporary was read as an identity");
+    }
+    {
+        auto initialized = co_await drive.lifecycle(initialize_local_stores(
+          files,
+          ownership,
+          specs,
+          {local_store_intent::create_or_resume},
+          budget,
+          limits(),
+          work,
+          storage::testing::local_walks_here{}));
+        take(initialized.failure.outcome());
+        const auto found = take(co_await find(spec.root));
+        require(
+          found && found->owner == spec.owner
+            && found->identity == spec.identity,
+          "the published identity was not read as found");
+        auto opened = co_await drive.lifecycle(initialize_local_stores(
+          files,
+          ownership,
+          specs,
+          {local_store_intent::must_exist},
+          budget,
+          limits(),
+          work,
+          storage::testing::local_walks_here{}));
+        take(opened.failure.outcome());
+        require(
+          opened.temporaries_removed == 1
+            && !take(
+              co_await drive.lifecycle(files.exists(temporary(spec.root, 0)))),
+          "the open left the torn identity temporary");
+        require(
+          take(
+            co_await drive.lifecycle(
+              files.exists(child(spec.root, "lost+found"))))
+            && take(
+              co_await drive.lifecycle(
+                files.exists(child(spec.root, ".kwaque-crash-loop")))),
+          "the open touched the broker's entries");
+    }
+    // A refused open removes nothing: the store exists on `spec`, `spare`
+    // beside it holds none.
+    {
+        co_await write_bytes(
+          files, temporary(spec.root, 2), std::string(100, 'x'), drive);
+        auto with_spare = spec;
+        with_spare.root = spare;
+        with_spare.directory = {
+          spec.directory.device, spec.directory.inode + 1};
+        with_spare.owner = local_store_context::make(
+                             spec.owner.cluster(),
+                             spec.owner.broker(),
+                             identity<device_store_id>(0x7a),
+                             local_store_shard)
+                             .value();
+        with_spare.identity.role = local_device_role::data;
+        with_spare.broker_entries.clear();
+        const std::array both{spec, with_spare};
+        ownership_input pair{both};
+        auto refused = co_await drive.lifecycle(initialize_local_stores(
+          files,
+          pair,
+          both,
+          {local_store_intent::must_exist},
+          budget,
+          limits(),
+          work,
+          storage::testing::local_walks_here{}));
+        require(
+          refused.failure.failed() && refused.temporaries_removed == 0
+            && take(
+              co_await drive.lifecycle(files.exists(temporary(spec.root, 2)))),
+          "a refused open removed a temporary");
+    }
+    // A whole temporary names no store until the rename publishes it.
+    co_await write_bytes(
+      files, temporary(spare, 0), local_fixture::read("store"), drive);
+    co_await write_bytes(
+      files, temporary(spare, 1), std::string(4096, '\0'), drive);
+    {
+        const auto found = take(co_await find(spare));
+        require(!found, "an unpublished identity temporary was read as found");
+    }
+    // A published identity that does not decode is refused, in its body
+    // and in its envelope's declared sizes alike.
+    for (const std::size_t at :
+         {std::size_t{80}, std::size_t{11}, std::size_t{15}}) {
+        auto flipped = local_fixture::read("store");
+        flipped[at] = static_cast<char>(
+          static_cast<unsigned char>(flipped[at]) ^ 0x80U);
+        co_await write_bytes(files, child(spare, "store.meta"), flipped, drive);
+        const auto found = co_await find(spare);
+        require(
+          !found
+            && (found.error().code() == errc::corrupt_data || found.error().code() == errc::malformed_data),
+          "a store.meta that does not decode was read as found");
+    }
+}
+
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
@@ -189,20 +387,43 @@ seastar::future<> exercise(
     const auto marker = take(paths.store());
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
-    const local_store_open_options create{
-      local_store_intent::create_or_resume, false};
-    const local_store_open_options unopened{
-      local_store_intent::must_exist, false};
+    const local_store_open_options create{local_store_intent::create_or_resume};
+    const local_store_open_options unopened{local_store_intent::must_exist};
     {
         const auto report = take(
           co_await drive.lifecycle(inspect_local_store(
-            files, ownership, spec, create, budget, limits(), work)));
+            files, ownership, spec, budget, limits(), work)));
         require(
           report.state == local_store_state::pristine
             && report.bootstrap_compatible,
           "empty owned store was not pristine");
+    }
+    // The broker's probe file, which a crash left, changes no root's state:
+    // it stays for the rest of the exercise.
+    co_await write_bytes(
+      files,
+      take(local_child_path(
+        spec.root,
+        take(runtime::file_name::make(local_deployment_probe_name)))),
+      std::string(4096, '\0'),
+      drive);
+    {
+        const auto report = take(
+          co_await drive.lifecycle(inspect_local_store(
+            files, ownership, spec, budget, limits(), work)));
+        require(
+          report.state == local_store_state::pristine
+            && report.bootstrap_compatible,
+          "a root holding the broker's probe file was not pristine");
         auto refused = co_await drive.lifecycle(initialize_local_stores(
-          files, ownership, specs, unopened, budget, limits(), work));
+          files,
+          ownership,
+          specs,
+          unopened,
+          budget,
+          limits(),
+          work,
+          storage::testing::local_walks_here{}));
         require(
           refused.failure.failed() && !refused.mutation_attempted,
           "must-exist initialized an empty store");
@@ -215,11 +436,20 @@ seastar::future<> exercise(
     co_await write_bytes(files, unexpected, std::string(4096, 'x'), drive);
     {
         auto blocked = co_await drive.lifecycle(initialize_local_stores(
-          files, ownership, specs, create, budget, limits(), work));
+          files,
+          ownership,
+          specs,
+          create,
+          budget,
+          limits(),
+          work,
+          storage::testing::local_walks_here{}));
         require(
           blocked.failure.failed()
-            && blocked.reports[0].state == local_store_state::unsupported,
-          "polluted directory accepted");
+            && blocked.reports[0].state == local_store_state::unsupported
+            && blocked.reports[0].place == unexpected
+            && blocked.failed_on == std::size_t{0},
+          "polluted directory accepted, or its entry not named");
         require(
           !take(co_await drive.lifecycle(files.exists(marker))),
           "pollution was hidden by new identity");
@@ -234,13 +464,20 @@ seastar::future<> exercise(
     {
         auto report = take(
           co_await drive.lifecycle(inspect_local_store(
-            files, ownership, spec, create, budget, limits(), work)));
+            files, ownership, spec, budget, limits(), work)));
         require(
           report.state == local_store_state::incomplete
             && report.bootstrap_compatible,
           "matching identity prefix was not resumable");
         auto initialized = co_await drive.lifecycle(initialize_local_stores(
-          files, ownership, specs, create, budget, limits(), work));
+          files,
+          ownership,
+          specs,
+          create,
+          budget,
+          limits(),
+          work,
+          storage::testing::local_walks_here{}));
         take(initialized.failure.outcome());
         require(
           initialized.stages[0] == local_bootstrap_stage::complete,
@@ -258,18 +495,12 @@ seastar::future<> exercise(
     {
         auto report = take(
           co_await drive.lifecycle(inspect_local_store(
-            files, ownership, spec, unopened, budget, limits(), work)));
+            files, ownership, spec, budget, limits(), work)));
         require(
           report.state == local_store_state::existing
             && report.controls == spec.identity.shard_count
-            && !report.all_heads_present,
+            && report.headless_controls == spec.identity.shard_count,
           "unactivated store classification lost control state");
-        auto active_required = co_await drive.lifecycle(initialize_local_stores(
-          files, ownership, specs, {}, budget, limits(), work));
-        require(
-          active_required.failure.failed()
-            && !active_required.mutation_attempted,
-          "missing required head initialized an empty WAL");
     }
     using control_type = local_control_owner<Backend, Owner>;
     auto control = take(
@@ -419,12 +650,20 @@ seastar::future<> exercise(
     {
         auto report = take(
           co_await drive.lifecycle(inspect_local_store(
-            files, ownership, spec, unopened, budget, limits(), work)));
+            files, ownership, spec, budget, limits(), work)));
         require(
-          report.state == local_store_state::unsupported,
-          "future format was not reported");
+          report.state == local_store_state::unsupported
+            && report.place == marker,
+          "future format was not reported with its file");
         auto refused = co_await drive.lifecycle(initialize_local_stores(
-          files, ownership, specs, create, budget, limits(), work));
+          files,
+          ownership,
+          specs,
+          create,
+          budget,
+          limits(),
+          work,
+          storage::testing::local_walks_here{}));
         require(
           refused.failure.failed() && !refused.mutation_attempted,
           "unsupported store was changed");
@@ -438,12 +677,19 @@ seastar::future<> exercise(
         co_await write_bytes(files, marker, corrupt, drive);
         auto report = take(
           co_await drive.lifecycle(inspect_local_store(
-            files, ownership, spec, unopened, budget, limits(), work)));
+            files, ownership, spec, budget, limits(), work)));
         require(
-          report.state == local_store_state::corrupt,
-          "malformed store was not classified corrupt");
+          report.state == local_store_state::corrupt && report.place == marker,
+          "malformed store was not classified corrupt with its file");
         auto refused = co_await drive.lifecycle(initialize_local_stores(
-          files, ownership, specs, create, budget, limits(), work));
+          files,
+          ownership,
+          specs,
+          create,
+          budget,
+          limits(),
+          work,
+          storage::testing::local_walks_here{}));
         require(
           refused.failure.failed() && !refused.mutation_attempted,
           "corrupt identity was rewritten");
@@ -452,10 +698,38 @@ seastar::future<> exercise(
           "corrupt bytes changed on rejection");
     }
     co_await write_bytes(files, marker, stable, drive);
+    // The record of a shard: damaged, cut short, and not there at all. Each is
+    // told with its file, as a directory without its own entries is.
+    const auto recorded = co_await read_bytes(files, control_path, drive);
+    const auto inspected =
+      [&](local_store_state state, const auto& place) -> seastar::future<> {
+        const auto report = take(
+          co_await drive.lifecycle(inspect_local_store(
+            files, ownership, spec, budget, limits(), work)));
+        require(
+          report.state == state && report.place == place,
+          "a store was not classified, or not by the file at fault");
+    };
+    for (const std::size_t kept : {recorded.size(), std::size_t{16}}) {
+        auto damaged = recorded.substr(0, kept);
+        damaged.back() = static_cast<char>(damaged.back() ^ 1);
+        co_await write_bytes(files, control_path, damaged, drive);
+        co_await inspected(local_store_state::corrupt, control_path);
+    }
     take(co_await drive.lifecycle(files.remove_file(control_path)));
+    // Its directory is listed before the record is looked for, so the record
+    // is the first found missing.
+    co_await inspected(local_store_state::incomplete, control_path);
     {
         auto refused = co_await drive.lifecycle(initialize_local_stores(
-          files, ownership, specs, unopened, budget, limits(), work));
+          files,
+          ownership,
+          specs,
+          unopened,
+          budget,
+          limits(),
+          work,
+          storage::testing::local_walks_here{}));
         require(
           refused.failure.failed() && !refused.mutation_attempted,
           "missing existing control was initialized empty");

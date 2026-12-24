@@ -36,9 +36,7 @@ seastar::future<runtime::result<void>> activate_recovered_wal(
     // One the writer cannot name in full has more files than a shard may hold:
     // what pins them is resolved first.
     if (wal.chain.files() != wal.chain_files) {
-        auto refused = detail::path_error(errc::resource_exhausted);
-        static_cast<void>(refused.add_context(
-          runtime::operation_context_key::limit, maximum_retained_wal_files));
+        auto refused = detail::bound_error(maximum_retained_wal_files);
         static_cast<void>(refused.add_context(
           runtime::operation_context_key::actual, wal.chain_files));
         co_return runtime::failure(refused);

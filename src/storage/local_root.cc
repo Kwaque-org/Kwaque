@@ -3,6 +3,14 @@
 #include "src/base/units.h"
 
 namespace kwaque::storage {
+namespace {
+// What one page read reserves: the read buffer and the decoder each have a
+// full operation budget.
+byte_count page_read_bytes(const local_store_io_limits& limits) noexcept {
+    return byte_count{
+      2U * limits.operation_bytes.value() + limits.execution_bytes.value()};
+}
+} // namespace
 namespace detail {
 struct local_root_state final : runtime::shard_affine {
     local_root_state(
@@ -18,6 +26,7 @@ struct local_root_state final : runtime::shard_affine {
       , data_file(std::move(data))
       , budget(workload)
       , limits(bounds) {
+        bundle.release_allowance();
         runtime::file_position at{
           bundle.reference().kind() == local_root_kind::sealed_retry
             ? 0
@@ -123,6 +132,45 @@ seastar::future<runtime::result<void>> validate_local_root_page(
     co_return runtime::result<void>{};
 }
 } // namespace detail
+runtime::result<byte_count> local_root_kept_bytes(
+  const workload_budget& budget, local_root_kind kind, std::uint32_t pages) {
+    byte_count total{
+      std::uint64_t{local_root_handles(kind)} * local_open_file_bytes.value()};
+    for (const auto request :
+         {sizeof(local_root_owner),
+          // Its shared allocation's count beside it.
+          sizeof(detail::local_root_state) + sizeof(std::max_align_t),
+          pages * sizeof(page_ref),
+          pages * sizeof(model::range_logical_offset)}) {
+        if (request == 0) continue;
+        const auto charge = budget.allocation_charge(byte_count{request});
+        if (!charge) return runtime::failure(charge.error());
+        total = byte_count{total.value() + charge->value()};
+    }
+    return total;
+}
+runtime::result<workload_charge> local_root_charge(
+  const workload_budget& budget, local_root_kind kind, std::uint32_t pages) {
+    const auto kept = local_root_kept_bytes(budget, kind, pages);
+    if (!kept) return runtime::failure(kept.error());
+    return reservation_units(budget, *kept, local_root_handles(kind));
+}
+runtime::result<workload_charge> local_root_opening_charge(
+  const workload_budget& budget, const local_store_io_limits& limits) {
+    const auto bundle = local_root_bundle_bytes(budget);
+    if (!bundle) return runtime::failure(bundle.error());
+    return reservation_units(
+      budget,
+      byte_count{bundle->value() + local_owner_open_bytes(limits).value()});
+}
+runtime::result<workload_charge> local_root_page_charge(
+  const workload_budget& budget, const local_store_io_limits& limits) {
+    const auto page = reservation_units(budget, page_read_bytes(limits));
+    const auto pin = reservation_units(budget, local_pin_bytes);
+    if (!page) return runtime::failure(page.error());
+    if (!pin) return runtime::failure(pin.error());
+    return *page + *pin;
+}
 local_root_owner::local_root_owner() = default;
 local_root_pin::local_root_pin(local_root_pin&&) noexcept = default;
 local_root_pin::local_root_pin(
@@ -158,7 +206,7 @@ runtime::result<local_root_pin> local_root_owner::pin() {
         return runtime::failure(detail::path_error(errc::closed));
     if (state_->readers.get_count() >= state_->limits.maximum_pins)
         return runtime::failure(detail::path_error(errc::queue_full));
-    auto held = state_->budget.try_reserve(byte_count{512});
+    auto held = state_->budget.try_reserve(local_pin_bytes);
     if (!held) return runtime::failure(held.error());
     return local_root_pin{std::move(*held), state_, state_->readers.hold()};
 }
@@ -204,7 +252,7 @@ runtime::result<local_root_pin> local_root_pin::share() const {
     state_->assert_current();
     if (state_->readers.get_count() >= state_->limits.maximum_pins)
         return runtime::failure(detail::path_error(errc::queue_full));
-    auto held = state_->budget.try_reserve(byte_count{512});
+    auto held = state_->budget.try_reserve(local_pin_bytes);
     if (!held) return runtime::failure(held.error());
     return local_root_pin{std::move(*held), state_, holder_};
 }
@@ -334,10 +382,7 @@ seastar::future<runtime::result<local_index_page>> local_root_pin::read_index(
       state_->bundle.pages()[ordinal.value()].encoded_bytes()
       > limits.operation_bytes)
         return reject(detail::path_error(errc::resource_exhausted));
-    // The read buffer and the decoder each have a full operation budget.
-    auto held = state_->budget.try_reserve(
-      byte_count{
-        2U * limits.operation_bytes.value() + limits.execution_bytes.value()});
+    auto held = state_->budget.try_reserve(page_read_bytes(limits));
     if (!held) return reject(held.error());
     auto pin = share();
     if (!pin) return reject(pin.error());
@@ -358,9 +403,7 @@ seastar::future<runtime::result<local_retry_page>> local_root_pin::read_retries(
         return reject(detail::path_error(errc::wrong_context));
     if (auto at = position(ordinal); !at) return reject(at.error());
     const auto limits = state_->bundle.limits();
-    auto held = state_->budget.try_reserve(
-      byte_count{
-        2U * limits.operation_bytes.value() + limits.execution_bytes.value()});
+    auto held = state_->budget.try_reserve(page_read_bytes(limits));
     if (!held) return reject(held.error());
     auto pin = share();
     if (!pin) return reject(pin.error());
@@ -376,9 +419,7 @@ seastar::future<runtime::result<local_root_page>> local_root_pin::read(
     };
     if (auto at = position(ordinal); !at) return reject(at.error());
     auto limits = state_->bundle.limits();
-    auto held = state_->budget.try_reserve(
-      byte_count{
-        2U * limits.operation_bytes.value() + limits.execution_bytes.value()});
+    auto held = state_->budget.try_reserve(page_read_bytes(limits));
     if (!held) return reject(held.error());
     auto pin = share();
     if (!pin) return reject(pin.error());

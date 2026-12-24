@@ -11,6 +11,7 @@
 #include "src/storage/local_store_config.h"
 #include "src/storage/local_types.h"
 #include "src/storage/space_sampler.h"
+#include "src/storage/tests/uniform_shares.h"
 
 #include <gtest/gtest.h>
 
@@ -27,6 +28,7 @@ namespace kwaque::storage {
 namespace {
 using runtime::file_failure_detail;
 using runtime::monotonic_time;
+using testing::uniform_shares;
 
 template<typename Id>
 Id id(std::uint8_t value) {
@@ -55,7 +57,8 @@ local_device_spec spec(
         local_store_shard)
         .value(),
       {1, storage_alignment::make(byte_count{4096}).value(), 2, role},
-      {filesystem, named}};
+      {filesystem, named},
+      storage_alignment::make(byte_count{4096}).value()};
 }
 // A control device and three data devices, each on a filesystem of its own.
 std::vector<local_device_spec> three() {
@@ -65,13 +68,10 @@ std::vector<local_device_spec> three() {
       spec("/a", 1, local_device_role::data, 10),
       spec("/d", 3, local_device_role::data, 30)};
 }
-// Late enough that a threshold can be taken off it.
+// A time well after the clock began.
 constexpr monotonic_time at{10'000'000'000};
 monotonic_time after(monotonic_time from, std::uint64_t nanoseconds) {
     return from.checked_add(runtime::monotonic_duration{nanoseconds}).value();
-}
-monotonic_time before(monotonic_time from, std::uint64_t nanoseconds) {
-    return from.checked_sub(runtime::monotonic_duration{nanoseconds}).value();
 }
 // A sample as the sampler takes it: the shard is asked what it owes, then
 // handed its shares.
@@ -80,9 +80,7 @@ void hand(
   byte_count share,
   monotonic_time now = at,
   bool inodes_short = false) {
-    std::array<device_pool_share, device_table::maximum_devices> shares{};
-    for (auto& pool : shares)
-        pool = {true, false, share, inodes_short};
+    const auto shares = uniform_shares(table, share, inodes_short);
     table.await_shares();
     table.sampled(shares, now);
 }
@@ -111,10 +109,10 @@ TEST(DevicePlacementTest, FewestWritableFirstKeepsCountsWithinOne) {
 TEST(DevicePlacementTest, FewerWritableComesBeforeTheLargerShare) {
     const auto devices = three();
     auto table = device_table::make(devices, {}).value();
-    std::array<device_pool_share, device_table::maximum_devices> shares{};
-    shares[0] = {true, false, byte_count{8_GiB}};
-    shares[1] = {true, false, byte_count{2_GiB}};
-    shares[2] = {true, false, byte_count{1_GiB}};
+    auto shares = uniform_shares(*table, byte_count{});
+    shares[0].share = byte_count{8_GiB};
+    shares[1].share = byte_count{2_GiB};
+    shares[2].share = byte_count{1_GiB};
     table->sampled(shares, at);
     const auto roomiest = table->choose(byte_count{1_MiB}, at);
     ASSERT_TRUE(roomiest.has_value());
@@ -275,9 +273,7 @@ TEST(DevicePlacementTest, TheWindowServesTheLastShareAndTakesItsPlacements) {
     table->placed(device(1), byte_count{6_MiB});
     table->taken(device(2), byte_count{1_MiB});
     table->given(device(2), byte_count{256_KiB});
-    std::array<device_pool_share, device_table::maximum_devices> shares{};
-    for (auto& pool : shares)
-        pool = {true, false, byte_count{20_MiB}};
+    const auto shares = uniform_shares(*table, byte_count{20_MiB});
     table->sampled(shares, at);
     EXPECT_EQ(table->share(device(1)).value(), 14_MiB);
     EXPECT_EQ(table->share(device(2)).value(), 20_MiB - 768_KiB);
@@ -302,9 +298,7 @@ TEST(DevicePlacementTest, AFullDeviceReturnsOnASampleAskedAfterItsRefusal) {
             if (told.size() != told.capacity()) told.push_back(report);
         }).value();
     hand(*table, byte_count{1_GiB});
-    std::array<device_pool_share, device_table::maximum_devices> shares{};
-    for (auto& pool : shares)
-        pool = {true, false, byte_count{1_GiB}};
+    auto shares = uniform_shares(*table, byte_count{1_GiB});
     // Asked, then refused for space with bytes free: the sample handed
     // after may have been read before the refusal.
     table->await_shares();
@@ -409,6 +403,40 @@ TEST(DevicePlacementTest, ThePoolsSinkHearsThemGoStaleAndFresh) {
     EXPECT_EQ(deadlines.size(), 0U);
 }
 
+// A pass that outlasts its samples' trust: who waits for its shares is told as
+// the pool goes stale, and finds it so; the shares that come late are less
+// what was placed, and more what was given back, since the answer they follow.
+TEST(DevicePlacementTest, LateSharesKeepWhatTheWindowPlaced) {
+    deadlines_now = at;
+    test_deadlines deadlines{256};
+    const std::vector<local_device_spec> devices{
+      spec("/c", 9, local_device_role::all, 10)};
+    auto table = device_table::make(
+                   devices, {}, {}, runtime::deadlines_handle{deadlines})
+                   .value();
+    auto shares = uniform_shares(*table, byte_count{1_GiB});
+    shares[0].window = byte_count{64_MiB};
+    table->sampled(shares, at);
+    table->await_shares();
+    table->placed(device(9), byte_count{48_MiB});
+    table->given(device(9), byte_count{8_MiB});
+    EXPECT_FALSE(table->fits_window(device(9), byte_count{32_MiB}));
+    runtime::waiter<void> waiting;
+    auto told = table->await_window(waiting, nullptr);
+    EXPECT_FALSE(told.available());
+    pass_until(deadlines, after(at, 3'001'000'000));
+    ASSERT_TRUE(told.available());
+    EXPECT_TRUE(told.get().has_value());
+    EXPECT_EQ(table->state(device(9), deadlines_now), device_state::stale);
+    EXPECT_FALSE(
+      table->choose(byte_count{1_MiB}, deadlines_now, device(9)).has_value());
+    EXPECT_FALSE(table->extend(device(9), byte_count{1_MiB}));
+    table->sampled(shares, deadlines_now);
+    EXPECT_EQ(table->state(device(9), deadlines_now), device_state::healthy);
+    EXPECT_EQ(table->share(device(9)).value(), 1_GiB - 48_MiB + 8_MiB);
+    EXPECT_TRUE(table->fits_window(device(9), byte_count{1_GiB}));
+}
+
 // What a failure does to its device, judged over the whole error.
 TEST(DevicePlacementTest, FailuresAreClassifiedAndToldOnce) {
     const auto verdict = [](const runtime::operation_error& why) {
@@ -496,9 +524,7 @@ TEST(DevicePlacementTest, FailuresAreClassifiedAndToldOnce) {
     const auto named = table->choose(byte_count{1_MiB}, at, device(2));
     ASSERT_FALSE(named.has_value());
     EXPECT_EQ(named.error().code(), errc::unavailable);
-    std::array<device_pool_share, device_table::maximum_devices> shares{};
-    for (auto& pool : shares)
-        pool = {true, false, byte_count{1_GiB}};
+    auto shares = uniform_shares(*table, byte_count{1_GiB});
     shares[*table->pool(device(3))].read_only = true;
     table->sampled(shares, at);
     EXPECT_EQ(table->state(device(3), at), device_state::failed);
@@ -526,30 +552,25 @@ TEST(DevicePlacementTest, AnOldOperationStallsItsDeviceUntilItEnds) {
             if (told.size() != told.capacity()) told.push_back(report);
         }).value();
     hand(*table, byte_count{1_GiB});
-    // In flight for exactly the threshold is not past it.
-    const auto began = before(at, 5'000'000'000);
-    table->aged(device(1), began, at);
+    // Watched for exactly the threshold is not past it.
+    table->aged(device(1), 5'000'000'000);
     EXPECT_EQ(table->state(device(1), at), device_state::healthy);
     EXPECT_TRUE(told.empty());
-    const auto later = after(at, 1);
-    table->aged(device(1), began, later);
-    table->aged(device(1), began, later);
-    EXPECT_EQ(table->state(device(1), later), device_state::stalled);
+    table->aged(device(1), 5'000'000'001);
+    table->aged(device(1), 5'000'000'001);
+    EXPECT_EQ(table->state(device(1), at), device_state::stalled);
     ASSERT_EQ(told.size(), 1U);
     EXPECT_EQ(told[0].device, device(1));
     EXPECT_EQ(told[0].state, device_state::stalled);
     EXPECT_EQ(told[0].age_nanoseconds, 5'000'000'001U);
-    EXPECT_EQ(table->choose(byte_count{1_MiB}, later).value(), device(2));
-    table->aged(device(1), std::nullopt, later);
-    EXPECT_EQ(table->state(device(1), later), device_state::healthy);
+    EXPECT_EQ(table->choose(byte_count{1_MiB}, at).value(), device(2));
+    table->aged(device(1), 0);
+    EXPECT_EQ(table->state(device(1), at), device_state::healthy);
     ASSERT_EQ(told.size(), 2U);
     EXPECT_EQ(told[1].state, device_state::stalled);
     EXPECT_TRUE(told[1].cleared);
-    // A start that is not before the reading is no age: nothing stalls.
-    table->aged(device(1), after(later, 1), later);
-    table->aged(device(2), later, later);
-    EXPECT_EQ(table->state(device(1), later), device_state::healthy);
-    EXPECT_EQ(table->state(device(2), later), device_state::healthy);
+    table->aged(device(2), 0);
+    EXPECT_EQ(table->state(device(2), at), device_state::healthy);
     EXPECT_EQ(told.size(), 2U);
 }
 
@@ -576,6 +597,99 @@ TEST(SpaceSamplerTest, HeadroomIsWhatIsLeftAfterTheFloorAndWhatIsOwed) {
     const auto over = divide_space(
       byte_count{10_GiB}, byte_count{1_GiB}, byte_count{64_GiB}, 2, config);
     EXPECT_EQ(over.share.value(), 0U);
+}
+
+// A share goes to the pool on its filesystem, whatever its place in the
+// sample, and one of a filesystem the table has no pool on is ignored.
+TEST(DevicePlacementTest, SharesMatchTheirPoolByFilesystem) {
+    const auto devices = three();
+    auto table = device_table::make(devices, {}).value();
+    ASSERT_EQ(table->filesystem(0), 10U);
+    ASSERT_EQ(table->filesystem(1), 20U);
+    ASSERT_EQ(table->filesystem(2), 30U);
+    std::array<device_pool_share, device_table::maximum_devices> shares{};
+    shares[0] = {.sampled = true, .share = byte_count{3_GiB}, .filesystem = 30};
+    shares[1] = {.sampled = true, .share = byte_count{1_GiB}, .filesystem = 10};
+    shares[2] = {.sampled = true, .share = byte_count{2_GiB}, .filesystem = 20};
+    // The control device's filesystem, which this table holds no pool of.
+    shares[3] = {
+      .sampled = true, .share = byte_count{50_GiB}, .filesystem = 90};
+    table->await_shares();
+    table->sampled(shares, at);
+    EXPECT_EQ(table->share(device(1)).value(), 1_GiB);
+    EXPECT_EQ(table->share(device(2)).value(), 2_GiB);
+    EXPECT_EQ(table->share(device(3)).value(), 3_GiB);
+    // A pool no share names is unsampled: stale.
+    std::array<device_pool_share, device_table::maximum_devices> partial{};
+    partial[0] = shares[1];
+    partial[1] = shares[3];
+    table->sampled(partial, at);
+    EXPECT_EQ(table->state(device(1), at), device_state::healthy);
+    EXPECT_EQ(table->state(device(2), at), device_state::stale);
+    EXPECT_EQ(table->state(device(3), at), device_state::stale);
+}
+
+// A step is the configured one, cut to the pool's share over twice its
+// writable segments when that is smaller, and never below the least.
+TEST(DevicePlacementTest, StepsAreCutByTheShareNeverBelowTheLeast) {
+    const auto devices = three();
+    auto table = device_table::make(devices, {}).value();
+    hand(*table, byte_count{1_GiB});
+    const byte_count configured{8_MiB}, least{1_MiB + 4_KiB};
+    EXPECT_EQ(table->step(device(1), configured, least), configured);
+    for (unsigned placed = 0; placed != 100; ++placed)
+        table->placed(device(1), byte_count{});
+    EXPECT_EQ(table->step(device(1), configured, least).value(), 1_GiB / 200);
+    for (unsigned placed = 0; placed != 900; ++placed)
+        table->placed(device(1), byte_count{});
+    EXPECT_EQ(table->step(device(1), configured, least), least);
+    // Another pool's segments cut nothing here.
+    EXPECT_EQ(table->step(device(2), configured, least), configured);
+}
+
+// A step is taken from the share, or refused, taking nothing, when the share
+// does not cover it, the device has failed, stalled, filled or gone stale, or
+// the shard's window would pass its part of the floor. A refused step makes
+// the pool low until a share covers it; a low pool still promises steps its
+// share covers.
+TEST(DevicePlacementTest, ExtendTakesFromTheShareOrRefuses) {
+    const auto devices = three();
+    auto table = device_table::make(devices, {}).value();
+    // Never sampled: stale, no step.
+    EXPECT_FALSE(table->extend(device(1), byte_count{1_MiB}));
+    hand(*table, byte_count{10_MiB});
+    EXPECT_TRUE(table->extend(device(1), byte_count{8_MiB}));
+    EXPECT_EQ(table->share(device(1)).value(), 2_MiB);
+    EXPECT_FALSE(table->extend(device(1), byte_count{8_MiB}));
+    EXPECT_EQ(table->share(device(1)).value(), 2_MiB);
+    hand(*table, byte_count{4_MiB});
+    EXPECT_EQ(table->state(device(1), at), device_state::low);
+    // Low takes no new segment, but what the share covers is promised.
+    EXPECT_FALSE(table->choose(byte_count{1_MiB}, at, device(1)).has_value());
+    EXPECT_FALSE(table->extend(device(1), byte_count{8_MiB}));
+    EXPECT_TRUE(table->extend(device(1), byte_count{1_MiB}));
+    hand(*table, byte_count{8_MiB});
+    EXPECT_EQ(table->state(device(1), at), device_state::healthy);
+    EXPECT_TRUE(table->extend(device(1), byte_count{1_MiB}));
+    table->failed(device(2), failed_with(file_failure_detail::device_io));
+    EXPECT_FALSE(table->extend(device(2), byte_count{1}));
+    // Inside a window, at most its part of the floor.
+    auto shares = uniform_shares(*table, byte_count{1_GiB});
+    for (std::size_t pool = 0; pool != table->pools(); ++pool)
+        shares[pool].window = byte_count{16_MiB};
+    table->await_shares();
+    table->sampled(shares, at);
+    table->await_shares();
+    EXPECT_TRUE(table->fits_window(device(1), byte_count{16_MiB}));
+    EXPECT_TRUE(table->extend(device(1), byte_count{10_MiB}));
+    EXPECT_FALSE(table->fits_window(device(1), byte_count{8_MiB}));
+    EXPECT_FALSE(table->extend(device(1), byte_count{8_MiB}));
+    EXPECT_TRUE(table->extend(device(1), byte_count{6_MiB}));
+    EXPECT_TRUE(table->fits_window(device(3), byte_count{16_MiB}));
+    table->sampled(shares, at);
+    EXPECT_TRUE(table->fits_window(device(1), byte_count{1_TiB}));
+    // What the window took came off the shares that followed it.
+    EXPECT_EQ(table->share(device(1)).value(), 1_GiB - 16_MiB);
 }
 
 } // namespace

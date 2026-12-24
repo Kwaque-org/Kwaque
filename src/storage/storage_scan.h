@@ -3,6 +3,7 @@
 #include "src/base/units.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/envelope.h"
+#include "src/codec/limits.h"
 #include "src/runtime/file.h"
 #include "src/storage/workload_budget.h"
 
@@ -28,8 +29,15 @@ struct scan_reader_limits final {
     // Native completion, control and frame cost outside the buffered bytes.
     byte_count execution_bytes{64_KiB};
 
+    bool operator==(const scan_reader_limits&) const noexcept = default;
     [[nodiscard]] runtime::result<void> validate() const noexcept;
 };
+
+// What a scan reserves for its decodes, held for the whole scan: one object's
+// decode beyond its input (`working`) and the codec's metadata ceiling
+// (`metadata`).
+[[nodiscard]] runtime::result<byte_count>
+scan_working_bytes(byte_count working, byte_count metadata) noexcept;
 
 enum class scan_slot_kind : std::uint8_t {
     // A complete envelope whose header checksum matches, so its declared
@@ -66,6 +74,27 @@ public:
       runtime::file_position begin,
       runtime::file_position end,
       scan_reader_limits limits = {});
+    // What make() reserves for `limits`: the read-ahead and the window being
+    // examined, the two windows an object no larger than one can straddle,
+    // and the execution bytes.
+    [[nodiscard]] static runtime::result<byte_count>
+    reserved_bytes(const scan_reader_limits& limits) noexcept;
+    // What make() holds of `budget`: one reservation, no handle.
+    [[nodiscard]] static runtime::result<workload_charge>
+    charge(const workload_budget& budget, const scan_reader_limits& limits);
+    // The largest object a reader over `limits` admits under `policy`: its
+    // prefix is refused past the reader's own bound and the codec's.
+    [[nodiscard]] static byte_count largest_object(
+      const scan_reader_limits& limits, const codec::limits& policy) noexcept;
+    // The most next() holds of `budget` beyond make()'s reservation when no
+    // object it meets is larger than `objects`: an object larger than a
+    // window is reserved whole while it is examined, one at a time. Its task
+    // is counted whether or not a window holds such objects, so that halving
+    // the window never raises the count.
+    [[nodiscard]] static runtime::result<workload_charge> object_charge(
+      const workload_budget& budget,
+      const scan_reader_limits& limits,
+      byte_count objects);
     scan_reader(const scan_reader&) = delete;
     scan_reader& operator=(const scan_reader&) = delete;
     scan_reader(scan_reader&&) = delete;

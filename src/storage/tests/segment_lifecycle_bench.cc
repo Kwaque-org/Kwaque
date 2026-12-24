@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/tests/memory_qualification_support.h"
 #include "src/resource/resource_manager.h"
@@ -62,7 +62,7 @@
 // each case builds what it needs before its timed region.
 namespace kwaque::storage::testing::segment_lifecycle_bench_support {
 namespace {
-using bytes::testing::charge;
+using bytes::charge;
 using local_storage_bench_support::file_kind;
 using local_storage_bench_support::kind_sample;
 using local_storage_bench_support::measurement_time;
@@ -338,10 +338,12 @@ seastar::future<local_append_request> request_of(
   codec::cooperative_work& work) {
     if (block == 0)
         co_return co_await appends::request(
-          appends::child_wire(logical, generation), store.appends, work);
+          appends::child_wire(logical, generation),
+          store.budgets.appends,
+          work);
     co_return co_await appends::request(
       lifecycle::sized_wire(logical, block, generation),
-      store.appends,
+      store.budgets.appends,
       work,
       appends::large_width);
 }
@@ -432,7 +434,8 @@ seastar::future<runtime::result<local_append_target>> create_bounded(
   std::uint64_t generation,
   std::uint64_t data_bytes) {
     auto& table = table_of(store);
-    auto made = lifecycle::creation(store.devices.front(), generation);
+    auto made = lifecycle::whole_bound_creation(
+      store.devices.front(), generation);
     made.descriptor.maximum_data_bytes = byte_count{data_bytes};
     made.device = std::nullopt;
     codec::cooperative_work work{store.config.policy, store.abort};
@@ -477,7 +480,7 @@ seastar::future<> write_blocks(
   std::uint32_t blocks,
   codec::cooperative_work& work) {
     const auto descriptor = installation::descriptor();
-    auto config = segments::configuration();
+    auto config = segments::whole_bound();
     config.retry_object = local_object_sequence::make(1000).value();
     config.policy = work.policy();
     config.admission.working_bytes = byte_count{1_MiB};
@@ -488,9 +491,9 @@ seastar::future<> write_blocks(
     // As a shard does before it starts: the budget must hold the index of
     // the segment it writes.
     take(validate_sparse_index_budget(
-      store.appends, {.segments = 1, .capacity = capacity}));
-    out.index = std::make_unique<active_sparse_index>(
-      take(active_sparse_index::make(every_block, capacity, store.appends)));
+      store.budgets.appends, {.segments = 1, .capacity = capacity}));
+    out.index = std::make_unique<active_sparse_index>(take(
+      active_sparse_index::make(every_block, capacity, store.budgets.appends)));
     out.writer = take(
       segment_type::make_new(
         store.files,
@@ -499,8 +502,8 @@ seastar::future<> write_blocks(
         0,
         descriptor,
         segments::logical_origin(),
-        store.appends,
-        config));
+        store.budgets.appends,
+        store_contract::zeros_lent(config, store.budgets.appends)));
     auto& writer = *out.writer;
     constexpr std::uint32_t window = 8;
     std::vector<std::optional<segment_submission>> pending(window);
@@ -508,7 +511,7 @@ seastar::future<> write_blocks(
     try {
         take(
           co_await seastar::with_scheduling_group(
-            store.appends.scheduling_group(),
+            store.budgets.appends.scheduling_group(),
             [&writer, &work] { return writer.create_new(work); }));
         take(writer.observe_blocks(out.index->observer()));
         const fixture::shape shape{.name = "seal"};
@@ -550,7 +553,7 @@ seastar::future<> write_blocks(
                 children.reserve(batches.size());
                 for (auto& batch : batches) {
                     auto backing = take(
-                      store.appends.try_reserve_buffer(batch.bytes()));
+                      store.budgets.appends.try_reserve_buffer(batch.bytes()));
                     children.push_back(take(
                       admitted_wal_batch::make(
                         std::move(batch),

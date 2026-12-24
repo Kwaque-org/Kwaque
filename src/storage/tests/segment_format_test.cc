@@ -311,11 +311,10 @@ TEST(SegmentFormatTest, ExactChildBytesAndOuterExtensionsSurviveAllOwners) {
                         .begin()
                         .value(),
                       100U);
+                    // Read back by its checksums: its digest is carried.
                     EXPECT_EQ(
                       result.value.descriptor().batch().verification,
-                      sparse
-                        ? model::batch_fingerprint_verification::carried
-                        : model::batch_fingerprint_verification::recomputed);
+                      model::batch_fingerprint_verification::carried);
                     EXPECT_EQ(
                       result.value.descriptor().stamps(), block_stamps());
                 }
@@ -382,8 +381,6 @@ TEST(SegmentFormatTest, BlockFixedFieldsAndInnerFailureRollback) {
       // An append time below 1 ns, and a negative one.
       {112, 8, 0, errc::malformed_data},
       {112, 8, std::uint64_t{1} << 63U, errc::malformed_data},
-      // A stored maximum record time the records do not give.
-      {120, 8, 5, errc::malformed_data},
       // A certified end off the alignment, past the block, below the data
       // start.
       {128, 8, 513, errc::malformed_data},
@@ -794,8 +791,8 @@ TEST(
     }
 }
 
-// The check made of a block read back below a pinned boundary: everything the
-// decoder checks of the block itself, and of its child only the fixed header.
+// The check made of a block read back below a pinned boundary is the decoder's,
+// keeping nothing of the block.
 TEST(SegmentFormatTest, IntegrityCheckAgreesWithTheDecoderAndWalksNoRecord) {
     constexpr std::uint64_t generation = 7;
     constexpr std::uint64_t position = 8192;
@@ -828,17 +825,16 @@ TEST(SegmentFormatTest, IntegrityCheckAgreesWithTheDecoderAndWalksNoRecord) {
         return decode_segment_block(input, expected, reserve(input, work), work)
           .get();
     };
+    const auto code = [](const auto& result) {
+        return result ? errc::success : result.error().code();
+    };
 
     const auto decoded = decode(literal);
     const auto checked = check(literal, expected);
     ASSERT_TRUE(decoded.has_value());
     ASSERT_TRUE(checked.has_value());
-    EXPECT_EQ(checked->coverage, decoded->value.descriptor().coverage());
+    EXPECT_EQ(checked->descriptor, decoded->value.descriptor());
     EXPECT_EQ(checked->child_offset, byte_count{header + 144U});
-    EXPECT_EQ(checked->stamps, decoded->value.descriptor().stamps());
-    EXPECT_EQ(
-      checked->max_record_time,
-      decoded->value.descriptor().batch().max_record_time);
     EXPECT_EQ(checked->child_bytes, byte_count{child_wire.size()});
     EXPECT_EQ(
       literal.substr(
@@ -853,11 +849,10 @@ TEST(SegmentFormatTest, IntegrityCheckAgreesWithTheDecoderAndWalksNoRecord) {
     EXPECT_EQ(damaged.error().code(), errc::corrupt_data);
 
     // The same byte changed under a block whose own checksums were written
-    // over it: only the child's own checksum knows, and that is the
-    // decoder's to read.
+    // over it: only the child's own checksum knows.
     repair(flipped);
-    EXPECT_FALSE(decode(flipped).has_value());
-    EXPECT_TRUE(check(flipped, expected).has_value());
+    EXPECT_EQ(code(check(flipped, expected)), errc::corrupt_data);
+    EXPECT_EQ(code(decode(flipped)), errc::corrupt_data);
 
     for (const auto [offset, value] :
          {std::pair<std::size_t, std::uint64_t>{88, physical + 3U},
@@ -893,33 +888,36 @@ TEST(SegmentFormatTest, IntegrityCheckAgreesWithTheDecoderAndWalksNoRecord) {
 
     // A child that is not as long as the block says, and a block whose
     // child is not an assigned batch.
-    auto shorter = literal;
-    put(shorter, header + 144U + 12U, get(child_wire, 12, 4) - 1U, 4);
+    auto shorter = child_wire;
+    shorter.pop_back();
+    put(shorter, 12, get(child_wire, 12, 4) - 1U, 4);
     repair(shorter);
-    const auto cut = check(shorter, expected);
-    ASSERT_FALSE(cut.has_value());
-    EXPECT_EQ(cut.error().code(), errc::malformed_data);
-    auto another = literal;
-    put(another, header + 144U + 4U, 3, 2);
+    auto another = child_wire;
+    put(another, 4, 3, 2);
     repair(another);
-    const auto misnamed = check(another, expected);
-    ASSERT_FALSE(misnamed.has_value());
-    EXPECT_EQ(misnamed.error().code(), errc::malformed_data);
+    for (const auto& [child, refused] :
+         {std::pair{shorter + std::string(1, '\0'), errc::malformed_data},
+          std::pair{another, errc::wrong_context}}) {
+        const auto misread = block_wire(child, expected, header);
+        EXPECT_EQ(code(check(misread, expected)), refused);
+        EXPECT_EQ(code(decode(misread)), refused);
+    }
 
     // No record is walked, so a stored maximum record time is taken as the
-    // owner wrote it; the decoder recomputes and refuses it.
+    // owner wrote it, by the check and by the read-back decode alike: the
+    // block's checksum covers it.
     auto later = literal;
     put(later, header + 120U, 77, 8);
     repair(later);
     const auto trusted = check(later, expected);
     ASSERT_TRUE(trusted.has_value());
-    EXPECT_EQ(trusted->max_record_time, runtime::wall_time{77});
-    const auto recomputed = decode(later);
-    ASSERT_FALSE(recomputed.has_value());
-    EXPECT_EQ(recomputed.error().code(), errc::malformed_data);
     EXPECT_EQ(
-      recomputed.error().field(),
-      static_cast<std::uint16_t>(segment_field::max_record_time));
+      trusted->descriptor.batch().max_record_time, runtime::wall_time{77});
+    const auto read_back = decode(later);
+    ASSERT_TRUE(read_back.has_value());
+    EXPECT_EQ(
+      read_back->value.descriptor().batch().max_record_time,
+      runtime::wall_time{77});
     auto unstamped = literal;
     put(unstamped, header + 112U, 0, 8);
     repair(unstamped);

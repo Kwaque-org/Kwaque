@@ -6,6 +6,7 @@
 #include "src/runtime/waiting.h"
 #include "src/storage/completion_resources.h"
 #include "src/storage/device_latch.h"
+#include "src/storage/device_placement.h"
 #include "src/storage/extent_verifier.h"
 #include "src/storage/footer_format.h"
 #include "src/storage/local_generation.h"
@@ -38,6 +39,14 @@
 #include <utility>
 
 namespace kwaque::storage {
+// Where a writable segment's space is promised from: the shard's device table,
+// a step at a time (device_table::extend()), and the data file extent its
+// creation was promised. With no table its whole bound was promised at once.
+struct segment_space_grant final {
+    device_table* table{nullptr};
+    device_store_id device;
+    byte_count granted;
+};
 struct segment_writer_config final {
     // Required for creation; independently reserved by the local ID owner.
     std::optional<local_object_sequence> retry_object;
@@ -69,6 +78,11 @@ struct segment_writer_config final {
     // there kept fails this owner's later receipts, seals and publications.
     // None keeps its failures to itself.
     device_latch_ptr device_latch;
+    // The shard's zeros, lent by the owner of segments: required of a new
+    // segment with a window.
+    zero_chunk_ptr zeros;
+    // Set by the owner of segments for a new segment it places.
+    segment_space_grant space{};
 };
 // Handle credits one open writable segment holds: its data file's, a second for
 // a zero-written one's synchronized handle, and its completion reserve's.
@@ -122,6 +136,38 @@ struct segment_seal_grants final {
     std::optional<workload_reservation> seal, bundle;
     std::array<std::optional<workload_reservation>, 2> publications;
 
+    // What a seal's own metadata and its bundle take under `limits`.
+    [[nodiscard]] static byte_count
+    seal_bytes(const local_store_io_limits& limits) noexcept {
+        return byte_count{
+          limits.operation_bytes.value() + limits.execution_bytes.value()};
+    }
+    [[nodiscard]] static byte_count
+    bundle_bytes(const local_store_io_limits& limits) noexcept {
+        return byte_count{
+          2 * limits.operation_bytes.value() + limits.execution_bytes.value()
+          + 32_KiB};
+    }
+
+    // What fill() reserves of `budget` for empty grants under `limits`: a
+    // reservation for each grant, a publication's holding its handles.
+    [[nodiscard]] static runtime::result<workload_charge>
+    charge(const workload_budget& budget, const local_store_io_limits& limits) {
+        const auto seal = budget.reservation_charge(seal_bytes(limits));
+        const auto bundle = budget.reservation_charge(bundle_bytes(limits));
+        const auto publication = local_publication_charge(
+          budget, limits.operation_bytes);
+        const auto published = publication
+                                 ? budget.reservation_charge(*publication)
+                                 : runtime::result<byte_count>{
+                                     runtime::failure(publication.error())};
+        if (!seal) return runtime::failure(seal.error());
+        if (!bundle) return runtime::failure(bundle.error());
+        if (!published) return runtime::failure(published.error());
+        return workload_charge{*seal, 1, 0} + workload_charge{*bundle, 1, 0}
+               + std::tuple_size_v<decltype(publications)>
+                   * workload_charge{*published, 1, publication_handles};
+    }
     // Reserves whatever is missing or smaller than writers with `limits` need.
     [[nodiscard]] runtime::result<void>
     fill(workload_budget& budget, const local_store_io_limits& limits) {
@@ -139,22 +185,8 @@ struct segment_seal_grants final {
             grant.emplace(std::move(*held));
             return {};
         };
-        if (
-          auto made = top_up(
-            seal,
-            byte_count{
-              limits.operation_bytes.value() + limits.execution_bytes.value()},
-            0);
-          !made)
-            return made;
-        if (
-          auto made = top_up(
-            bundle,
-            byte_count{
-              2 * limits.operation_bytes.value()
-              + limits.execution_bytes.value() + 32_KiB},
-            0);
-          !made)
+        if (auto made = top_up(seal, seal_bytes(limits), 0); !made) return made;
+        if (auto made = top_up(bundle, bundle_bytes(limits), 0); !made)
             return made;
         const auto publication = local_publication_charge(
           budget, limits.operation_bytes);
@@ -224,6 +256,23 @@ public:
           descriptor.layout != local_layout_kind::initial
           || append_floor < runtime::wall_time{1})
             return runtime::failure(detail::path_error(errc::invalid_argument));
+        // Its promise first: a writer is made only once nothing after it
+        // can refuse, since one made must be closed.
+        std::uint64_t granted = std::numeric_limits<std::uint64_t>::max();
+        byte_count promised;
+        if (config.space.table) {
+            const auto unit = descriptor.alignment.bytes().value();
+            granted = std::min(
+              config.space.granted.value(),
+              descriptor.maximum_data_bytes.value() / unit * unit);
+            auto first = promise(descriptor, config, byte_count{granted});
+            if (!first) return runtime::failure(first.error());
+            promised = *first;
+        } else {
+            auto whole = disk_bound(descriptor, config);
+            if (!whole) return runtime::failure(whole.error());
+            promised = *whole;
+        }
         auto made = make(
           files,
           owner,
@@ -234,7 +283,10 @@ public:
           budget,
           config,
           true);
-        if (made) (*made)->append_floor_ = append_floor;
+        if (!made) return made;
+        (*made)->append_floor_ = append_floor;
+        (*made)->granted_end_ = granted;
+        (*made)->promised_ = promised;
         return made;
     }
     segment_writer(const segment_writer&) = delete;
@@ -303,7 +355,9 @@ public:
           != immutable.has_value())
             co_return runtime::failure(
               detail::path_error(errc::invalid_argument));
-        if (expected.publication.roots.size() > 4 || expected.roots.size() > 4)
+        if (
+          expected.publication.roots.size() > maximum_publication_roots
+          || expected.roots.size() > maximum_publication_roots)
             co_return runtime::failure(
               detail::path_error(errc::invalid_argument));
         auto made = make(
@@ -527,21 +581,32 @@ public:
         const auto charge = [&budget](std::size_t bytes) {
             return budget.allocation_charge(byte_count{bytes});
         };
+        // An allocation is charged as the power of two that serves it, and
+        // every writable segment has one of these: past this bound each costs 8
+        // KiB more. Seastar's debug layout, which lists a gate's holders and
+        // more, is larger.
+#if !defined(SEASTAR_DEBUG)
+        static_assert(
+          sizeof(segment_writer) <= 8_KiB - maximum_allocation_overhead_bytes);
+#endif
         const auto instance = charge(sizeof(segment_writer));
         const auto path = charge(runtime::maximum_file_path_bytes + 1);
         const auto chunk = charge(queue_chunk_bytes);
+        const auto zeros = zeros_charge(budget, config);
         const auto token = charge(
           sizeof(segment_captured_boundary::lifetime) + 64);
         const auto scratch = charge(config.completion.scratch_bytes.value());
         if (!instance) return runtime::failure(instance.error());
         if (!path) return runtime::failure(path.error());
         if (!chunk) return runtime::failure(chunk.error());
+        if (!zeros) return runtime::failure(zeros.error());
         if (!token) return runtime::failure(token.error());
         if (!scratch) return runtime::failure(scratch.error());
         byte_count total;
         for (const auto held :
              {byte_count{
-                instance->value() + path->value() + 2 * chunk->value()},
+                instance->value() + path->value() + 2 * chunk->value()
+                + zeros->value()},
               byte_count{},
               *token,
               byte_count{
@@ -555,6 +620,13 @@ public:
             total = *sum;
         }
         return idle_cost{total, 4};
+    }
+    // What a new segment holds from its creation for its one zero write at a
+    // time, the window's and then each extension's: none asks the budget.
+    [[nodiscard]] static runtime::result<byte_count> zeros_charge(
+      const workload_budget& budget, const segment_writer_config& config) {
+        if (config.preallocation_bytes.value() == 0) return byte_count{};
+        return detail::zero_request_charge(budget);
     }
     // The most it may come to hold on its device; see segment_disk_bound.
     [[nodiscard]] static runtime::result<byte_count> disk_bound(
@@ -570,19 +642,61 @@ public:
           config.metadata.charge,
           config.metadata.operation_bytes);
     }
-    // What it may still write on its device: its bound less what its data file
-    // takes. Nothing once sealed, closed, failed, or found by a restart.
+    // What a segment of `descriptor` whose data file is promised up to
+    // `extent` may come to hold on its device: the extent, and what the seal
+    // of the facts that extent holds may write (segment_disk_bound for it).
+    [[nodiscard]] static runtime::result<byte_count> promise(
+      const local_segment_descriptor& descriptor,
+      const segment_writer_config& config,
+      byte_count extent) {
+        auto within = descriptor;
+        within.maximum_data_bytes = std::min(
+          extent, descriptor.maximum_data_bytes);
+        return disk_bound(within, config);
+    }
+    // The data file extent a new segment is first promised: its header and a
+    // creation window of `window`, aligned, within its data limit.
+    [[nodiscard]] static runtime::result<byte_count> first_extent(
+      const local_segment_descriptor& descriptor,
+      const segment_writer_config& config,
+      byte_count window) {
+        const auto start = segment_data_start(
+          descriptor.alignment, config.policy);
+        if (!start)
+            return runtime::failure(detail::path_error(errc::invalid_argument));
+        const auto unit = descriptor.alignment.bytes().value();
+        const auto limit = descriptor.maximum_data_bytes.value() / unit * unit;
+        const auto aligned = (window.value() + unit - 1) / unit * unit;
+        return byte_count{std::min(limit, start->value() + aligned)};
+    }
+    // The least step a segment is promised: the largest record, aligned, and
+    // one unit for its block's framing and the footer after it. A group that
+    // needs more takes all it needs at once.
+    [[nodiscard]] static byte_count minimum_step(
+      const local_segment_descriptor& descriptor,
+      const segment_writer_config& config) noexcept {
+        const auto unit = descriptor.alignment.bytes().value();
+        const auto record = config.policy.config().max_record_bytes.value();
+        return byte_count{(record + unit - 1) / unit * unit + unit};
+    }
+    // What it may still write on its device: what it was promised, its data
+    // file's granted extent and its seal's bytes, less what its data file
+    // takes of that extent. A spare holds what it holds past it for later
+    // steps, never for the seal, which writes beside it. Nothing once sealed,
+    // closed, failed, or found by a restart.
     [[nodiscard]] byte_count owed() const noexcept {
         assert_current();
         if (
           closed_ || recovered_ || !positions_ || lifetime_->failure.failed()
           || append_ == model::append_state::sealed)
             return {};
-        const auto bound = disk_bound(descriptor_, config_);
-        if (!bound) return {};
-        const auto held = std::max(
-          positions_->written.bytes.value(), prezeroed_end_);
-        return byte_count{bound->value() > held ? bound->value() - held : 0};
+        return owed_of(promised_, granted_end_);
+    }
+    // The data file extent its device promised it: every byte, when it takes no
+    // steps.
+    [[nodiscard]] byte_count granted_extent() const noexcept {
+        assert_current();
+        return byte_count{granted_end_};
     }
     [[nodiscard]] bool recovered() const noexcept {
         assert_current();
@@ -659,6 +773,12 @@ public:
             const auto cost = budget_.allocation_charge(byte_count{request});
             if (!cost) return runtime::failure(cost.error());
             grown += cost->value();
+        }
+        if (feeds_runs()) {
+            const auto noted = budget_.allocation_charge(
+              byte_count{segment_feed_block_bytes});
+            if (!noted) return runtime::failure(noted.error());
+            grown += noted->value();
         }
         return byte_count{
           2 * grown + block->staging.value() + footer->value()
@@ -909,6 +1029,10 @@ public:
         if (*aged)
             return stepped(
               rolls(segment_roll_reasons{segment_roll_reason::age}));
+        // As for the blocks `kept` holds, which make it no empty segment.
+        if (!covers(plan.end->bytes.value() + plan.sealed_root.value()))
+            return stepped(
+              rolls(segment_roll_reasons{segment_roll_reason::device}));
         // Only the need beyond what `kept` holds; a need that shrank keeps what
         // is held.
         const auto more = [this](byte_count need, byte_count held)
@@ -1191,6 +1315,18 @@ private:
         auto aged = aged_at(at);
         if (!aged) return runtime::failure(aged.error());
         if (*aged) return rolls(segment_roll_reasons{segment_roll_reason::age});
+        // Its data and the root its seal writes after it lie within what was
+        // promised, or what they need more is promised now. Refused, the
+        // segment seals inside its promise; but one that holds nothing is
+        // refused for space, since the next segment could take no more.
+        if (!covers(plan->end->bytes.value() + plan->sealed_root.value())) {
+            if (positions_->reserved.bytes == data_start_)
+                return runtime::failure(
+                  runtime::make_file_error(
+                    errc::resource_exhausted,
+                    runtime::file_failure_detail::no_space));
+            return rolls(segment_roll_reasons{segment_roll_reason::device});
+        }
         auto held = budget_.try_reserve((*needs)->held);
         if (!held) {
             if (held.error().code() == errc::out_of_range)
@@ -1269,6 +1405,13 @@ private:
             if (!cost) return std::optional<group_need>{};
             metadata = metadata.checked_add(*cost).value();
         }
+        // The list of its blocks a run feed keeps until the group is copied.
+        if (feeds_runs()) {
+            const auto cost = budget_.allocation_charge(
+              byte_count{batches * segment_feed_block_bytes});
+            if (!cost) return std::optional<group_need>{};
+            metadata = metadata.checked_add(*cost).value();
+        }
         const auto staging = write_staging(
           plan.end->bytes.value() - base.value());
         if (!staging) return std::optional<group_need>{};
@@ -1284,6 +1427,10 @@ private:
         if (!control || !group_fits_budget(*required, *control))
             return std::optional<group_need>{};
         return std::optional<group_need>{group_need{*required, *control}};
+    }
+    // Whether what it writes is fed to the segment's runs.
+    [[nodiscard]] bool feeds_runs() const noexcept {
+        return observer_ && observer_->fed;
     }
     // A time before the first accepted group counts as that group's.
     runtime::result<bool> aged_at(runtime::monotonic_time at) const {
@@ -2682,7 +2829,6 @@ public:
         released_ = true;
         if (!execution_stopped_) co_await operations_.close();
         co_await stop_execution();
-        zero_ = {};
         copies_.reset();
         run_.reset();
         co_await close_handles();
@@ -2730,7 +2876,6 @@ public:
             extent_.reset();
         }
         digest_.reset();
-        zero_ = {};
         co_await close_publishers();
         if (readable_) {
             // Whoever still reads through it finishes first.
@@ -2970,7 +3115,7 @@ private:
             publication.roots.insert(publication.roots.begin(), root);
             contexts.insert(contexts.begin(), context);
         }
-        if (publication.roots.size() > 4)
+        if (publication.roots.size() > maximum_publication_roots)
             co_return runtime::failure(
               detail::path_error(errc::resource_exhausted));
         auto pointer = co_await encode_pointer(publication, next, work);
@@ -3272,7 +3417,7 @@ private:
     select_recovered(codec::cooperative_work& work) {
         auto selected = co_await load_local_metadata_file(
           files_,
-          spec_,
+          spec_.root,
           path(local_segment_file::published),
           budget_,
           config_.metadata,
@@ -4297,6 +4442,10 @@ private:
             }
             for (std::size_t i = 0; i < count; ++i)
                 selected[i]->state = state::dispatched;
+            KWAQUE_INVARIANT(
+              invariant_id{"KQ-SEGMENT-WRITE-PROMISED"},
+              run_end <= granted_end_,
+              "a segment write lies past the extent its device promised");
             // Extensions start past every issued write.
             issued_end_ = run_end;
             plain_waiting_ = false;
@@ -4591,6 +4740,7 @@ private:
             if (
               (config.preallocation_extension_bytes.value() != 0
                && config.preallocation_bytes.value() == 0)
+              || (config.preallocation_bytes.value() != 0 && !config.zeros)
               || config.synchronous_write_bytes > runtime::maximum_file_io_bytes
               || config.concurrent_writes == 0
               || config.concurrent_writes
@@ -4617,16 +4767,21 @@ private:
         // Node charges cover the chunks holding groups; each of the two
         // queues also keeps one emptied chunk for reuse.
         auto chunk = budget.allocation_charge(byte_count{queue_chunk_bytes});
+        auto zeros = fresh ? zeros_charge(budget, config)
+                           : runtime::result<byte_count>{byte_count{}};
         if (!instance) return runtime::failure(instance.error());
         if (!path) return runtime::failure(path.error());
         if (!token) return runtime::failure(token.error());
         if (!chunk) return runtime::failure(chunk.error());
+        if (!zeros) return runtime::failure(zeros.error());
         // A zero-written segment also owns a synchronized-write handle; an idle
         // segment holds no write staging or metadata work.
         const std::uint32_t handles
           = fresh && config.preallocation_bytes.value() != 0 ? 2U : 1U;
         auto held = budget.try_reserve(
-          byte_count{instance->value() + path->value() + 2 * chunk->value()});
+          byte_count{
+            instance->value() + path->value() + 2 * chunk->value()
+            + zeros->value()});
         if (!held) return runtime::failure(held.error());
         // Held apart so that a failed owner gives them back when it lets go of
         // its handles.
@@ -4811,7 +4966,7 @@ private:
         writable_ = writable;
         if (writable) {
             // The largest chargeable allocation bounds staging on every
-            // writable handle and sizes the zero chunk.
+            // writable handle.
             const auto cap = largest_chargeable(
               budget_, descriptor_.alignment.bytes());
             if (!cap) co_return runtime::failure(cap.error());
@@ -5048,8 +5203,7 @@ private:
             append_ = model::append_state::active;
     }
 
-    // Zero-writes [data start, window end) and makes it durable once; the
-    // shared zero chunk is let go afterwards.
+    // Zero-writes [data start, window end) and makes it durable once.
     seastar::future<runtime::result<void>>
     zero_window(codec::cooperative_work& work) {
         const auto alignment = descriptor_.alignment.bytes().value();
@@ -5067,14 +5221,15 @@ private:
                              config_.preallocation_bytes.value(), limit - start)
                              / alignment * alignment;
         if (end <= written) co_return runtime::result<void>{};
-        auto transient = reserve_zero_chunk();
-        if (!transient) co_return runtime::failure(transient.error());
-        zero_ = detail::make_zero_chunk(write_allocation_);
         auto zeroed = latched(
           config_.device_latch,
           co_await detail::zero_range(
-            *data_, zero_, written, end, completion_->metadata(), work));
-        zero_ = {};
+            *data_,
+            *config_.zeros,
+            written,
+            end,
+            completion_->metadata(),
+            work));
         if (!zeroed) co_return zeroed;
         prezeroed_end_ = end;
         co_return runtime::result<void>{};
@@ -5101,9 +5256,11 @@ private:
         std::optional<byte_count> taken;
         {
             const auto turn = co_await spares.turn();
-            auto moved = co_await spares.take(*temporary, work);
+            const auto moved = co_await spares.take(*temporary, work);
             if (!moved) co_return output{runtime::failure(moved.error())};
-            taken = *moved;
+            if (moved->refused)
+                co_return output{runtime::failure(*moved->refused)};
+            taken = moved->bytes;
         }
         if (!taken) co_return output{std::optional<byte_count>{}};
         auto opened = co_await files_.open(
@@ -5176,24 +5333,6 @@ private:
             co_return output{runtime::failure(done.error())};
         co_return output{taken};
     }
-    // The zero chunk, its write lists, and what the runtime may stage for
-    // one zero write: writes repeat the chunk, and its size is not theirs.
-    runtime::result<workload_reservation> reserve_zero_chunk() {
-        const auto zero_charge = budget_.allocation_charge(write_allocation_);
-        const auto list_charge = budget_.allocation_charge(
-          byte_count{
-            2 * detail::zero_write_chunks
-            * bytes::fragmented_buffer::fragment_descriptor_size()});
-        const auto staging = write_staging(
-          detail::zero_write_chunks * write_allocation_.value() / 2);
-        if (!zero_charge) return runtime::failure(zero_charge.error());
-        if (!list_charge) return runtime::failure(list_charge.error());
-        if (!staging)
-            return runtime::failure(detail::path_error(errc::invalid_argument));
-        return budget_.try_reserve(
-          byte_count{
-            zero_charge->value() + list_charge->value() + staging->value()});
-    }
     // Admits synchronized writes to [data start, `written`), all written
     // already. No write, no sync.
     seastar::future<runtime::result<void>> open_window(std::uint64_t written) {
@@ -5216,6 +5355,57 @@ private:
         co_return runtime::result<void>{};
     }
 
+    // What a promise of `promised`, its data file's extent among it, leaves to
+    // write: see owed().
+    [[nodiscard]] byte_count
+    owed_of(byte_count promised, std::uint64_t extent) const noexcept {
+        const auto held = std::min(
+          extent, std::max(positions_->written.bytes.value(), prezeroed_end_));
+        return byte_count{
+          promised.value() > held ? promised.value() - held : 0};
+    }
+    // Whether its data file may reach `needed`: within the granted extent, or
+    // after one step that covers it, taken from the shard's share whole or not
+    // at all.
+    bool covers(std::uint64_t needed) noexcept {
+        return needed <= granted_end_ || take_step(needed);
+    }
+    // One step more, and at least to `needed`. The share gives what the segment
+    // then owes more: nothing for what a spare holds already. Refused, the
+    // promise stays as it was.
+    bool take_step(std::uint64_t needed) noexcept {
+        auto* table = config_.space.table;
+        const auto unit = descriptor_.alignment.bytes().value();
+        const auto limit = descriptor_.maximum_data_bytes.value() / unit * unit;
+        if (!table || granted_end_ >= limit || needed > limit) return false;
+        const auto step = table->step(
+          config_.space.device,
+          config_.preallocation_extension_bytes,
+          minimum_step(descriptor_, config_));
+        const auto end = std::min(
+          limit,
+          (std::max(needed, granted_end_ + step.value()) + unit - 1) / unit
+            * unit);
+        if (end != asked_end_) {
+            try {
+                const auto promised = promise(
+                  descriptor_, config_, byte_count{end});
+                if (!promised) return false;
+                asked_promise_ = std::max(promised_, *promised);
+            } catch (...) {
+                return false;
+            }
+            asked_end_ = end;
+        }
+        const auto more = owed_of(asked_promise_, end)
+                            .checked_sub(owed_of(promised_, granted_end_))
+                            .value_or(byte_count{});
+        if (!table->extend(config_.space.device, more)) return false;
+        granted_end_ = end;
+        promised_ = asked_promise_;
+        return true;
+    }
+
     // Starts after every issued write, so it never overwrites group bytes;
     // later groups wait through the ordinary-write slot it occupies.
     void maybe_extend() noexcept {
@@ -5228,13 +5418,32 @@ private:
         const auto limit = descriptor_.maximum_data_bytes.value() / alignment
                            * alignment;
         const auto reserved = positions_->reserved.bytes.value();
-        if (prezeroed_end_ > reserved && prezeroed_end_ - reserved >= step)
-            return;
+        // One step ahead of what is reserved: with a device table, the step
+        // its share cuts, so a short share is not promised ahead in full. The
+        // table is asked only once what lies ahead is less than any step.
+        const auto left = prezeroed_end_ > reserved ? prezeroed_end_ - reserved
+                                                    : 0;
+        const auto least = minimum_step(descriptor_, config_);
+        auto ahead = step;
+        if (const auto* table = config_.space.table) {
+            if (left >= std::max(step, least.value())) return;
+            ahead = table
+                      ->step(
+                        config_.space.device,
+                        config_.preallocation_extension_bytes,
+                        least)
+                      .value();
+        }
+        if (left != 0 && left >= ahead) return;
         const auto begin = std::max(prezeroed_end_, issued_end_);
-        const auto length = std::max(step / alignment, std::uint64_t{1})
+        const auto length = std::max(ahead / alignment, std::uint64_t{1})
                             * alignment;
         if (begin >= limit) return;
-        const auto end = std::min(limit, begin + std::min(length, limit));
+        auto end = std::min(limit, begin + std::min(length, limit));
+        // Zeros only where space was promised: at most one step first.
+        if (end > granted_end_) static_cast<void>(take_step(0));
+        end = std::min(end, granted_end_);
+        if (end <= begin) return;
         plain_writing_ = true;
         try {
             extension_.emplace(extend_window(begin, end));
@@ -5247,27 +5456,18 @@ private:
     // Zeros are durable before synchronized writes are admitted there, only for
     // speed: a synchronized write makes its own blocks durable either way.
     seastar::future<> extend_window(std::uint64_t begin, std::uint64_t end) {
+        KWAQUE_INVARIANT(
+          invariant_id{"KQ-SEGMENT-ZEROS-PROMISED"},
+          end <= granted_end_,
+          "a segment's zeros run past the extent its device promised");
         seastar::abort_source abort;
         codec::cooperative_work work{config_.policy, abort};
         runtime::first_failure failed;
-        auto held = reserve_zero_chunk();
-        if (held) {
-            try {
-                zero_ = detail::make_zero_chunk(write_allocation_);
-            } catch (const std::bad_alloc&) {
-                held = runtime::failure(
-                  detail::path_error(errc::resource_exhausted));
-            }
-        }
-        if (!held) {
-            plain_writing_ = false;
-            lifetime_->changed.broadcast();
-            co_return;
-        }
         try {
             failed.observe(latched(
               config_.device_latch,
-              co_await detail::zero_fill(*data_, zero_, begin, end, work)));
+              co_await detail::zero_fill(
+                *data_, *config_.zeros, begin, end, work)));
             // Each handle sizes the file once, when opened, and resizes it
             // to the end of any write it believes extends the file. Set the
             // synchronized handle's size to the new end first, while no
@@ -5284,7 +5484,6 @@ private:
         } catch (...) {
             failed.observe(std::current_exception());
         }
-        zero_ = {};
         plain_writing_ = false;
         if (failed.exception())
             lifetime_->failure.observe(failed.exception());
@@ -5366,10 +5565,17 @@ private:
     std::uint64_t zero_begin_{0}, issued_end_{0};
     bool plain_waiting_{false};
     std::optional<seastar::future<>> extension_;
-    bytes::fragmented_buffer zero_;
     // Staging bound installed on writable handles; also the zero chunk size.
     byte_count write_allocation_{};
     byte_count spare_bytes_{};
+    // The data file extent its device promised, and the whole promise with
+    // its seal's bytes.
+    std::uint64_t granted_end_{std::numeric_limits<std::uint64_t>::max()};
+    byte_count promised_{};
+    // The extent last asked for, and the promise it makes: a step the share
+    // refused is asked for again at every pass of the dispatcher.
+    std::uint64_t asked_end_{0};
+    byte_count asked_promise_{};
     // A failed owner let go of its writing resources.
     bool released_{false};
     bool digest_stopped_{false};

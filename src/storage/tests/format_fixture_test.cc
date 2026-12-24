@@ -281,6 +281,11 @@ TEST(
     }
 }
 
+// A PREPARE or a block is read back by its checksums and its child's fixed
+// facts. A record changed under CRCs repaired over it, which only a writer
+// could make, is accepted: the full decode, where bytes enter the shard and
+// wherever a policy asks for one, walks the records. A fixed fact changed so
+// is refused with its coordinates inside both wrappers.
 TEST(
   StorageFormatFixtureTest,
   RepairedPhysicalWrappersRetainInnerErrorCoordinates) {
@@ -291,16 +296,22 @@ TEST(
         const auto original = fixture::read(
           wal ? "wal_prepare" : "segment_block");
         const std::size_t child_at = wal ? 200 : 176;
-        for (const auto& mutation : fixture::record_mutations) {
+        // The record mutations, then the fixed body's reserved byte.
+        for (std::size_t index = 0; index <= fixture::record_mutations.size();
+             ++index) {
+            const bool fixed = index == fixture::record_mutations.size();
             for (const std::size_t width : {7U, 67U}) {
                 SCOPED_TRACE(
-                  ::testing::Message{} << "wal=" << wal
-                                       << " offset=" << mutation.offset
+                  ::testing::Message{} << "wal=" << wal << " mutation=" << index
                                        << " width=" << width);
                 seastar::abort_source abort;
                 codec::cooperative_work work{codec::limits::defaults(), abort};
                 auto batch = child;
-                batch.at(216 + mutation.offset) = mutation.replacement;
+                if (fixed)
+                    batch.at(32 + 157) = 1;
+                else
+                    batch.at(216 + fixture::record_mutations[index].offset)
+                      = fixture::record_mutations[index].replacement;
                 repair(batch);
                 auto wire = original;
                 wire.replace(child_at, child.size(), batch);
@@ -310,30 +321,36 @@ TEST(
                 input.skip(byte_count{6}).value();
                 input.push_checkpoint().value();
                 const codec::error error{
-                  mutation.code,
+                  errc::malformed_data,
                   2,
-                  mutation.field,
-                  77 + child_at + 216 + mutation.error_offset};
+                  static_cast<std::uint16_t>(model::batch_field::reserved),
+                  77 + child_at + 32 + 157};
+                const auto judged = [&](const auto& decoded) {
+                    if (fixed) {
+                        fixture::expect_rejection(
+                          decoded, error, input, byte_count{6}, 1);
+                    } else {
+                        EXPECT_TRUE(decoded.has_value());
+                        EXPECT_EQ(
+                          input.bytes_consumed().value(), 6 + wire.size());
+                    }
+                };
                 if (wal) {
                     auto expected = wal_expected();
                     expected.batch.fingerprint = codec::semantic_batch_digest{
                       fixture::digest("batch_digest")};
-                    const auto decoded
-                      = decode_wal_prepare(
-                          input, expected, reserve(input, work), work, context)
-                          .get();
-                    fixture::expect_rejection(
-                      decoded, error, input, byte_count{6}, 1);
+                    judged(
+                      decode_wal_prepare(
+                        input, expected, reserve(input, work), work, context)
+                        .get());
                 } else {
                     auto expected = block_expected();
                     expected.batch.fingerprint = codec::semantic_batch_digest{
                       fixture::digest("batch_digest")};
-                    const auto decoded
-                      = decode_segment_block(
-                          input, expected, reserve(input, work), work, context)
-                          .get();
-                    fixture::expect_rejection(
-                      decoded, error, input, byte_count{6}, 1);
+                    judged(
+                      decode_segment_block(
+                        input, expected, reserve(input, work), work, context)
+                        .get());
                 }
             }
         }

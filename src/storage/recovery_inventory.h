@@ -3,11 +3,14 @@
 #include "src/base/allocation.h"
 #include "src/base/invariant.h"
 #include "src/base/units.h"
+#include "src/codec/limits.h"
 #include "src/runtime/file_error.h"
 #include "src/runtime/waiting.h"
 #include "src/storage/device_placement.h"
 #include "src/storage/local_discovery.h"
 #include "src/storage/local_metadata_file.h"
+#include "src/storage/local_root.h"
+#include "src/storage/local_store_config.h"
 #include "src/storage/local_store_inspection.h"
 #include "src/storage/page_internal.h"
 #include "src/storage/recovery_decision.h"
@@ -38,21 +41,6 @@
 
 namespace kwaque::storage {
 
-// What restart concludes about one device, or the configured set, before any
-// mutation. Ordered by severity; the set takes its most severe device.
-enum class recovery_store_verdict : std::uint8_t {
-    // An existing store this configuration owns.
-    ready,
-    // A read or ownership check failed: never absent, empty or torn.
-    unavailable,
-    incomplete,
-    // Nothing where a store must exist: a lost disk never looks empty.
-    lost,
-    // A newer or unknown format: its bytes stay as they are.
-    unsupported,
-    // Metadata fails integrity or names another store or device.
-    corrupt,
-};
 struct recovery_device_report final {
     recovery_store_verdict verdict{recovery_store_verdict::ready};
     // The store's classification, when its inspection ran to the end.
@@ -66,21 +54,17 @@ struct recovery_store_report final {
     recovery_store_verdict verdict{recovery_store_verdict::ready};
 };
 
-// The verdict a failed read of authoritative metadata establishes, or nothing
-// for a failure of the operation itself (budget, abort, a bad argument).
-[[nodiscard]] std::optional<recovery_store_verdict>
-  recovery_failure_verdict(errc) noexcept;
-[[nodiscard]] recovery_store_verdict
-  recovery_state_verdict(local_store_state) noexcept;
-
 // Inspects every configured device, as a store that must exist, before restart
 // changes anything; each failed device is reported. A pristine device is lost,
-// never an empty store to start again. Reads only.
+// never an empty store to start again. Each device's root and `shard`'s own
+// directory there are walked: what another shard holds is that shard's to
+// find. Reads only.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<recovery_store_report>> inspect_local_recovery(
   Backend& files,
   Owner& ownership,
   std::span<const local_device_spec> devices,
+  std::uint32_t shard,
   workload_budget& budget,
   local_store_io_limits limits,
   codec::cooperative_work& work) {
@@ -88,13 +72,19 @@ seastar::future<runtime::result<recovery_store_report>> inspect_local_recovery(
         co_return runtime::failure(valid.error());
     if (auto valid = limits.validate(); !valid)
         co_return runtime::failure(valid.error());
-    const local_store_open_options options{
-      local_store_intent::must_exist, false};
     recovery_store_report output;
     for (const auto& spec : devices) {
         auto& device = output.devices[output.inspected++];
-        auto report = co_await inspect_local_store(
-          files, ownership, spec, options, budget, limits, work);
+        local_root_found root;
+        auto walked = co_await inspect_local_root(
+          files, ownership, spec, budget, limits, work, root, nullptr);
+        local_shard_found own;
+        if (walked && !root.failure)
+            co_await inspect_local_shard(
+              files, spec, shard, budget, limits, work, own, nullptr);
+        auto report = walked ? local_store_found(spec, root, own)
+                             : runtime::result<local_store_report>{
+                                 runtime::failure(walked.error())};
         if (!report) {
             const auto verdict = recovery_failure_verdict(
               report.error().code());
@@ -166,8 +156,7 @@ discover_recovery_decisions(
     auto directory = runtime::file_path::make(
       first->value().substr(0, first->value().rfind('/')));
     if (!directory) co_return runtime::failure(directory.error());
-    auto held = budget.try_reserve(
-      byte_count{limits.metadata.execution_bytes.value() + 16_KiB});
+    auto held = budget.try_reserve(local_walk_bytes(limits.metadata));
     if (!held) co_return runtime::failure(held.error());
     if (auto handles = held->try_acquire_handles(1); !handles)
         co_return runtime::failure(handles.error());
@@ -181,7 +170,8 @@ discover_recovery_decisions(
     auto cursor = std::move(*opened);
     recovery_decision_discovery output;
     runtime::first_failure failed;
-    auto record = [&](const runtime::file_path& path, std::uint64_t sequence)
+    auto record =
+      [&](this auto, const runtime::file_path& path, std::uint64_t sequence)
       -> seastar::future<runtime::result<bool>> {
         if (sequence > fields.decision_high.value())
             co_return runtime::failure(detail::path_error(errc::wrong_context));
@@ -238,8 +228,7 @@ discover_recovery_decisions(
             co_return true;
         }
         if (output.decisions == limits.decisions)
-            co_return runtime::failure(
-              detail::path_error(errc::resource_exhausted));
+            co_return runtime::failure(detail::bound_error(limits.decisions));
         const auto header = local_metadata_header::make(
           local_metadata_kind::recovery_decision, *owner, *generation);
         if (!header)
@@ -309,7 +298,13 @@ discover_recovery_decisions(
                       sequence) {
                         auto kept = co_await record(*path, *sequence);
                         if (!kept) {
-                            failed.observe(kept);
+                            // The record it failed on, for whoever reports
+                            // the start.
+                            auto error = kept.error();
+                            static_cast<void>(error.add_context(
+                              runtime::operation_context_key::sequence,
+                              *sequence));
+                            failed.observe(error);
                             break;
                         }
                         if (!*kept) {
@@ -410,28 +405,45 @@ struct recovery_entry final {
     // A prepared entry that something says was written; its owner decides, and
     // the start changes nothing.
     bool conflict{false};
+    // A target entry's position among the inventory's targets.
+    std::uint32_t target{0};
 };
 struct recovery_inventory final {
-    // Holds the charge of `entries` and `targets`, and of nothing else.
+    // Holds the charge of the three tables below, and of nothing else.
     workload_reservation held;
     // One per catalog segment, in catalog order, in fragments of at most
     // 128 KiB.
     seastar::chunked_vector<recovery_entry> entries;
     // What the merge reconciles: every target entry, in catalog order.
     seastar::chunked_vector<recovery_target> targets;
+    // The entries' positions in their segments' canonical order.
+    seastar::chunked_vector<std::uint32_t> order;
     // Finds made again after a refusal beside another find.
     std::size_t retried{0};
+
+    // The position of the entry of `segment`, when the catalog lists it.
+    [[nodiscard]] std::optional<std::uint32_t>
+    find(const segment_context& segment) const noexcept;
 };
 
 // Whether a start retires a decision it found: nothing it or a later start
-// reads needs it any more. A discard `durable` carries is kept, since a start
-// fails on a carried discard whose decision is absent. A sealing or unavailable
-// segment's seal and candidate decisions stay, as do an unsealed segment's
-// candidate decisions; the rest go.
+// reads needs it any more. `listed` is its segment's entry, null for a segment
+// the catalog does not list, and `durable` the checkpoint's table, in canonical
+// order. A discard `durable` carries is kept, since a start fails on a carried
+// discard whose decision is absent. A sealing or unavailable segment's seal and
+// candidate decisions stay, as do an unsealed segment's candidate decisions;
+// the rest go.
 [[nodiscard]] bool recovery_decision_retired(
   const recovery_decision_record& found,
-  table_view<recovery_entry> entries,
+  const recovery_entry* listed,
   table_view<local_checkpoint_entry> durable) noexcept;
+
+// The find that failed an inventory: its catalog entry, and the device it was
+// reading from once it had found the segment's directory.
+struct recovery_find_failure final {
+    std::size_t entry{0};
+    std::optional<device_store_id> device;
+};
 
 // Segments a restart step works on at once: the inventory's finds and the
 // recovering publications, each with its own cooperative work.
@@ -462,7 +474,7 @@ select_recovery_publication(
     if (!published) co_return runtime::failure(published.error());
     auto selected = co_await load_local_metadata_file(
       files,
-      spec,
+      spec.root,
       *published,
       budget,
       limits,
@@ -514,7 +526,7 @@ seastar::future<runtime::result<bool>> written_since_prepared(
   std::uint32_t shard,
   const segment_history_context& history,
   workload_budget& budget,
-  local_store_io_limits limits,
+  segment_scan_limits limits,
   codec::cooperative_work& work) {
     bool met = false;
     auto scanned = co_await scan_local_segment(
@@ -525,7 +537,7 @@ seastar::future<runtime::result<bool>> written_since_prepared(
       history,
       std::nullopt,
       budget,
-      segment_scan_limits{.metadata = limits},
+      limits,
       work,
       [&met](const segment_scanned_object&) {
           met = true;
@@ -543,6 +555,13 @@ struct recovery_found final {
     recovery_entry entry;
     std::optional<recovery_target> target;
 };
+// One find's outcome, and the device it was reading when it failed: one slot
+// of the inventory's table of finds.
+struct recovery_find_outcome final {
+    runtime::result<recovery_found> value;
+    std::optional<device_store_id> reading;
+};
+using recovery_find_slot = std::optional<recovery_find_outcome>;
 
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<recovery_found>> find_recovery_segment(
@@ -555,6 +574,7 @@ seastar::future<runtime::result<recovery_found>> find_recovery_segment(
   std::span<const device_store_id> set_aside,
   workload_budget& budget,
   local_store_io_limits limits,
+  const segment_scan_limits& written,
   codec::cooperative_work& work,
   std::optional<device_store_id>& reading) {
     const auto unread = [&item](
@@ -700,10 +720,10 @@ seastar::future<runtime::result<recovery_found>> find_recovery_segment(
             entry.conflict = true;
             co_return output;
         }
-        auto written = co_await written_since_prepared(
-          files, ownership, *spec, shard, history, budget, limits, work);
-        if (!written) co_return runtime::failure(written.error());
-        entry.conflict = *written;
+        auto found = co_await written_since_prepared(
+          files, ownership, *spec, shard, history, budget, written, work);
+        if (!found) co_return runtime::failure(found.error());
+        entry.conflict = *found;
         co_return output;
     }
     // The pins of the publication just selected, on the segment just
@@ -902,21 +922,78 @@ static_assert(
   == maximum_recovery_obligations);
 
 namespace detail {
-// A catalog's entry positions in their segments' canonical order; one chunk (32
-// KiB at the bound), reserved before it is made.
-struct recovery_catalog_order final {
-    std::optional<workload_reservation> held;
-    seastar::chunked_vector<std::uint32_t> order;
-
-    // The position of the entry of `catalog` that names `segment`, when one
-    // does.
-    [[nodiscard]] std::optional<std::uint32_t> find(
-      std::span<const recovery_catalog_entry> catalog,
-      const segment_context& segment) const noexcept;
-};
-[[nodiscard]] runtime::result<recovery_catalog_order> order_recovery_catalog(
-  std::span<const recovery_catalog_entry> catalog, workload_budget& budget);
+// The positions of a catalog's entries in their segments' canonical order; one
+// chunk (32 KiB at the bound). Refused for a catalog that lists a segment
+// twice.
+[[nodiscard]] runtime::result<seastar::chunked_vector<std::uint32_t>>
+order_recovery_catalog(std::span<const recovery_catalog_entry> catalog);
+// What the inventory's table of finds reserves for `count` entries while
+// the finds run.
+[[nodiscard]] inline runtime::result<byte_count>
+recovery_finds_bytes(const workload_budget& budget, std::size_t count) {
+    return chunked_allocation_charge(budget, count, sizeof(recovery_find_slot));
+}
+// The most one find (find_recovery_segment()) holds of `budget` at once
+// with `limits`, and `written` for a prepared segment's probe, over objects
+// no larger than `objects`. Its steps run one after another and keep only
+// values: a publication's selection (one metadata read), the segment's
+// resolution, a prepared segment's probe (one walk), or the opening of a
+// target's pins: a sealed root read alone first, then its generation, opened
+// with at most two roots of a sealed publication, and the owner's pin once it
+// is open.
+[[nodiscard]] inline runtime::result<workload_charge> recovery_find_charge(
+  const workload_budget& budget,
+  const local_store_io_limits& limits,
+  const segment_scan_limits& written,
+  byte_count objects) {
+    const auto read = local_metadata_read_charge(budget, limits);
+    const auto resolve = resolve_segment_charge(budget, limits);
+    const auto probe = segment_walk_charge(budget, written, objects);
+    const auto sealed_root = reservation_units(
+      budget, limits.execution_bytes, 1);
+    const auto opened = local_sealed_generation_charge(
+      budget, maximum_object_pages);
+    const auto opening = local_generation_opening_charge(budget, limits);
+    const auto pin = reservation_units(budget, local_pin_bytes);
+    for (const auto* part :
+         {&read, &resolve, &probe, &sealed_root, &opened, &opening, &pin})
+        if (!*part) return runtime::failure(part->error());
+    return either(
+      {*read, *resolve, *probe, *sealed_root, *opened + *opening + *pin});
+}
 } // namespace detail
+
+// What an inventory of `count` entries holds while it lives: its entries, its
+// targets and their order.
+[[nodiscard]] inline runtime::result<byte_count>
+recovery_inventory_bytes(const workload_budget& budget, std::size_t count) {
+    return chunked_tables_charge(
+      budget,
+      {{count, sizeof(recovery_entry)},
+       {count, sizeof(recovery_target)},
+       {count, sizeof(std::uint32_t)}});
+}
+// The most open_recovery_inventory() holds of `budget` at once for a
+// catalog of `count` entries with `jobs` finds at once (each
+// detail::recovery_find_charge()): the inventory's own tables, with the finds'
+// table and the finds. A failed opening that inspects the store first holds the
+// inspection alone (local_inspection_charge()).
+[[nodiscard]] inline runtime::result<workload_charge> recovery_inventory_charge(
+  const workload_budget& budget,
+  std::size_t count,
+  std::uint32_t jobs,
+  const workload_charge& find) {
+    const auto tables = recovery_inventory_bytes(budget, count);
+    const auto finds = detail::recovery_finds_bytes(budget, count);
+    if (!tables) return runtime::failure(tables.error());
+    if (!finds) return runtime::failure(finds.error());
+    const auto held = reservation_units(budget, *tables);
+    const auto finding = reservation_units(budget, *finds);
+    if (!held) return runtime::failure(held.error());
+    if (!finding) return runtime::failure(finding.error());
+    const auto running = std::min<std::uint64_t>(jobs, count);
+    return *held + *finding + running * find;
+}
 
 // Locates and opens every catalog segment as restart must see it before the
 // merge, closing each opened owner again at once; reads only. A segment being
@@ -925,8 +1002,9 @@ struct recovery_catalog_order final {
 // the inventory again. A listed segment found nowhere is an error, unless its
 // owner marks it expiring (gone) or names a device in `set_aside`
 // (unavailable). Up to `jobs` segments are found at once, with the
-// one-at-a-time outcome. `failed_on`, when given and the call fails, is the
-// device the failing find was reading from.
+// one-at-a-time outcome. `failed_on`, when given, says which find failed the
+// call, if one did. `probe` bounds the walk that asks whether a prepared
+// segment was written, which reads one object at most.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
   Backend& files,
@@ -937,10 +1015,11 @@ seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
   table_view<recovery_decision_record> decisions,
   workload_budget& budget,
   local_store_io_limits limits,
+  segment_scan_limits probe,
   codec::cooperative_work& work,
   std::uint32_t jobs = maximum_recovery_jobs,
   std::span<const device_store_id> set_aside = {},
-  std::optional<device_store_id>* failed_on = nullptr) {
+  std::optional<recovery_find_failure>* failed_on = nullptr) {
     if (auto valid = validate_local_device_set(devices); !valid)
         co_return runtime::failure(valid.error());
     if (jobs == 0 || jobs > maximum_recovery_jobs)
@@ -954,45 +1033,22 @@ seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
           entry.expiring && entry.expiring->segment != entry.descriptor.segment)
             co_return runtime::failure(
               detail::path_error(errc::invalid_argument));
-    // And the catalog lists each segment once: in its canonical order, two
-    // entries of one segment lie side by side.
-    if (catalog.size() > 1) {
-        const auto ordered = detail::order_recovery_catalog(catalog, budget);
-        if (!ordered) co_return runtime::failure(ordered.error());
-        const auto segment_of =
-          [&catalog](std::uint32_t index) -> const segment_context& {
-            return catalog[index].descriptor.segment;
-        };
-        if (!detail::segments_distinct(ordered->order, segment_of))
-            co_return runtime::failure(
-              detail::path_error(errc::invalid_argument));
-    }
-    struct find_outcome final {
-        runtime::result<detail::recovery_found> value;
-        std::optional<device_store_id> reading;
-    };
-    using found_type = std::optional<find_outcome>;
+    using find_outcome = detail::recovery_find_outcome;
+    using found_type = detail::recovery_find_slot;
     // The finds' table is freed when this returns, so its charge is reserved
     // apart, before the table is made.
-    byte_count total;
-    for (const auto element :
-         {sizeof(recovery_entry), sizeof(recovery_target)}) {
-        auto charged = chunked_allocation_charge(
-          budget, catalog.size(), element);
-        if (!charged) co_return runtime::failure(charged.error());
-        auto next = total.checked_add(*charged);
-        if (!next)
-            co_return runtime::failure(detail::path_error(errc::out_of_range));
-        total = *next;
-    }
-    const auto finds = chunked_allocation_charge(
-      budget, catalog.size(), sizeof(found_type));
+    const auto total = recovery_inventory_bytes(budget, catalog.size());
+    if (!total) co_return runtime::failure(total.error());
+    const auto finds = detail::recovery_finds_bytes(budget, catalog.size());
     if (!finds) co_return runtime::failure(finds.error());
-    auto held = budget.try_reserve(total);
+    auto held = budget.try_reserve(*total);
     if (!held) co_return runtime::failure(held.error());
     const auto finding = budget.try_reserve(*finds);
     if (!finding) co_return runtime::failure(finding.error());
-    recovery_inventory output{std::move(*held), {}, {}};
+    recovery_inventory output{std::move(*held), {}, {}, {}};
+    auto ordered = detail::order_recovery_catalog(catalog);
+    if (!ordered) co_return runtime::failure(ordered.error());
+    output.order = std::move(*ordered);
     output.entries.reserve(catalog.size());
     output.targets.reserve(catalog.size());
     seastar::chunked_vector<found_type> found;
@@ -1013,6 +1069,7 @@ seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
           set_aside,
           budget,
           limits,
+          probe,
           job,
           reading);
     };
@@ -1037,10 +1094,15 @@ seastar::future<runtime::result<recovery_inventory>> open_recovery_inventory(
         if (!found[i]) break;
         auto& value = found[i]->value;
         if (!value) {
-            if (failed_on) *failed_on = found[i]->reading;
+            if (failed_on)
+                failed_on->emplace(recovery_find_failure{i, found[i]->reading});
             co_return runtime::failure(value.error());
         }
-        if (value->target) output.targets.push_back(std::move(*value->target));
+        if (value->target) {
+            value->entry.target = static_cast<std::uint32_t>(
+              output.targets.size());
+            output.targets.push_back(std::move(*value->target));
+        }
         output.entries.push_back(std::move(value->entry));
     }
     co_return output;

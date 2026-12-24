@@ -447,6 +447,9 @@ struct body_reader final {
     codec::decode_budget original;
     bool selected_mutable_generation{false};
     std::optional<wal_descriptor_expectation> wal_expected = std::nullopt;
+    // A store identity read as found: its own metadata alignment fixes the
+    // layout, as a WAL descriptor's stored alignment does.
+    bool found_identity{false};
     seastar::future<codec::result<decoded_local_metadata>> operator()(
       bytes::fragmented_buffer_parser& input,
       codec::field_context c,
@@ -499,9 +502,14 @@ struct body_reader final {
             co_return codec::failure(page_error(errc::wrong_context, c));
         if (wal_expected && wal_expected->header != *header)
             co_return codec::failure(page_error(errc::wrong_context, c));
+        if (
+          found_identity
+          && header->kind() != local_metadata_kind::store_identity)
+            co_return codec::failure(page_error(errc::wrong_context, c));
         const auto payload_bytes = load<64, std::uint32_t>(fixed);
         const bool stored_wal_alignment
           = header->kind() == local_metadata_kind::wal_descriptor && !expected;
+        const bool stored_identity_alignment = found_identity && !expected;
         std::optional<aligned_envelope_layout> layout;
         const auto check_layout =
           [&](storage_alignment selected) -> codec::result<void> {
@@ -527,6 +535,10 @@ struct body_reader final {
             // Fixed scalar payload only; no count-driven allocation precedes
             // geometry validation. The envelope already checked integrity.
             if (payload_bytes != 44 && payload_bytes != 68)
+                co_return codec::failure(
+                  page_error(errc::malformed_data, c, 64));
+        } else if (stored_identity_alignment) {
+            if (payload_bytes != 16)
                 co_return codec::failure(
                   page_error(errc::malformed_data, c, 64));
         } else {
@@ -559,6 +571,16 @@ struct body_reader final {
                         break;
                     }
                     if (auto valid = check_layout(wal.alignment); !valid) {
+                        failed = valid.error();
+                        break;
+                    }
+                }
+                if (stored_identity_alignment) {
+                    const auto& identity = std::get<local_store_identity>(
+                      *reader.value_);
+                    if (
+                      auto valid = check_layout(identity.metadata_alignment);
+                      !valid) {
                         failed = valid.error();
                         break;
                     }
@@ -787,6 +809,30 @@ decode_local_wal_descriptor(
           std::move(reader),
           c,
           boundary);
+    return codec::decode_envelope<decoded_local_metadata>(
+      input,
+      detail::local_family,
+      {local_metadata_max_bytes, local_metadata_max_bytes},
+      memory,
+      work,
+      std::move(reader),
+      c,
+      boundary);
+}
+seastar::future<codec::result<decoded_local_metadata>>
+decode_found_store_identity(
+  bytes::fragmented_buffer_parser& input,
+  codec::decode_budget memory,
+  codec::cooperative_work& work,
+  codec::field_context c,
+  codec::input_boundary boundary) {
+    c.family = static_cast<std::uint16_t>(detail::local_family);
+    auto start = codec::detail::integer_read_start(input, c, boundary);
+    if (!start)
+        return seastar::make_ready_future<
+          codec::result<decoded_local_metadata>>(codec::failure(start.error()));
+    body_reader reader{
+      std::nullopt, std::nullopt, *start, memory, false, std::nullopt, true};
     return codec::decode_envelope<decoded_local_metadata>(
       input,
       detail::local_family,

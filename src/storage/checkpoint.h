@@ -108,11 +108,13 @@ struct checkpoint_resume final {
 // cutoff is gone. A sealed or deleting publication, or a pending seal decision,
 // supersedes its entries. Fails on a boundary entry whose segment the catalog
 // lacks or names on another device, or a discard whose decision is absent or
-// differs.
+// differs, `reading` then the segment of the entry it failed on. `decisions`
+// are in sequence order.
 [[nodiscard]] runtime::result<checkpoint_resume> resume_from_checkpoint(
   const seastar::chunked_vector<local_checkpoint_entry>& table,
   recovery_inventory& inventory,
-  table_view<recovery_decision_record> decisions);
+  table_view<recovery_decision_record> decisions,
+  std::optional<segment_context>& reading);
 
 // One cut of the pin table. Once every footer's pin is installed, entries() is
 // the checkpoint's table in canonical order.
@@ -185,6 +187,20 @@ class checkpoint_pins final {
 public:
     [[nodiscard]] static runtime::result<checkpoint_pins>
     make(workload_budget& budget, checkpoint_pin_limits limits);
+    // What a table made with `limits` holds of `budget` while it lives:
+    // make()'s reservation, and beside it the reservation of the table of
+    // entries it keeps: the one restored from the durable checkpoint (no more
+    // entries than it may pin), or the last cut it adopted, whose capture's
+    // reservation it keeps (cut_charge()).
+    [[nodiscard]] static runtime::result<workload_charge>
+    charge(const workload_budget& budget, checkpoint_pin_limits limits);
+    // The most one capture() reserves of `budget` under `limits`: a table of
+    // its entries, beside the table of the newer footers it pins. Each
+    // segment has an entry and may have a newer footer waiting for its pin,
+    // and each discard has an entry, so the entries are at most two a
+    // segment and one a discard, and the footers one a segment.
+    [[nodiscard]] static runtime::result<workload_charge>
+    cut_charge(const workload_budget& budget, checkpoint_pin_limits limits);
     checkpoint_pins(checkpoint_pins&&) noexcept = default;
     checkpoint_pins& operator=(checkpoint_pins&&) noexcept = default;
     checkpoint_pins(const checkpoint_pins&) = delete;
@@ -272,6 +288,12 @@ public:
     }
 
 private:
+    static runtime::result<byte_count>
+    held_bytes(const workload_budget& budget, checkpoint_pin_limits limits);
+    // What a capture of `entries` entries and `footers` newer footers
+    // reserves: an empty cut still holds one entry's worth.
+    static runtime::result<byte_count> cut_bytes(
+      const workload_budget& budget, std::size_t entries, std::size_t footers);
     struct held_discard final {
         local_checkpoint_entry pin;
         local_wal_cursor prepare;
@@ -369,6 +391,16 @@ pin_durable_footer(
   codec::cooperative_work& work);
 } // namespace detail
 
+// The handle a footer read back holds: its segment's data file.
+inline constexpr std::uint32_t durable_boundary_handles = 1;
+// What read_durable_boundary() holds of `budget` under `limits` while it reads
+// one footer back: its execution reserve, with the data file's handle.
+[[nodiscard]] inline runtime::result<workload_charge>
+durable_boundary_read_charge(
+  const workload_budget& budget, const local_store_io_limits& limits) {
+    return reservation_units(
+      budget, limits.execution_bytes, durable_boundary_handles);
+}
 // Pins one segment's durable footer as read in place: the digest comes from the
 // bytes on the device, never from what the writer remembers writing.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
@@ -402,7 +434,8 @@ seastar::future<runtime::result<local_footer_reference>> read_durable_boundary(
     if (!path) co_return runtime::failure(path.error());
     auto handle = budget.try_reserve(limits.execution_bytes);
     if (!handle) co_return runtime::failure(handle.error());
-    if (auto held = handle->try_acquire_handles(1); !held)
+    if (
+      auto held = handle->try_acquire_handles(durable_boundary_handles); !held)
         co_return runtime::failure(held.error());
     if (
       auto inspected = co_await inspect_local_path(
@@ -471,6 +504,10 @@ seastar::future<runtime::result<void>> pin_durable_boundaries(
 }
 
 namespace detail {
+// What the table of a durable checkpoint of `entries` entries reserves as it
+// is read back: one entry's worth when it has none.
+[[nodiscard]] runtime::result<byte_count>
+checkpoint_table_bytes(const workload_budget& budget, std::size_t entries);
 [[nodiscard]] runtime::result<loaded_checkpoint> admit_checkpoint_table(
   workload_budget& budget,
   const local_root_reference& reference,
@@ -490,6 +527,30 @@ decode_checkpoint_page(
   codec::cooperative_work& work);
 } // namespace detail
 
+// The handle a durable checkpoint's load holds while it reads its pages: the
+// bundle's.
+inline constexpr std::uint32_t checkpoint_bundle_handles = 1;
+// The most load_checkpoint() holds of `budget` at once under `limits`, for a
+// durable checkpoint whose table fits `pins` (a larger one is refused once
+// restored): the root it read, the table it admits, and the bundle's handle
+// while its pages are read. The table outlives the load: a restart keeps it
+// until the checkpoint owner restores it (checkpoint_pins::charge()).
+[[nodiscard]] inline runtime::result<workload_charge> load_checkpoint_charge(
+  const workload_budget& budget,
+  const local_store_io_limits& limits,
+  checkpoint_pin_limits pins) {
+    const auto root = local_metadata_read_charge(budget, limits);
+    const auto table = detail::checkpoint_table_bytes(
+      budget, std::size_t{pins.segments} + pins.decisions);
+    if (!root) return runtime::failure(root.error());
+    if (!table) return runtime::failure(table.error());
+    const auto admitted = reservation_units(budget, *table);
+    const auto pages = reservation_units(
+      budget, limits.execution_bytes, checkpoint_bundle_handles);
+    if (!admitted) return runtime::failure(admitted.error());
+    if (!pages) return runtime::failure(pages.error());
+    return *root + *admitted + *pages;
+}
 // Loads the checkpoint the control's head names; nothing when the store has
 // none. A missing or damaged root or page fails: there is no older checkpoint
 // or empty table to fall back to.
@@ -531,7 +592,8 @@ load_checkpoint(
     if (!path) co_return runtime::failure(path.error());
     auto handle = budget.try_reserve(limits.execution_bytes);
     if (!handle) co_return runtime::failure(handle.error());
-    if (auto held = handle->try_acquire_handles(1); !held)
+    if (
+      auto held = handle->try_acquire_handles(checkpoint_bundle_handles); !held)
         co_return runtime::failure(held.error());
     auto opened = co_await files.open(*path, {});
     if (!opened) co_return runtime::failure(opened.error());
@@ -811,12 +873,9 @@ public:
             return runtime::failure(detail::path_error(errc::invalid_argument));
         auto pins = checkpoint_pins::make(budget, limits.pins);
         if (!pins) return runtime::failure(pins.error());
-        auto instance = budget.allocation_charge(
-          byte_count{sizeof(local_checkpoint)});
-        if (!instance) return runtime::failure(instance.error());
-        auto held = budget.try_reserve(
-          byte_count{
-            instance->value() + limits.metadata.execution_bytes.value()});
+        const auto bytes = held_bytes(budget, limits);
+        if (!bytes) return runtime::failure(bytes.error());
+        auto held = budget.try_reserve(*bytes);
         if (!held) return runtime::failure(held.error());
         std::unique_ptr<local_checkpoint> made{new local_checkpoint(
           files,
@@ -863,6 +922,43 @@ public:
           "an append owner refused the checkpoint owner it had room for");
         return made;
     }
+    // The most the owner holds of `budget` at once under `limits`: what
+    // make() holds while it lives (its own reservation, and its pin table
+    // with the table it keeps: checkpoint_pins::charge()), and one run's own
+    // work beside it. A run holds its cut (checkpoint_pins::cut_charge())
+    // throughout, and beside it one footer read back at a time, or the root's
+    // bundle (the root encoded within the operation bytes, and what the
+    // bundle holds open) with its publication; the publication's reservation
+    // stays until the run returns. The control record update a run makes,
+    // and the outcome it keeps (kept_control_updates), are the control
+    // record's (local_control_owner::update_charge(), kept_charge()); so is
+    // an identity refill.
+    [[nodiscard]] static runtime::result<workload_charge>
+    charge(const workload_budget& budget, const checkpoint_limits& limits) {
+        const auto pins = checkpoint_pins::charge(budget, limits.pins);
+        const auto cut = checkpoint_pins::cut_charge(budget, limits.pins);
+        const auto bytes = held_bytes(budget, limits);
+        if (!pins) return runtime::failure(pins.error());
+        if (!cut) return runtime::failure(cut.error());
+        if (!bytes) return runtime::failure(bytes.error());
+        const auto held = reservation_units(budget, *bytes);
+        const auto footer = durable_boundary_read_charge(
+          budget, limits.metadata);
+        const auto bundle = reservation_units(
+          budget,
+          byte_count{
+            limits.metadata.operation_bytes.value()
+            + local_owner_open_bytes(limits.metadata).value()});
+        const auto published = local_publish_charge(
+          budget, limits.metadata.operation_bytes);
+        if (!held) return runtime::failure(held.error());
+        if (!footer) return runtime::failure(footer.error());
+        if (!bundle) return runtime::failure(bundle.error());
+        if (!published) return runtime::failure(published.error());
+        return *held + *pins + *cut + either({*footer, *bundle + *published});
+    }
+    // The control record updates whose outcome a run keeps until it returns.
+    static constexpr std::uint32_t kept_control_updates = 1;
     local_checkpoint(const local_checkpoint&) = delete;
     local_checkpoint& operator=(const local_checkpoint&) = delete;
     ~local_checkpoint() {
@@ -1095,6 +1191,15 @@ public:
     }
 
 private:
+    // The owner and the execution reserve of its runs.
+    static runtime::result<byte_count>
+    held_bytes(const workload_budget& budget, const checkpoint_limits& limits) {
+        const auto instance = budget.allocation_charge(
+          byte_count{sizeof(local_checkpoint)});
+        if (!instance) return runtime::failure(instance.error());
+        return byte_count{
+          instance->value() + limits.metadata.execution_bytes.value()};
+    }
     local_checkpoint(
       Backend& files,
       Owner& ownership,
@@ -1445,6 +1550,10 @@ private:
           updated.failure.failed()
           || updated.disposition != local_publication_disposition::durable) {
             if (head_.fenced()) {
+                // The update's own failure ends this owner and is what it
+                // tells, a device's error as the decision log's carries;
+                // `closed` only when the update had none.
+                detail::merge_failure(first_, updated.failure);
                 first_.observe(error(errc::closed));
                 ended();
             }

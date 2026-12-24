@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/tests/allocation_observer.h"
 #include "src/codec/tests/memory_qualification_support.h"
 #include "src/resource/resource_registry.h"
@@ -50,7 +50,7 @@
 
 namespace kwaque::storage::testing::storage_recovery_bench_support {
 namespace {
-using bytes::testing::charge;
+using bytes::charge;
 using local_storage_bench_support::file_kind;
 using local_storage_bench_support::file_system;
 using local_storage_bench_support::kind_sample;
@@ -194,18 +194,9 @@ wal_writer_config wal_configuration(const case_shape& selected) {
 }
 // Each recovering publication opens its segment as the inventory found it.
 segment_writer_config publication_configuration() {
-    auto config = segment_writer_contract::configuration();
+    auto config = segment_writer_contract::whole_bound();
     config.admission.working_bytes = byte_count{1_MiB};
     return config;
-}
-// The largest aligned read window this allocator profile serves within one
-// contiguous allocation.
-byte_count admissible_window() {
-    auto window = maximum_contiguous_allocation_bytes;
-    while (charge(byte_count{window}).value()
-           > maximum_contiguous_allocation_bytes)
-        window -= 4_KiB;
-    return byte_count{window};
 }
 struct native_settings final {
     bool memory{false};
@@ -310,7 +301,7 @@ seastar::future<written_store> write_store(
             *control,
             *ids,
             budget,
-            wal_configuration(selected),
+            store_contract::zeros_lent(wal_configuration(selected), budget),
             wal_start_intent::known_unactivated));
         take(
           co_await seastar::with_scheduling_group(
@@ -336,7 +327,7 @@ seastar::future<written_store> write_store(
         }
         segments.reserve(selected.segments);
         for (std::uint32_t f = 0; f < selected.segments; ++f) {
-            auto config = segment_writer_contract::configuration();
+            auto config = segment_writer_contract::whole_bound();
             config.retry_object = local_object_sequence::make(45 + f).value();
             config.policy = work.policy();
             // Made with its device's latch.
@@ -355,7 +346,7 @@ seastar::future<written_store> write_store(
                 inputs[f].descriptor,
                 inputs[f].history.logical_origin,
                 budget,
-                config)));
+                store_contract::zeros_lent(config, budget))));
             auto& created = *segments.back();
             take(
               co_await seastar::with_scheduling_group(
@@ -819,6 +810,7 @@ seastar::future<> run_restart(
         files,
         owner,
         std::span<const local_device_spec>{specs},
+        0,
         budget,
         store_contract::limits(),
         work));
@@ -862,6 +854,7 @@ seastar::future<> run_restart(
         decided,
         budget,
         store_contract::limits(),
+        merge_limits(settings).segment,
         work));
     out.inventory_retried = found.retried;
     mark_step();
@@ -893,7 +886,7 @@ seastar::future<> run_restart(
         *owners.control,
         *owners.ids,
         appends,
-        wal_configuration(selected),
+        store_contract::zeros_lent(wal_configuration(selected), appends),
         wal_start_intent::recovered_head));
     auto published = take(
       co_await establish_recovered_state<clock>(
@@ -1259,7 +1252,7 @@ struct storage_recovery_bench {
         require(
           !settings.memory || !timing_only,
           "allocation observation requires storage_recovery_bench");
-        const auto window = admissible_window();
+        const auto window = store_contract::chargeable_window();
         settings.reader.window_bytes = window;
         if (
           const auto* chosen = std::getenv(

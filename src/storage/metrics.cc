@@ -11,25 +11,20 @@
 
 namespace kwaque::storage {
 storage_metrics::storage_metrics(
-  std::span<const metric_source> sources,
-  placement_reader placement,
-  tail_reads_reader tail_reads)
-  : placement_(std::move(placement))
-  , tail_reads_(std::move(tail_reads)) {
-    if (sources.empty() || sources.size() > sources_.size())
-        throw std::invalid_argument("invalid storage metric source count");
-    for (const auto& source : sources) {
-        if (
-          !source.statistics || !source.budget
-          || source.statistics->owner() != owner()
-          || source.budget->owner() != owner())
-            throw std::invalid_argument("invalid storage metric source");
+  std::span<const workload_budget* const> budgets,
+  storage_metric_readers readers)
+  : readers_(std::move(readers)) {
+    if (budgets.empty() || budgets.size() > budgets_.size())
+        throw std::invalid_argument("invalid storage metric budget count");
+    if (readers_.devices > metric_devices)
+        throw std::invalid_argument("more storage devices than labels");
+    for (const auto* budget : budgets) {
+        if (budget == nullptr || budget->owner() != owner())
+            throw std::invalid_argument("invalid storage metric budget");
         for (std::size_t i = 0; i < count_; ++i)
-            if (
-              sources_[i].statistics == source.statistics
-              || sources_[i].budget == source.budget)
-                throw std::invalid_argument("duplicate storage metric source");
-        sources_[count_++] = source;
+            if (budgets_[i] == budget)
+                throw std::invalid_argument("duplicate storage metric budget");
+        budgets_[count_++] = budget;
     }
 }
 void storage_metrics::stop() noexcept {
@@ -44,7 +39,13 @@ void storage_metrics::start() {
     try {
         metrics_.emplace();
         std::vector<metrics::metric_definition> definitions;
-        definitions.reserve(11 + (placement_ ? 19 : 0) + (tail_reads_ ? 1 : 0));
+        const auto devices = readers_.devices;
+        definitions.reserve(
+          3 + (readers_.placement ? 19 : 0) + (readers_.tail_reads ? 1 : 0)
+          + (readers_.share ? devices : 0) + (readers_.space ? 3 : 0)
+          + (readers_.device_state ? devices : 0)
+          + (readers_.device_reading ? 2 * devices : 0)
+          + (readers_.sample_failures ? 1 : 0));
         const std::vector<metrics::label> aggregate{metrics::shard_label};
         const auto gauge = [&](metric_id id, auto read) {
             const auto& descriptor = *descriptor_for(id);
@@ -55,49 +56,16 @@ void storage_metrics::start() {
                 metrics::description(seastar::sstring{descriptor.help}))
                 .aggregate(aggregate));
         };
-        const auto counter = [&](metric_id id, auto read) {
-            const auto& descriptor = *descriptor_for(id);
-            definitions.emplace_back(
-              metrics::make_counter(
-                seastar::sstring{descriptor.name},
-                [this, read] { return sum(read); },
-                metrics::description(seastar::sstring{descriptor.help}))
-                .aggregate(aggregate));
-        };
-        gauge(metric_id::storage_active, [](const auto& source) {
-            return source.statistics->snapshot().operations.active;
+        gauge(metric_id::storage_reserved_tasks, [](const auto& budget) {
+            return budget.snapshot().tasks;
         });
-        counter(metric_id::storage_accepted_total, [](const auto& source) {
-            return source.statistics->snapshot().operations.accepted;
+        gauge(metric_id::storage_reserved_bytes, [](const auto& budget) {
+            return budget.snapshot().bytes;
         });
-        counter(metric_id::storage_completed_total, [](const auto& source) {
-            return source.statistics->snapshot().operations.completed;
+        gauge(metric_id::storage_reserved_handles, [](const auto& budget) {
+            return budget.snapshot().handles;
         });
-        counter(metric_id::storage_rejected_total, [](const auto& source) {
-            return source.statistics->snapshot().operations.rejected;
-        });
-        counter(metric_id::storage_succeeded_total, [](const auto& source) {
-            return source.statistics->snapshot().succeeded;
-        });
-        counter(metric_id::storage_failed_total, [](const auto& source) {
-            return source.statistics->snapshot().failed;
-        });
-        counter(metric_id::storage_uncertain_total, [](const auto& source) {
-            return source.statistics->snapshot().uncertain;
-        });
-        counter(metric_id::storage_durable_total, [](const auto& source) {
-            return source.statistics->snapshot().durable;
-        });
-        gauge(metric_id::storage_reserved_tasks, [](const auto& source) {
-            return source.budget->snapshot().tasks;
-        });
-        gauge(metric_id::storage_reserved_bytes, [](const auto& source) {
-            return source.budget->snapshot().bytes;
-        });
-        gauge(metric_id::storage_reserved_handles, [](const auto& source) {
-            return source.budget->snapshot().handles;
-        });
-        if (placement_) {
+        if (readers_.placement) {
             const auto placed = [&](metric_id id, auto read) {
                 const auto& descriptor = *descriptor_for(id);
                 const seastar::sstring name{descriptor.name};
@@ -178,7 +146,7 @@ void storage_metrics::start() {
               metric_id::storage_unsynced_wal_files,
               [](const auto& placed) { return placed.unsynced_files; });
         }
-        if (tail_reads_) {
+        if (readers_.tail_reads) {
             const auto& descriptor = *descriptor_for(
               metric_id::storage_tail_device_reads_total);
             definitions.emplace_back(
@@ -186,13 +154,81 @@ void storage_metrics::start() {
                 seastar::sstring{descriptor.name},
                 [this] {
                     assert_current();
-                    return tail_reads_();
+                    return readers_.tail_reads();
                 },
                 metrics::description(seastar::sstring{descriptor.help}))
                 .aggregate(aggregate));
         }
+        // One series a configured device, each read at its scrape by its
+        // index.
+        const metrics::label device{seastar::sstring{metric_device_label}};
+        const auto per_device = [&](metric_id id, auto read) {
+            const auto& descriptor = *descriptor_for(id);
+            for (std::size_t index = 0; index != devices; ++index)
+                definitions.emplace_back(
+                  metrics::make_gauge(
+                    seastar::sstring{descriptor.name},
+                    [this, read, index] {
+                        assert_current();
+                        return read(index);
+                    },
+                    metrics::description(seastar::sstring{descriptor.help}),
+                    {device(
+                      seastar::sstring{metric_device_label_values[index]})})
+                    .aggregate(aggregate));
+        };
+        const auto single = [&](metric_id id, auto read) {
+            const auto& descriptor = *descriptor_for(id);
+            auto value = [this, read] {
+                assert_current();
+                return read();
+            };
+            auto help = metrics::description(seastar::sstring{descriptor.help});
+            if (descriptor.kind == metric_value_kind::counter)
+                definitions.emplace_back(
+                  metrics::make_counter(
+                    seastar::sstring{descriptor.name}, std::move(value), help)
+                    .aggregate(aggregate));
+            else
+                definitions.emplace_back(
+                  metrics::make_gauge(
+                    seastar::sstring{descriptor.name}, std::move(value), help)
+                    .aggregate(aggregate));
+        };
+        if (readers_.share)
+            per_device(metric_id::storage_device_share_bytes, [this](auto i) {
+                return readers_.share(i);
+            });
+        if (readers_.space) {
+            single(metric_id::storage_space_shortfall_bytes, [this] {
+                return readers_.space().shortfall;
+            });
+            single(metric_id::storage_start_remaining_entries, [this] {
+                return readers_.space().start_remaining;
+            });
+            single(metric_id::storage_wal_renames_refused_total, [this] {
+                return readers_.space().renames_refused;
+            });
+        }
+        if (readers_.device_state)
+            per_device(metric_id::storage_device_state, [this](auto i) {
+                return readers_.device_state(i);
+            });
+        if (readers_.device_reading) {
+            per_device(
+              metric_id::storage_device_available_bytes,
+              [this](auto i) { return readers_.device_reading(i).available; });
+            per_device(
+              metric_id::storage_device_capacity_bytes,
+              [this](auto i) { return readers_.device_reading(i).capacity; });
+        }
+        if (readers_.sample_failures)
+            single(metric_id::storage_space_sample_failures_total, [this] {
+                return readers_.sample_failures();
+            });
         metrics_->add_group(
-          seastar::sstring{descriptor_for(metric_id::storage_active)->group},
+          seastar::sstring{
+            descriptor_for(metric_id::storage_reserved_tasks)->group},
           definitions);
     } catch (...) {
         metrics_.reset();

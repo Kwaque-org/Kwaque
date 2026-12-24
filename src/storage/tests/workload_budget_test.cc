@@ -1,12 +1,10 @@
-#include "src/base/allocation.h"
 #include "src/base/metric_schema.h"
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/resource/bounded_work_queue.h"
 #include "src/resource/resource_registry.h"
 #include "src/runtime/cross_shard.h"
 #include "src/storage/metrics.h"
-#include "src/storage/operation_scope.h"
 #include "src/storage/placement_statistics.h"
 #include "src/storage/workload_budget.h"
 
@@ -15,8 +13,6 @@
 #include <seastar/core/metrics_api.hh>
 #include <seastar/testing/test_case.hh>
 #include <seastar/util/alloc_failure_injector.hh>
-#include <seastar/util/defer.hh>
-#include <seastar/util/later.hh>
 
 #include <boost/test/unit_test.hpp>
 
@@ -58,49 +54,36 @@ seastar::future<> with_budget(Func body) {
 }
 workload_budget_limits limits() { return {4, byte_count{64_KiB}, 2}; }
 
-seastar::future<> exercise_task_capture_lifetime(workload_budget& budget) {
-    seastar::promise<> entered, release;
-    bool destroyed = false, completed = false;
-    operation_scope scope{budget, {}};
-    auto lifetime = seastar::defer([&destroyed] noexcept { destroyed = true; });
-    const auto accepted = scope.spawn(
-      byte_count{4_KiB},
-      [lifetime = std::move(lifetime), &entered, &release, &completed] mutable
-        -> seastar::future<runtime::result<void>> {
-          static_cast<void>(lifetime);
-          // Copy the external address before suspension so even a premature
-          // capture destruction is detected without dereferencing freed memory.
-          auto* done = &completed;
-          auto waiting = release.get_future();
-          entered.set_value();
-          co_await std::move(waiting);
-          *done = true;
-          co_return runtime::result<void>{};
-      });
-    bool retained = false;
-    if (accepted) {
-        co_await entered.get_future();
-        retained = !destroyed;
-        release.set_value();
-    }
-    const auto closed = co_await scope.close();
-    BOOST_CHECK(accepted.has_value() && closed.has_value());
-    BOOST_CHECK(retained && completed && destroyed);
-    BOOST_CHECK_EQUAL(budget.snapshot().tasks, 0U);
-    BOOST_CHECK_EQUAL(budget.snapshot().bytes, 0U);
-}
 } // namespace
 
-SEASTAR_TEST_CASE(storage_scope_retains_coroutine_captures_across_suspension) {
+// A budget's peaks are the most it held at once since it was made; a refusal
+// raises none.
+SEASTAR_TEST_CASE(storage_budget_peaks_follow_what_it_held) {
     co_await with_budget([](auto& manager) -> seastar::future<> {
         workload_budget budget{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
-        BOOST_CHECK(
-          seastar::current_scheduling_group() != budget.scheduling_group());
-        co_await exercise_task_capture_lifetime(budget);
-        co_await seastar::with_scheduling_group(
-          budget.scheduling_group(),
-          [&budget] { return exercise_task_capture_lifetime(budget); });
+          manager.acquire_workload(workload), limits(), bytes::charge};
+        const auto one = budget.reservation_charge(byte_count{1_KiB});
+        BOOST_REQUIRE(one.has_value());
+        BOOST_CHECK_EQUAL(budget.snapshot().peak_bytes, 0U);
+        {
+            auto first = budget.try_reserve(byte_count{1_KiB});
+            BOOST_REQUIRE(first.has_value());
+            BOOST_REQUIRE(first->try_acquire_handles(2).has_value());
+            {
+                auto second = budget.try_reserve(byte_count{1_KiB});
+                BOOST_REQUIRE(second.has_value());
+            }
+            BOOST_REQUIRE(!budget.try_reserve(byte_count{64_KiB}).has_value());
+            const auto held = budget.snapshot();
+            BOOST_CHECK_EQUAL(held.bytes, one->value());
+            BOOST_CHECK_EQUAL(held.tasks, 1U);
+        }
+        const auto released = budget.snapshot();
+        BOOST_CHECK_EQUAL(released.bytes, 0U);
+        BOOST_CHECK_EQUAL(released.peak_bytes, 2 * one->value());
+        BOOST_CHECK_EQUAL(released.peak_tasks, 2U);
+        BOOST_CHECK_EQUAL(released.peak_handles, 2U);
+        co_return;
     });
 }
 
@@ -108,7 +91,7 @@ SEASTAR_TEST_CASE(
   storage_budget_rejects_impossible_requests_and_rolls_back_pressure) {
     co_await with_budget([](auto& manager) -> seastar::future<> {
         workload_budget budget{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
+          manager.acquire_workload(workload), limits(), bytes::charge};
         auto over = budget.try_reserve(byte_count{UINT64_MAX});
         BOOST_REQUIRE(!over.has_value());
         BOOST_CHECK(over.error().code() == errc::out_of_range);
@@ -171,9 +154,7 @@ SEASTAR_TEST_CASE(
         std::optional<workload_reservation> output;
         {
             workload_budget budget{
-              manager.acquire_workload(workload),
-              limits(),
-              bytes::testing::charge};
+              manager.acquire_workload(workload), limits(), bytes::charge};
             resource::bounded_work_queue<workload_reservation> queue{
               {item_count{1}, byte_count{1}}};
             seastar::abort_source abort;
@@ -205,7 +186,7 @@ SEASTAR_TEST_CASE(
 #if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
     co_await with_budget([](auto& manager) -> seastar::future<> {
         workload_budget budget{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
+          manager.acquire_workload(workload), limits(), bytes::charge};
         auto observer = manager.acquire_workload(workload);
         const auto available = observer.memory_admission().current();
         auto& injector = seastar::memory::local_failure_injector();
@@ -229,173 +210,12 @@ SEASTAR_TEST_CASE(
     co_return;
 }
 
-SEASTAR_TEST_CASE(
-  storage_scope_drains_before_cleanup_and_preserves_typed_first_failure) {
-    co_await with_budget([](auto& manager) -> seastar::future<> {
-        workload_budget budget{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
-        seastar::promise<> release;
-        bool finished = false, cleaned_after_work = false;
-        runtime::operation_error first{
-          errc::io_failure, runtime::operation_kind::file};
-        operation_scope scope{
-          budget, [&] -> seastar::future<runtime::result<void>> {
-              cleaned_after_work = finished;
-              co_return runtime::failure(
-                runtime::operation_error{
-                  errc::permission_denied, runtime::operation_kind::file});
-          }};
-        auto started = scope.spawn(
-          byte_count{4_KiB}, [&] -> seastar::future<runtime::result<void>> {
-              co_await release.get_future();
-              finished = true;
-              co_return runtime::failure(first);
-          });
-        auto closing = scope.close();
-        auto overlap = co_await scope.close();
-        const bool pending = !closing.available();
-        release.set_value();
-        auto closed = co_await std::move(closing);
-        auto again = co_await scope.close();
-        BOOST_CHECK(started.has_value());
-        BOOST_CHECK(pending && cleaned_after_work);
-        BOOST_CHECK(!overlap.has_value());
-        BOOST_REQUIRE(!closed.has_value());
-        BOOST_REQUIRE(!again.has_value());
-        BOOST_CHECK(closed.error() == first);
-        BOOST_CHECK(again.error() == first);
-        const auto stats = scope.statistics().snapshot();
-        BOOST_CHECK_EQUAL(stats.operations.completed, 1U);
-        BOOST_CHECK_EQUAL(stats.failed, 1U);
-        BOOST_CHECK_EQUAL(stats.succeeded, 0U);
-        BOOST_CHECK_EQUAL(stats.durable, 0U);
-        BOOST_CHECK_EQUAL(budget.snapshot().tasks, 0U);
-    });
-}
-
-SEASTAR_TEST_CASE(storage_scope_parent_abort_wakes_accepted_work_once) {
-    co_await with_budget([](auto& manager) -> seastar::future<> {
-        workload_budget budget{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
-        seastar::abort_source parent;
-        seastar::promise<> wake;
-        unsigned wakes = 0, cleanups = 0;
-        bool finished = false, right_group = false;
-        operation_scope scope{
-          budget, [&] -> seastar::future<runtime::result<void>> {
-              ++cleanups;
-              right_group = seastar::current_scheduling_group()
-                            == budget.scheduling_group();
-              co_return runtime::result<void>{};
-          }};
-        const auto bound = scope.bind_shutdown(parent, [&] noexcept {
-            ++wakes;
-            wake.set_value();
-        });
-        const auto duplicate = scope.bind_shutdown(parent, [] {});
-        const auto started = scope.spawn(
-          byte_count{4_KiB}, [&] -> seastar::future<runtime::result<void>> {
-              co_await wake.get_future();
-              finished = true;
-              co_return runtime::result<void>{};
-          });
-        parent.request_abort();
-        parent.request_abort();
-        const bool admission_closed = scope.admission_closed();
-        const auto closed = co_await scope.close();
-        const auto repeated = co_await scope.close();
-        BOOST_CHECK(bound.has_value());
-        BOOST_CHECK(
-          !duplicate && duplicate.error().code() == errc::invalid_argument);
-        BOOST_CHECK(started.has_value());
-        BOOST_CHECK(admission_closed && finished && right_group);
-        BOOST_CHECK(closed.has_value() && repeated.has_value());
-        BOOST_CHECK_EQUAL(wakes, 1U);
-        BOOST_CHECK_EQUAL(cleanups, 1U);
-        BOOST_CHECK_EQUAL(budget.snapshot().tasks, 0U);
-    });
-}
-
-SEASTAR_TEST_CASE(storage_scope_handles_already_aborted_and_destroyed_parents) {
-    co_await with_budget([](auto& manager) -> seastar::future<> {
-        for (const bool already_aborted : {false, true}) {
-            workload_budget budget{
-              manager.acquire_workload(workload),
-              limits(),
-              bytes::testing::charge};
-            std::optional<seastar::abort_source> parent{std::in_place};
-            unsigned wakes = 0;
-            operation_scope scope{budget, {}};
-            if (already_aborted) parent->request_abort();
-            const auto bound = scope.bind_shutdown(
-              *parent, [&] noexcept { ++wakes; });
-            const bool initially_closed = scope.admission_closed();
-            parent.reset();
-            const auto closed = co_await scope.close();
-            BOOST_CHECK(bound.has_value());
-            BOOST_CHECK_EQUAL(initially_closed, already_aborted);
-            BOOST_CHECK(closed.has_value());
-            BOOST_CHECK_EQUAL(wakes, 1U);
-        }
-    });
-}
-
-SEASTAR_TEST_CASE(
-  storage_scope_native_live_frames_fit_admitted_control_memory) {
-#if defined(SEASTAR_HEAPPROF) && !defined(SEASTAR_DEFAULT_ALLOCATOR)
-    co_await with_budget([](auto& manager) -> seastar::future<> {
-        workload_budget budget{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
-        seastar::promise<> entered, release;
-        std::array<seastar::memory::allocation_site, 64> sites;
-        static_assert(sizeof(sites) <= maximum_contiguous_allocation_bytes);
-        std::size_t count = 0;
-        std::uint64_t live_bytes = 0, admitted_bytes = 0;
-        bool admitted = false;
-        {
-            seastar::memory::scoped_heap_profiling profiling{1};
-            operation_scope scope{budget, {}};
-            const auto accepted = scope.spawn(
-              byte_count{16_KiB},
-              [&] -> seastar::future<runtime::result<void>> {
-                  entered.set_value();
-                  co_await release.get_future();
-                  co_return runtime::result<void>{};
-              });
-            admitted = accepted.has_value();
-            if (admitted) {
-                co_await entered.get_future();
-                count = seastar::memory::sampled_memory_profile(
-                  sites.data(), sites.size());
-                for (std::size_t i = 0; i < count; ++i)
-                    live_bytes += sites[i].size;
-                admitted_bytes = budget.snapshot().bytes;
-                release.set_value();
-            }
-            static_cast<void>(co_await scope.close());
-        }
-        BOOST_CHECK(admitted);
-        BOOST_CHECK_LT(count, sites.size());
-        BOOST_CHECK_LE(live_bytes, admitted_bytes);
-        BOOST_CHECK_EQUAL(budget.snapshot().bytes, 0U);
-        BOOST_TEST_MESSAGE(
-          "live control bytes=" << live_bytes
-                                << " admitted bytes=" << admitted_bytes);
-    });
-#else
-    BOOST_TEST_MESSAGE(
-      "Live-frame accounting requires the native heap-profiling build.");
-#endif
-    co_return;
-}
-
 SEASTAR_TEST_CASE(storage_metrics_register_bounded_families_and_rollback_oom) {
     co_await with_budget([](auto& manager) -> seastar::future<> {
         workload_budget budget{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
-        storage_statistics statistics;
-        const std::array sources{metric_source{&statistics, &budget}};
-        storage_metrics metrics{sources, {}, {}};
+          manager.acquire_workload(workload), limits(), bytes::charge};
+        const std::array<const workload_budget*, 1> budgets{&budget};
+        storage_metrics metrics{budgets, {}};
 #if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
         bool reached_success = false, saw_failure = false;
         for (unsigned allocation = 0; allocation < 1024 && !reached_success;
@@ -412,27 +232,13 @@ SEASTAR_TEST_CASE(storage_metrics_register_bounded_families_and_rollback_oom) {
             if (!reached_success) {
                 BOOST_CHECK(!metrics.registered());
                 const auto& map = seastar::metrics::impl::get_value_map();
-                BOOST_CHECK(map.find("storage_active") == map.end());
+                BOOST_CHECK(map.find("storage_reserved_tasks") == map.end());
             }
         }
         BOOST_CHECK(reached_success && saw_failure);
 #else
         metrics.start();
 #endif
-        {
-            auto success = statistics.accept();
-            success.finish(storage_outcome::success);
-            auto failed = statistics.accept();
-            failed.finish(storage_outcome::error);
-            auto uncertain = statistics.accept();
-        }
-        statistics.observe_durable();
-        const auto snapshot = statistics.snapshot();
-        BOOST_CHECK_EQUAL(snapshot.operations.completed, 3U);
-        BOOST_CHECK_EQUAL(snapshot.succeeded, 1U);
-        BOOST_CHECK_EQUAL(snapshot.failed, 1U);
-        BOOST_CHECK_EQUAL(snapshot.uncertain, 1U);
-        BOOST_CHECK_EQUAL(snapshot.durable, 1U);
         const auto& map = seastar::metrics::impl::get_value_map();
         unsigned families = 0;
         for (const auto& [name, family] : map) {
@@ -444,9 +250,9 @@ SEASTAR_TEST_CASE(storage_metrics_register_bounded_families_and_rollback_oom) {
             for (const auto& value : family)
                 BOOST_CHECK_EQUAL(value.first.labels().size(), 1U);
         }
-        BOOST_CHECK_EQUAL(families, 11U);
+        BOOST_CHECK_EQUAL(families, 3U);
         metrics.stop();
-        BOOST_CHECK(map.find("storage_active") == map.end());
+        BOOST_CHECK(map.find("storage_reserved_tasks") == map.end());
         co_return;
     });
 }
@@ -462,10 +268,9 @@ SEASTAR_TEST_CASE(storage_metrics_read_the_placement_at_each_scrape) {
                          workload_budget budget{
                            manager.acquire_workload(workload),
                            limits(),
-                           bytes::testing::charge};
-                         storage_statistics statistics;
-                         const std::array sources{
-                           metric_source{&statistics, &budget}};
+                           bytes::charge};
+                         const std::array<const workload_budget*, 1> budgets{
+                           &budget};
                          local_append_statistics placed;
                          placed.portions = {1, 2};
                          placed.portion_bytes = {3, 4};
@@ -482,9 +287,11 @@ SEASTAR_TEST_CASE(storage_metrics_read_the_placement_at_each_scrape) {
                          placed.unsynced_files = 19;
                          std::uint64_t tail_reads = 20;
                          storage_metrics metrics{
-                           sources,
-                           [&placed]() noexcept { return placed; },
-                           [&tail_reads]() noexcept { return tail_reads; }};
+                           budgets,
+                           {.placement =
+                              [&placed]() noexcept { return placed; },
+                            .tail_reads =
+                              [&tail_reads]() noexcept { return tail_reads; }}};
                          metrics.start();
                          const auto& map
                            = seastar::metrics::impl::get_value_map();
@@ -548,7 +355,7 @@ SEASTAR_TEST_CASE(storage_metrics_read_the_placement_at_each_scrape) {
                                std::string_view{name.data(), name.size()}
                                  .starts_with("storage_"))
                                  ++families;
-                         BOOST_CHECK_EQUAL(families, 31U);
+                         BOOST_CHECK_EQUAL(families, 23U);
                          BOOST_CHECK_EQUAL(
                            value(metric_id::storage_tail_device_reads_total),
                            20U);
@@ -570,7 +377,7 @@ SEASTAR_TEST_CASE(
   storage_buffer_cost_covers_backing_and_alias_descriptor_ownership) {
     co_await with_budget([](auto& manager) -> seastar::future<> {
         workload_budget budget{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
+          manager.acquire_workload(workload), limits(), bytes::charge};
         std::optional<bytes::fragmented_buffer> output;
         std::optional<workload_reservation> output_charge;
         {
@@ -599,38 +406,6 @@ SEASTAR_TEST_CASE(
 }
 
 SEASTAR_TEST_CASE(
-  storage_scope_preserves_exception_identity_through_cleanup_failure) {
-    co_await with_budget([](auto& manager) -> seastar::future<> {
-        workload_budget budget{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
-        const auto first = std::make_exception_ptr(std::bad_alloc{});
-        operation_scope scope{
-          budget, [] -> seastar::future<runtime::result<void>> {
-              co_return runtime::failure(
-                runtime::operation_error{
-                  errc::io_failure, runtime::operation_kind::file});
-          }};
-        auto started = scope.spawn(
-          byte_count{4_KiB}, [first] -> seastar::future<runtime::result<void>> {
-              return seastar::make_exception_future<runtime::result<void>>(
-                first);
-          });
-        for (unsigned attempt = 0; attempt < 2; ++attempt) {
-            std::exception_ptr failure;
-            try {
-                static_cast<void>(co_await scope.close());
-            } catch (...) {
-                failure = std::current_exception();
-            }
-            BOOST_CHECK(failure == first);
-        }
-        BOOST_CHECK(started.has_value());
-        BOOST_CHECK_EQUAL(scope.statistics().snapshot().uncertain, 1U);
-        BOOST_CHECK_EQUAL(scope.statistics().snapshot().operations.active, 0U);
-    });
-}
-
-SEASTAR_TEST_CASE(
   storage_buffer_cost_errors_preserve_cause_without_reserving_units) {
     co_await with_budget([](auto& manager) -> seastar::future<> {
         struct cost_case {
@@ -640,16 +415,14 @@ SEASTAR_TEST_CASE(
         const std::array cases{
           cost_case{
             +[](byte_count request) noexcept {
-                return request.value() == 4096
-                         ? byte_count{4095}
-                         : bytes::testing::charge(request);
+                return request.value() == 4096 ? byte_count{4095}
+                                               : bytes::charge(request);
             },
             errc::invalid_argument},
           cost_case{
             +[](byte_count request) noexcept {
-                return request.value() == 4096
-                         ? byte_count{UINT64_MAX}
-                         : bytes::testing::charge(request);
+                return request.value() == 4096 ? byte_count{UINT64_MAX}
+                                               : bytes::charge(request);
             },
             errc::out_of_range}};
         const std::string payload(4096, 'a');
@@ -689,9 +462,9 @@ SEASTAR_TEST_CASE(
   storage_prepared_grants_preserve_budget_and_exclusive_ownership) {
     co_await with_budget([](auto& manager) -> seastar::future<> {
         workload_budget first{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
+          manager.acquire_workload(workload), limits(), bytes::charge};
         workload_budget second{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
+          manager.acquire_workload(workload), limits(), bytes::charge};
         auto held = first.try_reserve(byte_count{4_KiB});
         BOOST_REQUIRE(held.has_value());
         BOOST_CHECK(first.owns(*held));
@@ -720,9 +493,9 @@ SEASTAR_TEST_CASE(
 SEASTAR_TEST_CASE(storage_adopted_grants_keep_one_task_and_their_allowance) {
     co_await with_budget([](auto& manager) -> seastar::future<> {
         workload_budget first{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
+          manager.acquire_workload(workload), limits(), bytes::charge};
         workload_budget second{
-          manager.acquire_workload(workload), limits(), bytes::testing::charge};
+          manager.acquire_workload(workload), limits(), bytes::charge};
         {
             auto total = first.try_reserve(byte_count{4_KiB});
             BOOST_REQUIRE(total.has_value());

@@ -45,6 +45,12 @@ public:
         if (count_ == 0) return std::nullopt;
         return ring_[(first_ + count_ - 1) % ring_.size()];
     }
+    [[nodiscard]] bool
+    holds(const model::wal_incarnation_id& file) const noexcept {
+        for (std::uint32_t i = 0; i != count_; ++i)
+            if (ring_[(first_ + i) % ring_.size()] == file) return true;
+        return false;
+    }
     // Every file before the one `cutoff` names. That file is kept, and so is
     // the head.
     [[nodiscard]] std::uint32_t

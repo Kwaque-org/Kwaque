@@ -104,7 +104,9 @@ public:
     // Consumes source before the first await. Keep this verifier alive and
     // unmoved, one call at a time; every failure after entry closes it, and no
     // partial prefix is usable. Digest mode needs the caller's reservation for
-    // the native hash state; digest updates cannot roll back.
+    // the native hash state; digest updates cannot roll back. The block is
+    // checked as decode_segment_block() checks it, its records not decoded: one
+    // from another broker needs what that contract says first.
     [[nodiscard]] seastar::future<codec::result<void>> add_block(
       bytes::fragmented_buffer&& source,
       model::batch_decode_expectation expected,

@@ -179,13 +179,10 @@ struct decoded_segment_block final {
 // What check_segment_block() leaves of a block. It owns no bytes and proves
 // nothing about a buffer other than the one that was checked.
 struct checked_segment_block final {
-    storage::coverage coverage;
+    complete_block_descriptor descriptor;
     // From the block's first byte to its child's.
     byte_count child_offset;
     byte_count child_bytes;
-    segment_block_stamps stamps;
-    // As the owner wrote it: no record is walked to recompute it.
-    runtime::wall_time max_record_time;
     bool operator==(const checked_segment_block&) const noexcept = default;
 };
 
@@ -236,8 +233,8 @@ encode_segment_block(
   kwaque::bytes::allocation_charge_fn charge,
   codec::field_context context = {});
 
-// Validates one object, then admits/retains its exact immutable bytes and
-// advances without suspension. memory excludes the input's already reserved
+// check_segment_block(), then admits/retains the block's exact immutable bytes
+// and advances without suspension. memory excludes the input's already reserved
 // backing/metadata; keep the original backing reservation until all aliases
 // die. No partial descriptor/bytes escape.
 [[nodiscard]] seastar::future<codec::result<decoded_segment_block>>
@@ -249,11 +246,16 @@ decode_segment_block(
   codec::field_context context = {},
   codec::input_boundary boundary = codec::input_boundary::open);
 
-// Checks one block where it lies, for bytes read back below a boundary their
-// segment's owner pinned. No record is walked and nothing is decompressed,
-// so this is not what decodes bytes whose history is unknown:
-// decode_segment_block() is. The same borrow, reservation and transaction
-// contract as decode_segment_block(), with nothing retained.
+// Checks one block where it lies, as the shard that wrote it reads it back: by
+// the checksums of the block and of its child, by its placement, and by its
+// child's fixed facts against those it states
+// (model::check_assigned_batch()). No record is walked and nothing is
+// decompressed, so this, and decode_segment_block() with it, proves what was
+// written and never that the records hold: a block from another broker also
+// has its child (segment_block::child()) go through
+// validate_encoded_assigned_batch() before anything of it is kept. The same
+// borrow, reservation and transaction contract as decode_segment_block(), with
+// nothing retained.
 [[nodiscard]] seastar::future<codec::result<checked_segment_block>>
 check_segment_block(
   kwaque::bytes::fragmented_buffer_parser& input,

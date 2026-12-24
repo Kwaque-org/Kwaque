@@ -1,16 +1,20 @@
 #pragma once
 
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
 #include "src/storage/checkpoint.h"
 #include "src/storage/local_bundle.h"
+#include "src/storage/local_spares.h"
 #include "src/storage/recovery_inventory.h"
 #include "src/storage/recovery_publication.h"
 #include "src/storage/recovery_successor.h"
+#include "src/storage/retained_wal.h"
 #include "src/storage/retry_lookup.h"
 #include "src/storage/retry_summary.h"
+#include "src/storage/storage_scan.h"
 #include "src/storage/tests/checkpoint_coverage_oracle.h"
 #include "src/storage/tests/local_append_contract.h"
+#include "src/storage/tests/local_store_contract.h"
+#include "src/storage/wal_reclaimer.h"
 
 #include <seastar/core/coroutine.hh>
 
@@ -20,6 +24,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <utility>
 #include <vector>
@@ -54,22 +59,57 @@ inline segment_writer_config segment_configuration(std::uint64_t retry) {
     config.admission.working_bytes = byte_count{1_MiB};
     return config;
 }
-// The charge model of a build without the native allocator rounds a window
-// of 128 KiB up past what one allocation may be: such a build reads windows
-// of half that.
+// Each scan reads windows of the read window the fitting gives this build
+// (store_contract::chargeable_window()).
 inline recovery_merge_limits merge_limits() {
-    scan_reader_limits reader{};
-    if (!bytes::testing::native_charge_profile)
-        reader.window_bytes = byte_count{64_KiB};
+    const scan_reader_limits windows{
+      .window_bytes = store_contract::chargeable_window()};
     return {
-      {store_contract::limits(), reader, byte_count{4_MiB}, byte_count{64_KiB}},
-      {store_contract::limits(), reader, byte_count{4_MiB}, byte_count{64_KiB}},
+      {store_contract::limits(),
+       windows,
+       byte_count{4_MiB},
+       byte_count{64_KiB}},
+      {store_contract::limits(),
+       windows,
+       byte_count{4_MiB},
+       byte_count{64_KiB}},
       2,
       16,
       8,
       byte_count{storage::detail::recovery_write_bytes},
       2048,
       byte_count{1_MiB}};
+}
+// What a restart does with the WAL's names, in one step: finds them under
+// `control`, and retires those `chain` does not hold, with no spare kept.
+template<typename Backend, typename Owner, typename Driver>
+seastar::future<wal_reopen_outcome> names_retired(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const local_control_owner<Backend, Owner>& control,
+  const retained_wal& chain,
+  workload_budget& budget,
+  codec::cooperative_work& work,
+  Driver drive) {
+    std::optional<model::wal_incarnation_id> reading;
+    const auto found = take(
+      co_await drive.lifecycle(find_wal_names(
+        files,
+        owner,
+        spec,
+        0,
+        take(control.snapshot()).fields,
+        budget,
+        merge_limits().wal,
+        work,
+        reading)));
+    require(found.other == 0, "a WAL's directories hold more than its files");
+    local_spares<Backend, model::wal_incarnation_id> none_kept{
+      files, spec, 0, 0};
+    co_return take(
+      co_await drive.lifecycle(retire_wal_names(
+        files, owner, spec, 0, control, chain, found, work, none_kept, {})));
 }
 struct chain_link final {
     model::wal_incarnation_id incarnation;
@@ -171,6 +211,7 @@ seastar::future<> recovered_successor(
           files,
           owner,
           std::span<const local_device_spec>{specs},
+          0,
           budget,
           store_contract::limits(),
           work)))
@@ -236,6 +277,7 @@ seastar::future<> recovered_successor(
             decided,
             budget,
             store_contract::limits(),
+            merge_limits().segment,
             work)));
         const auto& targets = found.targets;
         require(
@@ -311,7 +353,11 @@ seastar::future<> recovered_successor(
         ids = take(allocator_type::make(*control, budget, 4));
         const auto config = wal_writer_contract::configuration();
         auto refused = writer_type::make(
-          *control, *ids, budget, config, wal_start_intent::known_unactivated);
+          *control,
+          *ids,
+          budget,
+          store_contract::zeros_lent(config, budget),
+          wal_start_intent::known_unactivated);
         require(
           !refused && refused.error().code() == errc::wrong_context,
           "a recovered head was bootstrapped over");
@@ -324,7 +370,7 @@ seastar::future<> recovered_successor(
                 *control,
                 *ids,
                 budget,
-                config,
+                store_contract::zeros_lent(config, budget),
                 wal_start_intent::recovered_head));
             auto bootstrap = co_await drive.lifecycle(attempt->bootstrap(work));
             require(
@@ -361,7 +407,11 @@ seastar::future<> recovered_successor(
           "a refused activation changed the control");
         writer = take(
           writer_type::make(
-            *control, *ids, budget, config, wal_start_intent::recovered_head));
+            *control,
+            *ids,
+            budget,
+            store_contract::zeros_lent(config, budget),
+            wal_start_intent::recovered_head));
         {
             auto unplanned = take(recovery_planner::make(targets, budget));
             auto refused_plan = co_await drive.lifecycle(
@@ -455,7 +505,7 @@ seastar::future<> recovered_successor(
               pinned(6, before[0].begin)};
             auto full = small->restore_pinned(four);
             require(
-              !full && full.error().code() == errc::resource_exhausted
+              !full && store_contract::refused_at(full.error(), 3)
                 && take(small->obligations(count)).obligations == 0,
               "obligations without room were partly restored");
             take(small->restore_pinned(std::span{four}.first(2)));
@@ -606,7 +656,7 @@ seastar::future<> recovered_successor(
             described(2),
             append_contract::segment_origin(),
             budget,
-            latched_config(47)));
+            store_contract::zeros_lent(latched_config(47), budget)));
         take(co_await drive.lifecycle(fresh->create_new(work)));
         const auto target = take(append->attach(*fresh));
         auto outcome = co_await append_contract::settle(
@@ -1263,11 +1313,13 @@ seastar::future<> recovered_successor(
             seastar::chunked_vector<local_checkpoint_entry> discards;
             discards.push_back(loaded->entries[0]);
             const std::array known{record};
+            std::optional<segment_context> reading;
             const auto resumed = take(
-              resume_from_checkpoint(discards, found, known));
-            const auto undecided = resume_from_checkpoint(discards, found, {});
+              resume_from_checkpoint(discards, found, known, reading));
+            const auto undecided = resume_from_checkpoint(
+              discards, found, {}, reading);
             const auto unknown = resume_from_checkpoint(
-              loaded->entries, found, known);
+              loaded->entries, found, known, reading);
             require(
               resumed.discards == 1 && resumed.raised == 0
                 && resumed.superseded == 0 && !undecided
@@ -1285,9 +1337,11 @@ seastar::future<> recovered_successor(
                 && take(
                   co_await drive.lifecycle(files.exists(bundle_path(*head3)))),
               "a reopen did not remove exactly the unreferenced bundles");
-            const auto below = take(
-              co_await drive.lifecycle(
-                remove_wal_below(files, owner, spec, 0, *control, work)));
+            // The chain is its head: the rest lies below the cutoff.
+            retained_wal held;
+            take(held.extend(head->incarnation));
+            const auto below = co_await names_retired(
+              files, owner, spec, *control, held, budget, work, drive);
             require(
               below.removed == 0 && below.kept == 1
                 && take(
@@ -1303,6 +1357,7 @@ seastar::future<> recovered_successor(
                     files,
                     owner,
                     std::span<const local_device_spec>{specs},
+                    0,
                     budget,
                     store_contract::limits(),
                     work));
@@ -1315,9 +1370,8 @@ seastar::future<> recovered_successor(
             require(
               co_await inspected() == clean,
               "a WAL name below the cutoff changed what a restart finds");
-            const auto undone = take(
-              co_await drive.lifecycle(
-                remove_wal_below(files, owner, spec, 0, *control, work)));
+            const auto undone = co_await names_retired(
+              files, owner, spec, *control, held, budget, work, drive);
             require(
               undone.removed == 1 && undone.kept == 1
                 && !take(co_await drive.lifecycle(files.exists(old_path)))
@@ -1325,6 +1379,34 @@ seastar::future<> recovered_successor(
                   co_await drive.lifecycle(files.exists(
                     append_contract::wal_path(spec, head->incarnation)))),
               "a WAL name below the cutoff survived a reopen");
+            // More names than a reopen keeps at once all go too.
+            const auto slash = old_path.value().rfind('/');
+            for (std::uint32_t number = 0; number <= maximum_wal_names;
+                 ++number)
+                co_await store_contract::write_bytes(
+                  files,
+                  take(
+                    runtime::file_path::make(
+                      old_path.value().substr(0, slash + 1)
+                      + take(local_temporary_name(
+                               take(
+                                 runtime::file_name::make(
+                                   old_path.value().substr(slash + 1))),
+                               take(
+                                 local_publication_generation::make(
+                                   1 + number / 64)),
+                               static_cast<std::uint8_t>(number % 64)))
+                          .value())),
+                  "x",
+                  drive);
+            const auto many = co_await names_retired(
+              files, owner, spec, *control, held, budget, work, drive);
+            const auto after = co_await names_retired(
+              files, owner, spec, *control, held, budget, work, drive);
+            require(
+              many.temporaries == maximum_wal_names + 1 && many.kept == 1
+                && after.temporaries == 0 && after.kept == 1,
+              "a reopen left some of the WAL's names behind");
             // A table continues only from the head it was loaded under.
             auto restored = take(
               checkpoint_pins::make(budget, checkpoint_pin_limits{}));
@@ -1522,6 +1604,7 @@ seastar::future<> repeated_restarts(
               files,
               owner,
               std::span<const local_device_spec>{specs},
+              0,
               budget,
               store_contract::limits(),
               work)))
@@ -1577,6 +1660,7 @@ seastar::future<> repeated_restarts(
                 decided,
                 budget,
                 store_contract::limits(),
+                merge_limits().segment,
                 work)));
             const auto& targets = found.targets;
             require(
@@ -1880,10 +1964,7 @@ seastar::future<bool> checkpoint_crash(
                 && !seen.uncovered(
                   shard, *cutoff, loaded->entries, publications),
               "a crash left a PREPARE below the cutoff that nothing covers");
-            const auto below = take(
-              co_await drive.lifecycle(
-                remove_wal_below(files, owner, spec, 0, *control, work)));
-            std::uint32_t chain = 0;
+            std::vector<model::wal_incarnation_id> chain;
             const auto walked = take(
               co_await drive.lifecycle(walk_local_wal_chain(
                 files,
@@ -1896,18 +1977,27 @@ seastar::future<bool> checkpoint_crash(
                 budget,
                 store_contract::limits(),
                 work,
-                [&chain](const local_wal_chain_entry&) {
-                    ++chain;
+                [&chain](const local_wal_chain_entry& entry) {
+                    chain.push_back(
+                      std::get<local_wal_descriptor>(
+                        entry.record.value.payload())
+                        .incarnation);
                     return seastar::make_ready_future<runtime::result<bool>>(
                       true);
                 })));
-            const auto none = take(
-              co_await drive.lifecycle(
-                remove_wal_below(files, owner, spec, 0, *control, work)));
+            // Walked back from the head.
+            retained_wal held;
+            for (const auto& file : std::views::reverse(chain))
+                take(held.extend(file));
+            const auto below = co_await names_retired(
+              files, owner, spec, *control, held, budget, work, drive);
+            const auto none = co_await names_retired(
+              files, owner, spec, *control, held, budget, work, drive);
             require(
-              walked.complete && chain != 0 && below.kept >= chain
+              walked.complete && !chain.empty() && below.kept == chain.size()
                 && none.removed == 0 && none.kept == below.kept,
-              "the WAL at or above the cutoff is not whole after a crash");
+              "the WAL at or above the cutoff is not whole after a crash, or "
+              "holds a file its chain does not");
             // At most the replaced bundle, whose removal the crash undid,
             // and one whose head never became durable.
             const auto stale = take(
@@ -2283,13 +2373,15 @@ seastar::future<> checkpoint_regressions(
                 std::span<const recovery_decision_record>{},
                 budget,
                 store_contract::limits(),
+                merge_limits().segment,
                 work)));
             require(
               found.targets.size() == 1 && !found.targets[0].pin,
               "an active publication pinned a boundary of its own");
             if (resume) {
+                std::optional<segment_context> reading;
                 const auto resumed = take(
-                  resume_from_checkpoint(loaded->entries, found, {}));
+                  resume_from_checkpoint(loaded->entries, found, {}, reading));
                 require(
                   resumed.raised == 1 && resumed.superseded == 0
                     && found.targets[0].pin
@@ -2536,7 +2628,8 @@ seastar::future<> retained_wal_synced(
        .retained_files = 2,
        .pressure = &reports,
        .control_budget = &reserve,
-       .hold = hold},
+       .hold = hold,
+       .zeros_ahead = false},
       [&](
         auto& append,
         auto& writer,
@@ -2624,7 +2717,9 @@ seastar::future<> checkpoint_after_sync(
       budget,
       drive,
       timer,
-      {.control_budget = &reserve, .hold = byte_count{64_KiB}},
+      {.control_budget = &reserve,
+       .hold = byte_count{64_KiB},
+       .zeros_ahead = false},
       [&](
         auto& append,
         auto& writer,
@@ -2707,6 +2802,15 @@ seastar::future<> retained_wal_pressure(
     const std::array specs{spec};
     const auto candidate = append_contract::context(9);
     std::vector<local_retention_pressure> reports;
+    // The refusals told, and the ends of the pressure.
+    const auto refused = [&reports] {
+        return std::ranges::count_if(
+          reports, [](const auto& report) { return !report.cleared; });
+    };
+    const auto cleared = [&reports] {
+        return std::ranges::count_if(
+          reports, [](const auto& report) { return report.cleared; });
+    };
     co_await append_contract::with_local_append<Clock>(
       files,
       owner,
@@ -2795,7 +2899,7 @@ seastar::future<> retained_wal_pressure(
                 detail::retention_refused(second_refusal, 2, 2),
                 "the retained limit refused only once");
               require(
-                reports.size() == 2 && append.retention_pressure()
+                refused() == 2 && cleared() == 0 && append.retention_pressure()
                   && !append.failure().failed() && !append.storage_failure()
                   && !writer.failure().failed()
                   && writer.statistics().rotations == 1
@@ -2819,7 +2923,8 @@ seastar::future<> retained_wal_pressure(
               const auto relieved = take(
                 co_await drive.lifecycle(checkpoint->request()));
               require(
-                reports.size() == 2 && !append.retention_pressure()
+                refused() == 2 && cleared() == 1 && reports.back().cleared
+                  && !append.retention_pressure()
                   && writer.statistics().rotations == 2 && !co_await held_here()
                   && relieved.wal_owed == 0
                   && relieved.end == writer.progress()->durable
@@ -2836,7 +2941,7 @@ seastar::future<> retained_wal_pressure(
                   const auto held_back = co_await settled(108);
                   require(
                     detail::retention_refused(held_back, 2, 2)
-                      && hold.from() == relieved.end && reports.size() == 3
+                      && hold.from() == relieved.end && refused() == 3
                       && !reports.back().segment && !reports.back().first
                       && !reports.back().reclaim && reports.back().retained == 2
                       && checkpoint->end() == relieved.end,
@@ -2854,7 +2959,7 @@ seastar::future<> retained_wal_pressure(
                     std::move(waiting.result));
                   require(
                     accepted.accepted() && detail::retention_refused(last, 2, 2)
-                      && reports.size() == 4 && !reports.back().segment
+                      && refused() == 4 && !reports.back().segment
                       && !append.failure().failed()
                       && (asked
                             ? !reports.back().reclaim
@@ -2868,8 +2973,8 @@ seastar::future<> retained_wal_pressure(
                   const auto unreclaimed = co_await settled(108);
                   require(
                     detail::retention_refused(unreclaimed, 2, 2)
-                      && reports.size() == 5 && !reports.back().segment
-                      && reports.back().reclaim
+                      && refused() == 5 && cleared() == 1
+                      && !reports.back().segment && reports.back().reclaim
                       && reports.back().reclaim->code() == errc::closed
                       && !append.failure().failed(),
                     "a refusal with nobody to reclaim the WAL did not say "

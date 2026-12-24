@@ -1,3 +1,4 @@
+#include "src/bytes/allocation_profile.h"
 #include "src/storage/tests/footer_test_support.h"
 
 #include <seastar/util/alloc_failure_injector.hh>
@@ -55,7 +56,7 @@ TEST(FooterFormatTest, IndependentGoldenAndEvidenceBackedEncoding) {
     EXPECT_EQ(flat(output->bytes()), literal);
     // Packed into one owner only when the prefix and padding staging covers
     // the whole envelope.
-    if (bytes::testing::native_charge_profile)
+    if (bytes::native_charge_profile)
         EXPECT_EQ(
           output->bytes().fragment_count(),
           charge(byte_count{literal.size()})

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer.h"
 #include "src/model/batch.h"
 #include "src/model/batch_builder.h"
@@ -51,7 +52,7 @@ inline model::range_logical_offset offset(std::uint64_t value) {
 }
 inline segment_run_limits run_limits() {
     return {
-      .charge = bytes::testing::charge,
+      .charge = bytes::charge,
       .run_bytes = byte_count{1_MiB},
       .working_bytes = byte_count{64_KiB},
       .metadata_bytes = byte_count{16_KiB}};
@@ -113,7 +114,7 @@ inline seastar::future<encoded_assigned_batch> dense_child(
                            segment.generation())
                            .value();
     auto builder = model::batch_builder::make(
-                     identity, binding, work.policy(), bytes::testing::charge)
+                     identity, binding, work.policy(), bytes::charge)
                      .value();
     for (std::uint32_t i = 0; i < records; ++i)
         (co_await builder.add(
@@ -133,7 +134,7 @@ inline seastar::future<encoded_assigned_batch> dense_child(
                  compression::codec_id::none,
                  work,
                  room,
-                 bytes::testing::charge))
+                 bytes::charge))
       .value();
 }
 
@@ -179,7 +180,7 @@ seal_batches(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(output.writer->create_new(work)));
@@ -1617,7 +1618,7 @@ seastar::future<> fed_tail(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     std::unique_ptr<segment_runs> runs, device;
     runtime::first_failure failed;
     try {
@@ -1947,7 +1948,7 @@ seastar::future<> packed_reads(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     std::unique_ptr<segment_runs> runs, cold, parted;
     runtime::first_failure failed;
     try {
@@ -2163,7 +2164,7 @@ seastar::future<> sealed_tail(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     std::unique_ptr<segment_runs> runs, fresh;
     // A reader's pin taken before the seal, for the sessions opened after.
     std::optional<segment_data_view> pinned;
@@ -2428,7 +2429,7 @@ seastar::future<> moved_sessions(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     sparse_index_residency residency{1};
     sparse_index_rebuild_limit rebuilds;
     std::unique_ptr<segment_runs> runs, fresh, apart;
@@ -2977,7 +2978,7 @@ seastar::future<> empty_reads(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     std::unique_ptr<segment_runs> runs;
     runtime::first_failure failed;
     try {
@@ -3719,7 +3720,7 @@ open_tail(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(made->writer->create_new(work)));
@@ -4531,7 +4532,7 @@ seastar::future<> woken_tail(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     struct made_group final {
         std::vector<segment_block_layout> blocks;
         runtime::file_position begin;
@@ -4888,7 +4889,8 @@ seastar::future<> held_reads(
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation::bootstrap(
       files, owner, spec, resources, work, drive);
-    auto config = segments::configuration();
+    // With no zeros ahead, the file ends with what its blocks wrote.
+    auto config = segments::whole_bound();
     config.admission.working_bytes = byte_count{1_MiB};
     config.admission.maximum_blocks = 16;
     const auto described = segments::descriptor();
@@ -4918,7 +4920,7 @@ seastar::future<> held_reads(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     std::unique_ptr<segment_runs> fed, plain;
     // What each of the two runs is told; the writer's observer refers to
     // them until its close.

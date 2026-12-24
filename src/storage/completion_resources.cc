@@ -25,6 +25,19 @@ runtime::result<void> completion_resource_limits::validate() const noexcept {
     return {};
 }
 
+runtime::result<byte_count> completion_resources::largest_charge(
+  const workload_budget& budget, const completion_resource_limits& limits) {
+    if (auto valid = limits.validate(); !valid)
+        return runtime::failure(valid.error());
+    const auto cost = runtime::file_geometry::allocation_limit().checked_add(
+      limits.execution_bytes);
+    if (!cost)
+        return runtime::failure(
+          runtime::operation_error{
+            errc::out_of_range, runtime::operation_kind::resource});
+    return budget.reservation_charge(*cost);
+}
+
 runtime::result<completion_resources> completion_resources::make(
   workload_budget& budget,
   runtime::file& file,
@@ -37,9 +50,9 @@ runtime::result<completion_resources> completion_resources::make(
       geometry->memory_alignment().value(), sizeof(void*));
     const auto size = (limits.scratch_bytes.value() + alignment - 1U)
                       & ~(alignment - 1U);
-    const auto scratch_charge = budget.allocation_charge(byte_count{size});
-    if (!scratch_charge) return runtime::failure(scratch_charge.error());
-    const auto cost = scratch_charge->checked_add(limits.execution_bytes);
+    const auto served = budget.allocation_charge(byte_count{size});
+    if (!served) return runtime::failure(served.error());
+    const auto cost = served->checked_add(limits.execution_bytes);
     if (!cost)
         return runtime::failure(
           runtime::operation_error{

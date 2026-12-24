@@ -255,6 +255,9 @@ void wrapper_operation(std::string_view name) {
     auto child
       = large_child(compressed, work, observation::residual).get().value();
     const auto facts = child.info();
+    // What a read back gives: the child's facts, its digest carried.
+    auto read_back = facts;
+    read_back.verification = model::batch_fingerprint_verification::carried;
     const auto a = alignment_bytes(name);
     const auto wc = wal_expected(a, a == 512 ? 65536 : 512);
     const auto bc = block_expected(0x30, 1, a, 0, a);
@@ -334,7 +337,7 @@ void wrapper_operation(std::string_view name) {
         };
         const auto result = encode ? read() : measure(name, size, held, read);
         require(
-          result && result->value.batch().info() == facts
+          result && result->value.batch().info() == read_back
             && result->value.batch().bytes().size() == child_size,
           "WAL decode changed child");
     } else {
@@ -343,7 +346,7 @@ void wrapper_operation(std::string_view name) {
         };
         const auto result = encode ? read() : measure(name, size, held, read);
         require(
-          result && result->value.descriptor().batch() == facts,
+          result && result->value.descriptor().batch() == read_back,
           "block decode changed child");
     }
     require(input.at_end(), "wrapper decoder did not consume exact bytes");

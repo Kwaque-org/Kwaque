@@ -1,8 +1,10 @@
 #pragma once
 
+#include "src/base/fixed_text.h"
 #include "src/base/units.h"
 #include "src/codec/cooperative.h"
 #include "src/runtime/file.h"
+#include "src/runtime/file_error.h"
 #include "src/runtime/first_failure.h"
 #include "src/storage/local_types.h"
 
@@ -23,6 +25,16 @@
 
 namespace kwaque::storage {
 
+// The broker's lock file in each device root, held for as long as a process
+// uses the device. It stays once a store was opened there, so a device with no
+// room left can be locked again.
+inline constexpr std::string_view local_pid_file_name{"kwaque.pid"};
+// The broker's direct I/O probe file in each device root: made under the
+// device's lock at every start and removed when the lock is released, so a
+// crash can leave it. A root holding it is what it would be without it.
+inline constexpr std::string_view local_deployment_probe_name{
+  ".kwaque-direct-io-probe"};
+
 enum class local_segment_file : std::uint8_t { descriptor, data, published };
 enum class local_sequence_file : std::uint8_t {
     checkpoint,
@@ -40,6 +52,10 @@ struct local_segment_name final {
     model::segment_generation generation;
     bool operator==(const local_segment_name&) const = default;
 };
+// A segment as its directory is named on its device, made without allocating,
+// so that a fatal line can name it too.
+using local_segment_text = fixed_text<32 + 1 + 16>;
+[[nodiscard]] local_segment_text to_text(local_segment_name) noexcept;
 
 // Names are layout only. They do not prove device ownership, allocation,
 // publication, or eligibility for recovery/deletion.
@@ -140,6 +156,15 @@ namespace detail {
 inline runtime::operation_error path_error(errc code) noexcept {
     return runtime::operation_error{code, runtime::operation_kind::file};
 }
+// The refusal of what is past a fixed bound: of the kind a budget's own refusal
+// is, since no repeat frees either, where an allocation that failed is not.
+inline runtime::operation_error bound_error(std::uint64_t limit) noexcept {
+    runtime::operation_error refused{
+      errc::resource_exhausted, runtime::operation_kind::resource};
+    static_cast<void>(
+      refused.add_context(runtime::operation_context_key::limit, limit));
+    return refused;
+}
 // The code of an exception from a family an operation expects; nothing for any
 // other, which leaves as itself.
 inline std::optional<runtime::operation_error>
@@ -165,6 +190,14 @@ recognized(const std::exception_ptr& kept) noexcept {
     } catch (...) {
         return std::nullopt;
     }
+}
+// A kept first failure as an error: its error, or its exception's code when
+// the exception is of a family an operation expects; nothing for any other.
+inline std::optional<runtime::operation_error>
+recognized(const runtime::first_failure& kept) noexcept {
+    if (const auto& error = kept.error()) return *error;
+    if (kept.exception()) return recognized(kept.exception());
+    return std::nullopt;
 }
 // Inside a handler: the code of the exception it handles when its family is
 // recognized. Any other leaves as itself.

@@ -5,6 +5,7 @@
 #include "src/storage/local_generation.h"
 #include "src/storage/tests/local_installation_contract.h"
 #include "src/storage/tests/local_metadata_fixture_cases.h"
+#include "src/storage/tests/local_store_walks.h"
 
 namespace kwaque::storage::testing::reader_contract {
 using installation_contract::buffer_async;
@@ -797,14 +798,8 @@ seastar::future<> wal_alignment(
         co_await write_bytes(
           files, take(paths.control(0)), control_wire, drive);
         auto report = take(
-          co_await drive.lifecycle(inspect_local_store(
-            files,
-            owner,
-            spec,
-            {local_store_intent::must_exist, false},
-            budget,
-            limits(),
-            work)));
+          co_await drive.lifecycle(
+            inspect_local_store(files, owner, spec, budget, limits(), work)));
         require(
           report.state == local_store_state::existing,
           "startup used metadata alignment for WAL headers");
@@ -1132,10 +1127,11 @@ seastar::future<> cold_resolution(
           files,
           owner,
           specs,
-          {local_store_intent::create_or_resume, false},
+          {local_store_intent::create_or_resume},
           budget,
           limits(),
-          work));
+          work,
+          storage::testing::local_walks_here{}));
         take(created.failure.outcome());
     }
     auto absent = co_await drive.lifecycle(resolve_local_segment(

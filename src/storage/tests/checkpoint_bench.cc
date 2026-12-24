@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/resource/resource_registry.h"
 #include "src/runtime/first_failure.h"
 #include "src/runtime/production/clocks.h"
@@ -8,6 +8,7 @@
 #include "src/storage/checkpoint.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_paths.h"
+#include "src/storage/local_spares.h"
 #include "src/storage/recovery_inventory.h"
 #include "src/storage/recovery_publication.h"
 #include "src/storage/recovery_successor.h"
@@ -19,6 +20,7 @@
 #include "src/storage/tests/segment_test_support.h"
 #include "src/storage/tests/segment_writer_contract.h"
 #include "src/storage/tests/wal_writer_contract.h"
+#include "src/storage/wal_reclaimer.h"
 
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/reactor.hh>
@@ -41,7 +43,7 @@
 
 namespace kwaque::storage::testing::checkpoint_bench_support {
 namespace {
-using bytes::testing::charge;
+using bytes::charge;
 using local_storage_bench_support::file_kind;
 using local_storage_bench_support::file_system;
 using local_storage_bench_support::io_sample;
@@ -169,7 +171,11 @@ seastar::future<> open_stack(
     wal.retained_files = selected.retained_files;
     s.writer = take(
       wal_type::make(
-        *s.control, *s.ids, writing, wal, wal_start_intent::known_unactivated));
+        *s.control,
+        *s.ids,
+        writing,
+        store_contract::zeros_lent(wal, writing),
+        wal_start_intent::known_unactivated));
     take(
       co_await seastar::with_scheduling_group(
         writing.scheduling_group(),
@@ -181,7 +187,7 @@ seastar::future<> open_stack(
     take(s.commit->template start<clock>(timer));
     take(validate_segment_handles(
       writing,
-      segment_writer_contract::configuration(),
+      segment_writer_contract::whole_bound(),
       {.segments = selected.segments, .reserved = other_handles}));
     local_append_config placed;
     placed.maximum_segments = selected.segments;
@@ -200,13 +206,14 @@ seastar::future<> open_stack(
         placed,
         {},
         [&s](const local_retention_pressure& report) noexcept {
-            if (s.refused.size() != s.refused.capacity())
+            // Refusals only: a pressure's end is told once after them.
+            if (!report.cleared && s.refused.size() != s.refused.capacity())
                 s.refused.push_back(report);
         }));
     const auto handles_before = writing.snapshot().handles;
     s.segments.reserve(selected.segments);
     for (std::uint32_t f = 0; f < selected.segments; ++f) {
-        auto config = segment_writer_contract::configuration();
+        auto config = segment_writer_contract::whole_bound();
         config.retry_object = local_object_sequence::make(45 + f).value();
         config.policy = work.policy();
         config.admission.working_bytes = byte_count{1_MiB};
@@ -221,7 +228,7 @@ seastar::future<> open_stack(
             store.inputs[f].descriptor,
             store.inputs[f].history.logical_origin,
             writing,
-            config)));
+            store_contract::zeros_lent(config, writing))));
         auto& created = *s.segments.back();
         take(
           co_await seastar::with_scheduling_group(
@@ -231,7 +238,7 @@ seastar::future<> open_stack(
     require(
       writing.snapshot().handles - handles_before
         == std::uint64_t{selected.segments}
-             * segment_writer_handles(segment_writer_contract::configuration()),
+             * segment_writer_handles(segment_writer_contract::whole_bound()),
       "open segments do not hold the handle credits the start check counts");
     s.targets.reserve(selected.segments);
     for (auto& segment : s.segments)
@@ -390,23 +397,16 @@ std::uint64_t percentile(const std::vector<std::uint64_t>& sorted, unsigned p) {
     return sorted[std::max<std::size_t>(rank, 1) - 1];
 }
 
-byte_count admissible_window() {
-    auto window = maximum_contiguous_allocation_bytes;
-    while (charge(byte_count{window}).value()
-           > maximum_contiguous_allocation_bytes)
-        window -= 4_KiB;
-    return byte_count{window};
-}
 recovery_merge_limits merge_limits() {
     recovery_merge_limits limits;
     limits.wal.metadata = store_contract::limits();
     limits.segment.metadata = store_contract::limits();
-    limits.wal.reader.window_bytes = admissible_window();
-    limits.segment.reader.window_bytes = admissible_window();
+    limits.wal.reader.window_bytes = store_contract::chargeable_window();
+    limits.segment.reader.window_bytes = store_contract::chargeable_window();
     return limits;
 }
 segment_writer_config publication_configuration() {
-    auto config = segment_writer_contract::configuration();
+    auto config = segment_writer_contract::whole_bound();
     config.admission.working_bytes = byte_count{1_MiB};
     return config;
 }
@@ -480,6 +480,7 @@ seastar::future<> run_restart(
         files,
         owner,
         std::span<const local_device_spec>{specs},
+        0,
         budget,
         store_contract::limits(),
         work));
@@ -490,6 +491,18 @@ seastar::future<> run_restart(
       co_await control_type::open(
         files, owner, spec, 0, true, budget, store_contract::limits(), work));
     const auto fields = take(owners.control->snapshot()).fields;
+    std::optional<model::wal_incarnation_id> reading;
+    const auto names = take(
+      co_await find_wal_names(
+        files,
+        owner,
+        spec,
+        0,
+        fields,
+        budget,
+        merge_limits().wal,
+        work,
+        reading));
     auto loaded = take(
       co_await load_checkpoint(
         files, owner, spec, 0, fields, budget, store_contract::limits(), work));
@@ -527,10 +540,12 @@ seastar::future<> run_restart(
         decided,
         budget,
         store_contract::limits(),
+        merge_limits().segment,
         work));
+    std::optional<segment_context> failed_on;
     if (loaded)
-        out.raised = take(
-                       resume_from_checkpoint(loaded->entries, found, decided))
+        out.raised = take(resume_from_checkpoint(
+                            loaded->entries, found, decided, failed_on))
                        .raised;
     auto planner = take(recovery_planner::make(found.targets, budget));
     recovery_tails tails;
@@ -556,10 +571,21 @@ seastar::future<> run_restart(
     // Only a plan that is ready removes anything: one that stops must find
     // the store as the crash left it.
     if (out.checkpointed) {
-        const auto below = take(
-          co_await remove_wal_below(
-            files, owner, spec, 0, *owners.control, work));
-        out.removed = below.removed;
+        local_spares<file_system, model::wal_incarnation_id> none_kept{
+          files, spec, 0, 0};
+        out.removed = take(
+                        co_await retire_wal_names(
+                          files,
+                          owner,
+                          spec,
+                          0,
+                          *owners.control,
+                          planner.wal().chain,
+                          names,
+                          work,
+                          none_kept,
+                          {}))
+                        .removed;
         static_cast<void>(take(
           co_await remove_stale_checkpoints(
             files, owner, spec, 0, *owners.control, work)));
@@ -676,7 +702,7 @@ private:
              other_handles + segment_creation_handles
              + owners
                  * segment_writer_handles(
-                   segment_writer_contract::configuration()))},
+                   segment_writer_contract::whole_bound()))},
           charge};
         workload_budget reserve{
           manager.acquire_workload(resource::workload_class::metadata),

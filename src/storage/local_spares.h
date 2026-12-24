@@ -9,6 +9,7 @@
 #include "src/runtime/shard_affinity.h"
 #include "src/storage/device_latch.h"
 #include "src/storage/local_paths.h"
+#include "src/storage/local_publication.h"
 #include "src/storage/local_store_bootstrap.h"
 #include "src/storage/local_store_config.h"
 #include "src/storage/retained_wal.h"
@@ -42,6 +43,14 @@ struct local_spares_found final {
     std::uint32_t removed{0};
     // Names that are no spare's: left where they are.
     std::uint32_t other{0};
+};
+
+// What taking a spare answers: its bytes, or nothing when none is kept; or why
+// its move was refused for space with neither name changed, and then it is a
+// spare still.
+struct local_spare_taken final {
+    std::optional<byte_count> bytes;
+    std::optional<runtime::operation_error> refused;
 };
 
 // The spares one shard keeps of one kind on one device: files a removal
@@ -118,8 +127,9 @@ public:
 
     // Inside a turn: moves the regular file at `from` in under `name`, and
     // syncs the directory `from` lies in. False, with nothing kept, when it
-    // cannot be kept: the caller then removes the file itself. settle()
-    // makes the moves of the turn durable in the spare directory.
+    // cannot be kept, a move its device has no room for among the reasons: the
+    // caller then removes the file itself, which needs none. settle() makes the
+    // moves of the turn durable in the spare directory.
     [[nodiscard]] seastar::future<runtime::result<bool>> move_in(
       const runtime::file_path& from,
       Identity name,
@@ -138,8 +148,10 @@ public:
             const auto held = bytes_.checked_add(status->size);
             if (!held || *held > *within) co_return false;
         }
-        if (auto made = co_await prepare(work); !made)
+        if (auto made = co_await prepare(work); !made) {
+            if (refuses_space(made.error())) co_return false;
             co_return runtime::failure(made.error());
+        }
         const auto to = path(name);
         if (!to) co_return runtime::failure(to.error());
         const auto renamed = latched(
@@ -149,7 +161,9 @@ public:
         if (!renamed) {
             if (
               renamed.error().code() == errc::not_found
-              || renamed.error().code() == errc::already_exists)
+              || renamed.error().code() == errc::already_exists
+              || co_await detail::rename_unchanged(
+                files_, renamed.error(), from, *to))
                 co_return false;
             co_return runtime::failure(renamed.error());
         }
@@ -192,19 +206,27 @@ public:
     }
     // Inside a turn: moves the oldest spare to `to`, a name in a directory
     // its caller syncs only after this returns, and syncs the spare
-    // directory. Its bytes, or none when there is no spare.
-    [[nodiscard]] seastar::future<runtime::result<std::optional<byte_count>>>
+    // directory.
+    [[nodiscard]] seastar::future<runtime::result<local_spare_taken>>
     take(const runtime::file_path& to, codec::cooperative_work& work) {
         assert_current();
-        using output = runtime::result<std::optional<byte_count>>;
+        using output = runtime::result<local_spare_taken>;
         while (size_ != 0) {
-            const auto taken = pop();
-            const auto from = path(taken.name);
+            // It stays a spare until its move is made: nothing else takes one
+            // during this turn.
+            const auto from = path(entries_[first_].name);
             if (!from) co_return output{runtime::failure(from.error())};
             const auto renamed = latched(
               latch_,
               co_await files_.rename(
                 *from, to, runtime::file_rename_policy::no_replace));
+            if (
+              !renamed
+              && co_await detail::rename_unchanged(
+                files_, renamed.error(), *from, to))
+                co_return output{
+                  local_spare_taken{std::nullopt, renamed.error()}};
+            const auto taken = pop();
             if (!renamed) {
                 if (renamed.error().code() == errc::not_found) continue;
                 co_return output{runtime::failure(renamed.error())};
@@ -214,9 +236,9 @@ public:
             if (auto synced = co_await sync(*at, work); !synced)
                 co_return output{runtime::failure(synced.error())};
             unsettled_ = false;
-            co_return output{taken.bytes};
+            co_return output{local_spare_taken{taken.bytes, std::nullopt}};
         }
-        co_return output{std::optional<byte_count>{}};
+        co_return output{local_spare_taken{}};
     }
     // Inside a turn: removes the oldest spares until `keep` are left, with
     // no directory sync.

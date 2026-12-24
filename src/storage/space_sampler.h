@@ -17,6 +17,8 @@
 #include <seastar/core/condition-variable.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/future.hh>
+#include <seastar/core/scheduling.hh>
+#include <seastar/core/with_scheduling_group.hh>
 #include <seastar/util/noncopyable_function.hh>
 
 #include <algorithm>
@@ -46,10 +48,17 @@ struct space_sampler_config final {
     // Failed passes in a row after which the sampler reports the internal
     // failure that ends the process.
     std::uint32_t failed_passes{3};
+    // A filesystem is in alert below this part of its capacity, and at least
+    // alert_minimum, of bytes neither promised nor in use, or below this part
+    // of its inodes free.
+    std::uint32_t alert_percent{5};
+    byte_count alert_minimum{2_GiB};
+    std::uint32_t inode_alert_percent{5};
     [[nodiscard]] runtime::result<void> validate() const noexcept {
         if (
           period_nanoseconds == 0 || floor_percent > 100
-          || inode_floor_percent > 100 || failed_passes == 0)
+          || inode_floor_percent > 100 || failed_passes == 0
+          || alert_percent > 100 || inode_alert_percent > 100)
             return runtime::failure(detail::path_error(errc::invalid_argument));
         return {};
     }
@@ -90,26 +99,61 @@ struct space_division final {
            && static_cast<unsigned __int128>(free_inodes) * 100
                 < static_cast<unsigned __int128>(inodes) * percent;
 }
+// The unpromised bytes a filesystem keeps out of alert: its part of the
+// capacity, and at least the minimum.
+[[nodiscard]] constexpr byte_count
+alert_keep(byte_count capacity, const space_sampler_config& config) noexcept {
+    return std::max(
+      byte_count{capacity.value() / 100 * config.alert_percent},
+      config.alert_minimum);
+}
+// Whether a filesystem is in alert: what is neither promised nor in use,
+// `available` less `owed`, is below alert_keep(), or it is short of the inodes
+// `inode_alert_percent` asks. It refuses nothing.
+[[nodiscard]] constexpr bool in_alert(
+  byte_count capacity,
+  byte_count available,
+  byte_count owed,
+  std::uint64_t inodes,
+  std::uint64_t free_inodes,
+  const space_sampler_config& config) noexcept {
+    const auto keep = alert_keep(capacity, config);
+    const auto unpromised = available.value() > owed.value()
+                              ? available.value() - owed.value()
+                              : 0;
+    return unpromised < keep.value()
+           || inodes_short(inodes, free_inodes, config.inode_alert_percent);
+}
 
 // The one sampler of a process, on one shard: each period it asks each shard
 // what it owes, then reads every filesystem and hands each shard its share. A
-// filesystem that could not be read is handed as not sampled; failed_passes
-// passes in a row that throw report the internal failure, once.
+// filesystem that could not be read, or reported no capacity, is handed as not
+// sampled, and so is every one when a shard's answer failed: each such failure
+// is counted. One with nothing to read it for is handed as not sampled, and
+// counts nothing. failed_passes passes in a row that throw report the internal
+// failure, once.
 class space_sampler final : public runtime::shard_affine {
 public:
     static constexpr std::size_t maximum_pools = maximum_local_devices;
     using owed_bytes = std::array<byte_count, maximum_pools>;
     using pool_shares = std::array<device_pool_share, maximum_pools>;
+    // A pool's filesystem as one read found it; nothing when no device is
+    // left to read it for.
+    using space_read
+      = std::optional<runtime::result<runtime::file_system_space>>;
 
     struct providers final {
-        // One directory on each filesystem, in the device tables' pool
-        // order; borrowed until stop().
+        // One directory on each filesystem, and each filesystem's identity
+        // (its st_dev), which a shard matches a share to its pool by;
+        // borrowed until stop().
         std::span<const runtime::file_path> pools;
+        std::span<const std::uint64_t> filesystems;
         std::uint32_t shards{0};
-        // Reads a filesystem: the runtime's sample.
-        seastar::noncopyable_function<
-          seastar::future<runtime::result<runtime::file_system_space>>(
-            const runtime::file_path&)>
+        // Where every pass runs, and so every ask and hand it sends.
+        seastar::scheduling_group group{seastar::current_scheduling_group()};
+        // Reads a pool's filesystem, by its index: the runtime's sample. One
+        // that answers nothing leaves the pool unsampled and counts nothing.
+        seastar::noncopyable_function<seastar::future<space_read>(std::size_t)>
           space;
         // Asks a shard what it owes on each pool. From its answer until its
         // shares arrive that shard keeps promising from its last shares, and
@@ -133,7 +177,7 @@ public:
         bool read_only{false};
         byte_count capacity, available, owed;
         std::uint64_t inodes{0}, free_inodes{0};
-        bool inodes_short{false};
+        bool inodes_short{false}, alert{false};
         space_division divided;
     };
 
@@ -143,8 +187,9 @@ public:
             return runtime::failure(valid.error());
         if (
           given.pools.empty() || given.pools.size() > maximum_pools
-          || given.shards == 0 || given.shards > maximum_local_shards
-          || !given.space || !given.owed || !given.hand || !given.failed)
+          || given.filesystems.size() != given.pools.size() || given.shards == 0
+          || given.shards > maximum_local_shards || !given.space || !given.owed
+          || !given.hand || !given.failed)
             return runtime::failure(detail::path_error(errc::invalid_argument));
         try {
             auto made = std::unique_ptr<space_sampler>{
@@ -169,6 +214,17 @@ public:
           "space sampler destroyed before its sampling was joined");
     }
 
+    // What the passes divide and judge by.
+    [[nodiscard]] const space_sampler_config& config() const noexcept {
+        return config_;
+    }
+    // The last pass whose read of a pool's filesystem succeeded, whether or
+    // not every shard answered it: what that filesystem last held. Nothing
+    // before the first read.
+    [[nodiscard]] view last_read(std::size_t pool) const noexcept {
+        assert_current();
+        return pool < read_.size() ? read_[pool] : view{};
+    }
     [[nodiscard]] view last(std::size_t pool) const noexcept {
         assert_current();
         return pool < last_.size() ? last_[pool] : view{};
@@ -185,6 +241,11 @@ public:
     [[nodiscard]] runtime::first_failure failure() const {
         assert_current();
         return ended_;
+    }
+    // Answers and reads that failed, in every pass: each left pools unsampled.
+    [[nodiscard]] std::uint64_t sample_failures() const noexcept {
+        assert_current();
+        return sample_failures_;
     }
 
     // One sample, one at a time. Every call it starts is joined, even in a pass
@@ -204,6 +265,7 @@ public:
             } catch (...) {
                 thrown.observe(std::current_exception());
                 answered = false;
+                ++sample_failures_;
             }
         }
         for (auto& asked : asked_) {
@@ -211,6 +273,7 @@ public:
                 const auto owed = co_await std::move(asked);
                 if (!owed) {
                     answered = false;
+                    ++sample_failures_;
                     continue;
                 }
                 for (std::size_t pool = 0; pool != given_.pools.size();
@@ -225,6 +288,7 @@ public:
             } catch (...) {
                 thrown.observe(std::current_exception());
                 answered = false;
+                ++sample_failures_;
             }
         }
         asked_.clear();
@@ -232,8 +296,14 @@ public:
         // shard's owed bytes and in this reading both.
         for (std::size_t pool = 0; pool != given_.pools.size(); ++pool) {
             try {
-                const auto read = co_await given_.space(given_.pools[pool]);
-                if (!read) continue;
+                const auto answered = co_await given_.space(pool);
+                if (!answered) continue;
+                const auto& read = *answered;
+                // A filesystem of no capacity says nothing of its room.
+                if (!read || read->capacity().value() == 0) {
+                    ++sample_failures_;
+                    continue;
+                }
                 seen[pool].sampled = true;
                 seen[pool].read_only = read->read_only();
                 seen[pool].capacity = read->capacity();
@@ -246,6 +316,7 @@ public:
                   config_.inode_floor_percent);
             } catch (...) {
                 thrown.observe(std::current_exception());
+                ++sample_failures_;
             }
         }
         pool_shares shares{};
@@ -260,9 +331,23 @@ public:
               found.owed,
               given_.shards,
               config_);
-            shares[pool] = {
-              true, found.read_only, found.divided.share, found.inodes_short};
+            found.alert = in_alert(
+              found.capacity,
+              found.available,
+              found.owed,
+              found.inodes,
+              found.free_inodes,
+              config_);
+            shares[pool] = device_pool_share{
+              .sampled = true,
+              .read_only = found.read_only,
+              .share = found.divided.share,
+              .inodes_short = found.inodes_short,
+              .window = byte_count{
+                found.divided.floor.value() / given_.shards}};
         }
+        for (std::size_t pool = 0; pool != given_.pools.size(); ++pool)
+            shares[pool].filesystem = given_.filesystems[pool];
         handed_.clear();
         for (std::uint32_t shard = 0; shard != given_.shards; ++shard) {
             try {
@@ -280,29 +365,49 @@ public:
         }
         handed_.clear();
         last_ = seen;
+        // A read that failed leaves the last one that did not standing.
+        for (std::size_t pool = 0; pool != given_.pools.size(); ++pool)
+            if (seen[pool].capacity.value() != 0) read_[pool] = seen[pool];
         ++samples_;
         counted(thrown);
         sampling_ = false;
     }
 
-    // Samples now and every period from the shard's `deadlines`, which outlive
-    // stop(). A period that a sample overran is not caught up.
-    [[nodiscard]] runtime::result<void>
+    // Samples once, and then every period from the shard's `deadlines`, which
+    // outlive stop(); a period that a sample overran is not caught up. Ready
+    // once the first pass handed every shard its shares, so nothing that
+    // places a segment waits for a first sample: refused, sampling nothing
+    // more, when that pass threw. Which pools it left unsampled (last()) is
+    // its caller's to judge.
+    [[nodiscard]] seastar::future<runtime::result<void>>
     start(runtime::deadlines_handle deadlines) {
         assert_current();
-        if (running_ || stopping_)
-            return runtime::failure(detail::path_error(errc::closed));
+        if (running_ || stopping_ || sampling_)
+            co_return runtime::failure(detail::path_error(errc::closed));
+        try {
+            co_await seastar::with_scheduling_group(
+              given_.group, [this] { return sample(); });
+        } catch (...) {
+            sampling_ = false;
+            co_return runtime::failure(detail::answer_thrown(ended_));
+        }
+        if (failing_ != 0) co_return detail::settled(ended_);
+        if (stopping_)
+            co_return runtime::failure(detail::path_error(errc::closed));
         deadlines_.emplace(deadlines);
         period_.sampler = this;
-        stirred_ = true;
+        if (!arm_period()) stirred_ = true;
         try {
-            running_.emplace(run());
+            running_.emplace(
+              seastar::with_scheduling_group(
+                given_.group, [this] { return run(); }));
         } catch (...) {
             deadlines_.reset();
-            return runtime::failure(
+            static_cast<void>(period_.cancel());
+            co_return runtime::failure(
               detail::path_error(errc::resource_exhausted));
         }
-        return {};
+        co_return runtime::result<void>{};
     }
     // Ends the sampling and joins it. The shards' shares then go stale.
     [[nodiscard]] seastar::future<> stop() {
@@ -357,6 +462,15 @@ private:
         }
     }
 
+    // Arms the next period: false when it is due already.
+    bool arm_period() noexcept {
+        const auto next = deadlines_->now().checked_add(
+          runtime::monotonic_duration{config_.period_nanoseconds});
+        return !next
+               || deadlines_->arm(
+                    period_, *next, runtime::deadline_wheel::precision::exact)
+                    != runtime::deadline_wheel::insertion::due;
+    }
     // The sampling's one task: a pass each time a period ends, waiting only
     // on its condition variable.
     seastar::future<> run() {
@@ -365,14 +479,7 @@ private:
                 co_await wake_.when();
             if (stopping_) break;
             stirred_ = false;
-            const auto next = deadlines_->now().checked_add(
-              runtime::monotonic_duration{config_.period_nanoseconds});
-            if (
-              next
-              && deadlines_->arm(
-                   period_, *next, runtime::deadline_wheel::precision::exact)
-                   == runtime::deadline_wheel::insertion::due)
-                stirred_ = true;
+            if (!arm_period()) stirred_ = true;
             try {
                 co_await sample();
             } catch (...) {
@@ -389,9 +496,10 @@ private:
     providers given_;
     space_sampler_config config_;
     std::array<view, maximum_pools> last_{};
+    std::array<view, maximum_pools> read_{};
     std::vector<seastar::future<runtime::result<owed_bytes>>> asked_;
     std::vector<seastar::future<>> handed_;
-    std::uint64_t samples_{0};
+    std::uint64_t samples_{0}, sample_failures_{0};
     std::uint32_t failing_{0};
     std::optional<runtime::deadlines_handle> deadlines_;
     period_entry period_;

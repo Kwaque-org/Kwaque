@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/codec/limits.h"
 #include "src/storage/extent_verifier.h"
 #include "src/storage/local_discovery.h"
 #include "src/storage/storage_scan.h"
@@ -82,6 +83,7 @@ struct segment_scan_limits final {
     // shared fragment by fragment; this one covers the largest admitted object.
     byte_count decode_metadata_bytes{1_MiB};
 
+    bool operator==(const segment_scan_limits&) const noexcept = default;
     [[nodiscard]] runtime::result<void> validate() const noexcept;
 };
 
@@ -141,6 +143,14 @@ public:
       const segment_scan_position& at,
       segment_scan_limits limits,
       codec::cooperative_work& work);
+    // The most a scanner over `limits` holds of `budget` at once over objects
+    // no larger than `objects`: its working set, its reader (one at a time: a
+    // reader restarted after a substitution replaces the old one) and the
+    // object its reader holds beyond its windows. It opens no file.
+    [[nodiscard]] static runtime::result<workload_charge> charge(
+      const workload_budget& budget,
+      const segment_scan_limits& limits,
+      byte_count objects);
     segment_scanner(const segment_scanner&) = delete;
     segment_scanner& operator=(const segment_scanner&) = delete;
     segment_scanner(segment_scanner&&) = delete;
@@ -243,6 +253,16 @@ private:
     segment_scan_report report_;
     bool pending_advance_{false}, stopped_{false}, closed_{false};
 };
+
+// The most one walk of a segment's data holds of `budget` at once: the
+// execution reserve its file is opened under and its scanner
+// (detail::walk_local_segment(); a restart's merge and tail walks and a
+// recovered seal's passes open theirs the same way), whose reservation holds
+// the data file's one handle (open_local_segment_data()).
+[[nodiscard]] runtime::result<workload_charge> segment_walk_charge(
+  const workload_budget& budget,
+  const segment_scan_limits& limits,
+  byte_count objects);
 
 namespace detail {
 // Decode failures of an integrity-checked object that are damage, or nullopt

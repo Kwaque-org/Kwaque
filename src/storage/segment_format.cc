@@ -441,273 +441,20 @@ seastar::future<codec::result<decoded_segment_header>> decode_segment_header(
 }
 
 namespace {
+// The one reader of a block's body: its fixed part against where the block
+// lies, its child by its own checksums and fixed facts
+// (model::check_assigned_batch()), and each fact the block states of the child
+// against the child. Nothing is retained.
 struct block_reader final {
-    segment_block_expectation expected;
-    std::uint64_t start;
-    seastar::future<codec::result<complete_block_descriptor>> operator()(
-      fragmented_buffer_parser& input,
-      codec::field_context context,
-      codec::input_boundary,
-      codec::decode_budget memory,
-      codec::cooperative_work& work) {
-        fragmented_buffer child_bytes_owner;
-        std::optional<codec::result<encoded_assigned_batch>> child;
-        std::optional<complete_block_descriptor> result;
-        std::optional<codec::error> failed;
-        std::exception_ptr exception;
-        const auto anchor = at(errc::success, context);
-        try {
-            do {
-                std::array<char, segment_block_fixed_bytes.value()> fixed{};
-                if (
-                  auto read = co_await detail::read_fixed(
-                    input, fixed, work, context);
-                  !read) {
-                    failed = read.error();
-                    break;
-                }
-                if (
-                  auto ready = co_await work.admit(
-                    byte_count{512}, item_count{32}, anchor);
-                  !ready) {
-                    failed = ready.error();
-                    break;
-                }
-                if (auto ready = work.poll(anchor); !ready) {
-                    failed = ready.error();
-                    break;
-                }
-                if (
-                  auto identity = check_context(
-                    fixed, expected.location.segment(), context);
-                  !identity) {
-                    failed = identity.error();
-                    break;
-                }
-                if (
-                  load<72, std::uint64_t>(fixed)
-                  != expected.location.position().value()) {
-                    failed = at(
-                      errc::wrong_context,
-                      context,
-                      segment_field::block_position,
-                      72);
-                    break;
-                }
-                if (
-                  load<80, std::uint64_t>(fixed)
-                  != expected.location.physical_begin().value()) {
-                    failed = at(
-                      errc::wrong_context,
-                      context,
-                      segment_field::physical_begin,
-                      80);
-                    break;
-                }
-                const auto stamps = read_stamps(fixed, expected, context);
-                if (!stamps) {
-                    failed = stamps.error();
-                    break;
-                }
-                const byte_count child_bytes{load<136, std::uint32_t>(fixed)};
-                if (child_bytes.value() == 0) {
-                    failed = at(
-                      errc::malformed_data,
-                      context,
-                      segment_field::assigned_bytes,
-                      136);
-                    break;
-                }
-                const auto layout = from_wire(
-                  aligned_envelope_layout::make(
-                    {byte_count{context.origin - start},
-                     segment_block_fixed_bytes,
-                     child_bytes},
-                    expected.location.position(),
-                    envelope_placement::continues,
-                    expected.location.alignment(),
-                    work.policy(),
-                    block_limits(work.policy())),
-                  context,
-                  segment_field::assigned_bytes,
-                  136);
-                if (!layout) {
-                    failed = layout.error();
-                    break;
-                }
-                if (
-                  layout->body_bytes() != input.total_bytes()
-                  || load<140, std::uint32_t>(fixed)
-                       != layout->padding_bytes().value()) {
-                    failed = at(
-                      errc::malformed_data,
-                      context,
-                      segment_field::padding,
-                      140);
-                    break;
-                }
-                const auto extent = from_wire(
-                  layout->at(expected.location.position()),
-                  context,
-                  segment_field::block_position,
-                  72);
-                if (!extent) {
-                    failed = extent.error();
-                    break;
-                }
-                if (auto ready = co_await work.checkpoint(anchor); !ready) {
-                    failed = ready.error();
-                    break;
-                }
-                if (auto ready = work.poll(anchor); !ready) {
-                    failed = ready.error();
-                    break;
-                }
-                const codec::field_context child_context{
-                  context.origin + segment_block_fixed_bytes.value(),
-                  static_cast<std::uint16_t>(
-                    codec::format_family::assigned_batch),
-                  static_cast<std::uint16_t>(segment_field::assigned_batch)};
-                auto alias_context = context;
-                alias_context.field = static_cast<std::uint16_t>(
-                  segment_field::assigned_batch);
-                const auto remaining = codec::detail::admit_envelope_child(
-                  input,
-                  child_bytes,
-                  child_bytes,
-                  memory,
-                  work.policy(),
-                  alias_context);
-                if (!remaining) {
-                    failed = remaining.error();
-                    break;
-                }
-                auto shared = input.read_buffer(child_bytes);
-                if (!shared) {
-                    failed = codec::detail::allocation_cost_error(
-                      shared.error(),
-                      context,
-                      context.origin + segment_block_fixed_bytes.value());
-                    break;
-                }
-                child_bytes_owner = std::move(*shared);
-                child.emplace(
-                  co_await validate_encoded_assigned_batch(
-                    std::move(child_bytes_owner),
-                    expected.batch,
-                    *remaining,
-                    work,
-                    child_context));
-                if (!child->has_value()) {
-                    failed = child->error();
-                    break;
-                }
-                if (auto ready = work.poll(anchor); !ready) {
-                    failed = ready.error();
-                    break;
-                }
-                const auto info = (*child)->info();
-                const auto physical = from_wire(
-                  model::segment_relative_span::from_count(
-                    expected.location.physical_begin(),
-                    model::segment_record_count{
-                      info.context.retained_count().value()}),
-                  context,
-                  segment_field::physical_end,
-                  88);
-                if (!physical) {
-                    failed = physical.error();
-                    break;
-                }
-                if (load<88, std::uint64_t>(fixed) != physical->end().value()) {
-                    failed = at(
-                      errc::malformed_data,
-                      context,
-                      segment_field::physical_end,
-                      88);
-                    break;
-                }
-                if (
-                  load<96, std::uint64_t>(fixed)
-                  != info.context.logical_span().begin().value()) {
-                    failed = at(
-                      errc::malformed_data,
-                      context,
-                      segment_field::logical_begin,
-                      96);
-                    break;
-                }
-                if (
-                  load<104, std::uint64_t>(fixed)
-                  != info.context.logical_span().end().value()) {
-                    failed = at(
-                      errc::malformed_data,
-                      context,
-                      segment_field::logical_end,
-                      104);
-                    break;
-                }
-                if (
-                  load<120, std::int64_t>(fixed)
-                  != info.max_record_time.unix_nanoseconds()) {
-                    failed = at(
-                      errc::malformed_data,
-                      context,
-                      segment_field::max_record_time,
-                      120);
-                    break;
-                }
-                auto padding_context = context;
-                padding_context.field = static_cast<std::uint16_t>(
-                  segment_field::padding);
-                if (
-                  auto padding = co_await detail::read_padding(
-                    input, layout->padding_bytes(), work, padding_context);
-                  !padding) {
-                    failed = padding.error();
-                    break;
-                }
-                result.emplace(
-                  detail::segment_codec::describe(
-                    expected.location.segment(),
-                    *physical,
-                    *extent,
-                    info,
-                    *stamps));
-            } while (false);
-        } catch (...) {
-            exception = std::current_exception();
-        }
-        if (child) {
-            co_await work.drain_inline(
-              work.byte_quantum(), work.item_quantum());
-            child.reset();
-        }
-        co_await work.drain_inline(work.byte_quantum(), work.item_quantum());
-        child_bytes_owner = fragmented_buffer{};
-        if (exception) std::rethrow_exception(exception);
-        if (failed) co_return codec::failure(*failed);
-        if (auto ready = work.poll(anchor); !ready)
-            co_return codec::failure(ready.error());
-        KWAQUE_INVARIANT(
-          invariant_id{"KQ-SEGMENT-BLOCK-DESCRIPTOR"},
-          result.has_value(),
-          "block validation completed without a descriptor");
-        co_return *result;
-    }
-};
-
-// Checks the block and its child's fixed header against it; the verified body
-// checksum covers the child's exact bytes.
-struct block_checker final {
     segment_block_expectation expected;
     std::uint64_t start;
     seastar::future<codec::result<checked_segment_block>> operator()(
       fragmented_buffer_parser& input,
       codec::field_context context,
       codec::input_boundary,
-      codec::decode_budget,
-      codec::cooperative_work& work) {
+      codec::decode_budget memory,
+      codec::cooperative_work& work,
+      codec::verified_body_sum sum) {
         const auto anchor = at(errc::success, context);
         std::array<char, segment_block_fixed_bytes.value()> fixed{};
         if (
@@ -721,19 +468,15 @@ struct block_checker final {
             co_return codec::failure(ready.error());
         if (auto ready = work.poll(anchor); !ready)
             co_return codec::failure(ready.error());
+        const auto& location = expected.location;
         if (
-          auto identity = check_context(
-            fixed, expected.location.segment(), context);
+          auto identity = check_context(fixed, location.segment(), context);
           !identity)
             co_return codec::failure(identity.error());
-        if (
-          load<72, std::uint64_t>(fixed)
-          != expected.location.position().value())
+        if (load<72, std::uint64_t>(fixed) != location.position().value())
             co_return codec::failure(at(
               errc::wrong_context, context, segment_field::block_position, 72));
-        if (
-          load<80, std::uint64_t>(fixed)
-          != expected.location.physical_begin().value())
+        if (load<80, std::uint64_t>(fixed) != location.physical_begin().value())
             co_return codec::failure(at(
               errc::wrong_context, context, segment_field::physical_begin, 80));
         const auto stamps = read_stamps(fixed, expected, context);
@@ -749,80 +492,45 @@ struct block_checker final {
         const auto layout = from_wire(
           aligned_envelope_layout::make(
             {header_bytes, segment_block_fixed_bytes, child_bytes},
-            expected.location.position(),
+            location.position(),
             envelope_placement::continues,
-            expected.location.alignment(),
+            location.alignment(),
             work.policy(),
             block_limits(work.policy())),
           context,
           segment_field::assigned_bytes,
           136);
         if (!layout) co_return codec::failure(layout.error());
+        // A block never pads: its child ends it.
         if (
           layout->body_bytes() != input.total_bytes()
-          || load<140, std::uint32_t>(fixed) != layout->padding_bytes().value())
+          || load<140, std::uint32_t>(fixed) != 0)
             co_return codec::failure(
               at(errc::malformed_data, context, segment_field::padding, 140));
         const auto extent = from_wire(
-          layout->at(expected.location.position()),
+          layout->at(location.position()),
           context,
           segment_field::block_position,
           72);
         if (!extent) co_return codec::failure(extent.error());
-
-        // The child's prefix names an assigned batch of exactly the stated
-        // length.
-        auto child_context = context;
-        child_context.origin = context.origin
-                               + segment_block_fixed_bytes.value();
-        child_context.field = static_cast<std::uint16_t>(
-          segment_field::assigned_batch);
-        const auto malformed_child = [&child_context](std::uint64_t offset) {
-            return codec::failure(at(
-              errc::malformed_data,
-              child_context,
-              segment_field::assigned_batch,
-              offset));
-        };
-        const auto prefix = codec::peek_envelope_prefix(
+        codec::crc32c before;
+        before.extend(fixed);
+        const auto child = co_await model::check_assigned_batch(
           input,
-          work.policy(),
-          {child_bytes, child_bytes},
-          child_context,
-          codec::input_boundary::open);
-        if (!prefix) co_return codec::failure(prefix.error());
-        if (
-          prefix->family
-            != static_cast<std::uint16_t>(codec::format_family::assigned_batch)
-          || prefix->encoded_bytes() != child_bytes
-          || prefix->body_bytes < model::assigned_batch_fixed_bytes.value())
-            co_return malformed_child(0);
-        if (!input.skip(byte_count{prefix->header_bytes}))
-            co_return malformed_child(0);
-        std::array<char, model::assigned_batch_fixed_bytes.value()> child{};
-        auto body_context = child_context;
-        body_context.origin = child_context.origin + prefix->header_bytes;
-        if (
-          auto read = co_await detail::read_fixed(
-            input, child, work, body_context);
-          !read)
-            co_return codec::failure(read.error());
-        const auto topic = read_id<40, model::topic_id>(
-          child, body_context, segment_field::topic);
-        const auto range = read_id<56, model::range_id>(
-          child, body_context, segment_field::range);
-        if (!topic) co_return codec::failure(topic.error());
-        if (!range) co_return codec::failure(range.error());
-        if (*topic != expected.batch.topic || *range != expected.batch.range)
-            co_return codec::failure(at(
-              errc::wrong_context,
-              body_context,
-              segment_field::assigned_batch,
-              40));
+          child_bytes,
+          expected.batch,
+          {before.value(), sum, {}},
+          memory,
+          work,
+          {context.origin,
+           static_cast<std::uint16_t>(codec::format_family::assigned_batch),
+           static_cast<std::uint16_t>(segment_field::assigned_batch)});
+        if (!child) co_return codec::failure(child.error());
         const auto physical = from_wire(
           model::segment_relative_span::from_count(
-            expected.location.physical_begin(),
-            model::segment_record_count{load<148, std::uint32_t>(child)}),
+            location.physical_begin(),
+            model::segment_record_count{
+              child->context.retained_count().value()}),
           context,
           segment_field::physical_end,
           88);
@@ -830,46 +538,47 @@ struct block_checker final {
         if (load<88, std::uint64_t>(fixed) != physical->end().value())
             co_return codec::failure(at(
               errc::malformed_data, context, segment_field::physical_end, 88));
-        if (load<96, std::uint64_t>(fixed) != load<168, std::uint64_t>(child))
+        const auto logical = child->context.logical_span();
+        if (load<96, std::uint64_t>(fixed) != logical.begin().value())
             co_return codec::failure(at(
               errc::malformed_data, context, segment_field::logical_begin, 96));
-        if (load<104, std::uint64_t>(fixed) != load<176, std::uint64_t>(child))
+        if (load<104, std::uint64_t>(fixed) != logical.end().value())
             co_return codec::failure(at(
               errc::malformed_data, context, segment_field::logical_end, 104));
-        const auto logical = from_wire(
-          model::range_logical_span::make(
-            model::range_logical_end{load<96, std::uint64_t>(fixed)},
-            model::range_logical_end{load<104, std::uint64_t>(fixed)}),
-          context,
-          segment_field::logical_end,
-          104);
-        if (!logical) co_return codec::failure(logical.error());
-        // A block holds at least one record, so its span is not empty.
-        if (logical->empty() || physical->empty())
-            co_return codec::failure(at(
-              errc::malformed_data, context, segment_field::logical_end, 104));
-        const byte_count walked{
-          prefix->header_bytes + model::assigned_batch_fixed_bytes.value()};
-        if (!input.skip(byte_count{child_bytes.value() - walked.value()}))
-            co_return malformed_child(walked.value());
-        auto padding_context = context;
-        padding_context.field = static_cast<std::uint16_t>(
-          segment_field::padding);
-        if (
-          auto padding = co_await detail::read_padding(
-            input, layout->padding_bytes(), work, padding_context);
-          !padding)
-            co_return codec::failure(padding.error());
         if (auto ready = work.poll(anchor); !ready)
             co_return codec::failure(ready.error());
         co_return checked_segment_block{
-          storage::coverage{*logical, *physical, *extent},
+          detail::segment_codec::describe(
+            location.segment(),
+            *physical,
+            *extent,
+            read_back_info(
+              *child, runtime::wall_time{load<120, std::int64_t>(fixed)}),
+            *stamps),
           byte_count{header_bytes.value() + segment_block_fixed_bytes.value()},
-          child_bytes,
-          *stamps,
-          runtime::wall_time{load<120, std::int64_t>(fixed)}};
+          child_bytes};
     }
 };
+// Checks the block at `input`'s position and advances past it; a refusal leaves
+// it where it was.
+seastar::future<codec::result<checked_segment_block>> read_one_block(
+  fragmented_buffer_parser& input,
+  segment_block_expectation expected,
+  std::uint64_t start,
+  codec::decode_budget memory,
+  codec::cooperative_work& work,
+  codec::field_context context,
+  codec::input_boundary boundary) {
+    return codec::decode_envelope<checked_segment_block>(
+      input,
+      codec::format_family::segment_batch_block,
+      block_limits(work.policy()),
+      memory,
+      work,
+      block_reader{std::move(expected), start},
+      context,
+      boundary);
+}
 
 // Reads the segment, its claimed position and stamps; the rest is undecoded.
 struct stamp_reader final {
@@ -1109,25 +818,18 @@ seastar::future<codec::result<decoded_segment_block>> decode_segment_block(
         co_return codec::failure(
           codec::detail::allocation_cost_error(
             marked.error(), context, *start));
-    std::optional<codec::result<complete_block_descriptor>> descriptor;
+    std::optional<codec::result<checked_segment_block>> read;
     byte_count length;
     {
         // Validate once, then rewind to retain the exact verified envelope.
         codec::detail::parser_transaction_guard rewind{input, depth};
         const auto initial = input.bytes_consumed();
-        descriptor.emplace(
-          co_await codec::decode_envelope<complete_block_descriptor>(
-            input,
-            codec::format_family::segment_batch_block,
-            block_limits(work.policy()),
-            memory,
-            work,
-            block_reader{expected, *start},
-            context,
-            boundary));
+        read.emplace(
+          co_await read_one_block(
+            input, expected, *start, memory, work, context, boundary));
         length = *input.bytes_consumed().checked_sub(initial);
     }
-    if (!descriptor->has_value()) co_return codec::failure(descriptor->error());
+    if (!read->has_value()) co_return codec::failure(read->error());
     if (auto ready = co_await work.checkpoint(anchor); !ready)
         co_return codec::failure(ready.error());
     if (auto ready = work.poll(anchor); !ready)
@@ -1163,7 +865,7 @@ seastar::future<codec::result<decoded_segment_block>> decode_segment_block(
       "validated block could not advance");
     co_return decoded_segment_block{
       detail::segment_codec::pair(
-        std::move(*bytes), **descriptor, expected, work.policy()),
+        std::move(*bytes), (*read)->descriptor, expected, work.policy()),
       *retained};
 }
 
@@ -1183,15 +885,8 @@ seastar::future<codec::result<checked_segment_block>> check_segment_block(
         co_return codec::failure(ready.error());
     if (auto valid = check_expectation(expected, context); !valid)
         co_return codec::failure(valid.error());
-    co_return co_await codec::decode_envelope<checked_segment_block>(
-      input,
-      codec::format_family::segment_batch_block,
-      block_limits(work.policy()),
-      memory,
-      work,
-      block_checker{expected, *start},
-      context,
-      boundary);
+    co_return co_await read_one_block(
+      input, std::move(expected), *start, memory, work, context, boundary);
 }
 seastar::future<codec::result<segment_block_stamps>> peek_segment_block_stamps(
   fragmented_buffer_parser& input,

@@ -1,6 +1,12 @@
 #pragma once
 
+#include "src/codec/limits.h"
+#include "src/storage/completion_resources.h"
+#include "src/storage/local_discovery.h"
+#include "src/storage/local_metadata_file.h"
 #include "src/storage/local_publication.h"
+#include "src/storage/local_root.h"
+#include "src/storage/page_ref.h"
 #include "src/storage/recovery_decision.h"
 #include "src/storage/recovery_pins.h"
 #include "src/storage/recovery_tail.h"
@@ -8,6 +14,8 @@
 #include "src/storage/segment_leaf.h"
 #include "src/storage/segment_scan.h"
 #include "src/storage/segment_writer.h"
+#include "src/storage/sparse_index.h"
+#include "src/storage/wal_scan.h"
 
 #include <seastar/core/coroutine.hh>
 
@@ -645,7 +653,7 @@ load_recovered_seal_state(
     {
         auto selected = co_await load_local_metadata_file(
           files,
-          data,
+          data.root,
           *published,
           budget,
           limits,
@@ -1176,6 +1184,113 @@ seastar::future<runtime::result<recovered_seal_outcome>> execute_recovered_seal(
         co_return runtime::failure(error.error());
     }
     co_return output;
+}
+
+// The most a recovered seal (execute_recovered_seal()) holds of `budget` at
+// once beside its slot's grants when `grants_held`, its writer made with
+// `config`, its walks with `limits`, its WAL suffix read with `wal` over a
+// chain of at most `files` files, its writes joined to at most `write_bytes`,
+// over objects no larger than `objects`. Its index, admitted whole (its
+// capacity is at most the writer's blocks), lives through the seal; before the
+// writer exists it reads its decision and its state, or proves its layout: a
+// walk bounded at the decided end, a probe walk past it, the WAL suffix's
+// catalog of one target and scan, and one target resolved. With the writer's
+// idle reservations it then opens the writer, writes the layout again (the
+// proving reservations with the file's completion reserve and one run
+// writer), verifies the extent (one walk) and seals: the grants it lacks,
+// the completion reserve, its data opened again, and the index's
+// publication (its tables, its bundle and an owned publisher with one more
+// reservation for staging past its credit). The retry summary's prefixes,
+// one for each producer stream the segment holds, are bounded by
+// retry_summary_builder::prefix_limit() only and are not counted here. Each
+// read, walk, completion reserve and publisher holds its files' handles, and
+// the writer at most a writable writer's.
+template<
+  runtime::monotonic_clock Clock,
+  runtime::file_system_backend Backend,
+  local_directory_owner Owner>
+[[nodiscard]] runtime::result<workload_charge> recovered_seal_charge(
+  const workload_budget& budget,
+  const segment_writer_config& config,
+  const segment_scan_limits& limits,
+  const wal_scan_limits& wal,
+  byte_count write_bytes,
+  byte_count objects,
+  std::uint64_t files,
+  bool grants_held) {
+    using writer_type = segment_writer<Backend, Owner, Clock>;
+    const auto capacity = std::min(
+      config.admission.maximum_blocks, maximum_object_entries);
+    const auto index = active_sparse_index::charge(capacity, budget);
+    const auto idle = writer_type::idle_charge(budget, config);
+    const auto read = local_metadata_read_charge(budget, limits.metadata);
+    const auto read_w = local_metadata_read_charge(budget, config.metadata);
+    const auto sealed_root = reservation_units(
+      budget, limits.metadata.execution_bytes, 1);
+    const auto walk = segment_walk_charge(budget, limits, objects);
+    const auto probe = segment_scanner::charge(budget, limits, objects);
+    const auto catalog = local_wal_target_catalog_bytes(budget, 1);
+    const auto scan = wal_scan_charge(budget, wal, objects, files);
+    const auto resolve = resolve_segment_charge(budget, wal.metadata);
+    const auto completion = completion_resources::largest_charge(
+      budget, config.completion);
+    const auto run = detail::recovery_run_writer::charge(budget, write_bytes);
+    const auto grants = grants_held
+                          ? runtime::result<workload_charge>{workload_charge{}}
+                          : segment_seal_grants::charge(
+                              budget, config.metadata);
+    const auto pages = (capacity + sparse_index_page_entries - 1)
+                       / sparse_index_page_entries;
+    const auto refs = budget.allocation_charge(
+      byte_count{pages * sizeof(page_ref)});
+    const auto firsts = budget.allocation_charge(
+      byte_count{pages * sizeof(model::range_logical_offset)});
+    const auto bundle = local_root_bundle_bytes(budget);
+    const auto publication = local_publication_charge(
+      budget, config.metadata.operation_bytes);
+    const auto state = reservation_units(budget, byte_count{});
+    for (const auto* part :
+         {&index,
+          &read,
+          &read_w,
+          &sealed_root,
+          &walk,
+          &probe,
+          &scan,
+          &resolve,
+          &run,
+          &grants,
+          &state})
+        if (!*part) return runtime::failure(part->error());
+    for (const auto* part :
+         {&catalog, &completion, &refs, &firsts, &bundle, &publication})
+        if (!*part) return runtime::failure(part->error());
+    if (!idle) return runtime::failure(idle.error());
+    const auto listed = reservation_units(budget, *catalog);
+    const auto tables = reservation_units(
+      budget, byte_count{refs->value() + firsts->value()});
+    const auto bundled = reservation_units(
+      budget,
+      byte_count{
+        bundle->value() + local_owner_open_bytes(config.metadata).value()});
+    const auto publisher = reservation_units(
+      budget, *publication, publication_handles);
+    if (!listed) return runtime::failure(listed.error());
+    if (!tables) return runtime::failure(tables.error());
+    if (!bundled) return runtime::failure(bundled.error());
+    if (!publisher) return runtime::failure(publisher.error());
+    const workload_charge idled{
+      idle->bytes, idle->reservations, segment_writer_handles(config)};
+    const workload_charge completed{*completion, 1, completion_handles};
+    const auto suffix = *listed + *scan + either({*resolve, *probe});
+    const auto proving = *walk + suffix;
+    const auto writing = proving + completed + *run + 2 * *read_w;
+    const auto opening = 3 * *read_w;
+    const auto sealing = *grants + completed + 2 * *read_w + *tables + *bundled
+                         + *publisher + *state;
+    const auto before = either({*read, 2 * *read, *sealed_root, proving});
+    const auto after = idled + either({opening, writing, *walk, sealing});
+    return *index + either({before, after});
 }
 
 } // namespace kwaque::storage

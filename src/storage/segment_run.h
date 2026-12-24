@@ -258,6 +258,9 @@ inline constexpr std::uint64_t default_feed_linger_nanoseconds
 // device later.
 inline constexpr std::uint32_t maximum_fed_groups = 64;
 inline constexpr std::uint32_t maximum_fed_runs = 64;
+// The most the feed's copier holds while it waits for work: its frame, and
+// the task that starts it in the budget's scheduling group.
+inline constexpr std::size_t segment_runs_copier_bytes = 512;
 
 struct segment_runs_config final {
     segment_run_limits limits;
@@ -299,6 +302,15 @@ public:
       workload_budget& budget,
       segment_history_context history,
       segment_runs_config config);
+    // What make() allocates and charges no budget for: the runs, their
+    // queues of fed groups and runs, and the copier waiting for work. Its
+    // owner prepays it.
+    [[nodiscard]] static runtime::result<byte_count>
+    object_charge(const workload_budget& budget) noexcept;
+    // What a load of a run holds of `budget` beside the run, whose bytes are
+    // the cache's: the working set it is checked under.
+    [[nodiscard]] static runtime::result<workload_charge> load_charge(
+      const workload_budget& budget, const segment_run_limits& limits);
     segment_runs(const segment_runs&) = delete;
     segment_runs& operator=(const segment_runs&) = delete;
     ~segment_runs();
@@ -464,6 +476,7 @@ private:
         runtime::wall_time append_time;
         bool chosen;
     };
+    static_assert(sizeof(noted_block) <= segment_feed_block_bytes);
     struct fed_group final {
         runtime::file_position begin;
         // A share of what the writer's group is charged to: released after

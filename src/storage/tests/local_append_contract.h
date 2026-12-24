@@ -14,9 +14,11 @@
 #include "src/storage/retry_summary.h"
 #include "src/storage/tests/footer_test_support.h"
 #include "src/storage/tests/local_append_test_access.h"
+#include "src/storage/tests/local_store_walks.h"
 #include "src/storage/tests/seeded_stream.h"
 #include "src/storage/tests/segment_writer_contract.h"
 #include "src/storage/tests/wal_writer_contract.h"
+#include "src/storage/zero_fill.h"
 
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/memory.hh>
@@ -93,6 +95,38 @@ inline std::string valued_wire(
   std::uint64_t logical, std::size_t value, std::uint64_t generation = 1) {
     auto child = child_wire(logical, generation);
     replace_records(child, valued_record(value));
+    return child;
+}
+
+// child_wire with `count` records of `value` bytes each, at most 128.
+inline std::string records_wire(
+  std::uint64_t logical,
+  std::uint32_t count,
+  std::size_t value,
+  std::uint64_t generation = 1) {
+    auto child = child_wire(logical, generation);
+    put(child, 32 + 144, count, 4);
+    put(child, 32 + 148, count, 4);
+    put(child, 32 + 176, logical + count, 8);
+    std::string records;
+    for (std::uint32_t i = 0; i != count; ++i) {
+        auto record = valued_record(value);
+        // Its offset delta, the third byte of its body, after a length prefix
+        // whose last byte is the first with no continuation bit.
+        const auto body = 1
+                          + static_cast<std::size_t>(
+                            std::ranges::find_if(
+                              record,
+                              [](char byte) {
+                                  return (static_cast<unsigned char>(byte)
+                                          & 0x80U)
+                                         == 0;
+                              })
+                            - record.begin());
+        record[body + 2] = static_cast<char>(i);
+        records += record;
+    }
+    replace_records(child, records);
     return child;
 }
 
@@ -304,6 +338,12 @@ struct options final {
     std::optional<wal_writer_config> wal;
     // How long a space-refused rotation waits before it is tried again.
     std::optional<runtime::monotonic_duration> space_retry;
+    // The segments the owner attaches at once.
+    std::uint32_t slots{64};
+    // Whether the segments write zeros ahead, as the broker's do. Not where a
+    // case counts a segment's flushes or faults one by its position, each of
+    // which must be a barrier's.
+    bool zeros_ahead{true};
 };
 
 // The durable local path: one WAL writer with its group commit, one or two
@@ -359,10 +399,11 @@ seastar::future<> with_local_append(
               files,
               owner,
               devices,
-              {local_store_intent::create_or_resume, false},
+              {local_store_intent::create_or_resume},
               budget,
               store_contract::limits(),
-              work));
+              work,
+              storage::testing::local_walks_here{}));
             take(initialized.failure.outcome());
         } else {
             co_await installation::bootstrap(
@@ -386,14 +427,40 @@ seastar::future<> with_local_append(
                               : wal_writer_contract::configuration();
         wal.capacity_bytes = chosen.wal_capacity;
         wal.retained_files = chosen.retained_files;
+        // Each owner reserves exactly what its static charge says, as a
+        // shard's plan counts it.
+        const auto made = [&budget](
+                            std::uint64_t before,
+                            runtime::result<byte_count> charge,
+                            const char* owner) {
+            require(
+              budget.snapshot().bytes - before == take(charge).value(), owner);
+        };
+        auto before = budget.snapshot().bytes;
+        const auto zeros = take(zero_chunk::make(budget));
+        made(
+          before,
+          zero_chunk::charge(budget),
+          "a shard's zeros reserved other than their charge");
+        wal.zeros = zeros;
+        before = budget.snapshot().bytes;
         writer = take(
           writer_type::make(
             *control, *ids, budget, wal, wal_start_intent::known_unactivated));
+        made(
+          before,
+          writer_type::charge(budget, wal),
+          "a WAL owner reserved other than its charge");
         take(co_await drive.lifecycle(writer->bootstrap(work)));
         wal_group_commit_config cohort;
         cohort.outstanding_groups = chosen.outstanding;
         cohort.maximum_wait = runtime::monotonic_duration{0};
+        before = budget.snapshot().bytes;
         commit = take(wal_group_commit::make(*writer, budget, cohort));
+        made(
+          before,
+          wal_group_commit::charge(budget, cohort),
+          "a group commit reserved other than its charge");
         if (chosen.wal_shutdown)
             take(commit->bind_shutdown(*chosen.wal_shutdown));
         take(commit->template start<Clock>(timer));
@@ -420,7 +487,7 @@ seastar::future<> with_local_append(
         }
         local_append_config placed;
         // The bounds these contracts were written for.
-        placed.maximum_segments = 64;
+        placed.maximum_segments = chosen.slots;
         placed.maximum_requests = chosen.requests;
         placed.admission_bytes = chosen.admission;
         placed.writers.working_bytes = byte_count{1_MiB};
@@ -431,6 +498,7 @@ seastar::future<> with_local_append(
         if (chosen.space_retry)
             placed.space_retry_nanoseconds = static_cast<std::uint64_t>(
               chosen.space_retry->nanoseconds());
+        before = budget.snapshot().bytes;
         append = take(
           append_type::make(
             budget,
@@ -439,10 +507,15 @@ seastar::future<> with_local_append(
             placed,
             std::move(sink),
             std::move(refused)));
+        made(
+          before,
+          append_type::charge(budget, placed),
+          "an append owner reserved other than its charge");
         append->retry_pressure(runtime::deadlines_handle{timer.deadlines()});
         const auto handles_before = budget.snapshot().handles;
         for (std::uint32_t i = 0; i != chosen.segments; ++i) {
-            auto config = segment::configuration();
+            auto config = chosen.zeros_ahead ? segment::configuration()
+                                             : segment::whole_bound();
             config.retry_object = local_object_sequence::make(45 + i).value();
             config.admission.working_bytes = byte_count{1_MiB};
             if (chosen.policy) config.policy = *chosen.policy;
@@ -456,6 +529,7 @@ seastar::future<> with_local_append(
             // Made with its device's latch.
             config.device_latch = take(
               append->device_latch_of(on.owner.device()));
+            config.zeros = zeros;
             segments[i] = take(
               segment_type::make_new(
                 files,
@@ -566,11 +640,10 @@ seastar::future<> segment_handle_budget(
       });
     const auto config = segment::configuration();
     const auto each = segment_writer_handles(config);
-    auto zero_written = config;
-    zero_written.preallocation_bytes = byte_count{64_KiB};
+    // One more than a segment with no zero-written window.
     require(
       held == 2 * std::uint64_t{each}
-        && segment_writer_handles(zero_written) == each + 1,
+        && each == segment_writer_handles(segment::whole_bound()) + 1,
       "created segments do not hold the handle credits their "
       "configuration is counted for");
     const auto limit = budget.limits().handles;
@@ -1258,7 +1331,7 @@ seastar::future<> attach_takes_its_devices_latch(
                   description,
                   segment_origin(),
                   budget,
-                  config));
+                  store_contract::zeros_lent(config, budget)));
               take(co_await drive.lifecycle(writer->create_new(work)));
               co_return writer;
           };
@@ -1879,7 +1952,8 @@ seastar::future<> independent_segment_outcomes(
        .segments = 2,
        .fenced = 2,
        .failures = &failures,
-       .on = {nullptr, &data}},
+       .on = {nullptr, &data},
+       .zeros_ahead = false},
       [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -2781,7 +2855,8 @@ seastar::future<> barrier_order(
       {.outstanding = 1,
        .placement = segment_placed
                       ? byte_count{0}
-                      : byte_count{std::numeric_limits<std::uint64_t>::max()}},
+                      : byte_count{std::numeric_limits<std::uint64_t>::max()},
+       .zeros_ahead = false},
       [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -2845,7 +2920,10 @@ seastar::future<> reordered_completions(
       budget,
       drive,
       timer,
-      {.outstanding = 1, .segments = 2, .placement = byte_count{0}},
+      {.outstanding = 1,
+       .segments = 2,
+       .placement = byte_count{0},
+       .zeros_ahead = false},
       [&](auto& append, auto&, auto&, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -3265,7 +3343,8 @@ seastar::future<> wal_receipt_after_segment_failure(
        .failures = &failures,
        .tolerate_close = tolerated_close::device_io,
        .placement = middle_placement,
-       .on = {nullptr, &data}},
+       .on = {nullptr, &data},
+       .zeros_ahead = false},
       [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -3329,7 +3408,8 @@ seastar::future<> device_failure_kept_to_its_device(
        .failures = &failures,
        .tolerate_close = tolerated_close::device_io,
        .placement = middle_placement,
-       .on = {nullptr, &data}},
+       .on = {nullptr, &data},
+       .zeros_ahead = false},
       [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -3388,7 +3468,8 @@ seastar::future<> every_failure_reported(
        .segments = 2,
        .failures = &failures,
        .tolerate_close = tolerated_close::device_io,
-       .on = {&data, &second}},
+       .on = {&data, &second},
+       .zeros_ahead = false},
       [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -3475,7 +3556,8 @@ seastar::future<> crash_history(
                       ? byte_count{std::numeric_limits<std::uint64_t>::max()}
                       : byte_count{0},
        .hold = placed == survival_placement::held ? byte_count{64_KiB}
-                                                  : byte_count{}},
+                                                  : byte_count{},
+       .zeros_ahead = false},
       [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           const auto wal_start = writer.progress()->reserved;
@@ -4580,7 +4662,11 @@ seastar::future<placement_trace> placement_run(
       budget,
       drive,
       timer,
-      {.outstanding = 1, .segments = 2, .placement = placement, .hold = hold},
+      {.outstanding = 1,
+       .segments = 2,
+       .placement = placement,
+       .hold = hold,
+       .zeros_ahead = false},
       [&](auto& append, auto& writer, auto&, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -4702,7 +4788,10 @@ seastar::future<> file_order_publication(
       budget,
       drive,
       timer,
-      {.outstanding = 1, .placement = middle_placement, .hold = hold},
+      {.outstanding = 1,
+       .placement = middle_placement,
+       .hold = hold,
+       .zeros_ahead = false},
       [&](
         auto& append,
         auto& writer,
@@ -4837,7 +4926,7 @@ seastar::future<> held_until_synced(
       budget,
       drive,
       timer,
-      {.outstanding = 1, .hold = byte_count{64_KiB}},
+      {.outstanding = 1, .hold = byte_count{64_KiB}, .zeros_ahead = false},
       [&](auto& append, auto&, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -4961,7 +5050,10 @@ seastar::future<> rotation_syncs(
       budget,
       drive,
       timer,
-      {.outstanding = 1, .segments = 2, .wal_capacity = byte_count{24_KiB}},
+      {.outstanding = 1,
+       .segments = 2,
+       .wal_capacity = byte_count{24_KiB},
+       .zeros_ahead = false},
       [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -5157,7 +5249,8 @@ seastar::future<> sync_limit(
       {.outstanding = 1,
        .segments = 2,
        .wal_capacity = byte_count{24_KiB},
-       .syncs = syncs},
+       .syncs = syncs,
+       .zeros_ahead = false},
       [&](auto& append, auto& writer, auto& segments, auto& targets, auto& work)
         -> seastar::future<> {
           caller client{append, budget, work, drive};
@@ -5780,9 +5873,10 @@ seastar::future<> pressure_keeps_holders_forming(
               && !segments[0]->failure().failed(),
             "pressure failed or froze a request holding units");
           // Nothing this owner sees frees the room: formation reruns from
-          // deadlines.
+          // deadlines. Any bound shows that; a device's sync under a loaded
+          // host can take a second, so the bound is ten.
           squeeze.reset();
-          for (std::uint32_t i = 0; i != 100 && !waiting.result.available();
+          for (std::uint32_t i = 0; i != 1'000 && !waiting.result.available();
                ++i)
               co_await probe(
                 drive, timer, Clock::now().checked_add(poll).value());
@@ -5868,7 +5962,7 @@ seastar::future<> relief_refused_for_space(
                           runtime::make_file_error(
                             errc::resource_exhausted,
                             runtime::file_failure_detail::no_space)));
-                  append.wal_released();
+                  append.wal_released(false);
                   return seastar::make_ready_future<runtime::result<void>>(
                     runtime::result<void>{});
               },
@@ -5941,6 +6035,18 @@ seastar::future<> relief_refused_for_space(
             writer.statistics().rotations == 2
               && append.retention() == wal_retention{2, 2},
             "the relief that found room did not let the rotation go on");
+          // The refusals' end is told once, after them, by the file the
+          // relief released.
+          require(
+            std::ranges::count_if(
+              reports, [](const auto& report) { return report.cleared; })
+                == 1
+              && reports.back().cleared && !append.retention_pressure()
+              && std::ranges::none_of(
+                reports.begin(),
+                reports.end() - 1,
+                [](const auto& report) { return report.cleared; }),
+            "the end of the pressure was not told once, after its refusals");
       });
 }
 

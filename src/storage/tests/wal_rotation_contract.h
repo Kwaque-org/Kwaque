@@ -460,7 +460,7 @@ seastar::future<> retention(
             "head");
           // More removals than it holds besides the head never drop the head.
           for (std::uint32_t i = 0; i != 5; ++i)
-              writer.release_oldest();
+              writer.release_oldest(false);
           require(
             writer.retention() == wal_retention{1, 2}
               && writer.retained().oldest()
@@ -650,7 +650,9 @@ seastar::future<> recycled_files(
               retained_wal() const noexcept {
                   return writer->retained();
               }
-              void wal_released() noexcept { writer->release_oldest(); }
+              void wal_released(bool kept) noexcept {
+                  writer->release_oldest(kept);
+              }
               [[nodiscard]] auto& wal_spares() noexcept {
                   return writer->spares();
               }

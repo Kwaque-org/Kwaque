@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/resource/resource_registry.h"
 #include "src/runtime/production/file.h"
 #include "src/runtime/testing/test_directory.h"
@@ -42,7 +42,7 @@ SEASTAR_TEST_CASE(local_publication_and_bounded_discovery_use_real_files) {
                 storage::workload_budget budget{
                   manager.acquire_workload(resource::workload_class::metadata),
                   {.tasks = 4, .bytes = byte_count{2_MiB}, .handles = 4},
-                  bytes::testing::charge};
+                  bytes::charge};
                 const auto root = take(
                   runtime::file_path::make(
                     (directory.get_path() / "store").string()));

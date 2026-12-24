@@ -1,8 +1,12 @@
 #pragma once
 
+#include "src/base/units.h"
+#include "src/bytes/fragmented_buffer_parser.h"
+#include "src/codec/envelope.h"
 #include "src/model/batch_codec.h"
 #include "src/model/batch_envelope.h"
 
+#include <optional>
 #include <utility>
 
 namespace kwaque::storage {
@@ -14,8 +18,11 @@ struct assigned_batch_info final {
     model::assigned_batch_context context;
     codec::semantic_batch_digest fingerprint;
     item_count header_count;
+    // Carried for a batch read back from a store, whose records were not walked
+    // again (check_read_back_batch()).
     model::batch_fingerprint_verification verification;
-    // Derived from the retained records by the walk that validated them.
+    // The latest of its records' times, by the walk that validated them; of a
+    // batch read back, as its container stored it.
     runtime::wall_time max_record_time;
     bool operator==(const assigned_batch_info&) const noexcept = default;
 };
@@ -41,8 +48,11 @@ public:
     }
 
     // Whether validate() under `policy` decodes these bytes: they were last
-    // validated under limits looser than it in some member. Without a
-    // decode, validate() uses nothing of its memory but the charge.
+    // validated under limits looser than it in some member. A batch read back
+    // (check_read_back_batch()) never needs one: the store places it again in
+    // its own objects with its facts checked, as it was decoded when it entered
+    // the shard. Without a decode, validate() uses nothing of its memory but
+    // the charge.
     [[nodiscard]] bool needs_decode(const codec::limits& policy) const noexcept;
 
     // Borrow this owner exclusively through joined completion. Semantic
@@ -87,13 +97,15 @@ private:
     encoded_assigned_batch(
       kwaque::bytes::fragmented_buffer bytes,
       assigned_batch_info info,
-      codec::limits validated) noexcept
+      std::optional<codec::limits> validated) noexcept
       : bytes_(std::move(bytes))
       , info_(info)
       , validated_(validated) {}
     kwaque::bytes::fragmented_buffer bytes_;
     assigned_batch_info info_;
-    codec::limits validated_;
+    // The limits its records were last decoded under; none when it was read
+    // back, and checked by its checksums and fixed facts alone.
+    std::optional<codec::limits> validated_;
 };
 
 // What a validation that reserved no decode allowance is handed: it funds no
@@ -122,8 +134,10 @@ assign_encoded_batch_in_place(
   const codec::limits& policy,
   codec::field_context context = {});
 
-// Consumes before the first await, including failure/abort. The reservation
-// follows the returned exact bytes.
+// Decodes an assigned batch whole, and keeps its bytes: the way in for a batch
+// the shard did not verify itself, such as one another broker sent, whatever
+// container it came in. Consumes before the first await, including
+// failure/abort. The reservation follows the returned exact bytes.
 [[nodiscard]] seastar::future<codec::result<encoded_assigned_batch>>
 validate_encoded_assigned_batch(
   kwaque::bytes::fragmented_buffer&& input,
@@ -131,6 +145,28 @@ validate_encoded_assigned_batch(
   codec::decode_budget memory,
   codec::cooperative_work& work,
   codec::field_context context = {});
+
+// Checks the batch of `length` bytes at `input`'s position in a container this
+// shard wrote and reads back, whose verified sum is `cover`'s, where it lies
+// (model::check_assigned_batch()), then keeps an alias of its bytes, whose
+// descriptors `memory` funds, and advances past it. Its info is
+// read_back_info()'s. A refusal leaves `input` where it was.
+[[nodiscard]] seastar::future<codec::result<encoded_assigned_batch>>
+check_read_back_batch(
+  kwaque::bytes::fragmented_buffer_parser& input,
+  byte_count length,
+  model::batch_decode_expectation expected,
+  runtime::wall_time stored,
+  codec::envelope_cover cover,
+  codec::decode_budget memory,
+  codec::cooperative_work& work,
+  codec::field_context context = {});
+// What is known of a batch read back with `facts`: its digest as carried, and
+// its records' latest time as `stored` by its container, whose own checksum
+// covers it.
+[[nodiscard]] assigned_batch_info read_back_info(
+  const model::checked_assigned_batch& facts,
+  runtime::wall_time stored) noexcept;
 
 // Encode a checked raw owner without a redundant default-policy decode. A
 // narrower record/header policy requires validation of the resulting bytes. No

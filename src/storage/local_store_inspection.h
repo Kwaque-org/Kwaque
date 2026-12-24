@@ -1,9 +1,14 @@
 #pragma once
 
+#include "src/base/error.h"
 #include "src/base/units.h"
+#include "src/runtime/file_error.h"
 #include "src/storage/fragment_table.h"
 #include "src/storage/local_metadata_file.h"
+#include "src/storage/local_store_config.h"
+#include "src/storage/workload_budget.h"
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <optional>
@@ -106,6 +111,81 @@ local_temporary_path(const local_paths& paths, const local_temporary& kept) {
     return local_child_path(*parent, *name);
 }
 
+// What one walk of a store reserves, its root's or one shard's directory's: its
+// execution reserve and the directory pages of the levels it holds open;
+// beside it, at most two metadata reads at once (a shard's control and its WAL
+// head or its checkpoint).
+[[nodiscard]] inline byte_count
+local_inspection_bytes(const local_store_io_limits& limits) noexcept {
+    return byte_count{limits.execution_bytes.value() + 128_KiB};
+}
+// The directory levels a walk holds open at once, each a handle of its
+// reservation.
+inline constexpr std::uint32_t local_inspection_levels = 8;
+// The most one walk holds of `budget` at once.
+[[nodiscard]] inline runtime::result<workload_charge> local_inspection_charge(
+  const workload_budget& budget, const local_store_io_limits& limits) {
+    const auto walk = reservation_units(
+      budget, local_inspection_bytes(limits), local_inspection_levels);
+    const auto read = local_metadata_read_charge(budget, limits);
+    if (!walk) return runtime::failure(walk.error());
+    if (!read) return runtime::failure(read.error());
+    return *walk + 2 * *read;
+}
+
+// What the walk of a device's root found: its identity, its own entries and
+// how many shards shards/ lists. No shard's directory is entered: each is a
+// walk of its own (local_shard_found).
+struct local_root_found final {
+    bool identity_present{false};
+    // An entry of the store's own at the root, the identity's among them.
+    bool storage_entries{false};
+    bool mount_marker_seen{false};
+    std::uint32_t shards{0};
+    // The first entry found missing; the first failure and the file or
+    // directory being read when it came.
+    std::optional<runtime::file_path> missing;
+    std::optional<runtime::operation_error> failure;
+    std::optional<runtime::file_path> place;
+};
+// What the walk of one shard's directory on a device found, or the walks of
+// several shards folded in shard order.
+struct local_shard_found final {
+    // The shards whose directory was asked for and those found and walked;
+    // and the control records found among them.
+    std::uint32_t asked{0};
+    std::uint32_t walked{0};
+    std::uint32_t controls{0};
+    std::uint32_t headless_controls{0};
+    byte_count headless_held{};
+    std::uint32_t interrupted_creations{0};
+    std::uint32_t deleting_segments{0};
+    bool has_payload{false};
+    bool zero_prefix{true};
+    std::optional<runtime::file_path> missing;
+    std::optional<runtime::operation_error> failure;
+    std::optional<runtime::file_path> place;
+
+    // Folds in the walk of a later shard. Nothing is folded after a failure,
+    // as one walk of the shards in their order would have stopped there.
+    void fold(local_shard_found later) {
+        if (failure) return;
+        asked += later.asked;
+        walked += later.walked;
+        controls += later.controls;
+        headless_controls += later.headless_controls;
+        headless_held = headless_held.checked_add(later.headless_held)
+                          .value_or(headless_held);
+        interrupted_creations += later.interrupted_creations;
+        deleting_segments += later.deleting_segments;
+        has_payload = has_payload || later.has_payload;
+        zero_prefix = zero_prefix && later.zero_prefix;
+        if (!missing) missing = std::move(later.missing);
+        failure = later.failure;
+        place = std::move(later.place);
+    }
+};
+
 namespace detail {
 inline bool initial_control(const local_loaded_metadata& record) {
     const auto& value = std::get<local_shard_control>(record.value.payload());
@@ -115,21 +195,24 @@ inline bool initial_control(const local_loaded_metadata& record) {
            && value.deletion_high.value() == 0 && !value.checkpoint
            && !value.wal_head;
 }
+// Classifies `report` by a failure that says what the store holds
+// (recovery_failure_verdict()); false for one that says nothing of it.
 inline bool classify_store_error(
   local_store_report& report, runtime::operation_error error) {
-    switch (error.code()) {
-    case errc::unsupported_format:
+    switch (recovery_failure_verdict(error.code())
+              .value_or(recovery_store_verdict::unavailable)) {
+    case recovery_store_verdict::unsupported:
         report.state = local_store_state::unsupported;
         break;
-    case errc::malformed_data:
-    case errc::corrupt_data:
-    case errc::wrong_context:
+    case recovery_store_verdict::corrupt:
         report.state = local_store_state::corrupt;
         break;
-    case errc::not_found:
+    case recovery_store_verdict::lost:
         report.state = local_store_state::incomplete;
         break;
-    default:
+    case recovery_store_verdict::ready:
+    case recovery_store_verdict::incomplete:
+    case recovery_store_verdict::unavailable:
         return false;
     }
     report.reason = std::move(error);
@@ -137,6 +220,8 @@ inline bool classify_store_error(
     return true;
 }
 
+// One walk of a store: of its root (root()) or of one shard's directory
+// (shard()), entry by entry, each directory at most once.
 template<runtime::file_system_backend Backend>
 class local_namespace_scan final {
     enum class node : std::uint8_t {
@@ -181,27 +266,33 @@ public:
       workload_budget& budget,
       local_store_io_limits limits,
       codec::cooperative_work& work,
-      local_store_open_options options,
-      local_temporary_sink* temporaries = nullptr)
+      local_temporary_sink* temporaries)
       : files_(files)
       , spec_(spec)
       , budget_(budget)
       , limits_(limits)
       , work_(work)
-      , options_(options)
       , paths_(local_paths::make(spec.root).value())
       , temporaries_(temporaries) {}
 
-    seastar::future<runtime::result<local_store_report>> inspect() {
-        auto reservation = budget_.try_reserve(
-          byte_count{limits_.execution_bytes.value() + 128_KiB});
-        if (!reservation) co_return runtime::failure(reservation.error());
+    // Walks the root: the identity, the root's entries and the names under
+    // shards/, into `into`. Rethrows an exception once every directory it
+    // opened is closed.
+    seastar::future<> root(local_root_found& into) {
+        root_ = &into;
+        runtime::first_failure failed;
+        auto reservation = budget_.try_reserve(local_inspection_bytes(limits_));
+        if (!reservation) {
+            into.failure = reservation.error();
+            co_return;
+        }
         if (
           auto held = reservation->try_acquire_handles(
             static_cast<std::uint32_t>(frames_.size()));
-          !held)
-            co_return runtime::failure(held.error());
-        runtime::first_failure failed;
+          !held) {
+            into.failure = held.error();
+            co_return;
+        }
         try {
             do {
                 auto marker_path = paths_.store();
@@ -209,6 +300,7 @@ public:
                     failed.observe(marker_path);
                     break;
                 }
+                reading_ = *marker_path;
                 {
                     auto marker = co_await load_local_identity(
                       files_, spec_, *marker_path, budget_, limits_, work_);
@@ -218,7 +310,7 @@ public:
                             break;
                         }
                     } else {
-                        report_.identity_present = true;
+                        into.identity_present = true;
                         if (
                           std::get<local_store_identity>(
                             marker->value.payload())
@@ -226,66 +318,140 @@ public:
                             failed.observe(path_error(errc::wrong_context));
                             break;
                         }
-                        identity_witness_ = true;
                     }
                 }
+                reading_ = spec_.root;
                 auto started = co_await push(spec_.root, node::root, nullptr);
                 if (!started) {
                     failed.observe(started);
                     break;
                 }
-                while (depth_ && !failed.failed()) {
-                    auto& current = frames_[depth_ - 1];
-                    if (
-                      !current.page
-                      || current.index == current.page->entries().size()) {
-                        current.page.reset();
-                        current.index = 0;
-                        if (current.end) {
-                            finish(current);
-                            auto closed = co_await current.cursor->close();
-                            if (!closed) {
-                                failed.observe(closed);
-                                break;
-                            }
-                            current.cursor.reset();
-                            current.path.reset();
-                            --depth_;
-                            continue;
-                        }
-                        auto ready = co_await path_checkpoint(work_);
-                        if (!ready) {
-                            failed.observe(ready);
-                            break;
-                        }
-                        auto page = co_await current.cursor->next(
-                          {.maximum_entries = item_count{16},
-                           .maximum_name_bytes = byte_count{4_KiB}});
-                        if (!page) {
-                            failed.observe(page);
-                            break;
-                        }
-                        current.end = page->end();
-                        current.page.emplace(std::move(*page));
-                        continue;
-                    }
-                    auto ready = co_await path_checkpoint(work_);
-                    if (!ready) {
-                        failed.observe(ready);
-                        break;
-                    }
-                    const auto& entry
-                      = current.page->entries()[current.index++];
-                    auto checked = co_await entry_at(current, entry);
-                    if (!checked) {
-                        failed.observe(checked);
-                        break;
-                    }
-                }
+                co_await walk(failed);
             } while (false);
         } catch (...) {
             failed.observe(std::current_exception());
         }
+        co_await close(failed);
+        if (failed.exception()) std::rethrow_exception(failed.exception());
+        if (failed.failed()) {
+            into.failure = *failed.error();
+            into.place = std::move(reading_);
+        }
+        into.missing = std::move(missing_);
+    }
+
+    // Walks shards/`shard` into `into`; a directory that is not there is
+    // asked for and not walked, which the root's listing judges. Rethrows an
+    // exception once every directory it opened is closed.
+    seastar::future<> shard(std::uint32_t shard, local_shard_found& into) {
+        found_ = &into;
+        ++into.asked;
+        runtime::first_failure failed;
+        auto reservation = budget_.try_reserve(local_inspection_bytes(limits_));
+        if (!reservation) {
+            into.failure = reservation.error();
+            co_return;
+        }
+        if (
+          auto held = reservation->try_acquire_handles(
+            static_cast<std::uint32_t>(frames_.size()));
+          !held) {
+            into.failure = held.error();
+            co_return;
+        }
+        try {
+            do {
+                auto control = paths_.control(shard);
+                if (!control) {
+                    failed.observe(control);
+                    break;
+                }
+                reading_ = local_parent_path(*control);
+                auto started = co_await push(
+                  *reading_, node::shard, nullptr, shard);
+                if (!started && started.error().code() == errc::not_found) {
+                    reading_.reset();
+                    break;
+                }
+                ++into.walked;
+                if (!started) {
+                    failed.observe(started);
+                    break;
+                }
+                co_await walk(failed);
+            } while (false);
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        co_await close(failed);
+        if (failed.exception()) std::rethrow_exception(failed.exception());
+        if (failed.failed()) {
+            into.failure = *failed.error();
+            into.place = std::move(reading_);
+        }
+        into.missing = std::move(missing_);
+    }
+
+private:
+    // Walks from the directory pushed last until every directory under it is
+    // done or the first failure, kept in `failed`.
+    seastar::future<> walk(runtime::first_failure& failed) {
+        while (depth_ && !failed.failed()) {
+            auto& current = frames_[depth_ - 1];
+            if (
+              !current.page
+              || current.index == current.page->entries().size()) {
+                current.page.reset();
+                current.index = 0;
+                if (current.end) {
+                    finish(current);
+                    auto closed = co_await current.cursor->close();
+                    if (!closed) {
+                        failed.observe(closed);
+                        break;
+                    }
+                    current.cursor.reset();
+                    current.path.reset();
+                    --depth_;
+                    continue;
+                }
+                auto ready = co_await path_checkpoint(work_);
+                if (!ready) {
+                    failed.observe(ready);
+                    break;
+                }
+                auto page = co_await current.cursor->next(
+                  {.maximum_entries = item_count{16},
+                   .maximum_name_bytes = byte_count{4_KiB}});
+                if (!page) {
+                    reading_ = current.path;
+                    failed.observe(page);
+                    break;
+                }
+                current.end = page->end();
+                current.page.emplace(std::move(*page));
+                continue;
+            }
+            auto ready = co_await path_checkpoint(work_);
+            if (!ready) {
+                failed.observe(ready);
+                break;
+            }
+            const auto& entry = current.page->entries()[current.index++];
+            auto checked = co_await entry_at(current, entry);
+            if (!checked) {
+                // A record its shard's directory named, or else the entry
+                // itself.
+                if (!reading_)
+                    if (auto at = local_child_path(*current.path, entry.name))
+                        reading_ = std::move(*at);
+                failed.observe(checked);
+                break;
+            }
+        }
+    }
+    // Closes every directory the walk still holds, keeping what fails.
+    seastar::future<> close(runtime::first_failure& failed) {
         while (depth_) {
             auto& frame = frames_[depth_ - 1];
             frame.page.reset();
@@ -300,31 +466,7 @@ public:
             frame.path.reset();
             --depth_;
         }
-        if (failed.failed()) {
-            if (failed.exception()) std::rethrow_exception(failed.exception());
-            if (!classify_store_error(report_, *failed.error()))
-                co_return runtime::failure(*failed.error());
-            co_return report_;
-        }
-        if (spec_.mount_marker && !mount_marker_seen_)
-            co_return runtime::failure(path_error(errc::wrong_context));
-        report_.bootstrap_compatible
-          = zero_prefix_ && !report_.has_payload
-            && (identity_witness_ || !storage_entries_);
-        if (!storage_entries_ && !report_.identity_present)
-            report_.state = local_store_state::pristine;
-        else if (
-          !report_.identity_present || missing_
-          || shards_seen_.count() != spec_.identity.shard_count
-          || (spec_.controls() && report_.controls != spec_.identity.shard_count)
-          || (spec_.controls() && options_.require_wal_head && !report_.all_heads_present))
-            report_.state = local_store_state::incomplete;
-        else
-            report_.state = local_store_state::existing;
-        co_return report_;
     }
-
-private:
     seastar::future<runtime::result<void>> push(
       runtime::file_path path,
       node kind,
@@ -358,6 +500,7 @@ private:
         if (kind == node::shard && spec_.controls()) {
             auto control_path = paths_.control(next.shard);
             if (!control_path) co_return runtime::failure(control_path.error());
+            reading_ = *control_path;
             auto loaded = co_await load_local_control(
               files_,
               spec_,
@@ -369,22 +512,27 @@ private:
             if (!loaded) {
                 if (loaded.error().code() != errc::not_found)
                     co_return runtime::failure(loaded.error());
-                missing_ = true;
-                report_.all_heads_present = false;
+                missing(*control_path);
             } else {
-                ++report_.controls;
+                ++found_->controls;
                 const auto& value = std::get<local_shard_control>(
                   loaded->value.payload());
-                zero_prefix_ = zero_prefix_ && initial_control(*loaded);
-                report_.has_payload = report_.has_payload
+                found_->zero_prefix = found_->zero_prefix
+                                      && initial_control(*loaded);
+                found_->has_payload = found_->has_payload
                                       || !initial_control(*loaded);
                 next.head = value.wal_head;
                 next.wal_high = value.wal_high;
                 if (!value.wal_head) {
-                    report_.all_heads_present = false;
-                    if (value.checkpoint) missing_ = true;
+                    ++found_->headless_controls;
+                    if (value.checkpoint) missing(*control_path);
                 }
                 if (value.wal_head) {
+                    auto head_path = paths_.wal(
+                      next.shard, value.wal_head->incarnation);
+                    if (!head_path)
+                        co_return runtime::failure(head_path.error());
+                    reading_ = std::move(*head_path);
                     auto head = co_await load_local_wal_head(
                       files_,
                       spec_,
@@ -394,14 +542,20 @@ private:
                       limits_,
                       work_);
                     if (!head) {
-                        report_.all_heads_present = false;
                         if (head.error().code() == errc::not_found)
-                            missing_ = true;
+                            missing(*reading_);
                         else
                             co_return runtime::failure(head.error());
                     }
                 }
                 if (value.checkpoint) {
+                    auto root_path = paths_.sequence_file(
+                      next.shard,
+                      local_sequence_file::checkpoint,
+                      value.checkpoint->sequence().value());
+                    if (!root_path)
+                        co_return runtime::failure(root_path.error());
+                    reading_ = std::move(*root_path);
                     auto checkpoint = co_await load_local_checkpoint_root(
                       files_,
                       spec_,
@@ -412,7 +566,7 @@ private:
                       work_);
                     if (!checkpoint) {
                         if (checkpoint.error().code() == errc::not_found)
-                            missing_ = true;
+                            missing(*reading_);
                         else
                             co_return runtime::failure(checkpoint.error());
                     } else {
@@ -423,18 +577,22 @@ private:
                 }
             }
         }
+        reading_.reset();
         co_return runtime::result<void>{};
+    }
+    void missing(const runtime::file_path& at) {
+        if (!missing_) missing_ = at;
     }
     void finish(const frame& frame) {
         if (frame.kind == node::root) {
-            if (!(frame.seen & 2U)) missing_ = true;
+            if (!(frame.seen & 2U)) missing(*frame.path);
         } else if (frame.kind == node::shard) {
             const std::uint16_t needed = static_cast<std::uint16_t>(
               (spec_.controls() ? 1U | 2U | 8U | 16U | 32U : 0U)
               | (spec_.stores_data() ? 4U : 0U));
-            if ((frame.seen & needed) != needed) missing_ = true;
+            if ((frame.seen & needed) != needed) missing(*frame.path);
         } else if (frame.kind == node::checkpoints && !(frame.seen & 1U))
-            missing_ = true;
+            missing(*frame.path);
         else if (frame.kind == node::segment && (frame.seen & 7U) != 7U) {
             // Creation publishes the descriptor, then the data file, then the
             // publication: without a publication a prefix of the others is an
@@ -442,9 +600,9 @@ private:
             const bool creation = !(frame.seen & 12U)
                                   && (!(frame.seen & 2U) || (frame.seen & 1U));
             if (creation)
-                ++report_.interrupted_creations;
+                ++found_->interrupted_creations;
             else
-                missing_ = true;
+                missing(*frame.path);
         }
     }
     void keep(
@@ -492,46 +650,51 @@ private:
         };
         switch (frame.kind) {
         case node::root:
-            if (name == "kwaque.pid" && spec_.allow_pid_file)
+            switch (local_root_entry_of(spec_, name)) {
+            case local_root_entry::broker_file:
+                if (spec_.mount_marker && name == spec_.mount_marker->value())
+                    root_->mount_marker_seen = true;
                 co_return regular();
-            if (spec_.mount_marker && name == spec_.mount_marker->value()) {
-                mount_marker_seen_ = true;
-                co_return regular();
-            }
-            storage_entries_ = true;
-            if (name == "store.meta") {
-                frame.seen |= 1U;
-                co_return regular();
-            }
-            if (name == "shards") {
-                frame.seen |= 2U;
-                co_return co_await descend(node::shards);
-            }
-            if (
-              auto temp = parse_local_temporary_name(
-                name, runtime::file_name::make("store.meta").value());
-              temp && temp->generation.value() == 1) {
+            case local_root_entry::broker_entry:
+                co_return runtime::result<void>{};
+            case local_root_entry::identity_temporary: {
+                // An identity is published once, as its first generation.
+                const auto temp = parse_local_temporary_name(
+                  name, runtime::file_name::make("store.meta").value());
+                if (!temp || temp->generation.value() != 1) break;
                 if (auto valid = regular(); !valid) co_return valid;
-                auto loaded = co_await load_local_identity(
-                  files_, spec_, *path, budget_, limits_, work_);
-                if (!loaded) co_return runtime::failure(loaded.error());
-                if (
-                  std::get<local_store_identity>(loaded->value.payload())
-                  != spec_.identity)
-                    co_return runtime::failure(path_error(errc::wrong_context));
-                identity_witness_ = true;
+                // An identity is authoritative only once published: nothing
+                // is written under the root before then, so a temporary,
+                // whole or cut in its write, holds nothing a start or an
+                // initialization reads. It is removed, unread.
                 keep(local_temporary_place::store, frame, *temp);
                 co_return runtime::result<void>{};
             }
+            case local_root_entry::identity:
+                root_->storage_entries = true;
+                frame.seen |= 1U;
+                co_return regular();
+            case local_root_entry::shards:
+                root_->storage_entries = true;
+                frame.seen |= 2U;
+                co_return co_await descend(node::shards);
+            case local_root_entry::none:
+                break;
+            }
+            root_->storage_entries = true;
             co_return unsupported();
         case node::shards: {
+            // Each shard's directory is a walk of its own (shard()).
             auto shard = parse_local_shard_name(name);
             if (!shard || *shard >= spec_.identity.shard_count)
                 co_return unsupported();
             if (shards_seen_.test(*shard))
                 co_return runtime::failure(path_error(errc::malformed_data));
             shards_seen_.set(*shard);
-            co_return co_await descend(node::shard, *shard);
+            ++root_->shards;
+            if (entry.kind != runtime::file_kind::directory)
+                co_return runtime::failure(path_error(errc::wrong_context));
+            co_return runtime::result<void>{};
         }
         case node::shard:
             if (spec_.controls()) {
@@ -559,7 +722,10 @@ private:
                     co_return co_await descend(node::wal_spares);
                 // The shard's control reserve, which a start makes again
                 // when it is not whole: zeros, and no payload.
-                if (name == "reserve") co_return regular();
+                if (name == "reserve") {
+                    if (auto valid = regular(); !valid) co_return valid;
+                    co_return co_await held_before_head(frame, *path);
+                }
                 if (
                   auto temp = parse_local_temporary_name(
                     name, runtime::file_name::make("control").value());
@@ -567,8 +733,8 @@ private:
                     if (auto valid = regular(); !valid) co_return valid;
                     keep(local_temporary_place::control, frame, *temp);
                     if (temp->generation.value() != 1) {
-                        report_.has_payload = true;
-                        zero_prefix_ = false;
+                        found_->has_payload = true;
+                        found_->zero_prefix = false;
                         co_return runtime::result<void>{};
                     }
                     auto loaded = co_await load_local_control(
@@ -580,10 +746,22 @@ private:
                       limits_,
                       work_,
                       temp->generation);
-                    if (!loaded) co_return runtime::failure(loaded.error());
+                    if (!loaded) {
+                        // Only an initialization publishes generation 1, and
+                        // its publisher syncs the temporary before the
+                        // rename: one that does not decode was cut in its
+                        // own write and holds nothing.
+                        const auto code = loaded.error().code();
+                        if (
+                          code == errc::malformed_data
+                          || code == errc::corrupt_data
+                          || code == errc::truncated_data)
+                            co_return runtime::result<void>{};
+                        co_return runtime::failure(loaded.error());
+                    }
                     const bool initial = initial_control(*loaded);
-                    zero_prefix_ = zero_prefix_ && initial;
-                    report_.has_payload = report_.has_payload || !initial;
+                    found_->zero_prefix = found_->zero_prefix && initial;
+                    found_->has_payload = found_->has_payload || !initial;
                     co_return runtime::result<void>{};
                 }
             }
@@ -609,18 +787,18 @@ private:
             if (parse_local_deleting_name(name, frame.bucket)) {
                 if (entry.kind != runtime::file_kind::directory)
                     co_return runtime::failure(path_error(errc::wrong_context));
-                report_.has_payload = true;
-                ++report_.deleting_segments;
+                found_->has_payload = true;
+                ++found_->deleting_segments;
                 co_return runtime::result<void>{};
             }
             auto segment = parse_local_segment_name(name, frame.bucket);
             if (!segment) co_return unsupported();
-            report_.has_payload = true;
+            found_->has_payload = true;
             co_return co_await descend(node::segment, {}, {}, *segment);
         }
         case node::wal_bucket: {
             if (auto valid = regular(); !valid) co_return valid;
-            report_.has_payload = true;
+            found_->has_payload = true;
             auto id = parse_local_wal_name(name, frame.bucket);
             if (!id && name.size() > 24) {
                 auto target = runtime::file_name::make(
@@ -669,8 +847,8 @@ private:
               || claims->wal_incarnation != *id)
                 co_return runtime::failure(path_error(errc::wrong_context));
             if (!frame.head && loaded_file->file_bytes != size.value())
-                missing_ = true;
-            co_return runtime::result<void>{};
+                missing(*path);
+            co_return co_await held_before_head(frame, *path);
         }
         case node::segment:
             if (name == "descriptor") {
@@ -710,7 +888,7 @@ private:
         case node::decisions:
         case node::deletions: {
             if (auto valid = regular(); !valid) co_return valid;
-            report_.has_payload = true;
+            found_->has_payload = true;
             // An object of a segment exists only after its publication.
             if (frame.kind == node::objects) frames_[depth_ - 2].seen |= 8U;
             const bool metadata = frame.kind == node::evidence
@@ -738,15 +916,31 @@ private:
         case node::segment_spares: {
             // A spare is never read: its name says what it is.
             if (auto valid = regular(); !valid) co_return valid;
-            report_.has_payload = true;
+            found_->has_payload = true;
             const bool spare = frame.kind == node::wal_spares
                                  ? parse_local_wal_spare(name).has_value()
                                  : parse_local_segment_spare(name).has_value();
+            if (spare && frame.kind == node::wal_spares)
+                co_return co_await held_before_head(frame, *path);
             if (spare) co_return runtime::result<void>{};
             co_return unsupported();
         }
         }
         co_return unsupported();
+    }
+    // A file of a shard with no WAL head yet: what it holds counts toward the
+    // WAL its first start fills (local_store_report::headless_held).
+    seastar::future<runtime::result<void>>
+    held_before_head(const frame& at, const runtime::file_path& path) {
+        if (at.head) co_return runtime::result<void>{};
+        auto found = co_await files_.stat(path);
+        if (!found) co_return runtime::failure(found.error());
+        // Its blocks, not its size: a file made by allocating its whole
+        // range and then writing zeros holds the range from the start.
+        found_->headless_held = found_->headless_held
+                                  .checked_add(found->allocated)
+                                  .value_or(found_->headless_held);
+        co_return runtime::result<void>{};
     }
     static local_temporary_place sequence_place(node kind) noexcept {
         switch (kind) {
@@ -767,45 +961,144 @@ private:
     workload_budget& budget_;
     local_store_io_limits limits_;
     codec::cooperative_work& work_;
-    local_store_open_options options_;
     local_paths paths_;
     local_temporary_sink* temporaries_;
-    std::array<frame, 8> frames_;
+    std::array<frame, local_inspection_levels> frames_;
     std::size_t depth_{0};
     std::bitset<maximum_local_shards> shards_seen_;
-    local_store_report report_;
-    bool storage_entries_{false}, identity_witness_{false}, zero_prefix_{true},
-      missing_{false}, mount_marker_seen_{false};
+    // What the walk finds: the root's, or one shard's.
+    local_root_found* root_{nullptr};
+    local_shard_found* found_{nullptr};
+    // The file or directory being read, where it is not the entry the walk is
+    // at; and the first found missing or without entries of its own.
+    std::optional<runtime::file_path> reading_, missing_;
 };
 } // namespace detail
 
-// Quiescent-startup classification; the external owner excludes concurrent
-// namespace mutation until this operation joins. It is not a recovered-store or
-// checkpoint-proof capability. Given `temporaries`, it keeps there each
-// temporary it accepts, but a WAL file's; it removes nothing.
+// A device's report from the walk of its root and the walks of the shards its
+// root lists, folded in shard order: the root's failure first, then the
+// shards'. Fails with a failure that says nothing of what the store holds.
+[[nodiscard]] inline runtime::result<local_store_report> local_store_found(
+  const local_device_spec& spec,
+  const local_root_found& root,
+  const local_shard_found& shards) {
+    local_store_report report;
+    report.identity_present = root.identity_present;
+    report.has_payload = shards.has_payload;
+    report.controls = shards.controls;
+    report.headless_controls = shards.headless_controls;
+    report.headless_held = shards.headless_held;
+    report.interrupted_creations = shards.interrupted_creations;
+    report.deleting_segments = shards.deleting_segments;
+    if (root.failure || shards.failure) {
+        const auto& failure = root.failure ? *root.failure : *shards.failure;
+        if (!detail::classify_store_error(report, failure))
+            return runtime::failure(failure);
+        report.place = root.failure ? root.place : shards.place;
+        return report;
+    }
+    // The owner found the marker before this walk: its device has gone from
+    // under the root since.
+    if (spec.mount_marker && !root.mount_marker_seen)
+        return runtime::failure(
+          runtime::make_file_error(
+            runtime::file_failure_code(
+              runtime::file_failure_detail::device_gone),
+            runtime::file_failure_detail::device_gone));
+    report.bootstrap_compatible
+      = shards.zero_prefix && !report.has_payload
+        && (report.identity_present || !root.storage_entries);
+    const auto& missing = root.missing ? root.missing : shards.missing;
+    if (!root.storage_entries && !report.identity_present)
+        report.state = local_store_state::pristine;
+    else if (
+      !report.identity_present || missing.has_value()
+      || root.shards != spec.identity.shard_count
+      || shards.walked != shards.asked
+      || (spec.controls() && report.controls != shards.walked)) {
+        report.state = local_store_state::incomplete;
+        report.place = missing ? missing : spec.root;
+    } else
+        report.state = local_store_state::existing;
+    return report;
+}
+
+// Walks `spec`'s root into `into` (local_root_found), keeping there each
+// temporary it accepts. Fails only when the device set, the limits or the
+// owner refuse the walk; what the walk met is in `into`.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
-seastar::future<runtime::result<local_store_report>> inspect_local_store(
+seastar::future<runtime::result<void>> inspect_local_root(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  local_store_open_options options,
   workload_budget& budget,
   local_store_io_limits limits,
   codec::cooperative_work& work,
-  local_temporary_sink* temporaries = nullptr) {
+  local_root_found& into,
+  local_temporary_sink* temporaries) {
     if (auto valid = validate_local_device_spec(spec); !valid)
         co_return runtime::failure(valid.error());
     if (auto valid = limits.validate(); !valid)
         co_return runtime::failure(valid.error());
-    if (
-      options.intent != local_store_intent::create_or_resume
-      && options.intent != local_store_intent::must_exist
-      && options.intent != local_store_intent::add_devices)
-        co_return runtime::failure(detail::path_error(errc::invalid_argument));
     auto ownership = co_await owner.validate(spec);
     if (!ownership) co_return runtime::failure(ownership.error());
     detail::local_namespace_scan<Backend> scan{
-      files, spec, budget, limits, work, options, temporaries};
-    co_return co_await scan.inspect();
+      files, spec, budget, limits, work, temporaries};
+    co_await scan.root(into);
+    co_return runtime::result<void>{};
+}
+// Walks shards/`shard` on `spec`'s device, which its root's walk listed, into
+// `into`, keeping in `temporaries` each temporary it accepts but a WAL
+// file's. The device's owner was validated by its root's walk, under the same
+// exclusion.
+template<runtime::file_system_backend Backend>
+seastar::future<> inspect_local_shard(
+  Backend& files,
+  const local_device_spec& spec,
+  std::uint32_t shard,
+  workload_budget& budget,
+  local_store_io_limits limits,
+  codec::cooperative_work& work,
+  local_shard_found& into,
+  local_temporary_sink* temporaries) {
+    detail::local_namespace_scan<Backend> scan{
+      files, spec, budget, limits, work, temporaries};
+    co_await scan.shard(shard, into);
+}
+
+// A device's published identity as found, before any owner or alignment is
+// expected.
+struct local_found_identity final {
+    local_store_context owner;
+    local_store_identity identity;
+};
+// Reads `root`'s store.meta under the caller's lock on it, or answers none: a
+// temporary of it is never read, since until the rename publishes it nothing
+// names the store it was for. A store.meta that does not decode fails with its
+// code. Reads only.
+template<runtime::file_system_backend Backend>
+seastar::future<runtime::result<std::optional<local_found_identity>>>
+find_local_identity(
+  Backend& files,
+  const runtime::file_path& root,
+  workload_budget& budget,
+  local_store_io_limits limits,
+  codec::cooperative_work& work) {
+    using output = std::optional<local_found_identity>;
+    if (auto valid = limits.validate(); !valid)
+        co_return runtime::failure(valid.error());
+    auto paths = local_paths::make(root);
+    if (!paths) co_return runtime::failure(paths.error());
+    auto store = paths->store();
+    if (!store) co_return runtime::failure(store.error());
+    auto published = co_await load_found_local_identity(
+      files, root, *store, budget, limits, work);
+    if (!published) {
+        if (published.error().code() == errc::not_found) co_return output{};
+        co_return runtime::failure(published.error());
+    }
+    co_return output{local_found_identity{
+      published->value.header().owner(),
+      std::get<local_store_identity>(published->value.payload())}};
 }
 } // namespace kwaque::storage

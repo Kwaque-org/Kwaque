@@ -3,9 +3,12 @@
 #include "src/base/allocation.h"
 #include "src/base/units.h"
 #include "src/bytes/fragmented_buffer_builder.h"
+#include "src/codec/limits.h"
+#include "src/runtime/file.h"
 #include "src/storage/local_metadata.h"
 #include "src/storage/recovery_cases.h"
 #include "src/storage/segment_scan.h"
+#include "src/storage/storage_scan.h"
 #include "src/storage/table_view.h"
 #include "src/storage/wal_scan.h"
 
@@ -54,6 +57,15 @@ public:
             return runtime::failure(path_error(errc::resource_exhausted));
         }
         return {};
+    }
+    // What push() has charged once the list has held `items` at once: a
+    // chunk for each `Chunk` of them, in the holder's reservation.
+    [[nodiscard]] static runtime::result<byte_count>
+    charge(const workload_budget& budget, std::size_t items) {
+        if (items == 0) return byte_count{};
+        const auto price = budget.allocation_charge(byte_count{chunk_bytes});
+        if (!price) return runtime::failure(price.error());
+        return byte_count{(items + Chunk - 1) / Chunk * price->value()};
     }
     void clear() noexcept { items_.clear(); }
     [[nodiscard]] T& back() noexcept { return items_.back(); }
@@ -169,6 +181,9 @@ struct recovery_tails final {
     // The target whose walk failed the merge on its segment's file, not a read
     // of the WAL: a failure of that file's device.
     std::optional<std::size_t> walk_failure;
+    // The WAL file the merge's scan was reading when the merge failed there and
+    // no walk did.
+    std::optional<model::wal_incarnation_id> wal_failure;
     // The control the merge scanned under: it names the chain a tail's span is
     // read again from.
     std::optional<local_shard_control> control;
@@ -176,6 +191,25 @@ struct recovery_tails final {
     segment_scan_limits segment{};
     byte_count write_bytes{detail::recovery_write_bytes};
     byte_count window{detail::recovery_tail_window};
+
+    // What `held`, one reservation, holds once the lists have held
+    // `segments` tails, `files` WAL files and `failures` write failures.
+    [[nodiscard]] static runtime::result<workload_charge> charge(
+      const workload_budget& budget,
+      std::size_t segments,
+      std::size_t files,
+      std::size_t failures) {
+        const auto tails = decltype(recovery_tails::segments)::charge(
+          budget, segments);
+        const auto met = decltype(recovery_tails::files)::charge(budget, files);
+        const auto failed = decltype(recovery_tails::failures)::charge(
+          budget, failures);
+        if (!tails) return runtime::failure(tails.error());
+        if (!met) return runtime::failure(met.error());
+        if (!failed) return runtime::failure(failed.error());
+        return reservation_units(
+          budget, byte_count{tails->value() + met->value() + failed->value()});
+    }
 
     [[nodiscard]] const recovery_tail_file*
     file(model::wal_incarnation_id incarnation) const noexcept {
@@ -197,6 +231,8 @@ struct recovery_tails final {
 };
 
 namespace detail {
+// Whether `bytes` may bound the one write a recovery walk joins.
+[[nodiscard]] bool valid_recovery_write_bytes(byte_count bytes) noexcept;
 // The write one recovery walk holds: `extent` rounded up to a power of two,
 // within `limit` and at least one unit. An extent taken too small only splits
 // the walk's writes into more pieces.
@@ -237,6 +273,21 @@ public:
       storage_alignment alignment,
       byte_count write_bytes,
       byte_count staging);
+    // What make() reserves: the write's fragments, each with its control,
+    // two lists of them, one read of a unit `unit` bytes long with its list
+    // and control, and the runtime's staging.
+    [[nodiscard]] static runtime::result<byte_count> held_bytes(
+      const workload_budget& budget,
+      std::uint64_t unit,
+      byte_count write_bytes,
+      byte_count staging);
+    // The most a run writer joining at most `write_bytes` holds of `budget`,
+    // on a segment of any alignment and a file the runtime opens with its
+    // default write limits (production and simulated file systems alike):
+    // file_staging() is at most the write window of the largest chargeable
+    // allocation. It is one reservation; it writes through its walk's file.
+    [[nodiscard]] static runtime::result<workload_charge>
+    charge(const workload_budget& budget, byte_count write_bytes);
     recovery_run_writer(recovery_run_writer&&) noexcept = default;
     recovery_run_writer& operator=(recovery_run_writer&&) noexcept = default;
     recovery_run_writer(const recovery_run_writer&) = delete;
@@ -487,6 +538,36 @@ recovery_identity_digest(const recovery_copy_identity& prepare) noexcept;
 [[nodiscard]] runtime::result<recovery_copy_difference>
 named_difference(const wal_prepare& prepare, const segment_block& block);
 
+// The most difference_from_wal() holds of `budget` with the WAL limits
+// `limits` over objects no larger than `objects`: its working set, its
+// file's execution reserve and the PREPARE it reads again. That PREPARE is
+// at most the largest object the WAL's reader admits; its reads, each a window
+// after the first (a whole number of the device's read units, as the scan
+// reader's aligned windows are), keep at most one unit more at each end, and
+// the runtime admits no unit above its allocation limit. The file's
+// reservation holds its handle.
+[[nodiscard]] inline runtime::result<workload_charge>
+difference_from_wal_charge(
+  const workload_budget& budget,
+  const wal_scan_limits& limits,
+  byte_count objects) {
+    const auto bytes = scan_working_bytes(
+      limits.working_bytes, limits.decode_metadata_bytes);
+    if (!bytes) return runtime::failure(bytes.error());
+    const auto working = reservation_units(budget, *bytes);
+    const auto handle = reservation_units(
+      budget, limits.metadata.execution_bytes, 1);
+    const auto copy = reservation_units(
+      budget,
+      byte_count{
+        std::min(objects, limits.reader.maximum_object_bytes).value()
+        + 2 * runtime::file_geometry::allocation_limit().value()});
+    if (!working) return runtime::failure(working.error());
+    if (!handle) return runtime::failure(handle.error());
+    if (!copy) return runtime::failure(copy.error());
+    return *working + *handle + *copy;
+}
+
 // How `block` differs from the PREPARE `entry` names, read again from its WAL
 // file under `target`'s placement, in windows no larger than one decode
 // allocation. A PREPARE for another slot there means the WAL changed under
@@ -510,9 +591,10 @@ seastar::future<runtime::result<recovery_copy_difference>> difference_from_wal(
       !link || entry.end.incarnation() != incarnation
       || entry.end.position() <= entry.begin.position())
         co_return runtime::failure(path_error(errc::invariant_violation));
-    auto working = budget.try_reserve(
-      byte_count{
-        limits.working_bytes.value() + limits.decode_metadata_bytes.value()});
+    const auto reserved = scan_working_bytes(
+      limits.working_bytes, limits.decode_metadata_bytes);
+    if (!reserved) co_return runtime::failure(reserved.error());
+    auto working = budget.try_reserve(*reserved);
     if (!working) co_return runtime::failure(working.error());
     const auto paths = local_paths::make(wal.root);
     if (!paths) co_return runtime::failure(paths.error());
@@ -654,8 +736,6 @@ struct recovery_tail_outcome final {
     std::uint64_t file_bytes{0};
     segment_scan_stop stop{segment_scan_stop::end};
     segment_scan_verdict verdict{segment_scan_verdict::clean};
-    // Where the walk first met bytes it could not read.
-    std::optional<runtime::file_position> first_damage;
     // Blocks made from PREPAREs and footers derived from the prefix.
     std::uint32_t blocks{0}, footers{0};
     // Slots filled below what the segment proves certified.
@@ -689,7 +769,7 @@ struct recovery_tail_walk_state final {
 };
 // A pass keeps one for each tail it suspends: a change here changes what every
 // tail costs a pass.
-static_assert(sizeof(recovery_tail_walk_state) == 832);
+static_assert(sizeof(recovery_tail_walk_state) == 816);
 
 // One segment's walk through its PREPAREs in WAL order, from its recovered
 // boundary, to prove what can be filled, or to write it. Each slot holds its
@@ -1091,9 +1171,7 @@ private:
         if (!next) co_return runtime::failure(next.error());
         if (!*next) {
             stopped_ = true;
-            const auto at = scanner_->report().content_end;
-            if (!outcome_.first_damage) outcome_.first_damage = at;
-            if (!region_) region_ = at;
+            if (!region_) region_ = scanner_->report().content_end;
             co_return true;
         }
         current_ = **next;
@@ -1343,6 +1421,67 @@ struct recovery_tail_pass_result final {
 [[nodiscard]] runtime::result<std::uint64_t>
 recovery_held_price(const workload_budget& budget, byte_count child);
 
+// A cursor's place in WAL order: its file's among those the merge met, and
+// its position there.
+using recovery_tail_place = std::pair<std::size_t, std::uint64_t>;
+// A PREPARE a tail pass kept, its copy held in the window until its member
+// is served.
+struct recovery_tail_held final {
+    std::size_t member;
+    recovery_tail_held* next;
+    recovery_tail_prepare entry;
+    wal_prepare prepare;
+};
+// What a tail pass keeps of each member, in a table charged once.
+struct recovery_tail_member_state final {
+    recovery_tail_place first, end;
+    // The last slot kept, how many were, and how many its walk has been
+    // handed: it finishes once it has had its last.
+    std::optional<runtime::file_position> above;
+    std::uint64_t seen{0}, visited{0};
+    std::optional<recovery_tail_walk_state> suspended;
+    // Its PREPAREs held in the window, in WAL order.
+    recovery_tail_held* held{nullptr};
+    recovery_tail_held* last{nullptr};
+    // Finished, failed and passed over, or every PREPARE handed on.
+    bool done{false};
+};
+// What a tail pass's prepare() reserves for `members`: its member tables.
+[[nodiscard]] inline runtime::result<byte_count>
+recovery_tail_pass_tables(const workload_budget& budget, std::size_t members) {
+    return chunked_tables_charge(
+      budget,
+      {{members, sizeof(recovery_tail_member_state)},
+       {members, sizeof(std::uint32_t)},
+       {members, sizeof(std::uint32_t)}});
+}
+// The most a tail pass over `members` members and a chain of at most
+// `files` WAL files holds of `budget` at once with `tails`' limits over
+// objects no larger than `objects`: its tables and window, one WAL scan at a
+// time, and one walk at a time (serve() closes each walk before it returns),
+// with its run writer when the pass writes.
+[[nodiscard]] inline runtime::result<workload_charge> recovery_tail_pass_charge(
+  const workload_budget& budget,
+  const recovery_tails& tails,
+  byte_count objects,
+  std::size_t members,
+  std::uint64_t files,
+  recovery_writes writes) {
+    if (members == 0) return workload_charge{};
+    const auto tables = recovery_tail_pass_tables(budget, members);
+    if (!tables) return runtime::failure(tables.error());
+    const auto held = reservation_units(budget, *tables);
+    const auto window = reservation_units(budget, tails.window);
+    const auto scan = wal_scan_charge(budget, tails.wal, objects, files);
+    const auto walk = segment_walk_charge(budget, tails.segment, objects);
+    const auto run = writes == recovery_writes::rewrite
+                       ? recovery_run_writer::charge(budget, tails.write_bytes)
+                       : runtime::result<workload_charge>{workload_charge{}};
+    for (const auto* part : {&held, &window, &scan, &walk, &run})
+        if (!*part) return runtime::failure(part->error());
+    return *held + *window + *scan + *walk + *run;
+}
+
 // One pass over the WAL for every member's PREPAREs (run_recovery_tail_pass()).
 template<
   runtime::file_system_backend Backend,
@@ -1423,16 +1562,9 @@ public:
     }
 
 private:
-    // A cursor's place in WAL order: its file's among those the merge met,
-    // and its position there.
-    using wal_place = std::pair<std::size_t, std::uint64_t>;
-    // A kept PREPARE, its copy held in the window until its member is served.
-    struct held_prepare final {
-        std::size_t member;
-        held_prepare* next;
-        recovery_tail_prepare entry;
-        wal_prepare prepare;
-    };
+    using wal_place = recovery_tail_place;
+    using held_prepare = recovery_tail_held;
+    using member_state = recovery_tail_member_state;
     static constexpr std::size_t held_chunk = 32;
     // A chunk of held PREPAREs within one charge under either charge model.
     static constexpr std::size_t held_chunk_bytes = held_chunk
@@ -1440,19 +1572,6 @@ private:
                                                     + sizeof(void*)
                                                     + 2 * sizeof(unsigned);
     static_assert(held_chunk_bytes <= maximum_contiguous_allocation_bytes / 2);
-    struct member_state final {
-        wal_place first, end;
-        // The last slot kept, how many were, and how many its walk has been
-        // handed: it finishes once it has had its last.
-        std::optional<runtime::file_position> above;
-        std::uint64_t seen{0}, visited{0};
-        std::optional<recovery_tail_walk_state> suspended;
-        // Its PREPAREs held in the window, in WAL order.
-        held_prepare* held{nullptr};
-        held_prepare* last{nullptr};
-        // Finished, failed and passed over, or every PREPARE handed on.
-        bool done{false};
-    };
     struct member_sink final {
         Handler* handler;
         const recovery_tail_member* member;
@@ -1486,19 +1605,9 @@ private:
     // once at its most.
     runtime::result<void> prepare() {
         const auto count = members_.size();
-        byte_count total;
-        for (const auto& [elements, element] :
-             {std::pair{count, sizeof(member_state)},
-              std::pair{count, sizeof(std::uint32_t)},
-              std::pair{count, sizeof(std::uint32_t)}}) {
-            auto charged = chunked_allocation_charge(
-              budget_, elements, element);
-            if (!charged) return runtime::failure(charged.error());
-            auto next = total.checked_add(*charged);
-            if (!next) return runtime::failure(path_error(errc::out_of_range));
-            total = *next;
-        }
-        auto tables = budget_.try_reserve(total);
+        const auto total = recovery_tail_pass_tables(budget_, count);
+        if (!total) return runtime::failure(total.error());
+        auto tables = budget_.try_reserve(*total);
         if (!tables) return runtime::failure(tables.error());
         tables_.emplace(std::move(*tables));
         auto chunk = budget_.allocation_charge(byte_count{held_chunk_bytes});

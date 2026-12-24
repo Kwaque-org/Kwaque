@@ -48,7 +48,7 @@ seastar::future<> with_writer(
             *control,
             *ids,
             budget,
-            config,
+            store_contract::zeros_lent(config, budget),
             wal_start_intent::known_unactivated));
         if (shutdown) take(writer->bind_shutdown(*shutdown));
         take(co_await drive.lifecycle(writer->bootstrap(work)));

@@ -59,7 +59,7 @@ seastar::future<> with_segment(
         descriptor,
         contract::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -533,7 +533,7 @@ seastar::future<> paged_seal_and_retained_results(
   workload_budget& resources,
   Driver drive,
   bool preallocated = false) {
-    auto config = contract::configuration();
+    auto config = contract::whole_bound();
     config.admission.working_bytes = byte_count{1_MiB};
     config.maximum_groups = 1;
     // Zero-written past the sealed end: groups take synchronized writes and

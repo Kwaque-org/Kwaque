@@ -28,6 +28,14 @@ std::string hex_id(Id id) {
     }
     return out;
 }
+local_segment_text
+segment_text(local_segment_name name, char separator) noexcept {
+    local_segment_text text;
+    text.append_hex(name.segment.bytes());
+    text.append(separator);
+    text.append_hex(name.generation.value(), 16);
+    return text;
+}
 runtime::result<std::uint64_t>
 parse_hex(std::string_view s, std::size_t width) {
     if (s.size() != width)
@@ -261,9 +269,7 @@ runtime::result<runtime::file_path> local_paths::segment_directory(
         return runtime::failure(detail::path_error(errc::invalid_argument));
     auto bucket = segment_bucket(n, name.segment);
     if (!bucket) return runtime::failure(bucket.error());
-    return append(
-      *bucket,
-      hex_id(name.segment) + separator + hex(name.generation.value(), 16));
+    return append(*bucket, segment_text(name, separator).view());
 }
 runtime::result<runtime::file_path>
 local_paths::segment(std::uint32_t n, local_segment_name name) const {
@@ -361,8 +367,9 @@ local_paths::spare(std::uint32_t n, local_segment_name name) const {
     auto base = spares(n, local_spare_kind::segment);
     if (!base) return runtime::failure(base.error());
     return append(
-      *base,
-      hex_id(name.segment) + segment_separator
-        + hex(name.generation.value(), 16) + std::string{spare_suffix});
+      *base, std::string{to_text(name).view()} + std::string{spare_suffix});
+}
+local_segment_text to_text(local_segment_name name) noexcept {
+    return segment_text(name, segment_separator);
 }
 } // namespace kwaque::storage

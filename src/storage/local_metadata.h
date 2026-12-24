@@ -131,6 +131,8 @@ struct local_segment_descriptor final {
 };
 inline constexpr std::uint8_t maximum_retry_depth = 32;
 inline constexpr std::uint8_t default_retry_depth = 8;
+// The most index roots one publication names.
+inline constexpr std::size_t maximum_publication_roots = 4;
 struct local_object_publication final {
     segment_context segment;
     local_object_state state;
@@ -356,6 +358,16 @@ decode_local_wal_descriptor(
   local_store_context,
   model::wal_incarnation_id,
   std::optional<codec::immutable_object_digest>,
+  codec::decode_budget,
+  codec::cooperative_work&,
+  codec::field_context = {},
+  codec::input_boundary = codec::input_boundary::open);
+// A store identity as its file names it, expecting no owner and no alignment:
+// the identity's own metadata alignment fixes the layout. A record of another
+// kind is wrong_context. What it names is the reader's to cross-check.
+[[nodiscard]] seastar::future<codec::result<decoded_local_metadata>>
+decode_found_store_identity(
+  bytes::fragmented_buffer_parser&,
   codec::decode_budget,
   codec::cooperative_work&,
   codec::field_context = {},

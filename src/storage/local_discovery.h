@@ -1,8 +1,10 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/storage/local_metadata_file.h"
 #include "src/storage/local_namespace.h"
 #include "src/storage/local_segment.h"
+#include "src/storage/workload_budget.h"
 
 #include <algorithm>
 #include <span>
@@ -27,6 +29,36 @@ struct local_discovered_record final {
   const local_device_spec&,
   const local_namespace_entry&,
   const local_record_expectation&);
+
+// What a walk of the store's names reserves for its own work while it reads
+// (the WAL chain's walk, a segment's resolution, the decisions' discovery):
+// its execution reserve and a page of directory entries.
+[[nodiscard]] inline byte_count
+local_walk_bytes(const local_store_io_limits& limits) noexcept {
+    return byte_count{limits.execution_bytes.value() + 16_KiB};
+}
+// The most walk_local_wal_chain() holds of `budget` at once beside what its
+// visitor holds: its walk and the one file's metadata it has read.
+[[nodiscard]] inline runtime::result<workload_charge> wal_chain_walk_charge(
+  const workload_budget& budget, const local_store_io_limits& limits) {
+    const auto walk = reservation_units(budget, local_walk_bytes(limits));
+    const auto read = local_metadata_read_charge(budget, limits);
+    if (!walk) return runtime::failure(walk.error());
+    if (!read) return runtime::failure(read.error());
+    return *walk + *read;
+}
+// The most resolve_local_segment() holds of `budget` at once: its walk and,
+// for the device whose directory it loads, the descriptor it keeps and the
+// data file's header it reads (load_local_segment()); a second device with
+// the directory is read beside the first before the answer is refused.
+[[nodiscard]] inline runtime::result<workload_charge> resolve_segment_charge(
+  const workload_budget& budget, const local_store_io_limits& limits) {
+    const auto walk = reservation_units(budget, local_walk_bytes(limits));
+    const auto read = local_metadata_read_charge(budget, limits);
+    if (!walk) return runtime::failure(walk.error());
+    if (!read) return runtime::failure(read.error());
+    return *walk + 3 * *read;
+}
 
 // Expectations must come from owned configuration/catalog/control/checkpoint
 // state, not from the bytes being authenticated. Each output is borrowed
@@ -69,7 +101,7 @@ discover_local_records(
             auto expected = **selected;
             auto loaded = co_await load_local_metadata_file(
               files,
-              spec,
+              spec.root,
               entry.path,
               budget,
               limits,
@@ -195,6 +227,7 @@ struct local_wal_chain_entry final {
 
 // Only the pinned head chooses the chain. A supplied cutoff is independently
 // checkpoint-covered; this function checks membership/bounds, not proof.
+// `reading`, when given, is the file being read: the one a failure is of.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
@@ -211,7 +244,8 @@ seastar::future<runtime::result<local_inventory_progress>> walk_local_wal_chain(
   local_store_io_limits limits,
   codec::cooperative_work& work,
   Visitor visit,
-  local_discovery_limits bounds = {}) {
+  local_discovery_limits bounds = {},
+  std::optional<model::wal_incarnation_id>* reading = nullptr) {
     static_assert(sizeof(Visitor) <= 4_KiB);
     if (auto valid = validate_local_device_spec(spec); !valid)
         co_return runtime::failure(valid.error());
@@ -224,8 +258,7 @@ seastar::future<runtime::result<local_inventory_progress>> walk_local_wal_chain(
         co_return runtime::failure(detail::path_error(errc::wrong_context));
     if (auto ready = work.poll(); !ready)
         co_return runtime::failure(detail::path_error(ready.error().code()));
-    auto held = budget.try_reserve(
-      byte_count{limits.execution_bytes.value() + 16_KiB});
+    auto held = budget.try_reserve(local_walk_bytes(limits));
     if (!held) co_return runtime::failure(held.error());
     auto valid = co_await ownership.validate(spec);
     if (!valid) co_return runtime::failure(valid.error());
@@ -237,7 +270,6 @@ seastar::future<runtime::result<local_inventory_progress>> walk_local_wal_chain(
     auto high = local_wal_high::from_incarnation(control.wal_head->incarnation);
     if (!high || *high > control.wal_high)
         co_return runtime::failure(detail::path_error(errc::wrong_context));
-    const auto paths = local_paths::make(spec.root).value();
     auto incarnation = control.wal_head->incarnation;
     std::optional<runtime::file_position> sealed_end;
     local_inventory_progress progress;
@@ -247,36 +279,17 @@ seastar::future<runtime::result<local_inventory_progress>> walk_local_wal_chain(
               detail::path_error(errc::resource_exhausted));
         valid = co_await detail::path_checkpoint(work);
         if (!valid) co_return runtime::failure(valid.error());
+        if (reading) *reading = incarnation;
         const bool head = progress.visited == 0;
-        auto path = paths.wal(shard, incarnation);
-        if (!path) co_return runtime::failure(path.error());
-        auto loaded
-          = head
-              ? co_await load_local_wal_head(
-                  files, spec, shard, *control.wal_head, budget, limits, work)
-              : co_await load_local_metadata_file(
-                  files,
-                  spec,
-                  *path,
-                  budget,
-                  limits,
-                  work,
-                  local_metadata_extent::first_envelope,
-                  [owner = *owner, incarnation](
-                    auto& input,
-                    byte_count,
-                    codec::decode_budget memory,
-                    auto& work) {
-                      return decode_local_wal_descriptor(
-                        input,
-                        owner,
-                        incarnation,
-                        std::nullopt,
-                        memory,
-                        work,
-                        {},
-                        codec::input_boundary::complete);
-                  });
+        auto loaded = co_await load_local_wal_file(
+          files,
+          spec,
+          shard,
+          incarnation,
+          head ? std::optional{control.wal_head->header_digest} : std::nullopt,
+          budget,
+          limits,
+          work);
         if (!loaded) co_return runtime::failure(loaded.error());
         const auto descriptor = std::get<local_wal_descriptor>(
           loaded->value.payload());
@@ -339,8 +352,7 @@ seastar::future<runtime::result<local_located_segment>> resolve_local_segment(
         co_return runtime::failure(valid.error());
     if (auto valid = limits.validate(); !valid)
         co_return runtime::failure(valid.error());
-    auto held = budget.try_reserve(
-      byte_count{limits.execution_bytes.value() + 16_KiB});
+    auto held = budget.try_reserve(local_walk_bytes(limits));
     if (!held) co_return runtime::failure(held.error());
     for (const auto& spec : devices) {
         if (!spec.shard_owner(shard))

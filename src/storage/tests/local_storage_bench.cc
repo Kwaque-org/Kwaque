@@ -1,4 +1,5 @@
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/tests/benchmark_buffer.h"
 #include "src/codec/tests/memory_qualification_support.h"
 #include "src/codec/xxh3.h"
@@ -48,7 +49,7 @@
 
 namespace kwaque::storage::testing::local_storage_bench_support {
 namespace {
-using bytes::testing::charge;
+using bytes::charge;
 using store_contract::require;
 using store_contract::take;
 namespace fixture = segment_bench_support;
@@ -328,7 +329,7 @@ seastar::future<> open_stack(
         *s.control,
         *s.ids,
         s.budget,
-        wal,
+        store_contract::zeros_lent(wal, s.budget),
         wal_start_intent::known_unactivated));
     // Each owner's first I/O creates its workload group's I/O class here, so
     // that one-time registration is setup, not measured work.
@@ -354,7 +355,7 @@ seastar::future<> open_stack(
     }
     s.segments.reserve(selected.segments);
     for (std::uint32_t i = 0; i < selected.segments; ++i) {
-        auto config = segment_writer_contract::configuration();
+        auto config = segment_writer_contract::whole_bound();
         config.retry_object = local_object_sequence::make(45 + i).value();
         config.policy = s.work.policy();
         // Made with its device's latch from the append owner it is
@@ -377,7 +378,7 @@ seastar::future<> open_stack(
             inputs[i].descriptor,
             inputs[i].history.logical_origin,
             s.budget,
-            config)));
+            store_contract::zeros_lent(config, s.budget))));
         auto& created = *s.segments.back();
         take(
           co_await seastar::with_scheduling_group(

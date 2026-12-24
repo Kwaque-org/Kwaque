@@ -42,6 +42,9 @@ namespace kwaque::storage {
 inline constexpr std::uint32_t default_cache_load_slots = 16;
 inline constexpr std::uint32_t maximum_cache_load_slots = 64;
 
+// The least a cache is made with: it has two queues, and neither is the whole
+// of it.
+inline constexpr byte_count minimum_cache_capacity{2};
 struct page_cache_config final {
     // The most the cache is charged at once, loads included. Values not yet
     // used twice share a tenth of it; one that large is not kept.
@@ -540,6 +543,10 @@ class page_cache final : public runtime::shard_affine {
 public:
     [[nodiscard]] static runtime::result<std::unique_ptr<page_cache>>
     make(workload_budget& budget, page_cache_config config);
+    // What make() reserves of `budget`: its whole capacity, the cache and its
+    // account.
+    [[nodiscard]] static runtime::result<byte_count>
+    charge(const workload_budget& budget, const page_cache_config& config);
     page_cache(const page_cache&) = delete;
     page_cache& operator=(const page_cache&) = delete;
     ~page_cache();
@@ -551,6 +558,25 @@ public:
         assert_current();
         return budget_.allocation_charge(requested);
     }
+
+    // One of the load slots, for a read of the cache's own budget that fills
+    // nothing here, so that no more such reads run at once than loads would.
+    class read_turn final {
+    private:
+        friend class page_cache;
+        read_turn(
+          seastar::gate::holder entered,
+          runtime::unit_queue::units held) noexcept
+          : entered_(std::move(entered))
+          , held_(std::move(held)) {}
+        // Declared first: the stop waits until the slot went back.
+        seastar::gate::holder entered_;
+        runtime::unit_queue::units held_;
+    };
+    // Waits for it in arrival order with the loads; `abort`, when given, or the
+    // stop ends the wait. It goes back when dropped.
+    [[nodiscard]] seastar::future<runtime::result<read_turn>>
+    take_turn(seastar::abort_source* abort);
 
     // Refuses what comes next, ends slot waits, joins loads and lets every
     // value go in bounded steps; held values live on until released. Called

@@ -403,8 +403,9 @@ seastar::future<> run_in(
             = take(take(local_paths::make(spec.root)).control(0)).value();
           const std::array groups{
             seastar::current_scheduling_group(),
-            store.appends.scheduling_group(),
-            store.reserve.scheduling_group()};
+            store.budgets.appends.scheduling_group(),
+            store.budgets.metadata.scheduling_group(),
+            store.budgets.maintenance.scheduling_group()};
           for (const auto& group : groups)
               co_await register_io_class(group, control);
           const auto held = on_device(root);
@@ -417,8 +418,7 @@ seastar::future<> run_in(
             files,
             store.owner,
             store.devices,
-            store.appends,
-            store.reserve,
+            store.budgets,
             store.timer,
             store.abort,
             store.config};

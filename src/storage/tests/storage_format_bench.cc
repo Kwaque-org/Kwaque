@@ -250,9 +250,13 @@ public:
             if constexpr (Op == operation::header_decode)
                 require(
                   result->value == source_->header, "header fields changed");
+            // Read back by its checksums, a child's digest is carried.
+            [[maybe_unused]] auto read_back = child_->info();
+            read_back.verification
+              = model::batch_fingerprint_verification::carried;
             if constexpr (Op == operation::block_decode) {
                 require(
-                  result->value.descriptor().batch() == child_->info(),
+                  result->value.descriptor().batch() == read_back,
                   "block changed original metadata");
                 require(
                   co_await codec::bench::buffers_equal(
@@ -261,7 +265,7 @@ public:
             }
             if constexpr (Op == operation::wal_decode) {
                 require(
-                  result->value.batch().info() == child_->info(),
+                  result->value.batch().info() == read_back,
                   "WAL changed original metadata");
                 require(
                   co_await codec::bench::buffers_equal(

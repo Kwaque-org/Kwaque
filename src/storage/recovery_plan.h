@@ -64,7 +64,10 @@ struct recovery_segment_plan final {
     // Why the walk's content ends: `end` at the file's end; `unwritten` at
     // all-zero space; any other at a write that did not verify.
     segment_scan_stop stop{segment_scan_stop::end};
-    std::optional<runtime::file_position> first_damage;
+    // Where in its file what stops the segment lies: what could be neither read
+    // nor filled, the lowest slot that conflicts or the lowest position a
+    // misplaced PREPARE claims. None unless it stopped.
+    std::optional<runtime::file_position> at;
     // The walk stopped before the file's end, nothing proves what follows
     // the boundary certified, and nothing fills it: retained, never content.
     bool uncertified_tail{false};
@@ -84,6 +87,10 @@ struct recovery_wal_plan final {
     std::uint64_t unresolved{0};
     // Rotated files with nonzero bytes after their sealed end.
     std::uint32_t nonzero_slack{0};
+    // Where the first damage to certified bytes of the WAL is: its file and
+    // the position its region begins at. A stop always has both.
+    std::optional<model::wal_incarnation_id> damaged_file;
+    std::optional<runtime::file_position> damage;
 };
 
 namespace detail {
@@ -91,6 +98,7 @@ namespace detail {
 // segment's pin is an invariant violation: the walk starts at the pin.
 [[nodiscard]] runtime::result<recovery_segment_plan>
 plan_recovery_segment(const recovery_segment_report&);
+// The WAL's plan, but for what the planner counted and for where its damage is.
 [[nodiscard]] recovery_wal_plan
 plan_recovery_wal(const wal_scan_result&, bool corrupt_region) noexcept;
 } // namespace detail
@@ -101,6 +109,11 @@ class recovery_planner final {
 public:
     [[nodiscard]] static runtime::result<recovery_planner>
     make(table_view<recovery_target> targets, workload_budget& budget);
+    // What make() reserves for `targets` targets: a plan, an observation and
+    // an order slot for each, held as long as the planner in one
+    // reservation.
+    [[nodiscard]] static runtime::result<workload_charge>
+    charge(const workload_budget& budget, std::size_t targets);
 
     [[nodiscard]] runtime::result<void> observe(const recovery_item& item);
     // After the merge returned: it must have run to completion and every
@@ -119,6 +132,8 @@ private:
     struct observed final {
         std::optional<recovery_segment_report> report;
     };
+    [[nodiscard]] static runtime::result<byte_count>
+    tables(const workload_budget& budget, std::size_t targets);
     recovery_planner(
       workload_reservation held,
       seastar::chunked_vector<recovery_segment_plan> segments,
@@ -135,7 +150,7 @@ private:
     // Plans in their segments' canonical order, for lookup.
     seastar::chunked_vector<std::uint32_t> order_;
     recovery_wal_plan wal_;
-    bool wal_corrupt_{false}, finished_{false}, ready_{false};
+    bool finished_{false}, ready_{false};
 };
 
 } // namespace kwaque::storage

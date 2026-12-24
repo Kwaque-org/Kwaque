@@ -1,6 +1,6 @@
 #include "src/base/allocation.h"
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/limits.h"
 #include "src/resource/resource_registry.h"
 #include "src/runtime/waiting.h"
@@ -54,7 +54,7 @@ seastar::future<> with_budget(Func body) {
         workload_budget budget{
           manager.acquire_workload(workload),
           {.tasks = 4, .bytes = byte_count{4_MiB}, .handles = 1},
-          bytes::testing::charge};
+          bytes::charge};
         body(budget);
         BOOST_CHECK_EQUAL(budget.snapshot().tasks, 0U);
         BOOST_CHECK_EQUAL(budget.snapshot().bytes, 0U);
@@ -651,18 +651,17 @@ SEASTAR_TEST_CASE(sparse_index_freezes_into_contiguous_pages) {
 SEASTAR_TEST_CASE(sparse_index_page_fits_the_reader_budget) {
     const auto alignment = storage_alignment::make(byte_count{4096}).value();
     const auto policy = codec::limits::defaults();
-    local_store_io_limits limits{bytes::testing::charge};
+    local_store_io_limits limits{bytes::charge};
     const auto anchors = maximum_object_entries;
     BOOST_CHECK(
       validate_sparse_index_pages(limits, alignment, policy, anchors));
     BOOST_CHECK_EQUAL(
       sparse_index_page_entries * sizeof(sparse_index_entry), 16_KiB);
     // The decoded array is charged at most half the metadata budget.
-    BOOST_CHECK_LE(
-      bytes::testing::charge(byte_count{16_KiB}).value(),
-      limits.metadata_bytes.value() / 2);
+    const auto served = bytes::charge(byte_count{16_KiB}).value();
+    BOOST_CHECK_LE(served, limits.metadata_bytes.value() / 2);
     auto small = limits;
-    small.metadata_bytes = byte_count{32_KiB};
+    small.metadata_bytes = byte_count{served};
     const auto refused = validate_sparse_index_pages(
       small, alignment, policy, anchors);
     BOOST_REQUIRE(!refused);
@@ -672,7 +671,8 @@ SEASTAR_TEST_CASE(sparse_index_page_fits_the_reader_budget) {
     BOOST_CHECK(validate_sparse_index_pages(small, alignment, policy, 16));
     BOOST_CHECK(validate_sparse_index_pages(small, alignment, policy, 0));
     auto narrow = limits;
-    narrow.operation_bytes = byte_count{64_KiB};
+    narrow.metadata_bytes = byte_count{2 * served};
+    narrow.operation_bytes = byte_count{3 * served};
     const auto slow = validate_sparse_index_pages(
       narrow, alignment, policy, anchors);
     BOOST_REQUIRE(!slow);

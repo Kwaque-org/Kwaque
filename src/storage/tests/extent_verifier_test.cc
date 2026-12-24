@@ -473,8 +473,9 @@ TEST(
 }
 
 TEST(ExtentVerifierTest, FragmentAndWorkBoundariesKeepTheCompleteDigest) {
-    // Raw block validation scans records, whose fixed layout needs this much
-    // work in one quantum. A smaller quantum rejects before any digest input.
+    // A raw block is read back by its checksums and fixed facts, walking no
+    // record, so a quantum below what a record walk needs in one quantum
+    // holds it too.
     constexpr std::uint64_t minimum = 4U * sizeof(model::record_layout);
     for (const auto quantum : {minimum - 1U, minimum, std::uint64_t{65536}}) {
         for (const auto width : {17U, 257U, 1023U, 1024U, 1025U, 4096U}) {
@@ -497,12 +498,6 @@ TEST(ExtentVerifierTest, FragmentAndWorkBoundariesKeepTheCompleteDigest) {
             codec::xxh3_128_hasher expected;
             expected.update(wire.data(), wire.size());
             const auto fed = feed_block(verifier, wire, work, width);
-            if (quantum < minimum) {
-                ASSERT_FALSE(fed);
-                EXPECT_EQ(fed.error().code(), errc::resource_exhausted);
-                EXPECT_TRUE(verifier.closed());
-                continue;
-            }
             ASSERT_TRUE(fed);
             const auto proof = verifier.finish(work).value();
             ASSERT_TRUE(proof.digest());
@@ -670,9 +665,13 @@ TEST(
                    .get()
                    .value();
     const auto wire = flat(block.bytes());
+    // A block read back again under another policy is checked by its
+    // checksums and fixed facts: a narrower limit on a fixed fact refuses it,
+    // and one on its records is the decode's of whatever needs them.
     for (const bool too_narrow : {false, true}) {
         auto config = original.policy().config();
         config.max_record_bytes = byte_count{too_narrow ? 1U : 65536U};
+        if (too_narrow) config.max_encoded_body_bytes = byte_count{185};
         codec::cooperative_work work{
           codec::limits::make(config).value(), abort};
         auto verifier = extent_verifier::make(

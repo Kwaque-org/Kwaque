@@ -19,7 +19,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <initializer_list>
 #include <limits>
+#include <memory>
 #include <new>
 #include <optional>
 #include <system_error>
@@ -405,7 +408,8 @@ seastar::future<runtime::result<checked_segment_run>> check_segment_run(
             co_return failed(errc::resource_exhausted);
         }
         if (!*checked) co_return failed(checked->error().code());
-        const auto covered = (*checked)->coverage;
+        const auto& block = (*checked)->descriptor;
+        const auto covered = block.coverage();
         const auto begins = covered.logical().begin().value();
         // The first block is the one the start names; a later one begins at or
         // after the end of the one before it.
@@ -415,7 +419,7 @@ seastar::future<runtime::result<checked_segment_run>> check_segment_run(
           segment_run_block{
             .logical = covered.logical(),
             .physical_end = covered.physical().end(),
-            .append_time = (*checked)->stamps.append_time,
+            .append_time = block.stamps().append_time,
             .offset = offset,
             .bytes = static_cast<std::uint32_t>(length),
             .batch_offset = static_cast<std::uint32_t>(
@@ -463,6 +467,37 @@ segment_data_source::read(
     if (const auto* sealed = std::get_if<local_generation_pin>(&pin_))
         return sealed->read_data(position, length, bound);
     return std::get<segment_data_pin>(pin_).read(position, length, bound);
+}
+
+namespace {
+// What checking a run takes beyond it, for as long as the check runs.
+byte_count checking_bytes(const segment_run_limits& limits) noexcept {
+    return byte_count{
+      limits.working_bytes.value() + limits.metadata_bytes.value()};
+}
+} // namespace
+
+runtime::result<byte_count>
+segment_runs::object_charge(const workload_budget& budget) noexcept {
+    // A circular buffer reserves a power of two of its elements.
+    static_assert(std::has_single_bit(maximum_fed_groups));
+    static_assert(std::has_single_bit(maximum_fed_runs));
+    byte_count total{};
+    for (const auto request :
+         {sizeof(segment_runs),
+          maximum_fed_groups * sizeof(fed_group),
+          maximum_fed_runs * sizeof(std::unique_ptr<fed_run>),
+          segment_runs_copier_bytes}) {
+        const auto charge = budget.allocation_charge(byte_count{request});
+        if (!charge) return runtime::failure(charge.error());
+        total = byte_count{total.value() + charge->value()};
+    }
+    return total;
+}
+
+runtime::result<workload_charge> segment_runs::load_charge(
+  const workload_budget& budget, const segment_run_limits& limits) {
+    return reservation_units(budget, checking_bytes(limits));
 }
 
 runtime::result<std::unique_ptr<segment_runs>> segment_runs::make(
@@ -619,9 +654,7 @@ seastar::future<runtime::result<segment_run>> segment_runs::load(
     // through a load.
     const auto& limits = config_.limits;
     codec::cooperative_work work{limits.policy, stop};
-    // What the check takes beyond the run, for as long as it runs.
-    const auto working = budget_.try_reserve(
-      byte_count{limits.working_bytes.value() + limits.metadata_bytes.value()});
+    const auto working = budget_.try_reserve(checking_bytes(limits));
     if (!working) co_return output{runtime::failure(working.error())};
     device_read(start.position);
     auto read = co_await source.read(
@@ -728,8 +761,7 @@ segment_runs::read_alone(
     const auto joined = loads_.hold();
     const auto& limits = config_.limits;
     codec::cooperative_work work{limits.policy, caller};
-    const auto working = budget.try_reserve(
-      byte_count{limits.working_bytes.value() + limits.metadata_bytes.value()});
+    const auto working = budget.try_reserve(checking_bytes(limits));
     if (!working) co_return output{runtime::failure(working.error())};
     auto wanted = std::min(
       end.value() - start.position.value(), limits.run_bytes.value());
@@ -797,8 +829,7 @@ segment_runs::read_held(
     const auto joined = loads_.hold();
     const auto& limits = config_.limits;
     codec::cooperative_work work{limits.policy, caller};
-    const auto working = budget.try_reserve(
-      byte_count{limits.working_bytes.value() + limits.metadata_bytes.value()});
+    const auto working = budget.try_reserve(checking_bytes(limits));
     if (!working) co_return output{runtime::failure(working.error())};
     auto wanted = std::min(
       end.value() - start.position.value(), limits.run_bytes.value());
@@ -927,10 +958,19 @@ void segment_runs::note(
   std::span<const segment_block_layout> blocks,
   active_sparse_index& index) noexcept {
     assert_current();
-    noted_.clear();
+    // The list is the group's, charged with it: what an earlier group left
+    // is freed, and this one's is one allocation.
+    noted_ = std::vector<noted_block>{};
     torn_ = false;
     // A group may have no blocks: the footer that closes a held run.
     noted_group_ = true;
+    if (wanted_ && !blocks.empty()) {
+        try {
+            noted_.reserve(blocks.size());
+        } catch (...) {
+            torn_ = true;
+        }
+    }
     for (const auto& block : blocks) {
         const bool chosen = index.written(block.records);
         if (!wanted_ || torn_) continue;
@@ -947,7 +987,7 @@ void segment_runs::note(
 void segment_runs::drop() noexcept {
     gap_ = true;
     ++dropped_;
-    noted_.clear();
+    noted_ = std::vector<noted_block>{};
     noted_group_ = false;
 }
 

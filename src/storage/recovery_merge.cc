@@ -30,12 +30,15 @@ runtime::result<void> recovery_merge_limits::validate() const noexcept {
     return {};
 }
 
-namespace detail {
-bool valid_recovery_write_bytes(byte_count bytes) noexcept {
-    return std::has_single_bit(bytes.value())
-           && bytes >= maximum_segment_alignment_bytes
-           && bytes <= runtime::maximum_file_io_bytes;
+void bound_tails(
+  recovery_tails& tails, const recovery_merge_limits& limits) noexcept {
+    tails.wal = limits.wal;
+    tails.segment = limits.segment;
+    tails.write_bytes = limits.write_bytes;
+    tails.window = limits.tail_window;
 }
+
+namespace detail {
 runtime::result<void>
 validate_recovery_targets(table_view<recovery_target> targets) noexcept {
     for (const auto& target : targets) {
@@ -114,9 +117,16 @@ certified_end(const recovery_segment_state& state) noexcept {
     return state.resume ? footer_end(*state.resume) : state.history->data_start;
 }
 
+void keep_lowest(
+  std::optional<runtime::file_position>& kept,
+  runtime::file_position at) noexcept {
+    if (!kept || at < *kept) kept = at;
+}
+
 void count_slot(
   recovery_segment_report& report,
-  recovery_classification classification) noexcept {
+  recovery_classification classification,
+  runtime::file_position at) noexcept {
     switch (classification) {
     case recovery_classification::satisfied:
         ++report.satisfied;
@@ -138,6 +148,7 @@ void count_slot(
         break;
     case recovery_classification::conflict:
         ++report.conflicts;
+        keep_lowest(report.first_conflict, at);
         break;
     case recovery_classification::content:
     case recovery_classification::materialized:

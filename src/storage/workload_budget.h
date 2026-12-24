@@ -11,9 +11,12 @@
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/util/noncopyable_function.hh>
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <memory>
 #include <utility>
 
 namespace kwaque::storage {
@@ -24,8 +27,10 @@ struct workload_budget_limits final {
     std::uint32_t handles{64};
 };
 
+// What a budget holds now, and the most it held at once since it was made.
 struct workload_budget_snapshot final {
     std::uint64_t tasks{0}, bytes{0}, handles{0}, accepted{0}, rejected{0};
+    std::uint64_t peak_tasks{0}, peak_bytes{0}, peak_handles{0};
 };
 
 namespace detail {
@@ -102,6 +107,11 @@ private:
     seastar::lw_shared_ptr<detail::workload_budget_state> state_;
 };
 
+// A budget of `limits` on `lease`, charging what the allocator serves
+// (bytes::charge).
+[[nodiscard]] std::unique_ptr<workload_budget>
+cut_budget(resource::workload_handle lease, workload_budget_limits limits);
+
 // What a table of `count` elements is charged. A fragment of a power-of-two
 // element size fills exactly 128 KiB, which the debug and sanitizer charge
 // model refuses; such a table is refused here, never later at an append.
@@ -113,11 +123,67 @@ chunked_fragment_elements(std::size_t element) noexcept {
   const workload_budget& budget,
   std::size_t count,
   std::size_t element) noexcept;
+// What such tables cost together, each of `count` elements of `element` bytes.
+struct chunked_table final {
+    std::size_t count, element;
+};
+[[nodiscard]] runtime::result<byte_count> chunked_tables_charge(
+  const workload_budget& budget,
+  std::initializer_list<chunked_table> tables) noexcept;
 // The largest power of two from the contiguous ceiling down to `floor` whose
 // served charge fits the ceiling. The debug and sanitizer profile prices a
 // whole 128 KiB above it, so it is half that there.
 [[nodiscard]] runtime::result<byte_count>
 largest_chargeable(const workload_budget& budget, byte_count floor) noexcept;
+// What one reservation of `retained` bytes costs `budget`, its own state
+// included (workload_budget::reservation_charge()), whether or not the
+// budget could hold it: a static charge that exceeds a budget is a figure
+// to compare, not a refusal.
+[[nodiscard]] runtime::result<byte_count>
+reservation_cost(const workload_budget& budget, byte_count retained);
+
+// What a static charge holds of a budget at once in each of the budget's
+// units: its bytes, the task each reservation takes for as long as it lives
+// (workload_budget::try_reserve()) and the handles those reservations hold
+// (workload_reservation::try_acquire_handles()). Charges held at once add;
+// of charges never held at once, either() bounds whichever is.
+struct workload_charge final {
+    byte_count bytes;
+    std::uint64_t tasks{0}, handles{0};
+    bool operator==(const workload_charge&) const = default;
+};
+[[nodiscard]] constexpr workload_charge
+operator+(const workload_charge& a, const workload_charge& b) noexcept {
+    return {
+      byte_count{a.bytes.value() + b.bytes.value()},
+      a.tasks + b.tasks,
+      a.handles + b.handles};
+}
+// `count` of `charge` held at once.
+[[nodiscard]] constexpr workload_charge
+operator*(std::uint64_t count, const workload_charge& charge) noexcept {
+    return {
+      byte_count{count * charge.bytes.value()},
+      count * charge.tasks,
+      count * charge.handles};
+}
+// The larger of each unit of charges never held at once.
+[[nodiscard]] constexpr workload_charge
+either(std::initializer_list<workload_charge> charges) noexcept {
+    workload_charge most;
+    for (const auto& charge : charges) {
+        most.bytes = std::max(most.bytes, charge.bytes);
+        most.tasks = std::max(most.tasks, charge.tasks);
+        most.handles = std::max(most.handles, charge.handles);
+    }
+    return most;
+}
+// One reservation of `retained` bytes that holds `handles` handles: its
+// cost (reservation_cost()), its task and its handles.
+[[nodiscard]] runtime::result<workload_charge> reservation_units(
+  const workload_budget& budget,
+  byte_count retained,
+  std::uint32_t handles = 0);
 
 } // namespace kwaque::storage
 

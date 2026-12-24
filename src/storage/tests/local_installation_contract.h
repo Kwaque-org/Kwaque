@@ -6,6 +6,7 @@
 #include "src/storage/local_id_allocator.h"
 #include "src/storage/local_segment.h"
 #include "src/storage/tests/local_store_contract.h"
+#include "src/storage/tests/local_store_walks.h"
 #include "src/storage/tests/sparse_index_test_support.h"
 
 #include <seastar/coroutine/maybe_yield.hh>
@@ -58,10 +59,11 @@ seastar::future<> bootstrap(
       files,
       owner,
       specs,
-      {local_store_intent::create_or_resume, false},
+      {local_store_intent::create_or_resume},
       budget,
       limits(),
-      work));
+      work,
+      storage::testing::local_walks_here{}));
     take(initialized.failure.outcome());
 }
 template<typename Backend, typename Owner, typename Driver>

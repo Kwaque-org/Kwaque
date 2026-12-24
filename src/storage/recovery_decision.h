@@ -56,6 +56,13 @@ struct recovery_seal_resolution final {
     std::uint64_t owner_decision_id;
 };
 
+// Where in the WAL something lies: its file, and the position in it when that
+// is known.
+struct recovery_wal_place final {
+    model::wal_incarnation_id wal;
+    std::optional<runtime::file_position> at;
+    bool operator==(const recovery_wal_place&) const = default;
+};
 // The WAL a segment's suffix plan is classified from: the chain the control
 // pins, from the cutoff.
 struct recovery_suffix_source final {
@@ -67,6 +74,8 @@ struct recovery_suffix_source final {
     // For a WAL still written: where it is read to, above every PREPARE of the
     // segment. None for a WAL a restart reads whole.
     std::optional<local_wal_cursor> end{};
+    // When given, told where what the WAL holds failed a scan of it.
+    std::optional<recovery_wal_place>* failed_on{nullptr};
 };
 
 // Borrowed through a joined visit. The visitor may take the PREPARE's child.
@@ -210,21 +219,31 @@ seastar::future<runtime::result<recovery_suffix_scan>> scan_recovery_suffix(
     limits.digests = true;
     limits.live_end = source.end;
     std::optional<runtime::file_position> last;
-    auto prepares = [&](const wal_scanned_prepare& value)
+    std::optional<model::wal_incarnation_id> reading;
+    std::optional<recovery_wal_place> met;
+    std::optional<runtime::file_position> content_end;
+    // The visitor runs: a failure then is its own.
+    bool visiting = false;
+    auto prepares = [&](this auto, const wal_scanned_prepare& value)
       -> seastar::future<runtime::result<bool>> {
+        const auto refused = [&] {
+            met = recovery_wal_place{
+              value.begin.incarnation(), value.begin.position()};
+            return runtime::failure(path_error(errc::wrong_context));
+        };
         if (value.resolution != wal_target_resolution::resolved) {
-            if (value.claims.target == segment)
-                co_return runtime::failure(path_error(errc::wrong_context));
+            if (value.claims.target == segment) co_return refused();
             co_return true;
         }
         const auto at = value.prepare->target().position();
-        if (last && at <= *last)
-            co_return runtime::failure(path_error(errc::wrong_context));
+        if (last && at <= *last) co_return refused();
         last = at;
+        visiting = true;
         auto visited = co_await visit(
           recovery_suffix_prepare{
             value.begin, value.end, at, *value.digest, value.prepare});
         if (!visited) co_return runtime::failure(visited.error());
+        visiting = false;
         co_return true;
     };
     auto scanned = co_await scan_local_wal(
@@ -239,13 +258,23 @@ seastar::future<runtime::result<recovery_suffix_scan>> scan_recovery_suffix(
       work,
       **catalog,
       std::move(prepares),
-      [](const wal_file_scan&) {
+      [&content_end](const wal_file_scan& file) {
+          content_end = file.content_end;
           return seastar::make_ready_future<runtime::result<void>>(
             runtime::result<void>{});
-      });
+      },
+      {},
+      &reading);
+    const bool corrupt = scanned
+                         && scanned->verdict == wal_scan_verdict::corrupt;
+    if (source.failed_on && (corrupt || (!scanned && !visiting))) {
+        if (!met && reading)
+            met = recovery_wal_place{
+              *reading, corrupt ? content_end : std::nullopt};
+        *source.failed_on = met;
+    }
     if (!scanned) co_return runtime::failure(scanned.error());
-    if (scanned->verdict == wal_scan_verdict::corrupt)
-        co_return runtime::failure(path_error(errc::corrupt_data));
+    if (corrupt) co_return runtime::failure(path_error(errc::corrupt_data));
     if (!scanned->complete)
         co_return runtime::failure(path_error(errc::invariant_violation));
     co_return recovery_suffix_scan{scanned->content_end, **located};
@@ -287,7 +316,7 @@ load_recovery_decision(
     expected.encoded_bytes = pin.bytes;
     auto record = co_await load_local_metadata_file(
       files,
-      control,
+      control.root,
       *path,
       budget,
       limits,
@@ -317,6 +346,7 @@ inline constexpr std::uint32_t default_recovery_decisions = 3072;
 struct recovery_decision_limits final {
     local_store_io_limits metadata{};
     std::uint32_t decisions{default_recovery_decisions};
+    bool operator==(const recovery_decision_limits&) const noexcept = default;
     [[nodiscard]] runtime::result<void> validate() const noexcept;
 };
 
@@ -369,14 +399,8 @@ public:
             return runtime::failure(valid.error());
         if (!control.controls() || shard >= control.identity.shard_count)
             return runtime::failure(path_error(errc::invalid_argument));
-        auto instance = budget.allocation_charge(
-          byte_count{sizeof(recovery_decision_log)});
-        auto records = recovery_decision_table::charge(
-          budget, limits.decisions);
-        if (!instance) return runtime::failure(instance.error());
-        if (!records) return runtime::failure(records.error());
-        const auto charge = instance->checked_add(*records);
-        if (!charge) return runtime::failure(path_error(errc::out_of_range));
+        const auto charge = held_bytes(budget, limits);
+        if (!charge) return runtime::failure(charge.error());
         auto held = budget.try_reserve(*charge);
         if (!held) return runtime::failure(held.error());
         try {
@@ -397,6 +421,28 @@ public:
         } catch (const std::bad_alloc&) {
             return runtime::failure(path_error(errc::resource_exhausted));
         }
+    }
+    // The most the log holds of `budget` at once under `limits`: what make()
+    // holds (the log and its table of decisions), and beside it one decision
+    // of its own at a time: one read back at a start (adopt()), or one
+    // written (persist(): its reservation, and its record's publication,
+    // encoded within the operation bytes). The sequence a decision takes is
+    // the identity allocator's, whose refill holds what a control record
+    // update does.
+    [[nodiscard]] static runtime::result<workload_charge> charge(
+      const workload_budget& budget, const recovery_decision_limits& limits) {
+        const auto bytes = held_bytes(budget, limits);
+        if (!bytes) return runtime::failure(bytes.error());
+        const auto held = reservation_units(budget, *bytes);
+        const auto read = local_metadata_read_charge(budget, limits.metadata);
+        const auto writing = reservation_units(budget, persist_bytes(limits));
+        const auto published = local_publish_charge(
+          budget, limits.metadata.operation_bytes);
+        if (!held) return runtime::failure(held.error());
+        if (!read) return runtime::failure(read.error());
+        if (!writing) return runtime::failure(writing.error());
+        if (!published) return runtime::failure(published.error());
+        return *held + either({*read, *writing + *published});
     }
     recovery_decision_log(const recovery_decision_log&) = delete;
     recovery_decision_log& operator=(const recovery_decision_log&) = delete;
@@ -458,7 +504,7 @@ public:
                 co_return stored;
             }
         if (records_.full())
-            co_return runtime::failure(path_error(errc::resource_exhausted));
+            co_return runtime::failure(detail::bound_error(limits_.decisions));
         auto value = co_await detail::load_recovery_decision(
           files_,
           ownership_,
@@ -680,6 +726,25 @@ public:
     }
 
 private:
+    // What persist() reserves for its own work while it writes a decision.
+    static byte_count
+    persist_bytes(const recovery_decision_limits& limits) noexcept {
+        return byte_count{
+          limits.metadata.operation_bytes.value()
+          + limits.metadata.execution_bytes.value()};
+    }
+    static runtime::result<byte_count> held_bytes(
+      const workload_budget& budget, const recovery_decision_limits& limits) {
+        auto instance = budget.allocation_charge(
+          byte_count{sizeof(recovery_decision_log)});
+        auto records = recovery_decision_table::charge(
+          budget, limits.decisions);
+        if (!instance) return runtime::failure(instance.error());
+        if (!records) return runtime::failure(records.error());
+        const auto charge = instance->checked_add(*records);
+        if (!charge) return runtime::failure(path_error(errc::out_of_range));
+        return *charge;
+    }
     friend class recovery_decision_log_test_access;
     recovery_decision_log(
       Backend& files,
@@ -766,10 +831,7 @@ private:
       codec::cooperative_work& work) {
         if (records_.full())
             co_return runtime::failure(path_error(errc::resource_exhausted));
-        auto held = budget_.try_reserve(
-          byte_count{
-            limits_.metadata.operation_bytes.value()
-            + limits_.metadata.execution_bytes.value()});
+        auto held = budget_.try_reserve(persist_bytes(limits_));
         if (!held) co_return runtime::failure(held.error());
         // The sequence is durable in the control before its record exists.
         auto sequence = co_await ids_.allocate_decision(work);

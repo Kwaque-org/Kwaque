@@ -3,6 +3,7 @@
 #include "src/base/units.h"
 #include "src/runtime/waiting.h"
 #include "src/storage/local_control.h"
+#include "src/storage/workload_budget.h"
 
 #include <boost/intrusive/list.hpp>
 
@@ -42,15 +43,23 @@ public:
             return runtime::failure(state.error());
         if (control.id_allocator_active_)
             return runtime::failure(detail::path_error(errc::already_exists));
-        auto instance = budget.allocation_charge(
-          byte_count{sizeof(local_id_allocator)});
-        if (!instance) return runtime::failure(instance.error());
-        auto held = budget.try_reserve(byte_count{instance->value() + 4_KiB});
+        const auto bytes = held_bytes(budget);
+        if (!bytes) return runtime::failure(bytes.error());
+        auto held = budget.try_reserve(*bytes);
         if (!held) return runtime::failure(held.error());
         auto allocator = std::unique_ptr<local_id_allocator>{
           new local_id_allocator(control, block_size, std::move(*held))};
         control.id_allocator_active_ = true;
         return allocator;
+    }
+    // What make() holds of `budget` while the allocator lives. A refill
+    // reserves nothing of its own: it holds what its control record update
+    // holds (local_control_owner::update_charge()), and keeps no outcome.
+    [[nodiscard]] static runtime::result<workload_charge>
+    charge(const workload_budget& budget) {
+        const auto bytes = held_bytes(budget);
+        if (!bytes) return runtime::failure(bytes.error());
+        return reservation_units(budget, *bytes);
     }
     local_id_allocator(const local_id_allocator&) = delete;
     local_id_allocator& operator=(const local_id_allocator&) = delete;
@@ -88,6 +97,14 @@ public:
     }
 
 private:
+    // The allocator and the work of one refill.
+    static runtime::result<byte_count>
+    held_bytes(const workload_budget& budget) {
+        const auto instance = budget.allocation_charge(
+          byte_count{sizeof(local_id_allocator)});
+        if (!instance) return runtime::failure(instance.error());
+        return byte_count{instance->value() + 4_KiB};
+    }
     friend class wal_writer<Backend, Owner>;
     local_id_allocator(
       control_type& control,

@@ -1,17 +1,13 @@
 #include "src/base/allocation.h"
 #include "src/base/units.h"
 #include "src/bytes/fragmented_buffer.h"
-#include "src/codec/cooperative.h"
-#include "src/codec/limits.h"
 #include "src/codec/tests/memory_qualification_support.h"
 #include "src/runtime/file.h"
 #include "src/runtime/production/file.h"
 #include "src/runtime/testing/test_directory.h"
 #include "src/storage/tests/local_store_contract.h"
 #include "src/storage/tests/wal_bench_file.h"
-#include "src/storage/zero_fill.h"
 
-#include <seastar/core/abort_source.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/testing/perf_tests.hh>
@@ -94,10 +90,8 @@ seastar::future<> run_in(
   const plan& planned,
   measured& out) {
     runtime::production::file_system native;
-    seastar::abort_source abort;
-    codec::cooperative_work work{codec::limits::defaults(), abort};
     const auto window = planned.rounds * planned.write_bytes;
-    auto chunk = storage::detail::make_zero_chunk(
+    auto zeros = runtime::zeroed_buffer(
       byte_count{maximum_contiguous_allocation_bytes});
     std::vector<runtime::file_path> paths;
     paths.reserve(files);
@@ -116,9 +110,14 @@ seastar::future<> run_in(
              .truncate = true}));
         runtime::first_failure failed;
         try {
-            failed.observe(
-              co_await storage::detail::zero_fill(
-                file, chunk, 0, window, work));
+            for (std::uint64_t at = 0; at != window && !failed.failed();) {
+                const byte_count length{
+                  std::min(window - at, zeros.size().value())};
+                failed.observe(
+                  co_await file.write(
+                    runtime::file_position{at}, take(zeros.share({}, length))));
+                at += length.value();
+            }
             if (!failed.failed()) failed.observe(co_await file.flush());
         } catch (...) {
             failed.observe(std::current_exception());

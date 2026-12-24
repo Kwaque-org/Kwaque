@@ -131,7 +131,8 @@ TEST(LocalDiscoveryContractTest, SelectedVersionDoesNotIgnoreExplicitPins) {
        storage_alignment::make(byte_count{4096}).value(),
        1,
        local_device_role::all},
-      {1, 1}};
+      {1, 1},
+      storage_alignment::make(byte_count{4096}).value()};
     auto path = entry(local_entry_kind::control);
     path.shard = 0;
     local_record_expectation expected{

@@ -1,5 +1,6 @@
 #include "src/base/allocation.h"
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/resource/resource_registry.h"
 #include "src/runtime/cross_shard.h"
 #include "src/runtime/production/file.h"
@@ -15,6 +16,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <exception>
@@ -84,7 +86,7 @@ SEASTAR_TEST_CASE(
         workload_budget budget{
           manager.acquire_workload(workload),
           {.tasks = 1, .bytes = byte_count{256_KiB}, .handles = 1},
-          bytes::testing::charge};
+          bytes::charge};
         auto reserved = take(completion_resources::make(budget, file));
         seastar::chunked_vector<runtime::file::metadata_reservation> pressure;
         while (auto slot = file.try_reserve_metadata())
@@ -117,7 +119,7 @@ SEASTAR_TEST_CASE(
         workload_budget budget{
           manager.acquire_workload(workload),
           {.tasks = 8, .bytes = byte_count{1_MiB}, .handles = 2},
-          bytes::testing::charge};
+          bytes::charge};
         auto lease = manager.acquire_workload(workload);
         const auto available = lease.memory_admission().current();
         {
@@ -174,7 +176,7 @@ SEASTAR_TEST_CASE(
         workload_budget budget{
           manager.acquire_workload(workload),
           {.tasks = 65536, .bytes = byte_count{1_MiB}, .handles = 65536},
-          bytes::testing::charge};
+          bytes::charge};
         const std::array invalid{
           completion_resource_limits{byte_count{}, byte_count{16_KiB}},
           completion_resource_limits{byte_count{4_KiB}, byte_count{}},
@@ -196,7 +198,7 @@ SEASTAR_TEST_CASE(
               budget, file, {.scratch_bytes = byte_count{scratch_size}});
             if (!made) {
                 BOOST_CHECK(
-                  bytes::testing::charge(byte_count{scratch_size}).value()
+                  bytes::charge(byte_count{scratch_size}).value()
                   > maximum_contiguous_allocation_bytes);
                 continue;
             }
@@ -205,8 +207,7 @@ SEASTAR_TEST_CASE(
             BOOST_CHECK_LE(served, maximum_contiguous_allocation_bytes);
             BOOST_CHECK_LE(
               served,
-              bytes::testing::charge(byte_count{made->scratch().size()})
-                .value());
+              bytes::charge(byte_count{made->scratch().size()}).value());
             BOOST_CHECK_LE(
               served + sizeof(completion_resources),
               made->charged_bytes().value());

@@ -27,19 +27,30 @@ using store_contract::require;
 using store_contract::take;
 namespace installation = installation_contract;
 
-// A segment's file grows through ordinary writes; the defaults run in cases of
-// their own (with_defaults()).
+// One step of the fixtures' segments: their creation window, and each extension
+// of it. The least step at their alignments and a little more, where the
+// broker's is 8 MiB.
+inline constexpr byte_count fixture_step{1_MiB + 64_KiB};
+// A writer as the broker makes one, its zero-written window and its extensions
+// a step each: where a device table promises its space, it is promised so.
 inline segment_writer_config configuration() {
     segment_writer_config config{
       local_object_sequence::make(45).value(), store_contract::limits()};
+    config.preallocation_bytes = fixture_step;
+    config.preallocation_extension_bytes = fixture_step;
+    return config;
+}
+// One that takes no steps: its whole bound is promised at once, and its file
+// grows through ordinary writes.
+inline segment_writer_config whole_bound() {
+    auto config = configuration();
     config.preallocation_bytes = {};
     config.preallocation_extension_bytes = {};
     return config;
 }
 inline segment_writer_config read_configuration() {
-    segment_writer_config config{std::nullopt, store_contract::limits()};
-    config.preallocation_bytes = {};
-    config.preallocation_extension_bytes = {};
+    auto config = whole_bound();
+    config.retry_object.reset();
     return config;
 }
 // The same writer at the production defaults: a zero-written window and
@@ -123,7 +134,7 @@ seastar::future<> creation(
           too_wide,
           logical_origin(),
           resources,
-          configuration());
+          store_contract::zeros_lent(configuration(), resources));
         const bool invalid = !refused
                              && refused.error().code()
                                   == errc::invalid_argument;
@@ -134,6 +145,23 @@ seastar::future<> creation(
           "admitted");
     }
     {
+        // A segment with a window is lent the zeros it writes.
+        const auto without = writer_type::make_new(
+          files,
+          owner,
+          spec,
+          0,
+          description,
+          logical_origin(),
+          resources,
+          configuration());
+        const bool refused = !without
+                             && without.error().code()
+                                  == errc::invalid_argument;
+        if (without) take(co_await drive.lifecycle((*without)->close()));
+        require(refused, "a segment that writes zeros was made with none lent");
+    }
+    {
         // At the largest segment alignment the empty seal fits the least
         // operation bytes a writer takes.
         auto widest = description;
@@ -141,7 +169,14 @@ seastar::future<> creation(
         auto least = configuration();
         least.metadata.operation_bytes = byte_count{64_KiB};
         auto fits = writer_type::make_new(
-          files, owner, spec, 0, widest, logical_origin(), resources, least);
+          files,
+          owner,
+          spec,
+          0,
+          widest,
+          logical_origin(),
+          resources,
+          store_contract::zeros_lent(least, resources));
         const bool made = fits.has_value();
         if (fits) take(co_await drive.lifecycle((*fits)->close()));
         require(
@@ -162,7 +197,7 @@ seastar::future<> creation(
           description,
           logical_origin(),
           resources,
-          narrow);
+          store_contract::zeros_lent(narrow, resources));
         const bool rejected = !unsupported
                               && unsupported.error().code()
                                    == errc::resource_exhausted;
@@ -245,7 +280,7 @@ seastar::future<> creation(
         description,
         logical_origin(),
         resources,
-        configuration()));
+        store_contract::zeros_lent(configuration(), resources)));
     runtime::first_failure failed;
     std::optional<segment_captured_boundary> cut;
     try {
@@ -274,7 +309,7 @@ seastar::future<> creation(
             description,
             logical_origin(),
             resources,
-            configuration()));
+            store_contract::zeros_lent(configuration(), resources)));
         runtime::first_failure collision_failure;
         try {
             auto result = co_await drive.lifecycle(collision->create_new(work));
@@ -479,13 +514,14 @@ seastar::future<> creation_handles(
     const auto each = segment_writer_handles(config);
     const auto limit = std::uint64_t{resources.limits().handles};
     const auto idle = resources.snapshot().handles;
+    // Beside the first segment, its creation's, or a second segment's.
+    const auto rest = std::max(each, segment_creation_handles);
     require(
-      limit > idle + each + segment_creation_handles,
+      limit > idle + each + rest,
       "the handle budget is too small to measure a creation");
     auto filler = take(resources.try_reserve(byte_count{1}));
     take(filler.try_acquire_handles(
-      static_cast<std::uint32_t>(
-        limit - idle - each - segment_creation_handles)));
+      static_cast<std::uint32_t>(limit - idle - each - rest)));
     const auto first = descriptor();
     auto second = first;
     second.segment = segment_context::make(
@@ -497,23 +533,27 @@ seastar::future<> creation_handles(
                        .value();
     auto created = take(
       writer_type::make_new(
-        files, owner, spec, 0, first, logical_origin(), resources, config));
+        files,
+        owner,
+        spec,
+        0,
+        first,
+        logical_origin(),
+        resources,
+        store_contract::zeros_lent(config, resources)));
     std::unique_ptr<writer_type> starved;
     std::optional<workload_reservation> one;
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(created->create_new(work)));
         require(
-          resources.snapshot().handles == limit - segment_creation_handles,
+          resources.snapshot().handles == limit - rest,
           "an open segment does not hold the handle credits it is counted "
           "for");
-        const auto spare = limit - resources.snapshot().handles;
-        require(
-          spare >= each, "the handle budget cannot hold a second segment");
-        if (spare > each) {
+        if (rest > each) {
             one.emplace(take(resources.try_reserve(byte_count{1})));
             take(one->try_acquire_handles(
-              static_cast<std::uint32_t>(spare - each)));
+              static_cast<std::uint32_t>(rest - each)));
         }
         starved = take(
           writer_type::make_new(
@@ -524,7 +564,7 @@ seastar::future<> creation_handles(
             second,
             logical_origin(),
             resources,
-            config));
+            store_contract::zeros_lent(config, resources)));
         const auto refused = co_await drive.lifecycle(
           starved->create_new(work));
         require(
@@ -576,7 +616,7 @@ seastar::future<> admission(
         descriptor(),
         logical_origin(),
         resources,
-        configuration()));
+        store_contract::zeros_lent(configuration(), resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -993,7 +1033,7 @@ seastar::future<> execution(
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation::bootstrap(
       files, owner, spec, resources, work, drive);
-    auto config = configuration();
+    auto config = whole_bound();
     config.maximum_groups = 2;
     config.admission.working_bytes = byte_count{1_MiB};
     block_trace trace;
@@ -1006,7 +1046,7 @@ seastar::future<> execution(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -1186,7 +1226,7 @@ seastar::future<> grouped_execution(
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation::bootstrap(
       files, owner, spec, resources, work, drive);
-    auto config = configuration();
+    auto config = whole_bound();
     config.maximum_groups = 1;
     config.admission.working_bytes = byte_count{1_MiB};
     auto writer = take(
@@ -1198,7 +1238,7 @@ seastar::future<> grouped_execution(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -1399,7 +1439,7 @@ seastar::future<> data_pins(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -1544,7 +1584,8 @@ seastar::future<> preallocated_execution(
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation::bootstrap(
       files, owner, spec, resources, work, drive);
-    auto config = configuration();
+    // A window that is never extended.
+    auto config = whole_bound();
     config.maximum_groups = 1;
     config.admission.working_bytes = byte_count{1_MiB};
     config.preallocation_bytes = byte_count{window};
@@ -1558,7 +1599,7 @@ seastar::future<> preallocated_execution(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     const auto selected = take(local_paths::make(spec.root));
     const auto path = take(selected.segment_file(
       0,
@@ -1662,7 +1703,8 @@ seastar::future<> preallocated_execution(
 }
 
 // The zero-written range is kept a whole step ahead of the reservations, so the
-// first group extends it by one step, which a crash may lose.
+// first group extends it by one step, which a crash may lose, and which takes
+// nothing of the budget.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1686,7 +1728,7 @@ seastar::future<> zero_written_by_default(
     require(
       window == 8_MiB
         && segment_writer_handles(config)
-             == segment_writer_handles(configuration()) + 1,
+             == segment_writer_handles(whole_bound()) + 1,
       "the default window changed, or its synchronized handle is not "
       "counted");
     auto writer = take(
@@ -1698,7 +1740,7 @@ seastar::future<> zero_written_by_default(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     const auto selected = take(local_paths::make(spec.root));
     const auto path = take(selected.segment_file(
       0,
@@ -1718,8 +1760,16 @@ seastar::future<> zero_written_by_default(
         written_prefix prefix;
         std::vector<encoded_assigned_batch> batches;
         batches.push_back(co_await execution_child(100, work));
-        auto [cut, expected] = co_await write_group(
-          *writer, std::move(batches), resources, work, drive, prefix);
+        auto [group, expected] = co_await encoded_group(
+          *writer, std::move(batches), resources, work, prefix);
+        // The step the group asks for is written with nothing more of the
+        // budget: the writer holds all it takes.
+        resources.close_admission();
+        auto submitted = take(writer->submit(std::move(group), work));
+        const auto cut = submitted.boundary;
+        const auto written = co_await drive.lifecycle(
+          std::move(submitted.written));
+        take(written.failure.outcome());
         require(
           cut.end().bytes.value() <= start + window
             && writer->progress()->durable.bytes.value() == start,
@@ -1783,7 +1833,7 @@ seastar::future<> concurrent_execution(
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation::bootstrap(
       files, owner, spec, resources, work, drive);
-    auto config = configuration();
+    auto config = whole_bound();
     config.maximum_groups = groups;
     config.admission.working_bytes = byte_count{1_MiB};
     config.preallocation_bytes = byte_count{window};
@@ -1798,7 +1848,7 @@ seastar::future<> concurrent_execution(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     const auto selected = take(local_paths::make(spec.root));
     const auto path = take(selected.segment_file(
       0,
@@ -1942,7 +1992,7 @@ seastar::future<> extended_execution(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     const auto selected = take(local_paths::make(spec.root));
     const auto path = take(selected.segment_file(
       0,
@@ -2041,7 +2091,7 @@ seastar::future<> abandoned_group(
         descriptor(),
         logical_origin(),
         resources,
-        configuration()));
+        store_contract::zeros_lent(configuration(), resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -2165,7 +2215,7 @@ seastar::future<> seal_lifecycle(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -2665,7 +2715,7 @@ seastar::future<> packed_spans(
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation::bootstrap(
       files, owner, spec, resources, work, drive);
-    auto config = configuration();
+    auto config = whole_bound();
     config.admission.working_bytes = byte_count{1_MiB};
     auto writer = take(
       writer_type::make_new(
@@ -2676,7 +2726,7 @@ seastar::future<> packed_spans(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -2783,7 +2833,7 @@ seastar::future<> append_order(
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation::bootstrap(
       files, owner, spec, resources, work, drive);
-    auto config = configuration();
+    auto config = whole_bound();
     config.admission.working_bytes = byte_count{1_MiB};
     const auto unfloored = writer_type::make_new(
       files,
@@ -2793,7 +2843,7 @@ seastar::future<> append_order(
       descriptor(),
       logical_origin(),
       resources,
-      config,
+      store_contract::zeros_lent(config, resources),
       runtime::wall_time{0});
     require(
       !unfloored && unfloored.error().code() == errc::invalid_argument,
@@ -2807,7 +2857,7 @@ seastar::future<> append_order(
         descriptor(),
         logical_origin(),
         resources,
-        config,
+        store_contract::zeros_lent(config, resources),
         runtime::wall_time{5}));
     runtime::first_failure failed;
     try {
@@ -2927,7 +2977,7 @@ seastar::future<> certified_stamps(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -3016,7 +3066,7 @@ seastar::future<> certified_spans(
         description,
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     std::string expected;
     std::uint64_t start = 0, certified = 0;
@@ -3156,7 +3206,7 @@ seastar::future<> empty_segment_bound(
         description,
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -3210,7 +3260,7 @@ seastar::future<> empty_segment_bound(
           description,
           logical_origin(),
           resources,
-          starved),
+          store_contract::zeros_lent(starved, resources)),
       "an empty segment that could not be sealed admitted a batch");
 }
 
@@ -3245,7 +3295,7 @@ seastar::future<> exact_fit(
         description,
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -3321,7 +3371,7 @@ seastar::future<> prepared_extent(
         description,
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -3472,7 +3522,7 @@ seastar::future<> incremental_plan(
         description,
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     seeded_stream drawn{seed};
     const auto draw = [&drawn] { return drawn.next(); };
     std::uint64_t admitted = 0;
@@ -3649,7 +3699,7 @@ seastar::future<> held_runs(
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation::bootstrap(
       files, owner, spec, resources, work, drive);
-    auto config = configuration();
+    auto config = whole_bound();
     config.admission.working_bytes = byte_count{1_MiB};
     auto writer = take(
       writer_type::make_new(
@@ -3660,7 +3710,7 @@ seastar::future<> held_runs(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     std::vector<storage::coverage> blocks;
     std::vector<runtime::file_position> written, durable, reported;
     blocks.reserve(8);
@@ -3852,7 +3902,7 @@ seastar::future<> held_run_beside_extension(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -3949,7 +3999,7 @@ seastar::future<> held_closes(
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation::bootstrap(
       files, owner, spec, resources, work, drive);
-    auto config = configuration();
+    auto config = whole_bound();
     config.admission.working_bytes = byte_count{1_MiB};
     config.maximum_groups = 2;
     auto writer = take(
@@ -3961,7 +4011,7 @@ seastar::future<> held_closes(
         descriptor(),
         logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));

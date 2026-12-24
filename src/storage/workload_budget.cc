@@ -2,14 +2,17 @@
 
 #include "src/base/allocation.h"
 #include "src/base/invariant.h"
+#include "src/bytes/allocation_profile.h"
 
 #include <seastar/core/semaphore.hh>
 
 #include <algorithm>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 namespace kwaque::storage {
 namespace {
@@ -52,7 +55,25 @@ struct workload_budget_state final : runtime::shard_affine {
     seastar::scheduling_group group;
     seastar::semaphore tasks, local_bytes, handles;
     std::uint64_t accepted{0}, rejected{0};
+    // The most units held at once: raised where units are taken, never
+    // where they return.
+    std::uint64_t peak_tasks{0}, peak_bytes{0}, peak_handles{0};
     bool closed{false};
+    [[nodiscard]] std::uint64_t held_tasks() const noexcept {
+        return limits.tasks - static_cast<std::uint64_t>(tasks.current());
+    }
+    [[nodiscard]] std::uint64_t held_bytes() const noexcept {
+        return limits.bytes.value()
+               - static_cast<std::uint64_t>(local_bytes.current());
+    }
+    [[nodiscard]] std::uint64_t held_handles() const noexcept {
+        return limits.handles - static_cast<std::uint64_t>(handles.current());
+    }
+    void raise_peaks() noexcept {
+        peak_tasks = std::max(peak_tasks, held_tasks());
+        peak_bytes = std::max(peak_bytes, held_bytes());
+        peak_handles = std::max(peak_handles, held_handles());
+    }
 };
 
 struct workload_reservation_state final : runtime::shard_affine {
@@ -149,6 +170,7 @@ workload_reservation::try_acquire_handles(std::uint32_t count) {
     auto units = seastar::try_get_units(owner.handles, count);
     if (!units) return reject(errc::queue_full);
     state_->handle = std::move(*units);
+    owner.raise_peaks();
     return {};
 }
 runtime::result<void>
@@ -235,14 +257,14 @@ workload_budget::allocation_charge(byte_count requested) const noexcept {
 workload_budget_snapshot workload_budget::snapshot() const noexcept {
     assert_current();
     return {
-      .tasks = state_->limits.tasks
-               - static_cast<std::uint64_t>(state_->tasks.current()),
-      .bytes = state_->limits.bytes.value()
-               - static_cast<std::uint64_t>(state_->local_bytes.current()),
-      .handles = state_->limits.handles
-                 - static_cast<std::uint64_t>(state_->handles.current()),
+      .tasks = state_->held_tasks(),
+      .bytes = state_->held_bytes(),
+      .handles = state_->held_handles(),
       .accepted = state_->accepted,
-      .rejected = state_->rejected};
+      .rejected = state_->rejected,
+      .peak_tasks = state_->peak_tasks,
+      .peak_bytes = state_->peak_bytes,
+      .peak_handles = state_->peak_handles};
 }
 workload_budget_limits workload_budget::limits() const noexcept {
     assert_current();
@@ -297,6 +319,7 @@ workload_budget::try_reserve(byte_count retained) {
       *cost,
       retained);
     ++state_->accepted;
+    state_->raise_peaks();
     return workload_reservation{std::move(owned)};
 }
 runtime::result<byte_count>
@@ -332,6 +355,12 @@ runtime::result<workload_reservation> workload_budget::try_reserve_buffer(
     return try_reserve(*total);
 }
 
+std::unique_ptr<workload_budget>
+cut_budget(resource::workload_handle lease, workload_budget_limits limits) {
+    return std::make_unique<workload_budget>(
+      std::move(lease), limits, bytes::charge);
+}
+
 runtime::result<byte_count>
 largest_chargeable(const workload_budget& budget, byte_count floor) noexcept {
     auto size = byte_count{maximum_contiguous_allocation_bytes};
@@ -340,6 +369,24 @@ largest_chargeable(const workload_budget& budget, byte_count floor) noexcept {
     if (auto charged = budget.allocation_charge(size); !charged)
         return runtime::failure(charged.error());
     return size;
+}
+
+runtime::result<byte_count>
+reservation_cost(const workload_budget& budget, byte_count retained) {
+    // The state's own charge is below every budget's limit (the
+    // constructor refuses a profile where it is not).
+    const auto state = budget.reservation_charge(byte_count{});
+    if (!state) return runtime::failure(state.error());
+    const auto cost = retained.checked_add(*state);
+    if (!cost) return runtime::failure(budget_error(errc::out_of_range));
+    return *cost;
+}
+
+runtime::result<workload_charge> reservation_units(
+  const workload_budget& budget, byte_count retained, std::uint32_t handles) {
+    const auto cost = reservation_cost(budget, retained);
+    if (!cost) return runtime::failure(cost.error());
+    return workload_charge{*cost, 1, handles};
 }
 
 runtime::result<byte_count> chunked_allocation_charge(
@@ -372,6 +419,21 @@ runtime::result<byte_count> chunked_allocation_charge(
     const auto sum = total.checked_add(*list);
     if (!sum) return runtime::failure(budget_error(errc::out_of_range));
     return *sum;
+}
+
+runtime::result<byte_count> chunked_tables_charge(
+  const workload_budget& budget,
+  std::initializer_list<chunked_table> tables) noexcept {
+    byte_count total;
+    for (const auto& table : tables) {
+        const auto charged = chunked_allocation_charge(
+          budget, table.count, table.element);
+        if (!charged) return runtime::failure(charged.error());
+        const auto sum = total.checked_add(*charged);
+        if (!sum) return runtime::failure(budget_error(errc::out_of_range));
+        total = *sum;
+    }
+    return total;
 }
 
 } // namespace kwaque::storage

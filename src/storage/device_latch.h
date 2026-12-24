@@ -87,6 +87,15 @@ public:
         return devices_[count_++].latch;
     }
 
+    // The latch of `device` when one was made: none means no owner of this
+    // shard has files there. Allocates nothing.
+    [[nodiscard]] device_latch_ptr find(device_store_id device) const noexcept {
+        assert_current();
+        for (std::size_t i = 0; i != count_; ++i)
+            if (devices_[i].device == device) return devices_[i].latch;
+        return {};
+    }
+
     // Adopts the latch a shard's owner made for itself, when there is room.
     void adopt(device_store_id device, device_latch_ptr latch) noexcept {
         assert_current();

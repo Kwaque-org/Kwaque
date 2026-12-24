@@ -1,7 +1,6 @@
 #pragma once
 
 #include "src/base/units.h"
-#include "src/runtime/file.h"
 #include "src/storage/device_latch.h"
 #include "src/storage/local_store_bootstrap.h"
 #include "src/storage/segment_format.h"
@@ -11,11 +10,21 @@ namespace kwaque::storage {
 // 4 KiB physical block whole, so a footer that shares one with the next
 // group's write would be rewritten under it.
 inline constexpr byte_count minimum_device_segment_alignment_bytes{4_KiB};
-// The largest of the files' write, read and overwrite DMA alignments, at least
-// 4 KiB. More than every footer can pad to (maximum_segment_alignment_bytes) is
-// refused as unsupported_format.
+// What a device's segments must align to, as a file opened there reports it:
+// its read, write and overwrite DMA alignments, and statx's
+// stx_dio_offset_align, zero when unreported. The runtime never reads the last:
+// a copy-on-write inode on XFS reports its allocation unit there, below which a
+// direct write falls back to buffered I/O.
+struct device_alignments final {
+    byte_count read, write, overwrite, direct_io_offset;
+};
+// The alignment a data device's segments take (local_device_spec::
+// segment_alignment): the largest of those, at least 4 KiB. More than every
+// footer can pad to (maximum_segment_alignment_bytes) is refused as
+// unsupported_format, naming both; one that is no power of two as
+// invalid_argument.
 [[nodiscard]] runtime::result<storage_alignment>
-device_segment_alignment(const runtime::file_geometry& geometry) noexcept;
+device_segment_alignment(const device_alignments&) noexcept;
 
 // These common fields must agree; the segment header has no representation of
 // the other descriptor facts.
@@ -199,7 +208,7 @@ seastar::future<runtime::result<local_loaded_segment>> load_local_segment(
                            .value();
     auto loaded = co_await load_local_metadata_file(
       files,
-      spec,
+      spec.root,
       *path,
       budget,
       limits,

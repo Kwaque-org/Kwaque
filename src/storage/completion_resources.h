@@ -33,6 +33,13 @@ class completion_resources final {
 public:
     [[nodiscard]] static runtime::result<completion_resources>
     make(workload_budget&, runtime::file&, completion_resource_limits = {});
+    // The most make() reserves for any file the runtime opens, its scratch
+    // rounded up to the file's memory alignment beside the execution
+    // allowance: that alignment is at most file_geometry::allocation_limit(),
+    // which runtime::file refuses to pass, and a budget serves no scratch
+    // above that limit (workload_budget::allocation_charge()).
+    [[nodiscard]] static runtime::result<byte_count>
+    largest_charge(const workload_budget&, const completion_resource_limits&);
     completion_resources(completion_resources&&) noexcept;
     completion_resources& operator=(completion_resources&&) = delete;
     completion_resources(const completion_resources&) = delete;

@@ -1,8 +1,9 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/resource/resource_registry.h"
 #include "src/storage/checkpoint.h"
 #include "src/storage/tests/checkpoint_coverage_oracle.h"
+#include "src/storage/tests/local_store_contract.h"
 
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/coroutine.hh>
@@ -36,7 +37,7 @@ seastar::future<> with_budget(Func body) {
         workload_budget budget{
           manager.acquire_workload(resource::workload_class::metadata),
           {.tasks = 8, .bytes = byte_count{4_MiB}, .handles = 2},
-          bytes::testing::charge};
+          bytes::charge};
         co_await seastar::futurize_invoke(body, budget);
         BOOST_CHECK_EQUAL(budget.snapshot().bytes, 0U);
     } catch (...) {
@@ -685,7 +686,7 @@ SEASTAR_TEST_CASE(checkpoint_pages_are_cut_by_the_readers_budget) {
                            policy)
                            .value();
     BOOST_REQUIRE_EQUAL(encoded, 467U);
-    local_store_io_limits limits{.charge = bytes::testing::charge};
+    local_store_io_limits limits{.charge = bytes::charge};
     const auto usual = checkpoint_page_entries(limits, alignment, policy);
     BOOST_REQUIRE(usual.has_value());
     // The entries of one page, as an array, within half the metadata budget.
@@ -720,11 +721,11 @@ SEASTAR_TEST_CASE(checkpoint_bundle_pages_follow_the_table) {
         seastar::chunked_vector<local_checkpoint_entry> table;
         for (std::uint64_t generation = 1; generation <= count; ++generation)
             table.push_back(pinned(boundary(generation, 8192), 1));
-        local_store_io_limits wide{.charge = bytes::testing::charge};
+        local_store_io_limits wide{.charge = bytes::charge};
         wide.operation_bytes = byte_count{512_KiB};
         wide.metadata_bytes = byte_count{256_KiB};
         const std::array budgets{
-          local_store_io_limits{.charge = bytes::testing::charge}, wide};
+          local_store_io_limits{.charge = bytes::charge}, wide};
         for (const auto& limits : budgets) {
             const auto capacity = checkpoint_page_entries(
                                     limits, alignment, work.policy())
@@ -787,7 +788,7 @@ SEASTAR_TEST_CASE(checkpoint_bundle_pages_follow_the_table) {
             BOOST_CHECK(!misplaced.has_value());
         }
 
-        const local_store_io_limits limits{.charge = bytes::testing::charge};
+        const local_store_io_limits limits{.charge = bytes::charge};
         const seastar::chunked_vector<local_checkpoint_entry> none;
         storage::detail::checkpoint_pages empty{
           &none,
@@ -910,6 +911,33 @@ recovery_target reconciled(
       pin,
       {}};
 }
+// An inventory as its opening leaves it: its entries in their canonical order,
+// and each target entry's place among `targets`.
+recovery_inventory inventory_of(
+  workload_budget& budget,
+  std::span<const recovery_entry> entries,
+  std::span<const recovery_target> targets) {
+    recovery_inventory made{
+      budget.try_reserve(byte_count{1}).value(), {}, {}, {}};
+    std::uint32_t target = 0;
+    for (const auto& entry : entries) {
+        made.order.push_back(static_cast<std::uint32_t>(made.entries.size()));
+        made.entries.push_back(entry);
+        if (entry.state == recovery_entry_state::target)
+            made.entries.back().target = target++;
+    }
+    for (const auto& each : targets)
+        made.targets.push_back(each);
+    BOOST_REQUIRE_EQUAL(made.targets.size(), target);
+    std::sort(
+      made.order.begin(),
+      made.order.end(),
+      [&made](std::uint32_t a, std::uint32_t b) {
+          return made.entries[a].history.segment.canonical_less(
+            made.entries[b].history.segment);
+      });
+    return made;
+}
 seastar::chunked_vector<local_checkpoint_entry>
 table_of(std::vector<local_checkpoint_entry> entries) {
     seastar::chunked_vector<local_checkpoint_entry> table;
@@ -1006,7 +1034,9 @@ SEASTAR_TEST_CASE(checkpoint_pins_continue_from_the_durable_table) {
                           .value();
             const auto wide = pins.restore(
               loaded_table(budget, {pinned(one, 1), pinned(two, 2)}));
-            BOOST_CHECK(code(wide) == errc::resource_exhausted);
+            BOOST_CHECK(
+              !wide
+              && storage::testing::store_contract::refused_at(wide.error(), 1));
             ok(pins.observe(one));
             BOOST_CHECK(pins.entries().empty() && pins.stale() == 1);
         }
@@ -1031,39 +1061,43 @@ SEASTAR_TEST_CASE(checkpoint_resume_takes_the_higher_pin) {
         const std::array decisions{held};
         const auto inventory = [&budget] {
             // In catalog order, which is not segment order.
-            return recovery_inventory{
-              budget.try_reserve(byte_count{1}).value(),
-              {found(
-                 3,
-                 recovery_entry_state::target,
-                 local_object_state::recovering,
-                 reference(boundary(3, 24576), 9)),
-               found(
-                 4, recovery_entry_state::sealing, local_object_state::active),
-               found(
-                 1, recovery_entry_state::target, local_object_state::active),
-               found(
-                 5, recovery_entry_state::target, local_object_state::sealed),
-               found(
-                 2,
-                 recovery_entry_state::target,
-                 local_object_state::recovering,
-                 reference(boundary(2, 8192), 7))},
-              {reconciled(
-                 3,
-                 local_object_state::recovering,
-                 reference(boundary(3, 24576), 9)),
-               reconciled(1, local_object_state::active),
-               reconciled(5, local_object_state::sealed),
-               reconciled(
-                 2,
-                 local_object_state::recovering,
-                 reference(boundary(2, 8192), 7))}};
+            const std::array entries{
+              found(
+                3,
+                recovery_entry_state::target,
+                local_object_state::recovering,
+                reference(boundary(3, 24576), 9)),
+              found(
+                4, recovery_entry_state::sealing, local_object_state::active),
+              found(
+                1, recovery_entry_state::target, local_object_state::active),
+              found(
+                5, recovery_entry_state::target, local_object_state::sealed),
+              found(
+                2,
+                recovery_entry_state::target,
+                local_object_state::recovering,
+                reference(boundary(2, 8192), 7))};
+            const std::array targets{
+              reconciled(
+                3,
+                local_object_state::recovering,
+                reference(boundary(3, 24576), 9)),
+              reconciled(1, local_object_state::active),
+              reconciled(5, local_object_state::sealed),
+              reconciled(
+                2,
+                local_object_state::recovering,
+                reference(boundary(2, 8192), 7))};
+            return inventory_of(budget, entries, targets);
         };
         {
             auto restart = inventory();
-            const auto resumed
-              = resume_from_checkpoint(table, restart, decisions).value();
+            std::optional<segment_context> reading;
+            const auto resumed = resume_from_checkpoint(
+                                   table, restart, decisions, reading)
+                                   .value();
+            BOOST_CHECK(!reading);
             BOOST_CHECK(
               resumed.raised == 2 && resumed.superseded == 2
               && resumed.discards == 1);
@@ -1078,16 +1112,25 @@ SEASTAR_TEST_CASE(checkpoint_resume_takes_the_higher_pin) {
             std::vector<local_checkpoint_entry> entries,
             std::span<const recovery_decision_record> known) {
               auto restart = inventory();
-              return code(resume_from_checkpoint(
-                table_of(std::move(entries)), restart, known));
+              std::optional<segment_context> reading;
+              const auto last = entries.back().segment;
+              const auto resumed = resume_from_checkpoint(
+                table_of(std::move(entries)), restart, known, reading);
+              BOOST_CHECK(reading == last);
+              return code(resumed);
           };
-        BOOST_CHECK(refused({pinned(pin(8, 16384), 1)}, {}) == errc::not_found);
+        BOOST_CHECK(
+          refused({pinned(pin(1, 16384), 1), pinned(pin(8, 16384), 1)}, {})
+          == errc::not_found);
         BOOST_CHECK(
           refused({pinned(boundary(1, 16384, device(0x21)), 1)}, {})
           == errc::wrong_context);
         BOOST_CHECK(
           refused({pinned(pin(2, 8192), 1)}, {}) == errc::corrupt_data);
         BOOST_CHECK(refused({discarded(held)}, {}) == errc::not_found);
+        // Nor is the decision after it the one it names.
+        const std::array later{discard(9, 2, at(1, 8192))};
+        BOOST_CHECK(refused({discarded(held)}, later) == errc::not_found);
         auto other = held;
         other.pin.digest = digest(0x66);
         const std::array differing{other};
@@ -1109,14 +1152,19 @@ SEASTAR_TEST_CASE(checkpoint_refuses_the_relocation_disposition) {
             BOOST_CHECK(pins.entries().empty());
             ok(pins.observe(boundary(1, 8192)));
         }
-        recovery_inventory restart{
-          budget.try_reserve(byte_count{1}).value(),
-          {found(1, recovery_entry_state::target, local_object_state::active),
-           found(2, recovery_entry_state::target, local_object_state::active)},
-          {reconciled(1, local_object_state::active),
-           reconciled(2, local_object_state::active)}};
+        const std::array entries{
+          found(1, recovery_entry_state::target, local_object_state::active),
+          found(2, recovery_entry_state::target, local_object_state::active)};
+        const std::array targets{
+          reconciled(1, local_object_state::active),
+          reconciled(2, local_object_state::active)};
+        auto restart = inventory_of(budget, entries, targets);
+        std::optional<segment_context> reading;
         const auto resumed = resume_from_checkpoint(
-          table_of({pinned(boundary(1, 16384), 1), relocated}), restart, {});
+          table_of({pinned(boundary(1, 16384), 1), relocated}),
+          restart,
+          {},
+          reading);
         BOOST_CHECK(code(resumed) == errc::unsupported_format);
     });
 }
@@ -1258,4 +1306,262 @@ SEASTAR_TEST_CASE(checkpoint_mark_passes_restart_marks) {
     BOOST_CHECK(!later.passes(mark, owner(local_store_shard)));
     BOOST_CHECK_EQUAL(sizeof(restart_mark), 32U);
     co_return;
+}
+
+namespace {
+// The resume's oracle: for each entry whose segment differs from the last
+// one's, the inventory is scanned from its start, and for each discard the
+// decisions.
+runtime::result<checkpoint_resume> scanned_resume(
+  const seastar::chunked_vector<local_checkpoint_entry>& table,
+  recovery_inventory& inventory,
+  table_view<recovery_decision_record> decisions) {
+    checkpoint_resume output;
+    recovery_entry* found = nullptr;
+    std::size_t target = 0;
+    for (const auto& entry : table) {
+        // A relocated candidate is recognized and unsupported: a restart
+        // cannot resume past WAL that only such an entry would replace.
+        if (
+          entry.disposition
+          == local_checkpoint_disposition::preserved_candidate)
+            return runtime::failure(
+              storage::detail::path_error(errc::unsupported_format));
+        if (!found || found->history.segment != entry.segment) {
+            found = nullptr;
+            target = 0;
+            for (auto& candidate : inventory.entries) {
+                if (candidate.history.segment == entry.segment) {
+                    found = &candidate;
+                    break;
+                }
+                if (candidate.state == recovery_entry_state::target) ++target;
+            }
+        }
+        // What replaced the reclaimed WAL is gone, and nothing here explains
+        // it.
+        if (!found)
+            return runtime::failure(
+              storage::detail::path_error(errc::not_found));
+        // A prepared segment was never written: nothing durable names it.
+        if (found->state == recovery_entry_state::prepared) {
+            found->conflict = true;
+            ++output.conflicts;
+            continue;
+        }
+        // Its own sealed or deleting publication, or a pending seal decision,
+        // decides the segment; the entry leaves with the next checkpoint.
+        if (
+          found->state != recovery_entry_state::target
+          || found->publication.state == local_object_state::sealed
+          || found->publication.state == local_object_state::deleting) {
+            ++output.superseded;
+            continue;
+        }
+        if (
+          entry.disposition == local_checkpoint_disposition::segment_boundary) {
+            const auto reference = local_footer_reference::make(
+              runtime::file_position{entry.locator},
+              entry.bytes,
+              entry.family,
+              entry.digest);
+            if (
+              !reference
+              || !reference->validate_alignment(found->history.alignment))
+                return runtime::failure(
+                  storage::detail::path_error(errc::malformed_data));
+            if (entry.device != found->device)
+                return runtime::failure(
+                  storage::detail::path_error(errc::wrong_context));
+            // The target is found by counting; it must be this segment's.
+            if (
+              target >= inventory.targets.size()
+              || inventory.targets[target].descriptor.segment != entry.segment)
+                return runtime::failure(
+                  storage::detail::path_error(errc::wrong_context));
+            auto& pin = inventory.targets[target].pin;
+            if (!pin || pin->position() < reference->position()) {
+                pin = *reference;
+                ++output.raised;
+            } else if (
+              pin->position() == reference->position() && *pin != *reference)
+                return runtime::failure(
+                  storage::detail::path_error(errc::corrupt_data));
+            continue;
+        }
+        const auto decided = std::find_if(
+          decisions.begin(), decisions.end(), [&entry](const auto& record) {
+              return record.pin.sequence.value() == entry.locator;
+          });
+        if (decided == decisions.end())
+            return runtime::failure(
+              storage::detail::path_error(errc::not_found));
+        if (
+          decided->pin.digest != entry.digest
+          || decided->pin.bytes != entry.bytes
+          || decided->value.segment != entry.segment
+          || decided->value.action != local_recovery_action::discard)
+            return runtime::failure(
+              storage::detail::path_error(errc::wrong_context));
+        ++output.discards;
+    }
+    return output;
+}
+
+// A deterministic sequence for the oracle's tables and inventories.
+struct oracle_random final {
+    std::uint64_t state;
+    std::uint64_t next() noexcept {
+        state += 0x9e3779b97f4a7c15ULL;
+        auto z = state;
+        z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31U);
+    }
+    std::uint64_t below(std::uint64_t bound) noexcept { return next() % bound; }
+};
+
+// One restart's inventory over `size` catalog segments in an order that is
+// not segment order, and a checkpoint table naming most of them, some absent,
+// some on another device, in either order.
+struct oracle_case final {
+    recovery_inventory inventory;
+    seastar::chunked_vector<local_checkpoint_entry> table;
+    // In sequence order, with gaps.
+    std::vector<recovery_decision_record> decisions;
+};
+// A clean case resumes: every segment listed once, every entry naming one of
+// them on its device, at a footer above every pin the inventory carries and
+// with the content its generation and footer give.
+oracle_case make_oracle_case(
+  workload_budget& budget, std::uint64_t seed, std::size_t size, bool clean) {
+    oracle_random random{seed};
+    std::vector<recovery_entry> entries;
+    std::vector<recovery_target> targets;
+    const std::array states{
+      recovery_entry_state::target,
+      recovery_entry_state::target,
+      recovery_entry_state::target,
+      recovery_entry_state::sealing,
+      recovery_entry_state::deleting,
+      recovery_entry_state::prepared};
+    const std::array published{
+      local_object_state::active,
+      local_object_state::recovering,
+      local_object_state::recovering,
+      local_object_state::sealed,
+      local_object_state::deleting};
+    std::vector<std::uint64_t> generations;
+    for (std::size_t i = 0; i != size; ++i) {
+        // Each generation once, in a shuffled order.
+        const auto place = (i * 7919) % (size + 1);
+        const auto generation = clean ? 1 + place
+                                      : 1 + 4 * place + random.below(4);
+        generations.push_back(generation);
+        const auto state = states[random.below(states.size())];
+        const auto as = published[random.below(published.size())];
+        std::optional<local_footer_reference> pin;
+        if (random.below(2) == 0)
+            pin = reference(
+              boundary(generation, 4096 * (2 + random.below(6))),
+              static_cast<unsigned char>(random.below(3)));
+        entries.push_back(found(generation, state, as, pin));
+        if (state == recovery_entry_state::target)
+            targets.push_back(reconciled(generation, as, pin));
+    }
+    oracle_case made{inventory_of(budget, entries, targets), {}, {}};
+    // Discards of listed segments, most of them durable decisions.
+    const auto discards = generations.empty() ? 0 : random.below(size + 1);
+    for (std::size_t i = 0; i != discards; ++i) {
+        const auto decided = discard(
+          1 + 3 * i + random.below(3),
+          generations[random.below(generations.size())],
+          at(1, 8192));
+        made.table.push_back(discarded(decided));
+        if (clean || random.below(256) != 0) made.decisions.push_back(decided);
+    }
+    const auto rows = size == 0 ? 3 : random.below(size + 4);
+    for (std::size_t i = 0; i != rows; ++i) {
+        if (clean && generations.empty()) break;
+        const auto generation
+          = !generations.empty() && (clean || random.below(16) != 0)
+              ? generations[random.below(generations.size())]
+              : 1 + random.below(4 * size + 8);
+        const auto on = !clean && random.below(64) == 0 ? device(0x21)
+                                                        : device();
+        const auto footer = clean ? 4096 * (10 + random.below(6))
+                                  : 4096 * (2 + random.below(6));
+        const auto content = clean
+                               ? static_cast<unsigned char>(
+                                   (generation + footer / 4096) % 3)
+                               : static_cast<unsigned char>(random.below(3));
+        made.table.push_back(pinned(boundary(generation, footer, on), content));
+    }
+    if (random.below(2) == 0)
+        std::sort(
+          made.table.begin(),
+          made.table.end(),
+          [](const local_checkpoint_entry& a, const local_checkpoint_entry& b) {
+              return a.canonical_less(b);
+          });
+    return made;
+}
+} // namespace
+
+// A resume's lookups give what a scan of the inventory gives, over random
+// tables and inventories up to the most segments a catalog lists: the same
+// counts or the same refusal, and the same pins and conflicts left in the
+// inventory.
+SEASTAR_TEST_CASE(checkpoint_resume_matches_a_scan) {
+    return with_budget([](workload_budget& budget) {
+        std::uint64_t seed = 0x6b77617175650001ULL;
+        for (const std::size_t size :
+             {std::size_t{0},
+              std::size_t{1},
+              std::size_t{2},
+              std::size_t{7},
+              std::size_t{64},
+              std::size_t{1000},
+              maximum_recovery_catalog}) {
+            // The scan is quadratic: few rounds at the bound.
+            const int rounds = size == maximum_recovery_catalog ? 2
+                               : size >= 1000                   ? 4
+                                                                : 40;
+            for (int round = 0; round != rounds; ++round) {
+                ++seed;
+                // Every other round is clean, so the resume succeeds at
+                // every size.
+                const bool clean = round % 2 == 1;
+                auto scanned = make_oracle_case(budget, seed, size, clean);
+                auto indexed = make_oracle_case(budget, seed, size, clean);
+                const auto expected = scanned_resume(
+                  scanned.table, scanned.inventory, scanned.decisions);
+                std::optional<segment_context> reading;
+                const auto actual = resume_from_checkpoint(
+                  indexed.table, indexed.inventory, indexed.decisions, reading);
+                BOOST_CHECK_EQUAL(reading.has_value(), !actual.has_value());
+                if (clean) BOOST_REQUIRE(expected.has_value());
+                BOOST_REQUIRE_EQUAL(expected.has_value(), actual.has_value());
+                if (!expected) {
+                    BOOST_CHECK(
+                      expected.error().code() == actual.error().code());
+                    continue;
+                }
+                BOOST_CHECK_EQUAL(expected->raised, actual->raised);
+                BOOST_CHECK_EQUAL(expected->superseded, actual->superseded);
+                BOOST_CHECK_EQUAL(expected->discards, actual->discards);
+                BOOST_CHECK_EQUAL(expected->conflicts, actual->conflicts);
+                for (std::size_t i = 0; i != scanned.inventory.targets.size();
+                     ++i)
+                    BOOST_CHECK(
+                      scanned.inventory.targets[i].pin
+                      == indexed.inventory.targets[i].pin);
+                for (std::size_t i = 0; i != scanned.inventory.entries.size();
+                     ++i)
+                    BOOST_CHECK_EQUAL(
+                      scanned.inventory.entries[i].conflict,
+                      indexed.inventory.entries[i].conflict);
+            }
+        }
+    });
 }
