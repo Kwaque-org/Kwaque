@@ -1,4 +1,5 @@
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/xxh3.h"
 #include "src/runtime/testing/reactor_tasks.h"
 #include "src/simulation/environment.h"
@@ -119,7 +120,7 @@ seastar::future<> with_wal_environment(
           target->resource_manager().acquire_workload(
             resource::workload_class::metadata),
           {.tasks = tasks, .bytes = byte_count{16_MiB}, .handles = 32},
-          bytes::testing::charge};
+          bytes::charge};
         co_await function(*target, budget, drive);
         BOOST_CHECK_EQUAL(
           fake_file_test_access::open_handles(target->file_system()), 0U);
@@ -219,7 +220,7 @@ seastar::future<bootstrap_targets> bootstrap_history(
             *control,
             *ids,
             budget,
-            writer_config,
+            zeros_lent(writer_config, budget),
             wal_start_intent::known_unactivated));
         std::optional<runtime::file_path> collision_path;
         if (collision) {

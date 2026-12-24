@@ -155,6 +155,7 @@ kwaque_cc_seastar_test(
     memory = "128MiB",
     deps = [
         "//src/base",
+        "//src/bytes:fragmented_buffer_builder",
         "//src/runtime:file",
         "//src/runtime:file_error_internal",
         "//src/runtime:file_test_support",
@@ -169,6 +170,7 @@ kwaque_cc_seastar_test(
     cpu = 1,
     memory = "128MiB",
     deps = [
+        "//src/base",
         "//src/runtime:file",
         "//src/runtime:fragmented_buffer_internal",
         "//src/runtime/testing:test_directory",
@@ -184,6 +186,7 @@ kwaque_cc_seastar_test(
     deps = [
         "//src/base",
         "//src/runtime:file",
+        "//src/runtime:file_error",
         "//src/runtime/production:file",
         "//src/runtime/testing:test_directory",
         "//src/runtime/testing/contracts:cleanup",
@@ -323,7 +326,9 @@ kwaque_cc_benchmark(
         "//src/base",
         "//src/bytes:fragmented_buffer",
         "//src/runtime:file",
+        "//src/runtime:file_flight",
         "//src/runtime:fragmented_buffer_internal",
+        "//src/runtime/production:clocks",
         "@seastar",
     ],
 )

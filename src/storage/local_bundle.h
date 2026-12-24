@@ -64,6 +64,12 @@ public:
     [[nodiscard]] local_store_io_limits limits() const noexcept {
         return limits_;
     }
+    // Gives back what it was made under, and the root's bytes, which only
+    // write_root() needs: whoever keeps it open charges what is left.
+    void release_allowance() noexcept {
+        const auto released = std::move(held_);
+        bytes_ = bytes::fragmented_buffer{};
+    }
     // Called after all pages have been checked and written. Sealed retry's root
     // is already in data, so its page-only file has no root slot to fill.
     [[nodiscard]] seastar::future<runtime::result<void>>

@@ -1,7 +1,7 @@
 #include "src/model/tests/checkpoint_fuzz_cases.h"
 
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/model/checkpoint_codec.h"
 #include "src/model/tests/checkpoint_test_support.h"
 
@@ -16,8 +16,8 @@
 namespace kwaque::model::testing {
 namespace {
 namespace fixture = checkpoint_fixture;
+using bytes::charge;
 using bytes::fragmented_buffer_parser;
-using bytes::testing::charge;
 using source_type = seastar::chunked_fifo<range_cursor, 16>;
 constexpr unsigned complete_input = 1U;
 constexpr unsigned wrong_expected_topic = 2U;

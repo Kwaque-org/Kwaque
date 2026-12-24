@@ -3,23 +3,29 @@
 #include "src/base/logging.h"
 #include "src/base/units.h"
 #include "src/broker/directory_sync.h"
+#include "src/codec/crc32c.h"
 
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/file.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/temporary_buffer.hh>
 
-#include <crc32c/crc32c.h>
 #include <sys/stat.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <fcntl.h>
+#include <filesystem>
 #include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <system_error>
 
@@ -27,7 +33,6 @@ namespace kwaque::broker {
 
 namespace {
 
-constexpr std::string_view tracker_name{".kwaque-crash-loop"};
 constexpr std::string_view metadata_header{"kwaque-crash-loop-v1\n"};
 constexpr std::size_t metadata_limit = 160;
 constexpr std::size_t io_alignment_limit = 128_KiB;
@@ -90,7 +95,8 @@ decode_metadata(std::string_view contents) noexcept {
     }
     const auto protected_size = protected_bytes.size() - integrity->size() - 1;
     if (
-      crc32c::Crc32c(protected_bytes.data(), protected_size) != expected_crc) {
+      codec::crc32c::of({protected_bytes.data(), protected_size})
+      != expected_crc) {
         return std::nullopt;
     }
     std::ranges::copy(*checksum, metadata.configuration_checksum.begin());
@@ -121,7 +127,8 @@ encoded_metadata encode_metadata(const detail::crash_loop_metadata& metadata) {
     *cursor++ = '\n';
     const auto protected_size = static_cast<std::size_t>(
       cursor - encoded.bytes.data());
-    append_integer(crc32c::Crc32c(encoded.bytes.data(), protected_size), 16);
+    append_integer(
+      codec::crc32c::of({encoded.bytes.data(), protected_size}), 16);
     encoded.size = static_cast<std::size_t>(cursor - encoded.bytes.data());
     return encoded;
 }
@@ -131,31 +138,6 @@ void require_regular_tracker(bool regular, std::uint64_t links) {
         throw std::runtime_error(
           "crash-loop metadata must be a regular file with one link");
     }
-}
-
-seastar::future<seastar::file>
-open_tracker(const std::filesystem::path& path, bool& created) {
-    const auto flags = seastar::open_flags::rw
-                       | static_cast<seastar::open_flags>(
-                         O_NOFOLLOW | O_NONBLOCK);
-    seastar::file_open_options options;
-    options.extent_allocation_size_hint = 0;
-    options.create_permissions = seastar::file_permissions::user_read
-                                 | seastar::file_permissions::user_write;
-    try {
-        co_return co_await seastar::open_file_dma(
-          path.native(), flags, options);
-    } catch (const std::system_error& error) {
-        if (error.code() != std::errc::no_such_file_or_directory) {
-            throw;
-        }
-    }
-    auto file = co_await seastar::open_file_dma(
-      path.native(),
-      flags | seastar::open_flags::create | seastar::open_flags::exclusive,
-      options);
-    created = true;
-    co_return file;
 }
 
 seastar::future<std::optional<detail::crash_loop_metadata>>
@@ -208,7 +190,9 @@ seastar::future<> write_metadata(
 
     // Persist an unsuccessful attempt before startup can proceed. Once mutation
     // starts, finish the flush sequence even if startup cancellation arrives.
-    co_await file.truncate(0);
+    // Written over the block the file holds and only then cut to the record,
+    // so a tracker that has its block needs no other: a file system with no
+    // room for the broker's user refuses only a block it must allocate.
     std::size_t written = 0;
     while (written < bytes.size()) {
         const auto progress = co_await file.dma_write(
@@ -221,6 +205,30 @@ seastar::future<> write_metadata(
     }
     co_await file.truncate(encoded.size);
     co_await file.flush();
+}
+
+// Whether `error` refuses room: space or quota.
+bool refuses_room(const std::system_error& error) noexcept {
+    return error.code() == std::errc::no_space_on_device
+           || error.code()
+                == std::error_condition{EDQUOT, std::generic_category()};
+}
+
+// Rethrows `failure`: one that refuses room for the tracker as a
+// configuration error, since no restart frees it.
+[[noreturn]] void rethrow_refused(
+  const std::exception_ptr& failure,
+  const std::filesystem::path& directory,
+  const std::filesystem::path& path) {
+    try {
+        std::rethrow_exception(failure);
+    } catch (const std::system_error& error) {
+        if (!refuses_room(error)) throw;
+        throw detail::configuration_error(
+          "the data directory " + directory.native()
+          + " has no room for the crash-loop tracker " + path.native() + " ("
+          + error.code().message() + "): free space or quota there");
+    }
 }
 
 } // namespace
@@ -261,7 +269,8 @@ std::optional<std::uint64_t> next_crash_count(
 crash_loop_limit_reached::crash_loop_limit_reached()
   : std::runtime_error(
       "crash loop detected; restart requires more than one hour since the last "
-      "attempt, a changed configuration, or removal of .kwaque-crash-loop") {}
+      "attempt, a changed configuration, or removal of "
+      + std::string{crash_loop_file_name}) {}
 
 crash_limiter::crash_limiter(clock_function clock)
   : clock_(clock) {
@@ -288,8 +297,16 @@ seastar::future<> crash_limiter::start(
     attempted_ = true;
     abort.check();
     directory_ = data_directory;
-    path_ = data_directory / tracker_name;
+    path_ = data_directory / crash_loop_file_name;
+    const auto now = clock_();
+    // A developer's broker counts nothing; its clean stop still clears what
+    // another counted.
     if (developer_mode) {
+        clean_ = {
+          .crash_count = 0,
+          .configuration_checksum = configuration.checksum,
+          .last_start_milliseconds = now,
+        };
         recorded_ = true;
         co_return;
     }
@@ -298,27 +315,113 @@ seastar::future<> crash_limiter::start(
           "crash limiter requires a configuration checksum");
     }
     bool created = false;
-    auto file = co_await open_tracker(path_, created);
+    std::optional<seastar::file> opened;
     std::exception_ptr failure;
     try {
-        const auto previous = co_await read_metadata(file, abort, created);
-        const auto now = clock_();
+        opened = co_await open_tracker_(path_, true, created);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (failure) rethrow_refused(failure, directory_, path_);
+    auto file = std::move(opened.value());
+    try {
+        found_ = co_await read_metadata(file, abort, created);
         if (now < 0) {
             throw std::runtime_error("crash limiter clock precedes the epoch");
         }
         const auto count = detail::next_crash_count(
-          previous, configuration, now, limit);
+          found_, configuration, now, limit);
         if (!count) {
             throw crash_loop_limit_reached{};
         }
         abort.check();
-        co_await write_metadata(
-          file,
-          {
-            .crash_count = *count,
-            .configuration_checksum = configuration.checksum,
-            .last_start_milliseconds = now,
-          });
+        clean_ = {
+          .crash_count = 0,
+          .configuration_checksum = configuration.checksum,
+          .last_start_milliseconds = now,
+        };
+        auto counted = clean_;
+        counted.crash_count = *count;
+        co_await write_metadata(file, counted);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    try {
+        co_await file.close_checked();
+    } catch (...) {
+        if (!failure) failure = std::current_exception();
+    }
+    if (failure) rethrow_refused(failure, directory_, path_);
+    counted_ = true;
+    co_await sync_directory_checked(directory_.native());
+    recorded_ = true;
+    abort.check();
+}
+
+seastar::future<std::optional<seastar::file>> crash_limiter::open_tracker(
+  const std::filesystem::path& path, bool make, bool& made) {
+    const auto flags = seastar::open_flags::rw
+                       | static_cast<seastar::open_flags>(
+                         O_NOFOLLOW | O_NONBLOCK);
+    seastar::file_open_options options;
+    options.extent_allocation_size_hint = 0;
+    options.create_permissions = seastar::file_permissions::user_read
+                                 | seastar::file_permissions::user_write;
+    try {
+        co_return co_await seastar::open_file_dma(
+          path.native(), flags, options);
+    } catch (const std::system_error& error) {
+        if (error.code() != std::errc::no_such_file_or_directory) {
+            throw;
+        }
+    }
+    if (!make) {
+        co_return std::nullopt;
+    }
+    auto file = co_await seastar::open_file_dma(
+      path.native(),
+      flags | seastar::open_flags::create | seastar::open_flags::exclusive,
+      options);
+    made = true;
+    co_return file;
+}
+
+seastar::future<> crash_limiter::record_clean_shutdown() {
+    auto cleanup = co_await seastar::get_units(cleanup_, 1);
+    if (!recorded_) {
+        co_return;
+    }
+    co_await rewrite(clean_);
+    recorded_ = false;
+}
+
+seastar::future<> crash_limiter::withdraw_start() {
+    auto cleanup = co_await seastar::get_units(cleanup_, 1);
+    // A developer's broker counts nothing, and leaves what another counted.
+    if (!counted_) {
+        co_return;
+    }
+    co_await rewrite(found_.value_or(clean_));
+    counted_ = false;
+    recorded_ = false;
+}
+
+seastar::future<>
+crash_limiter::rewrite(const detail::crash_loop_metadata& record) {
+    // Do not follow a replaced link. The caller keeps exclusive directory
+    // ownership throughout this operation; a tracker that is gone counts
+    // nothing, and none is made for a record that counts nothing more.
+    bool created = false;
+    auto opened = co_await open_tracker_(path_, false, created);
+    if (!opened) {
+        co_return;
+    }
+    auto file = std::move(*opened);
+    std::exception_ptr failure;
+    try {
+        const auto status = co_await file.stat();
+        require_regular_tracker(S_ISREG(status.st_mode), status.st_nlink);
+        co_await write_metadata(file, record);
     } catch (...) {
         failure = std::current_exception();
     }
@@ -328,46 +431,6 @@ seastar::future<> crash_limiter::start(
         if (!failure) failure = std::current_exception();
     }
     if (failure) std::rethrow_exception(failure);
-    co_await sync_directory_checked(directory_.native());
-    recorded_ = true;
-    abort.check();
-}
-
-seastar::future<>
-crash_limiter::sync_directory(const std::filesystem::path& directory) {
-    return sync_directory_checked(directory.native());
-}
-
-seastar::future<> crash_limiter::record_clean_shutdown() {
-    auto cleanup = co_await seastar::get_units(cleanup_, 1);
-    if (!recorded_) {
-        co_return;
-    }
-    // Do not follow a replaced link or remove a substituted directory. The
-    // caller keeps exclusive directory ownership throughout this operation.
-    if (!directory_sync_pending_) {
-        std::optional<seastar::stat_data> status;
-        try {
-            status = co_await seastar::file_stat(
-              path_.native(), seastar::follow_symlink::no);
-        } catch (const std::system_error& error) {
-            if (error.code() != std::errc::no_such_file_or_directory) {
-                throw;
-            }
-        }
-        if (!status) {
-            recorded_ = false;
-            co_return;
-        }
-        require_regular_tracker(
-          status->type == seastar::directory_entry_type::regular,
-          status->number_of_links);
-        co_await seastar::remove_file(path_.native());
-        directory_sync_pending_ = true;
-    }
-    co_await sync_directory_(directory_);
-    directory_sync_pending_ = false;
-    recorded_ = false;
 }
 
 } // namespace kwaque::broker

@@ -1,4 +1,5 @@
 #include "src/admin/admin_server.h"
+#include "src/admin/admin_server_test_support.h"
 #include "src/broker/application_internal.h"
 #include "src/broker/application_test_support.h"
 
@@ -69,9 +70,15 @@ SEASTAR_TEST_CASE(admin_startup_abort_precedes_listener_admission) {
       seastar::socket_address{seastar::net::inet_address{"127.0.0.1"}, 0},
       options);
     const auto port = occupied.local_address().port();
+    kwaque::admin::detail::restore_deadlines deadlines{256};
     kwaque::admin::admin_server server;
     seastar::abort_source abort;
-    auto starting = server.start("127.0.0.1", port, 2, &abort);
+    auto starting = server.start(
+      "127.0.0.1",
+      port,
+      2,
+      kwaque::admin::detail::restores_on(deadlines),
+      &abort);
     // Cancel while setup is admitted but listener creation is not.
     BOOST_REQUIRE(!starting.available());
     abort.request_abort();

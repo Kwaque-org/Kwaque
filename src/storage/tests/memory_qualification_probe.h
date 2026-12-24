@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer_parser.h"
 #include "src/codec/tests/memory_qualification_support.h"
 #include "src/codec/transaction.h"
@@ -13,9 +14,9 @@
 
 namespace kwaque::storage::qualification {
 namespace observation = codec::testing;
+using bytes::charge;
 using bytes::fragmented_buffer;
 using bytes::fragmented_buffer_parser;
-using bytes::testing::charge;
 using observation::measure;
 using observation::require;
 using observation::retained_cost;

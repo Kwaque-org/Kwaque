@@ -8,11 +8,17 @@
 #include "src/runtime/file_error.h"
 #include "src/runtime/shard_affinity.h"
 #include "src/runtime/time.h"
+#include "src/runtime/waiting.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/local_store_config.h"
 #include "src/storage/local_types.h"
+#include "src/storage/shard_objects.h"
 
+#include <seastar/core/abort_source.hh>
+#include <seastar/core/future.hh>
 #include <seastar/util/noncopyable_function.hh>
+
+#include <boost/intrusive/list.hpp>
 
 #include <algorithm>
 #include <array>
@@ -42,8 +48,9 @@ enum class device_state : std::uint8_t {
     // A write on it was refused for space: no new segment until a sample
     // shows room again.
     full,
-    // Its oldest operation has been in flight for longer than a device
-    // answers in: no new segment until that operation ends.
+    // Its oldest operation was watched held for longer than a device answers
+    // in: no new segment until that operation ends or its shard completes
+    // again there.
     stalled,
     // It failed. Nothing returns it in this process.
     failed,
@@ -117,7 +124,8 @@ device_failure_error(device_failure cause) noexcept {
 }
 
 struct device_placement_config final {
-    // An operation in flight for longer than this makes its device stalled.
+    // An operation watched held for longer than this makes its device
+    // stalled.
     std::uint64_t stalled_nanoseconds{5'000'000'000};
     // A share older than this is trusted no more.
     std::uint64_t stale_nanoseconds{3'000'000'000};
@@ -132,8 +140,17 @@ struct device_placement_config final {
 struct device_pool_share final {
     bool sampled{false};
     bool read_only{false};
+    // What the shard may still promise there.
     byte_count share;
     bool inodes_short{false};
+    // The filesystem the sample is of (its st_dev): a shard takes a share
+    // only for its pool on that filesystem.
+    std::uint64_t filesystem{0};
+    // What the shard may place between its next answer and the shares that
+    // follow it: the never-promised floor divided among the shards, so what
+    // every shard places while its answer is out of date never passes the
+    // floor.
+    byte_count window;
 };
 // A device whose state changed, for whoever acts on it. Each flag is told when
 // it is raised and again when it is `cleared`; failed is never cleared.
@@ -141,9 +158,11 @@ struct device_report final {
     device_store_id device;
     device_state state{device_state::healthy};
     device_failure cause{device_failure::none};
-    // How long its oldest operation has been in flight, when it is stalled.
+    // How long its oldest operation was watched held, when it is stalled.
     std::uint64_t age_nanoseconds{0};
     bool cleared{false};
+    // For full: a quota refused the write, not the filesystem's free space.
+    bool quota{false};
 };
 // Told on the shard, after the table is consistent. It must not throw.
 using device_sink
@@ -195,6 +214,7 @@ public:
                 if (made->devices_[j].filesystem == placed.filesystem)
                     placed.pool = made->devices_[j].pool;
             if (placed.pool == made->pools_) ++made->pools_;
+            made->shares_[placed.pool].filesystem = placed.filesystem;
         }
         return made;
     }
@@ -203,6 +223,7 @@ public:
     ~device_table() {
         for (auto& held : shares_)
             static_cast<void>(held.fresh.cancel());
+        release_waiters();
     }
 
     [[nodiscard]] std::size_t size() const noexcept { return count_; }
@@ -237,8 +258,14 @@ public:
         const auto* found = find(device);
         return found ? shares_[found->pool].share : byte_count{};
     }
+    // The filesystem of a pool, which its share is matched by.
+    [[nodiscard]] std::optional<std::uint64_t>
+    filesystem(std::size_t pool) const noexcept {
+        return pool < pools_ ? std::optional{shares_[pool].filesystem}
+                             : std::nullopt;
+    }
 
-    // The device of a new segment whose whole obligation is `bound`: among the
+    // The device of a new segment whose first promise is `bound`: among the
     // healthy devices whose share covers it, the fewest of this shard's
     // writable segments, then the larger share, then the lower identity. With
     // none eligible the refusal is resource_exhausted for space, unavailable
@@ -282,8 +309,20 @@ public:
           detail::path_error(
             space ? errc::resource_exhausted : errc::unavailable));
     }
-    // A segment was placed: it counts on its device, and its bound is taken
-    // from the device's share at once.
+    // Whether `device` still takes a new segment whose first promise is
+    // `bound`, as choose() judges it. One it does not is remembered for
+    // nothing: its caller asks again for less.
+    [[nodiscard]] bool offers(
+      device_store_id device,
+      byte_count bound,
+      runtime::monotonic_time now) const noexcept {
+        assert_current();
+        const auto* found = find(device);
+        return found && state_of(*found, now) == device_state::healthy
+               && shares_[found->pool].share >= bound;
+    }
+    // A segment was placed: it counts on its device, and its first promise is
+    // taken from the device's share at once.
     void placed(device_store_id device, byte_count bound) noexcept {
         assert_current();
         auto* found = find(device);
@@ -315,6 +354,86 @@ public:
         give(shares_[found->pool], unused);
     }
 
+    // The next step a writable segment on `device` is promised: `configured`,
+    // cut to its pool's share divided by twice the shard's writable segments
+    // there when that is smaller, and never below `minimum`.
+    [[nodiscard]] byte_count step(
+      device_store_id device,
+      byte_count configured,
+      byte_count minimum) const noexcept {
+        assert_current();
+        const auto* found = find(device);
+        if (!found) return std::max(configured, minimum);
+        std::uint64_t writable = 0;
+        for (std::size_t i = 0; i != count_; ++i)
+            if (devices_[i].pool == found->pool)
+                writable += devices_[i].writable;
+        const auto cut = shares_[found->pool].share.value()
+                         / (2 * std::max<std::uint64_t>(writable, 1));
+        return byte_count{
+          std::max(minimum.value(), std::min(configured.value(), cut))};
+    }
+    // Promises `bytes` more to a writable segment on `device`, from the
+    // shard's share: false, taking nothing, when the device is stale, full,
+    // stalled or failed, the share does not cover them, or this window's part
+    // of the floor would be passed. A low device still serves one it holds.
+    // One call, with nothing allocated and no wait.
+    [[nodiscard]] bool
+    extend(device_store_id device, byte_count bytes) noexcept {
+        assert_current();
+        auto* found = find(device);
+        if (!found) return false;
+        auto& pool = shares_[found->pool];
+        const auto held = worst_of(*found, !pool.sampled || pool.stale);
+        if (held != device_state::healthy && held != device_state::low)
+            return false;
+        if (pool.share < bytes) {
+            // As a creation refused for space: the pool is low until its
+            // share covers the step.
+            pool.wanted = pool.wanted.value() == 0
+                            ? bytes
+                            : std::min(pool.wanted, bytes);
+            return false;
+        }
+        if (!fits(pool, bytes)) return false;
+        take(pool, bytes);
+        return true;
+    }
+    // Whether placing `bytes` on `device` now keeps what the shard places
+    // between its answer and its shares within the window (see
+    // device_pool_share::window). Outside a window, always.
+    [[nodiscard]] bool
+    fits_window(device_store_id device, byte_count bytes) const noexcept {
+        assert_current();
+        const auto* found = find(device);
+        return !found || fits(shares_[found->pool], bytes);
+    }
+    // Waits, with nothing allocated, until the shares the shard answered for
+    // arrive, its pools' samples go stale, or the table releases its waiters. A
+    // creation that does not fit the window waits here: one pass, or until its
+    // pools go stale when the shares do not come. Once the waiters are released
+    // every wait answers closed.
+    [[nodiscard]] seastar::future<runtime::result<void>>
+    await_window(runtime::waiter<void>& waiting, seastar::abort_source* abort) {
+        assert_current();
+        if (released_)
+            return seastar::make_ready_future<runtime::result<void>>(
+              runtime::failure(detail::path_error(errc::closed)));
+        if (!window_)
+            return seastar::make_ready_future<runtime::result<void>>();
+        return waiting.enlist(
+          window_waiters_,
+          abort,
+          static_cast<runtime::deadlines_handle*>(nullptr),
+          std::nullopt);
+    }
+    // Tells every creation waiting on the window that it ended: no shares
+    // come any more.
+    void release_waiters() noexcept {
+        released_ = true;
+        tell_window(runtime::failure(detail::path_error(errc::closed)));
+    }
+
     // The sampler asks what the shard owes before it reads a filesystem. Until
     // the shares arrive the shard promises from its last good shares, and what
     // it places meanwhile is taken from the new ones.
@@ -327,17 +446,24 @@ public:
             shares_[pool].returned = {};
         }
     }
-    // The shares of one sample, a pool each. An unsampled pool is stale and a
-    // read-only one failed; a pool with no room or short of inodes is low until
-    // its share covers the smallest bound it refused.
+    // The shares of one sample, each matched to its pool by filesystem: one
+    // of no pool here is ignored, and a pool with none is unsampled. An
+    // unsampled pool is stale and a read-only one failed; a pool with no
+    // room or short of inodes is low until its share covers the smallest
+    // bound it refused.
     void sampled(
       std::span<const device_pool_share> shares,
       runtime::monotonic_time now) noexcept {
         assert_current();
         for (std::size_t pool = 0; pool != pools_; ++pool) {
             auto& held = shares_[pool];
-            const auto given = pool < shares.size() ? shares[pool]
-                                                    : device_pool_share{};
+            device_pool_share given{};
+            for (const auto& offered : shares)
+                if (offered.filesystem == held.filesystem) {
+                    given = offered;
+                    break;
+                }
+            held.window = given.sampled ? given.window : byte_count{};
             // What was placed since the answer comes off the new share, and
             // what was given back since goes on it.
             const auto offered = given.sampled
@@ -375,6 +501,7 @@ public:
         }
         window_ = false;
         flush();
+        tell_window({});
     }
     // A storage failure on a device: see device_verdict_of().
     void failed(
@@ -389,25 +516,23 @@ public:
             // A sample asked before this refusal may have been read before
             // it too: only one asked later can return the device.
             found->full_at = asks_;
+            if (!found->full)
+                found->quota = runtime::file_detail(why)
+                               == runtime::file_failure_detail::quota;
             set(found->full, true, *found, device_state::full);
         }
         flush();
     }
-    // When a device's oldest operation in flight started; older than the
-    // threshold the device is stalled until that operation ends.
-    void aged(
-      device_store_id device,
-      std::optional<runtime::monotonic_time> oldest,
-      runtime::monotonic_time now) noexcept {
+    // How long the stall judge's reading watched the device's oldest
+    // operation in flight, on any shard, while that shard completed nothing
+    // there (runtime::stall_stamps::watched()): past the threshold the device
+    // is stalled until that falls back.
+    void aged(device_store_id device, std::uint64_t watched) noexcept {
         assert_current();
         auto* found = find(device);
         if (!found) return;
-        const auto age = oldest ? now.checked_elapsed_since(*oldest)
-                                : std::nullopt;
-        const bool stalled = age
-                             && age->nanoseconds()
-                                  > config_.stalled_nanoseconds;
-        found->age = stalled ? age->nanoseconds() : 0;
+        const bool stalled = watched > config_.stalled_nanoseconds;
+        found->age = stalled ? watched : 0;
         set(found->stalled, stalled, *found, device_state::stalled);
         flush();
     }
@@ -423,6 +548,8 @@ private:
         // The ask the sample that may return a full device must come after.
         std::uint64_t full_at{0};
         bool low{false}, full{false}, stalled{false}, failed{false};
+        // What refused the write that made it full: a quota, or space.
+        bool quota{false};
     };
     // A pool's sample on the shard's deadlines, until it grows too old.
     struct freshness final : runtime::wheel_entry {
@@ -446,7 +573,12 @@ private:
         // Bounds placed, and bytes given back, since the shard last answered
         // what it owes.
         byte_count placed, returned;
+        // What the shard may place while its answer is out of date, from the
+        // last sample (device_pool_share::window).
+        byte_count window;
         freshness fresh;
+        // The filesystem its devices are on.
+        std::uint64_t filesystem{0};
         // Its devices were told stale and not yet fresh again.
         bool stale{false};
     };
@@ -501,8 +633,37 @@ private:
     }
     static void went_stale(runtime::wheel_entry& entry) noexcept {
         auto& ended = static_cast<freshness&>(entry);
-        ended.table->stale(ended.pool, true);
-        ended.table->flush();
+        auto& table = *ended.table;
+        table.stale(ended.pool, true);
+        table.flush();
+        // Who waits for the shares finds its pool stale. The shares may still
+        // come, late, and then less what was placed since the answer.
+        table.tell_window({});
+    }
+    // Whether `bytes` more placed in `pool` keeps the window's part of the
+    // floor; outside a window, always.
+    [[nodiscard]] bool
+    fits(const pool_state& pool, byte_count bytes) const noexcept {
+        if (!window_) return true;
+        const auto after = pool.placed.checked_add(bytes);
+        return after && *after <= pool.window;
+    }
+    void tell_window(const runtime::result<void>& outcome) noexcept {
+        while (!window_waiters_.empty()) {
+            auto& next = window_waiters_.front();
+            window_waiters_.pop_front();
+            static_cast<void>(next.tell(outcome));
+        }
+    }
+    // The worst a device's flags say of it, and whether its pool's sample is
+    // `stale`.
+    [[nodiscard]] static device_state
+    worst_of(const entry& of, bool stale) noexcept {
+        if (of.failed) return device_state::failed;
+        if (of.stalled) return device_state::stalled;
+        if (of.full) return device_state::full;
+        if (stale) return device_state::stale;
+        return of.low ? device_state::low : device_state::healthy;
     }
     // A pool's devices told stale, or fresh again, once a transition.
     void stale(std::size_t pool, bool raised) noexcept {
@@ -526,15 +687,11 @@ private:
     }
     [[nodiscard]] device_state
     state_of(const entry& of, runtime::monotonic_time now) const noexcept {
-        if (of.failed) return device_state::failed;
-        if (of.stalled) return device_state::stalled;
-        if (of.full) return device_state::full;
         const auto& held = shares_[of.pool];
         const auto age = held.sampled ? now.checked_elapsed_since(*held.sampled)
                                       : std::nullopt;
-        if (!age || age->nanoseconds() > config_.stale_nanoseconds)
-            return device_state::stale;
-        return of.low ? device_state::low : device_state::healthy;
+        return worst_of(
+          of, !age || age->nanoseconds() > config_.stale_nanoseconds);
     }
     void
     set(bool& flag, bool raised, entry& of, device_state meaning) noexcept {
@@ -553,7 +710,7 @@ private:
     tell(const entry& of, device_state state, bool cleared = false) noexcept {
         if (sink_ && telling_ != told_.size())
             told_[telling_++] = device_report{
-              of.id, state, of.cause, of.age, cleared};
+              of.id, state, of.cause, of.age, cleared, of.quota};
     }
     // Tells what changed, once the change is whole: its receiver may read
     // the table and take segments off a device.
@@ -577,11 +734,17 @@ private:
     // shares are still to come.
     std::uint64_t asks_{0};
     bool window_{false};
+    // Creations waiting for the shares the shard answered for.
+    boost::intrusive::
+      list<runtime::waiter<void>, boost::intrusive::constant_time_size<false>>
+        window_waiters_;
+    bool released_{false};
     // A device changes at most four flags in one call: low, full, stale and
     // failed in a sample.
     std::array<device_report, 4 * maximum_devices> told_{};
     std::size_t telling_{0};
     bool flushing_{false};
 };
+static_assert(sizeof(device_table) <= device_table_object_bytes);
 
 } // namespace kwaque::storage

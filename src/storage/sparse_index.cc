@@ -267,6 +267,23 @@ runtime::result<byte_count> active_sparse_index::admission(
     return *total;
 }
 
+runtime::result<workload_charge> active_sparse_index::charge(
+  std::uint32_t capacity, const workload_budget& budget) {
+    const auto first = admission(capacity, budget);
+    if (!first) return runtime::failure(first.error());
+    std::uint64_t total = first->value();
+    for (std::uint32_t admitted = std::min(capacity, chunk_entries);
+         admitted < capacity;) {
+        const auto entries = std::min(chunk_entries, capacity - admitted);
+        const auto charged = budget.allocation_charge(
+          byte_count{entries * sizeof(sparse_index_entry)});
+        if (!charged) return runtime::failure(charged.error());
+        total += charged->value();
+        admitted += entries;
+    }
+    return reservation_units(budget, byte_count{total});
+}
+
 runtime::result<active_sparse_index> active_sparse_index::make(
   sparse_index_stride stride, std::uint32_t capacity, workload_budget& budget) {
     const auto total = admission(capacity, budget);

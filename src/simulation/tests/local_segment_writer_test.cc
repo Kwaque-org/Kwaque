@@ -151,7 +151,7 @@ SEASTAR_TEST_CASE(segment_writer_fake_rejects_incompatible_data_geometry) {
               description,
               contract::logical_origin(),
               budget,
-              contract::configuration()));
+              zeros_lent(contract::configuration(), budget)));
           runtime::first_failure failed;
           try {
               auto created = co_await drive.lifecycle(writer->create_new(work));
@@ -786,7 +786,7 @@ SEASTAR_TEST_CASE(segment_writer_fake_idle_reader_serialization_and_close) {
                 contract::descriptor(),
                 contract::logical_origin(),
                 budget,
-                options));
+                zeros_lent(options, budget)));
           runtime::first_failure failed;
           try {
               take(co_await drive.lifecycle(writer->create_new(work)));
@@ -1012,7 +1012,7 @@ SEASTAR_TEST_CASE(
                     contract::descriptor(),
                     contract::logical_origin(),
                     budget,
-                    contract::configuration()));
+                    zeros_lent(contract::configuration(), budget)));
               const auto created = co_await drive.lifecycle(
                 writer->create_new(work));
               require(

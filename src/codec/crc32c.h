@@ -20,6 +20,13 @@ public:
 
     [[nodiscard]] constexpr value_type value() const noexcept { return value_; }
 
+    // The checksum of `data` alone.
+    [[nodiscard]] static value_type of(std::span<const char> data) noexcept {
+        crc32c checksum;
+        checksum.extend(data);
+        return checksum.value();
+    }
+
     // This update neither retains nor copies the span.
     void extend(std::span<const char> data) {
         if (data.empty()) {

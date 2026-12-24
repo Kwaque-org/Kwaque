@@ -370,71 +370,6 @@ constexpr std::array descriptors{
     metric_label_domain::none,
     true},
   metric_descriptor{
-    metric_id::storage_active,
-    "storage",
-    "active",
-    "Active admitted storage operations",
-    metric_value_kind::gauge,
-    metric_label_domain::none,
-    true},
-  metric_descriptor{
-    metric_id::storage_accepted_total,
-    "storage",
-    "accepted_total",
-    "Accepted storage operations",
-    metric_value_kind::counter,
-    metric_label_domain::none,
-    true},
-  metric_descriptor{
-    metric_id::storage_completed_total,
-    "storage",
-    "completed_total",
-    "Terminal storage operations, including failures",
-    metric_value_kind::counter,
-    metric_label_domain::none,
-    true},
-  metric_descriptor{
-    metric_id::storage_rejected_total,
-    "storage",
-    "rejected_total",
-    "Storage admission rejections",
-    metric_value_kind::counter,
-    metric_label_domain::none,
-    true},
-  metric_descriptor{
-    metric_id::storage_succeeded_total,
-    "storage",
-    "succeeded_total",
-    "Successful storage operation results, without an implied durability "
-    "barrier",
-    metric_value_kind::counter,
-    metric_label_domain::none,
-    true},
-  metric_descriptor{
-    metric_id::storage_failed_total,
-    "storage",
-    "failed_total",
-    "Failed storage operation results",
-    metric_value_kind::counter,
-    metric_label_domain::none,
-    true},
-  metric_descriptor{
-    metric_id::storage_uncertain_total,
-    "storage",
-    "uncertain_total",
-    "Uncertain storage outcomes or publication transitions",
-    metric_value_kind::counter,
-    metric_label_domain::none,
-    true},
-  metric_descriptor{
-    metric_id::storage_durable_total,
-    "storage",
-    "durable_total",
-    "Explicitly established storage durability transitions",
-    metric_value_kind::counter,
-    metric_label_domain::none,
-    true},
-  metric_descriptor{
     metric_id::storage_reserved_tasks,
     "storage",
     "reserved_tasks",
@@ -670,6 +605,72 @@ constexpr std::array descriptors{
     metric_value_kind::counter,
     metric_label_domain::none,
     true},
+  metric_descriptor{
+    metric_id::storage_device_state,
+    "storage",
+    "device_state",
+    "Worst state of each configured storage device: healthy 0, alert 1, "
+    "low 2, stale 3, full 4, stalled 5, failed 6",
+    metric_value_kind::gauge,
+    metric_label_domain::device,
+    true},
+  metric_descriptor{
+    metric_id::storage_device_share_bytes,
+    "storage",
+    "device_share_bytes",
+    "Bytes the shards may still promise on each device's filesystem",
+    metric_value_kind::gauge,
+    metric_label_domain::device,
+    true},
+  metric_descriptor{
+    metric_id::storage_device_available_bytes,
+    "storage",
+    "device_available_bytes",
+    "Bytes available on each device's filesystem at its last sample",
+    metric_value_kind::gauge,
+    metric_label_domain::device,
+    true},
+  metric_descriptor{
+    metric_id::storage_device_capacity_bytes,
+    "storage",
+    "device_capacity_bytes",
+    "Bytes of each device's filesystem at its last sample",
+    metric_value_kind::gauge,
+    metric_label_domain::device,
+    true},
+  metric_descriptor{
+    metric_id::storage_space_sample_failures_total,
+    "storage",
+    "space_sample_failures_total",
+    "Filesystem samples and shard answers the space sampler could not take",
+    metric_value_kind::counter,
+    metric_label_domain::none,
+    true},
+  metric_descriptor{
+    metric_id::storage_space_shortfall_bytes,
+    "storage",
+    "space_shortfall_bytes",
+    "Bytes of WAL files and control reserves the shards are short of",
+    metric_value_kind::gauge,
+    metric_label_domain::none,
+    true},
+  metric_descriptor{
+    metric_id::storage_start_remaining_entries,
+    "storage",
+    "start_remaining_entries",
+    "Catalog entries the storage start under way has yet to finish",
+    metric_value_kind::gauge,
+    metric_label_domain::none,
+    true},
+  metric_descriptor{
+    metric_id::storage_wal_renames_refused_total,
+    "storage",
+    "wal_renames_refused_total",
+    "WAL renames, and WAL files and directories to make, refused for space or "
+    "quota with nothing changed, each retried",
+    metric_value_kind::counter,
+    metric_label_domain::none,
+    true},
 };
 
 [[nodiscard]] consteval bool valid_name(std::string_view name) {
@@ -748,7 +749,8 @@ static_assert(label_values_are_valid());
 [[nodiscard]] consteval bool budgets_hold() {
     std::size_t families = metric_native_families + metric_io_queue_families
                            + metric_build_info_families;
-    std::size_t series = metric_native_series + metric_build_info_series;
+    std::size_t series = metric_native_series + metric_io_queue_series
+                         + metric_build_info_series;
     for (std::size_t index = 0; index < metric_group_budgets.size(); ++index) {
         const auto& budget = metric_group_budgets[index];
         families += budget.families;

@@ -6,7 +6,7 @@
 #include "proto/kwaque/control/v1/redirect.pb.h"
 #include "src/base/allocation.h"
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/transaction.h"
 #include "src/protocol/control_memory.h"
 
@@ -36,7 +36,7 @@ namespace common = kwaque::common::v1;
 namespace control = kwaque::control::v1;
 namespace detail = kwaque::protocol::detail;
 using message = detail::control_message;
-using bytes::testing::charge;
+using bytes::charge;
 constexpr std::array roots{
   message::handshake_request,
   message::handshake_response,

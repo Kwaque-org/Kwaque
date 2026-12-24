@@ -1,6 +1,6 @@
 #include "src/codec/tests/allocation_observer.h"
 
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 
 #include <seastar/core/memory.hh>
 #include <seastar/util/critical_alloc_section.hh>
@@ -197,8 +197,7 @@ public:
             overflow = true;
             return;
         }
-        const auto largest
-          = bytes::testing::charge(byte_count{requested}).value();
+        const auto largest = bytes::charge(byte_count{requested}).value();
         if (largest > std::numeric_limits<std::uint64_t>::max() / count) {
             overflow = true;
             return;

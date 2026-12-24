@@ -181,6 +181,12 @@ named_difference(const wal_prepare& prepare, const segment_block& block) {
     return *difference;
 }
 
+bool valid_recovery_write_bytes(byte_count bytes) noexcept {
+    return std::has_single_bit(bytes.value())
+           && bytes >= maximum_segment_alignment_bytes
+           && bytes <= runtime::maximum_file_io_bytes;
+}
+
 byte_count recovery_write_size(
   storage_alignment alignment,
   byte_count limit,
@@ -227,6 +233,22 @@ runtime::result<recovery_run_writer> recovery_run_writer::make(
     const auto cap = largest_chargeable(budget, alignment.bytes());
     if (!cap) return runtime::failure(cap.error());
     const auto fragment = std::min(cap->value(), write_bytes.value());
+    const auto total = held_bytes(budget, unit, write_bytes, staging);
+    if (!total) return runtime::failure(total.error());
+    auto held = budget.try_reserve(*total);
+    if (!held) return runtime::failure(held.error());
+    return recovery_run_writer{
+      std::move(*held), write_bytes.value(), fragment, unit, staging};
+}
+
+runtime::result<byte_count> recovery_run_writer::held_bytes(
+  const workload_budget& budget,
+  std::uint64_t unit,
+  byte_count write_bytes,
+  byte_count staging) {
+    const auto cap = largest_chargeable(budget, byte_count{unit});
+    if (!cap) return runtime::failure(cap.error());
+    const auto fragment = std::min(cap->value(), write_bytes.value());
     const auto count = write_bytes.value() / fragment;
     const auto each = budget.allocation_charge(byte_count{fragment});
     const auto listed = budget.allocation_charge(
@@ -240,14 +262,48 @@ runtime::result<recovery_run_writer> recovery_run_writer::make(
       byte_count{bytes::fragmented_buffer::fragment_descriptor_size()});
     if (!each || !listed || !control || !read || !read_list)
         return runtime::failure(path_error(errc::out_of_range));
-    const std::uint64_t total = count * (each->value() + control->value())
-                                + 2 * listed->value() + read->value()
-                                + read_list->value() + control->value()
-                                + staging.value();
-    auto held = budget.try_reserve(byte_count{total});
+    return byte_count{
+      count * (each->value() + control->value()) + 2 * listed->value()
+      + read->value() + read_list->value() + control->value()
+      + staging.value()};
+}
+
+runtime::result<workload_charge> recovery_run_writer::charge(
+  const workload_budget& budget, byte_count write_bytes) {
+    if (!detail::valid_recovery_write_bytes(write_bytes))
+        return runtime::failure(path_error(errc::invalid_argument));
+    // A walk's write is a power of two from one unit to `write_bytes`
+    // (recovery_write_size()), and what it holds grows with both.
+    const auto unit = std::min(
+      maximum_segment_alignment_bytes.value(), write_bytes.value());
+    const auto cap = largest_chargeable(budget, byte_count{unit});
+    if (!cap) return runtime::failure(cap.error());
+    // file::limit_write_allocation() bounds each staging allocation by the
+    // cap; file_geometry::write_buffers() stages at most twice the write window
+    // of aligned writes, as it does on a device that may need what a short
+    // write left copied, and the device is not known here; the window is at
+    // most the default concurrency and half the default buffer over an
+    // allocation. How many chunks the write is bounds it no further: a chunk
+    // may be smaller than the allocation it is staged in.
+    const runtime::file_io_limits io{};
+    std::uint64_t staging = 0;
+    for (std::uint64_t allocation = 512;
+         allocation
+         <= std::min(cap->value(), std::bit_ceil(write_bytes.value()));
+         allocation *= 2) {
+        const auto each = budget.allocation_charge(byte_count{allocation});
+        if (!each) return runtime::failure(each.error());
+        const auto window = std::max<std::uint64_t>(
+          1,
+          std::min<std::uint64_t>(
+            io.write_concurrency,
+            io.write_buffer_bytes.value() / (2 * allocation)));
+        staging = std::max(staging, 2 * window * each->value());
+    }
+    const auto held = held_bytes(
+      budget, unit, write_bytes, byte_count{staging});
     if (!held) return runtime::failure(held.error());
-    return recovery_run_writer{
-      std::move(*held), write_bytes.value(), fragment, unit, staging};
+    return reservation_units(budget, *held);
 }
 
 runtime::result<void> recovery_run_writer::fresh() {

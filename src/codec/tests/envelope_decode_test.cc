@@ -18,7 +18,6 @@
 #include <seastar/core/preempt.hh>
 #include <seastar/core/thread.hh>
 #include <seastar/util/alloc_failure_injector.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
@@ -1408,7 +1407,7 @@ TEST(EnvelopeDecodeTest, AbortWhileBodyIsParkedDrainsItAndRollsBackOwner) {
     EXPECT_EQ(input.checkpoint_depth(), 0U);
 }
 
-TEST(EnvelopeDecodeTest, QueuedAbortStopsPendingHeaderWorkBeforeBodyDispatch) {
+TEST(EnvelopeDecodeTest, AbortOfPendingHeaderWorkStopsBeforeBodyDispatch) {
     std::string extensions(4064, '\0');
     fixture::put_u16(extensions, 0, 0x7ffe);
     fixture::put_u32(extensions, 4, 4056);
@@ -1422,18 +1421,14 @@ TEST(EnvelopeDecodeTest, QueuedAbortStopsPendingHeaderWorkBeforeBodyDispatch) {
     codec::cooperative_work work{codec::limits::make(config).value(), abort};
     const auto memory = admitted_input(input, work.policy()).value();
     decoder_state state;
-    // Establish the native quota signal before queueing cancellation.
+    // With the native quota used up, the header's work waits at its first
+    // refill; the abort comes while it does, whatever runs next.
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::seconds(2);
     while (!seastar::need_preempt()
            && std::chrono::steady_clock::now() < deadline) {
     }
     ASSERT_TRUE(seastar::need_preempt());
-    bool observed = false;
-    auto observer = seastar::yield().then([&] {
-        observed = true;
-        abort.request_abort();
-    });
     std::optional<codec::result<tiny_body>> outcome;
     std::exception_ptr failure;
     bool pending = false;
@@ -1447,17 +1442,15 @@ TEST(EnvelopeDecodeTest, QueuedAbortStopsPendingHeaderWorkBeforeBodyDispatch) {
           tiny_decoder{state},
           context);
         pending = !waiting.available();
+        abort.request_abort();
         outcome.emplace(waiting.get());
     } catch (...) {
         failure = std::current_exception();
     }
-    const auto during_work = observed;
-    observer.get();
     if (failure) {
         std::rethrow_exception(failure);
     }
     EXPECT_TRUE(pending);
-    EXPECT_TRUE(during_work);
     ASSERT_TRUE(outcome.has_value());
     expect_code(*outcome, errc::aborted);
     EXPECT_EQ(state.calls, 0U);

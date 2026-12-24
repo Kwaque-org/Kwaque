@@ -1,4 +1,5 @@
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer_builder.h"
 #include "src/codec/tests/benchmark_buffer.h"
 #include "src/codec/tests/memory_qualification_support.h"
@@ -29,7 +30,7 @@
 
 namespace kwaque::storage::testing::segment_bench_support {
 namespace {
-using bytes::testing::charge;
+using bytes::charge;
 using store_contract::require;
 using store_contract::take;
 using writer_type = segment_writer<
@@ -172,7 +173,7 @@ data_path(const local_device_spec& spec, const extent_input& input) {
 }
 segment_writer_config
 writer_config(const shape& selected, byte_count preallocation = {}) {
-    auto result = segment_writer_contract::configuration();
+    auto result = segment_writer_contract::whole_bound();
     result.preallocation_bytes = preallocation;
     result.policy = policy(selected);
     result.maximum_groups = selected.window;
@@ -199,7 +200,8 @@ seastar::future<std::unique_ptr<writer_type>> create_writer(
         input.descriptor,
         input.history.logical_origin,
         resources,
-        writer_config(selected, preallocation)));
+        store_contract::zeros_lent(
+          writer_config(selected, preallocation), resources)));
     runtime::first_failure failed;
     try {
         // Header creation must initialize the same device/workload I/O class
@@ -1158,11 +1160,13 @@ struct segment_bench {
                               "typed framing rescanned child or padding bytes "
                               "for CRC");
                         }
+                        // Raw evidence reads each child back by its
+                        // checksums: it decompresses none.
                         if (op == operation::raw)
                             require(
-                              result.work.lz4_frames == (selected.encoding == compression::codec_id::lz4 ? selected.batches() : 0),
-                              "raw evidence did not validate every compressed "
-                              "child");
+                              result.work.lz4_frames == 0,
+                              "raw evidence decompressed a child it reads back "
+                              "by its checksums");
                     }
                     if (disk(op))
                         for (std::size_t i = 0; i < inputs.size(); ++i)

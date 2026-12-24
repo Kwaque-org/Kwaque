@@ -183,6 +183,14 @@ extend_validated_envelope(
   byte_count padding,
   codec::cooperative_work& work,
   codec::field_context context);
+// The same, of the `padding` bytes that end a body `before` bytes past `input`,
+// which is left where it was.
+[[nodiscard]] seastar::future<codec::result<void>> check_padding_after(
+  kwaque::bytes::fragmented_buffer_parser& input,
+  byte_count before,
+  byte_count padding,
+  codec::cooperative_work& work,
+  codec::field_context context);
 // A validated assigned envelope can reuse its body CRC. Current policy/context
 // validation stays with the segment/WAL entrance before this consuming call.
 [[nodiscard]] seastar::future<codec::result<kwaque::bytes::fragmented_buffer>>

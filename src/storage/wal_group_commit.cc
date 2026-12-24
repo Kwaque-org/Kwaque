@@ -39,7 +39,7 @@ static_assert(
     seastar::chunked_fifo<shared_peer_layout<wal_commit_result>, 128, 0>>);
 template<typename Value>
 runtime::result<byte_count>
-observer_storage(workload_budget& budget, std::uint32_t maximum) {
+observer_storage(const workload_budget& budget, std::uint32_t maximum) {
     // The layout entry is noncopyable. Model the empty, reference-taking
     // expiry callback; this queue type is used only for sizeof below.
     using peers = seastar::internal::abortable_fifo<
@@ -194,13 +194,8 @@ const wal_captured_boundary& wal_flush_capture::boundary() const& noexcept {
 runtime::operation_error wal_group_commit::error(errc code) noexcept {
     return commit_error(code);
 }
-runtime::result<std::unique_ptr<wal_group_commit>> wal_group_commit::make_bound(
-  workload_budget& budget,
-  wal_captured_boundary scope,
-  wal_group_commit_config config,
-  bool* registration) {
-    if (auto valid = config.validate(); !valid)
-        return runtime::failure(valid.error());
+runtime::result<byte_count> wal_group_commit::owned_charge(
+  const workload_budget& budget, const wal_group_commit_config& config) {
     auto instance = budget.allocation_charge(
       byte_count{sizeof(wal_group_commit)});
     auto lifetime = budget.allocation_charge(
@@ -218,11 +213,29 @@ runtime::result<std::unique_ptr<wal_group_commit>> wal_group_commit::make_bound(
     // Control chains and each admitted observer's wrapper/deadline/backend
     // timer work have separate held allowances. They never reacquire ordinary
     // workload admission while draining a full queue.
-    auto held = budget.try_reserve(
-      byte_count{
-        instance->value() + lifetime->value() + 2 * chunk->value()
-        + close_peers->value()
-        + (8U + 3U * config.maximum_observers) * execution->value()});
+    return byte_count{
+      instance->value() + lifetime->value() + 2 * chunk->value()
+      + close_peers->value()
+      + (8U + 3U * config.maximum_observers) * execution->value()};
+}
+runtime::result<byte_count> wal_group_commit::charge(
+  const workload_budget& budget, const wal_group_commit_config& config) {
+    if (auto valid = config.validate(); !valid)
+        return runtime::failure(valid.error());
+    const auto owned = owned_charge(budget, config);
+    if (!owned) return runtime::failure(owned.error());
+    return budget.reservation_charge(*owned);
+}
+runtime::result<std::unique_ptr<wal_group_commit>> wal_group_commit::make_bound(
+  workload_budget& budget,
+  wal_captured_boundary scope,
+  wal_group_commit_config config,
+  bool* registration) {
+    if (auto valid = config.validate(); !valid)
+        return runtime::failure(valid.error());
+    const auto owned = owned_charge(budget, config);
+    if (!owned) return runtime::failure(owned.error());
+    auto held = budget.try_reserve(*owned);
     if (!held) return runtime::failure(held.error());
     auto shared = seastar::make_lw_shared<detail::wal_commit_lifetime>(
       std::move(*held), config.outstanding_groups, config.maximum_observers);

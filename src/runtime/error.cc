@@ -1,35 +1,6 @@
 #include "src/runtime/error.h"
 
-#include <charconv>
-
 namespace kwaque::runtime {
-
-namespace {
-
-void append_bounded(
-  std::string& output, std::string_view value, std::size_t maximum) {
-    if (output.size() >= maximum) {
-        return;
-    }
-    const auto available = maximum - output.size();
-    output.append(value.substr(0, available));
-}
-
-void append_number(
-  std::string& output, std::uint64_t value, std::size_t maximum) {
-    std::array<char, 32> digits{};
-    const auto [end, error] = std::to_chars(
-      digits.data(), digits.data() + digits.size(), value);
-    if (error == std::errc{}) {
-        append_bounded(
-          output,
-          std::string_view{
-            digits.data(), static_cast<std::size_t>(end - digits.data())},
-          maximum);
-    }
-}
-
-} // namespace
 
 operation_error::operation_error(errc code, operation_kind operation) noexcept
   : code_(code)
@@ -54,21 +25,24 @@ bool operation_error::add_context(
     return true;
 }
 
-std::string operation_error::render() const {
-    std::string output;
-    output.reserve(max_rendered_size);
-    append_bounded(output, "operation=", max_rendered_size);
-    append_bounded(output, to_string(operation_), max_rendered_size);
-    append_bounded(output, " error=kwaque:", max_rendered_size);
-    append_number(output, static_cast<std::uint64_t>(code_), max_rendered_size);
+fixed_text<operation_error::max_rendered_size>
+operation_error::text() const noexcept {
+    fixed_text<max_rendered_size> output;
+    output.append("operation=");
+    output.append(to_string(operation_));
+    output.append(" error=kwaque:");
+    output.append_number(static_cast<std::uint64_t>(code_));
     for (std::size_t index = 0; index < context_size_; ++index) {
-        const auto field = *context_at(index);
-        append_bounded(output, " ", max_rendered_size);
-        append_bounded(output, to_string(field.key), max_rendered_size);
-        append_bounded(output, "=", max_rendered_size);
-        append_number(output, field.value, max_rendered_size);
+        output.append(' ');
+        output.append(to_string(context_keys_[index]));
+        output.append('=');
+        output.append_number(context_values_[index]);
     }
     return output;
+}
+
+std::string operation_error::render() const {
+    return std::string{text().view()};
 }
 
 std::string_view to_string(operation_kind operation) noexcept {

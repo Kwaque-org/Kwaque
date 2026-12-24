@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/model/checkpoint_codec.h"
 #include "src/model/tests/lineage_test_support.h"
 
@@ -26,9 +26,9 @@ using namespace kwaque::model::testing;
 using namespace kwaque::model::testing::fixtures;
 using kwaque::byte_count;
 using kwaque::errc;
+using kwaque::bytes::charge;
 using kwaque::bytes::fragmented_buffer;
 using kwaque::bytes::fragmented_buffer_parser;
-using kwaque::bytes::testing::charge;
 using kwaque::literals::operator""_MiB;
 constexpr codec::field_context context{.origin = 71, .family = 10};
 

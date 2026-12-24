@@ -171,6 +171,8 @@ enum class sparse_index_source : std::uint8_t {
     owed,
 };
 
+class sealed_sparse_index_test_access;
+
 // The index of one sealed segment, and the one place that knows what is owed
 // for it. An index whose root is missing or cannot be read, or that gave an
 // anchor its block did not bear out, is owed: lookups fail with it so that
@@ -186,6 +188,8 @@ enum class sparse_index_source : std::uint8_t {
 // releases it before close() returns.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 class sealed_sparse_index final : public runtime::shard_affine {
+    friend class sealed_sparse_index_test_access;
+
 public:
     // `history` and `context` are what the segment's publication sealed: the
     // extent an index of it is bound to. `named` is the index root the
@@ -252,6 +256,28 @@ public:
           scan,
           policy,
           cache}};
+    }
+    // The most pages a root of an index this shard writes has: every page
+    // but the last holds sparse_index_page_entries anchors.
+    static constexpr std::uint32_t maximum_root_pages
+      = maximum_object_entries / sparse_index_page_entries;
+    // What make() allocates and charges no budget for: the index, and what
+    // the cache holds of its root (cached_root), with a place for each of at
+    // most maximum_root_pages pages and the count new[] keeps beside them.
+    // Its owner prepays it.
+    [[nodiscard]] static runtime::result<byte_count>
+    object_charge(const workload_budget& budget) noexcept {
+        byte_count total{};
+        for (const auto request :
+             {sizeof(sealed_sparse_index),
+              sizeof(cached_root) + 64,
+              maximum_root_pages * sizeof(cache_slot<sparse_index_anchors>)
+                + sizeof(std::size_t)}) {
+            const auto charge = budget.allocation_charge(byte_count{request});
+            if (!charge) return runtime::failure(charge.error());
+            total = byte_count{total.value() + charge->value()};
+        }
+        return total;
     }
     sealed_sparse_index(const sealed_sparse_index&) = delete;
     sealed_sparse_index& operator=(const sealed_sparse_index&) = delete;
@@ -463,8 +489,12 @@ public:
             }
             if (!named_) co_return output{sparse_index_answer{}};
             const auto reference = *named_;
-            // A root without a page has nothing a cache could be charged for.
-            if (cache_ == nullptr || reference.pages().value() == 0) {
+            // A root without a page has nothing a cache could be charged
+            // for; one of more pages than object_charge() prepays is read
+            // through.
+            if (
+              cache_ == nullptr || reference.pages().value() == 0
+              || reference.pages().value() > maximum_root_pages) {
                 auto read = co_await read_through(target, caller);
                 if (moved_on(reference)) continue;
                 co_return read;

@@ -139,15 +139,9 @@ recovery_case_result exercise_recovery_case(
     using namespace local_store_fixture;
     recovery_case_result result;
     try {
-        with_reserved_store(
-          [&](
-            auto& files,
-            auto&,
-            auto&,
-            auto& budget,
-            auto& reserve,
-            auto drive,
-            auto& timer) -> seastar::future<> {
+        with_engine_store(
+          [&](auto& files, auto&, auto&, auto& budgets, auto drive, auto& timer)
+            -> seastar::future<> {
               const std::array roots{
                 take(runtime::file_path::make("/kwaque/w")),
                 take(runtime::file_path::make("/kwaque/a")),
@@ -197,7 +191,7 @@ recovery_case_result exercise_recovery_case(
               const auto given = engine_history_fixture::image(files);
               const auto began = co_await image::start_on_the_image<
                 simulation::monotonic_clock>(
-                files, owner, devices, budget, reserve, drive, timer, [&] {
+                files, owner, devices, budgets, drive, timer, [&] {
                     result.seen.untouched = engine_history_fixture::image(files)
                                             == given;
                 });

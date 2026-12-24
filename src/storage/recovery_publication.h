@@ -1,6 +1,9 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/codec/limits.h"
+#include "src/storage/local_metadata_file.h"
+#include "src/storage/local_publication.h"
 #include "src/storage/recovery_inventory.h"
 #include "src/storage/recovery_plan.h"
 #include "src/storage/recovery_tail.h"
@@ -68,8 +71,95 @@ struct recovered_publication_limits final {
     // Segments flushed and published at once; concurrent flushes share the
     // block layer's cache flushes.
     std::uint32_t jobs{maximum_recovery_jobs};
+    bool
+    operator==(const recovered_publication_limits&) const noexcept = default;
     [[nodiscard]] runtime::result<void> validate() const noexcept;
 };
+
+namespace detail {
+// One recovering publication publish_recovered_segments() runs: its outcome,
+// its inventory entry and its target.
+struct recovered_publication_job final {
+    std::size_t outcome, entry, target;
+};
+} // namespace detail
+// What publish_recovered_segments() reserves for `scanned` targets not
+// sealed, `jobs` of them to publish: an outcome for each, and a job and a
+// pass member for each publication. It is held with the result.
+[[nodiscard]] inline runtime::result<byte_count> recovered_publication_bytes(
+  const workload_budget& budget, std::size_t scanned, std::size_t jobs) {
+    return chunked_tables_charge(
+      budget,
+      {{scanned, sizeof(recovered_segment_outcome)},
+       {jobs, sizeof(detail::recovered_publication_job)},
+       {jobs, sizeof(detail::recovery_tail_member)}});
+}
+// The most one recovering publication holds of `budget` at once, its writer
+// made with `config`: the writer's idle reservations (and at most a writable
+// writer's handles); its generation, which pins no root, opened under a
+// metadata reservation of its own; its data opened again (two reads) while
+// that metadata reservation is still held, beside the open generation; and its
+// publication (a metadata reservation and its publisher's prepared
+// publication), beside that generation.
+template<
+  runtime::monotonic_clock Clock,
+  runtime::file_system_backend Backend,
+  local_directory_owner Owner>
+[[nodiscard]] runtime::result<workload_charge> recovered_publication_job_charge(
+  const workload_budget& budget, const segment_writer_config& config) {
+    using writer_type = segment_writer<Backend, Owner, Clock>;
+    const auto& limits = config.metadata;
+    const auto idle = writer_type::idle_charge(budget, config);
+    const auto bytes = local_metadata_read_bytes(limits);
+    if (!bytes) return runtime::failure(bytes.error());
+    const auto metadata = reservation_units(budget, *bytes);
+    const auto read = local_metadata_read_charge(budget, limits);
+    const auto kept = local_generation_kept_bytes(budget, 0);
+    if (!kept) return runtime::failure(kept.error());
+    const auto generation = reservation_units(budget, *kept, 1);
+    const auto loading = local_generation_opening_charge(budget, limits);
+    const auto prepared = local_publication_charge(
+      budget, limits.operation_bytes);
+    if (!idle) return runtime::failure(idle.error());
+    if (!metadata) return runtime::failure(metadata.error());
+    if (!read) return runtime::failure(read.error());
+    if (!generation) return runtime::failure(generation.error());
+    if (!loading) return runtime::failure(loading.error());
+    if (!prepared) return runtime::failure(prepared.error());
+    const auto publisher = reservation_units(
+      budget, *prepared, publication_handles);
+    if (!publisher) return runtime::failure(publisher.error());
+    const workload_charge idled{
+      idle->bytes, idle->reservations, segment_writer_handles(config)};
+    return idled + *metadata + *generation
+           + either({*loading, 2 * *read, *publisher});
+}
+// The most publish_recovered_segments() holds of `budget` at once over
+// `scanned` targets not sealed, `jobs` of them to publish, a chain of at most
+// `files` WAL files and `tails`' limits, over objects no larger than
+// `objects`: its table,
+// and its writing pass or, once the pass has ended, `limits.jobs`
+// publications at once (each recovered_publication_job_charge(), `job`).
+[[nodiscard]] inline runtime::result<workload_charge>
+recovered_publications_charge(
+  const workload_budget& budget,
+  const recovery_tails& tails,
+  byte_count objects,
+  recovered_publication_limits limits,
+  std::size_t scanned,
+  std::size_t jobs,
+  std::uint64_t files,
+  const workload_charge& job) {
+    const auto table = recovered_publication_bytes(budget, scanned, jobs);
+    if (!table) return runtime::failure(table.error());
+    const auto held = reservation_units(budget, *table);
+    const auto pass = detail::recovery_tail_pass_charge(
+      budget, tails, objects, jobs, files, recovery_writes::rewrite);
+    if (!held) return runtime::failure(held.error());
+    if (!pass) return runtime::failure(pass.error());
+    const auto running = std::min<std::uint64_t>(limits.jobs, jobs);
+    return *held + either({*pass, running * job});
+}
 
 // Establishes fresh durability for every recovered segment whose classified
 // prefix will seed evidence, then publishes it as recovering. A ready plan
@@ -120,25 +210,13 @@ publish_recovered_segments(
     }
     if (auto ready = work.poll(); !ready)
         co_return runtime::failure(detail::path_error(ready.error().code()));
-    struct job final {
-        std::size_t outcome, entry, target;
-    };
+    using job = detail::recovered_publication_job;
     std::size_t jobs = 0;
     for (const auto& segment : planned)
         if (segment.action == recovery_plan_action::publish_recovering) ++jobs;
-    byte_count charge;
-    for (const auto [count, element] :
-         {std::pair{scanned, sizeof(recovered_segment_outcome)},
-          std::pair{jobs, sizeof(job)},
-          std::pair{jobs, sizeof(detail::recovery_tail_member)}}) {
-        auto charged = chunked_allocation_charge(budget, count, element);
-        if (!charged) co_return runtime::failure(charged.error());
-        auto next = charge.checked_add(*charged);
-        if (!next)
-            co_return runtime::failure(detail::path_error(errc::out_of_range));
-        charge = *next;
-    }
-    auto held = budget.try_reserve(charge);
+    const auto charge = recovered_publication_bytes(budget, scanned, jobs);
+    if (!charge) co_return runtime::failure(charge.error());
+    auto held = budget.try_reserve(*charge);
     if (!held) co_return runtime::failure(held.error());
     recovered_publications output{std::move(*held), {}, false};
     output.segments.reserve(scanned);

@@ -8,6 +8,11 @@ using namespace testing;
 using bytes::fragmented_buffer;
 using bytes::fragmented_buffer_parser;
 
+// What a container whose body is `wire` alone says of it, its own sum verified.
+codec::envelope_cover whole_body(std::string_view wire) {
+    return {0, {crc(wire)}, {}};
+}
+
 TEST(EncodedBatchTest, ExactValidationRetainsBytesAndCheckedOriginalFacts) {
     for (const bool compressed : {false, true}) {
         for (const bool sparse : {false, true}) {
@@ -52,6 +57,140 @@ TEST(EncodedBatchTest, ExactValidationRetainsBytesAndCheckedOriginalFacts) {
                      : model::batch_fingerprint_verification::recomputed);
         }
     }
+}
+
+// A batch read back is checked by its checksums and fixed facts with no
+// decode. What it gives is a decode's facts, with the digest carried and the
+// container's time, and the store places it again with those facts checked,
+// taking no decode allowance under any policy.
+TEST(EncodedBatchTest, ReadBackIsCheckedByChecksumWithoutADecode) {
+    for (const bool compressed : {false, true}) {
+        for (const bool sparse : {false, true}) {
+            seastar::abort_source abort;
+            codec::cooperative_work work{codec::limits::defaults(), abort};
+            const auto wire = assigned_wire(compressed, 40, sparse);
+            const auto stored = runtime::wall_time{max_record_time(wire)};
+            auto input = buffer(wire, wire.size());
+            const auto memory = reserve(input, work);
+            fragmented_buffer_parser parser{std::move(input)};
+            auto checked = check_read_back_batch(
+                             parser,
+                             byte_count{wire.size()},
+                             batch_expected(),
+                             stored,
+                             whole_body(wire),
+                             memory,
+                             work)
+                             .get();
+            ASSERT_TRUE(checked.has_value());
+            EXPECT_TRUE(parser.at_end());
+            EXPECT_EQ(flat(checked->bytes()), wire);
+            auto decoded = buffer(wire, wire.size());
+            const auto full = validate_encoded_assigned_batch(
+                                std::move(decoded),
+                                batch_expected(),
+                                reserve(buffer(wire, wire.size()), work),
+                                work)
+                                .get()
+                                .value()
+                                .info();
+            const auto info = checked->info();
+            EXPECT_EQ(info.context, full.context);
+            EXPECT_EQ(info.fingerprint, full.fingerprint);
+            EXPECT_EQ(info.header_count, full.header_count);
+            EXPECT_EQ(info.max_record_time, stored);
+            EXPECT_EQ(
+              info.verification,
+              model::batch_fingerprint_verification::carried);
+            // Placed again with its facts checked: no decode under any
+            // policy, so validation takes no allowance and keeps its facts.
+            auto config = codec::limits_config{};
+            config.max_record_headers = item_count{
+              config.max_record_headers.value() / 2};
+            const auto narrow = codec::limits::make(config).value();
+            EXPECT_FALSE(checked->needs_decode(codec::limits::defaults()));
+            EXPECT_FALSE(checked->needs_decode(narrow));
+            EXPECT_TRUE(
+              checked
+                ->validate(batch_expected(), no_decode_allowance(charge), work)
+                .get());
+            EXPECT_TRUE(checked->check(batch_expected(), narrow, charge));
+            EXPECT_EQ(checked->info(), info);
+        }
+    }
+}
+
+// Any one bit flipped in a batch read back is refused, though its container was
+// summed over the flipped bytes, and one in its body, compressed records
+// included, as corrupt data.
+TEST(EncodedBatchTest, ReadBackRefusesAnyFlippedBit) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    // With an extension in its header, and with none.
+    for (const std::size_t header : {40U, 32U}) {
+        const auto wire = assigned_wire(true, header, false);
+        ASSERT_EQ(get(wire, 10, 2), header);
+        for (std::size_t at = 0; at < wire.size(); ++at) {
+            auto flipped = wire;
+            flipped[at] = static_cast<char>(
+              static_cast<unsigned char>(flipped[at]) ^ (1U << (at % 8U)));
+            auto input = buffer(flipped, 7);
+            const auto memory = reserve(input, work);
+            fragmented_buffer_parser parser{std::move(input)};
+            const auto checked = check_read_back_batch(
+                                   parser,
+                                   byte_count{flipped.size()},
+                                   batch_expected(),
+                                   runtime::wall_time{1},
+                                   whole_body(flipped),
+                                   memory,
+                                   work)
+                                   .get();
+            ASSERT_FALSE(checked.has_value()) << at;
+            EXPECT_EQ(parser.bytes_consumed(), byte_count{}) << at;
+            if (at >= header)
+                EXPECT_EQ(checked.error().code(), errc::corrupt_data) << at;
+        }
+    }
+}
+
+// The container's sum is all that vouches for a body no one reads again: where
+// it lies in the container, its length and the zeros after it each change what
+// that sum must be.
+TEST(EncodedBatchTest, ReadBackIsBoundToItsPlaceInItsContainer) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    const auto wire = assigned_wire(true, 40, false);
+    const std::string head = "fixed", tail(9, '\0');
+    const codec::envelope_cover right{
+      crc(head), {crc(head + wire + tail)}, byte_count{tail.size()}};
+    const auto check = [&](codec::envelope_cover cover, std::size_t length) {
+        auto input = buffer(wire + tail, 7);
+        const auto memory = reserve(input, work);
+        fragmented_buffer_parser parser{std::move(input)};
+        const auto checked = check_read_back_batch(
+                               parser,
+                               byte_count{length},
+                               batch_expected(),
+                               runtime::wall_time{1},
+                               cover,
+                               memory,
+                               work)
+                               .get();
+        return checked ? errc::success : checked.error().code();
+    };
+    EXPECT_EQ(check(right, wire.size()), errc::success);
+    EXPECT_EQ(check(right, wire.size() - 1), errc::malformed_data);
+    EXPECT_EQ(check(right, wire.size() + 1), errc::malformed_data);
+    auto wrong = right;
+    wrong.before = 0;
+    EXPECT_EQ(check(wrong, wire.size()), errc::corrupt_data);
+    wrong = right;
+    wrong.whole = {crc(head + wire)};
+    EXPECT_EQ(check(wrong, wire.size()), errc::corrupt_data);
+    wrong = right;
+    wrong.zeroes = byte_count{tail.size() - 1};
+    EXPECT_EQ(check(wrong, wire.size()), errc::corrupt_data);
 }
 
 TEST(EncodedBatchTest, ReuseNeedsNoNewAliasAndNarrowerPolicyIsRevalidated) {

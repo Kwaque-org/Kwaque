@@ -611,6 +611,13 @@ public:
                 errc::not_found, runtime::operation_kind::file});
         return inode->occurrences[static_cast<std::size_t>(point)];
     }
+    // Those counted at `point` for no object: a directory that was not there
+    // yet, or a file made.
+    [[nodiscard]] static std::uint64_t unnamed_occurrences(
+      const fake_file_system& filesystem, runtime::builtin_fault_point point) {
+        filesystem.assert_current();
+        return filesystem.global_occurrences_[static_cast<std::size_t>(point)];
+    }
     // Operations at `point` counted so far over every object the fake holds,
     // and how many objects it holds and has made: nothing is copied.
     [[nodiscard]] static std::uint64_t total_occurrences(

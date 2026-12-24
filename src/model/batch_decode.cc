@@ -289,32 +289,29 @@ template codec::result<fixed_fields<true>> parse_fixed<true>(
 
 namespace {
 template<bool Assigned>
-seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
+constexpr byte_count fixed_bytes_of = Assigned ? assigned_batch_fixed_bytes
+                                               : submitted_batch_fixed_bytes;
+
+// The fixed part that begins a body of `body_bytes` at `input`'s position,
+// read, parsed and bounded against the record region after it, where `input` is
+// left.
+template<bool Assigned>
+seastar::future<codec::result<fixed_fields<Assigned>>> read_fixed(
   fragmented_buffer_parser& input,
-  fragmented_buffer& records,
-  std::optional<fragmented_buffer_parser>& expanded_input,
-  byte_count& backing,
-  byte_count& metadata,
-  batch_decode_expectation expected,
-  codec::decode_budget memory,
+  byte_count body_bytes,
+  const batch_decode_expectation& expected,
   codec::cooperative_work& work,
   codec::field_context context) {
-    constexpr auto fixed_bytes = Assigned ? assigned_batch_fixed_bytes
-                                          : submitted_batch_fixed_bytes;
+    constexpr auto fixed_bytes = fixed_bytes_of<Assigned>;
     const auto anchor = at(errc::success, context, batch_field::fixed_body, 0);
     if (auto ready = work.poll(anchor); !ready)
         co_return codec::failure(ready.error());
-    if (input.bytes_remaining() < fixed_bytes)
+    if (body_bytes < fixed_bytes)
         co_return codec::failure(at(
           errc::malformed_data,
           context,
           batch_field::fixed_body,
-          input.total_bytes().value()));
-    if (
-      work.byte_quantum().value() < 4U * sizeof(record_layout)
-      || work.item_quantum().value() < 64)
-        co_return codec::failure(
-          at(errc::resource_exhausted, context, batch_field::fixed_body, 0));
+          body_bytes.value()));
     if (
       auto ready = co_await work.admit(fixed_bytes, item_count{1}, anchor);
       !ready)
@@ -322,9 +319,15 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
     if (auto ready = work.poll(anchor); !ready)
         co_return codec::failure(ready.error());
     std::array<char, fixed_bytes.value()> fixed{};
-    // The inline fixed body can itself cross many fragments.
+    // The inline fixed body can itself cross many fragments: as much of it is
+    // read at once as one quantum admits.
+    const auto most = std::min(
+      work.byte_quantum().value() / 4U, work.item_quantum().value() / 2U);
+    if (most == 0)
+        co_return codec::failure(
+          at(errc::resource_exhausted, context, batch_field::fixed_body, 0));
     for (std::size_t offset = 0; offset < fixed.size();) {
-        const auto size = std::min<std::size_t>(32, fixed.size() - offset);
+        const auto size = std::min<std::size_t>(most, fixed.size() - offset);
         if (
           auto ready = co_await work.admit(
             byte_count{4U * size}, item_count{2U * size}, anchor);
@@ -350,6 +353,54 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
     auto fields = detail::parse_fixed<Assigned>(
       fixed, expected, work.policy(), context);
     if (!fields) co_return codec::failure(fields.error());
+    if (
+      fields->encoded_records.value()
+      != body_bytes.value() - fixed_bytes.value())
+        co_return codec::failure(at(
+          errc::malformed_data,
+          context,
+          batch_field::encoded_record_bytes,
+          detail::encoded_record_bytes_offset));
+    const auto retained = [&] {
+        if constexpr (Assigned)
+            return fields->context.retained_count().value();
+        else
+            return fields->context.original_count().value();
+    }();
+    if (retained > fields->expanded_records.value() / 7U) {
+        const bool raw = fields->encoding == compression::codec_id::none;
+        co_return codec::failure(at(
+          errc::malformed_data,
+          context,
+          raw ? batch_field::encoded_record_bytes
+              : batch_field::expanded_record_bytes,
+          raw ? detail::encoded_record_bytes_offset : 164U));
+    }
+    co_return std::move(*fields);
+}
+
+template<bool Assigned>
+seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
+  fragmented_buffer_parser& input,
+  fragmented_buffer& records,
+  std::optional<fragmented_buffer_parser>& expanded_input,
+  byte_count& backing,
+  byte_count& metadata,
+  batch_decode_expectation expected,
+  codec::decode_budget memory,
+  codec::cooperative_work& work,
+  codec::field_context context) {
+    constexpr auto fixed_size = fixed_bytes_of<Assigned>.value();
+    const auto anchor = at(errc::success, context, batch_field::fixed_body, 0);
+    // The walk admits a record whole.
+    if (
+      work.byte_quantum().value() < 4U * sizeof(record_layout)
+      || work.item_quantum().value() < 64)
+        co_return codec::failure(
+          at(errc::resource_exhausted, context, batch_field::fixed_body, 0));
+    auto fields = co_await read_fixed<Assigned>(
+      input, input.bytes_remaining(), expected, work, context);
+    if (!fields) co_return codec::failure(fields.error());
     const auto submitted = [&] {
         if constexpr (Assigned)
             return fields->context.submitted();
@@ -362,21 +413,6 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
         else
             return item_count{submitted.original_count().value()};
     }();
-    if (fields->encoded_records != input.bytes_remaining())
-        co_return codec::failure(at(
-          errc::malformed_data,
-          context,
-          batch_field::encoded_record_bytes,
-          detail::encoded_record_bytes_offset));
-    if (retained.value() > fields->expanded_records.value() / 7U) {
-        const bool raw = fields->encoding == compression::codec_id::none;
-        co_return codec::failure(at(
-          errc::malformed_data,
-          context,
-          raw ? batch_field::encoded_record_bytes
-              : batch_field::expanded_record_bytes,
-          raw ? detail::encoded_record_bytes_offset : 164U));
-    }
     if (auto ready = co_await work.checkpoint(anchor); !ready)
         co_return codec::failure(ready.error());
     if (auto ready = work.poll(anchor); !ready)
@@ -386,14 +422,14 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
     if (!cost)
         co_return codec::failure(
           codec::detail::allocation_cost_error(
-            cost.error(), context, context.origin + fixed.size()));
+            cost.error(), context, context.origin + fixed_size));
     const auto valid = codec::detail::validate_decode_cost(
       fields->encoded_records,
       work.policy().config().max_encoded_body_bytes,
       *cost,
       work.policy(),
       context,
-      context.origin + fixed.size());
+      context.origin + fixed_size);
     if (!valid) co_return codec::failure(valid.error());
     auto remaining = codec::detail::consume_decode_budget(
       work.policy(),
@@ -401,7 +437,7 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
       byte_count{},
       cost->descriptors,
       context,
-      context.origin + fixed.size());
+      context.origin + fixed_size);
     if (!remaining) co_return codec::failure(remaining.error());
     if (auto ready = work.poll(anchor); !ready)
         co_return codec::failure(ready.error());
@@ -409,12 +445,12 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
     if (!shared)
         co_return codec::failure(
           codec::detail::allocation_cost_error(
-            shared.error(), context, context.origin + fixed.size()));
+            shared.error(), context, context.origin + fixed_size));
     records = std::move(*shared);
     metadata = cost->descriptors;
     const bool compressed = fields->encoding == compression::codec_id::lz4;
     const codec::field_context region_context{
-      context.origin + fixed.size(),
+      context.origin + fixed_size,
       context.family,
       static_cast<std::uint16_t>(batch_field::records)};
     if (compressed) {
@@ -503,7 +539,7 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
                              record.error().code(),
                              context,
                              batch_field::records,
-                             fixed.size())
+                             fixed_size)
                          : record.error());
         if (auto ready = work.poll(anchor); !ready)
             co_return codec::failure(ready.error());
@@ -516,7 +552,7 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
               errc::malformed_data,
               context,
               batch_field::records,
-              compressed ? fixed.size() : record->encoded.offset.value()));
+              compressed ? fixed_size : record->encoded.offset.value()));
         if (refused == detail::record_walk::refusal::headers)
             co_return codec::failure(at(
               errc::malformed_data, context, batch_field::header_count, 152));
@@ -526,7 +562,7 @@ seastar::future<codec::result<fixed_fields<Assigned>>> read_body(
           errc::malformed_data,
           context,
           batch_field::records,
-          compressed ? fixed.size() : scan.bytes_consumed().value()));
+          compressed ? fixed_size : scan.bytes_consumed().value()));
     if (!walk.headers_complete())
         co_return codec::failure(
           at(errc::malformed_data, context, batch_field::header_count, 152));
@@ -688,6 +724,23 @@ seastar::future<codec::result<decoded_assigned_batch>> decode_assigned_body(
 } // namespace detail
 
 namespace {
+// Whether the expectation names a topic and a range, and the binding it may
+// name is theirs.
+bool known_context(const batch_decode_expectation& expected) noexcept {
+    const auto& binding = expected.original_binding;
+    return !expected.topic.is_nil() && !expected.range.is_nil()
+           && (!binding || (binding->topic() == expected.topic && binding->range() == expected.range));
+}
+codec::envelope_extent_limits
+batch_limits(const codec::limits& policy) noexcept {
+    const auto config = policy.config();
+    return {
+      config.max_encoded_body_bytes,
+      byte_count{
+        config.max_encoded_body_bytes.value()
+        + config.max_header_bytes.value()}};
+}
+
 template<bool Assigned>
 seastar::future<codec::result<decoded_type<Assigned>>> decode_batch(
   fragmented_buffer_parser& input,
@@ -714,20 +767,16 @@ seastar::future<codec::result<decoded_type<Assigned>>> decode_batch(
         input.bytes_consumed().value()));
       !ready)
         return fail(ready.error());
-    if (expected.topic.is_nil() || expected.range.is_nil() || (expected.original_binding
-        && (expected.original_binding->topic() != expected.topic || expected.original_binding->range() != expected.range)))
+    if (!known_context(expected))
         return fail(at(
           errc::invalid_argument,
           context,
           batch_field::fixed_body,
           input.bytes_consumed().value()));
-    const auto body_cap = work.policy().config().max_encoded_body_bytes;
-    const byte_count total_cap{
-      body_cap.value() + work.policy().config().max_header_bytes.value()};
     return codec::decode_envelope<decoded_type<Assigned>>(
       input,
       family,
-      {body_cap, total_cap},
+      batch_limits(work.policy()),
       memory,
       work,
       detail::batch_decoder<Assigned>{std::move(expected), memory},
@@ -745,6 +794,57 @@ seastar::future<codec::result<decoded_submitted_batch>> decode_submitted_batch(
   codec::input_boundary boundary) {
     return decode_batch<false>(
       input, std::move(expected), memory, work, context, boundary);
+}
+
+seastar::future<codec::result<checked_assigned_batch>> check_assigned_batch(
+  fragmented_buffer_parser& input,
+  byte_count length,
+  batch_decode_expectation expected,
+  codec::envelope_cover cover,
+  codec::decode_budget memory,
+  codec::cooperative_work& work,
+  codec::field_context context) {
+    constexpr auto family = codec::format_family::assigned_batch;
+    context.family = static_cast<std::uint16_t>(family);
+    const auto start = codec::detail::integer_read_start(
+      input, context, codec::input_boundary::complete);
+    if (!start) co_return codec::failure(start.error());
+    const auto offset = input.bytes_consumed().value();
+    const auto anchor = at(
+      errc::success, context, batch_field::fixed_body, offset);
+    if (auto ready = work.poll(anchor); !ready)
+        co_return codec::failure(ready.error());
+    if (!known_context(expected))
+        co_return codec::failure(
+          at(errc::invalid_argument, context, batch_field::fixed_body, offset));
+    const auto depth = input.checkpoint_depth();
+    if (auto marked = input.push_checkpoint(); !marked)
+        co_return codec::failure(
+          codec::detail::allocation_cost_error(
+            marked.error(), context, *start));
+    codec::detail::parser_transaction_guard transaction{input, depth};
+    const auto envelope
+      = co_await codec::detail::inspect_covered_envelope_in_transaction(
+        input,
+        length,
+        family,
+        batch_limits(work.policy()),
+        cover,
+        memory,
+        work,
+        context);
+    if (!envelope) co_return codec::failure(envelope.error());
+    const auto fields = co_await read_fixed<true>(
+      input, envelope->bytes, expected, work, envelope->context);
+    if (!fields) co_return codec::failure(fields.error());
+    const auto skipped = input.skip(fields->encoded_records);
+    KWAQUE_INVARIANT(
+      invariant_id{"KQ-BATCH-CHECK-RECORDS"},
+      skipped.has_value(),
+      "a checked record region could not be skipped");
+    transaction.commit();
+    co_return checked_assigned_batch{
+      fields->context, fields->digest, fields->headers};
 }
 
 seastar::future<codec::result<decoded_assigned_batch>> decode_assigned_batch(

@@ -26,7 +26,8 @@ local_device_spec spec(
         local_store_shard)
         .value(),
       {1, storage_alignment::make(byte_count{4096}).value(), 2, role},
-      {7, inode}};
+      {7, inode},
+      storage_alignment::make(byte_count{4096}).value()};
 }
 TEST(
   LocalStoreConfigTest,

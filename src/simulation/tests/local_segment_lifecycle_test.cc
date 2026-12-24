@@ -1,7 +1,10 @@
+#include "src/runtime/first_failure.h"
+#include "src/runtime/stall_watch.h"
 #include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/tests/local_store_fixture.h"
 #include "src/simulation/virtual_time.h"
 #include "src/storage/footer_format.h"
+#include "src/storage/idle_probe.h"
 #include "src/storage/local_segment.h"
 #include "src/storage/tests/local_store_contract.h"
 #include "src/storage/tests/segment_lifecycle_contract.h"
@@ -199,10 +202,48 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_prepared_ahead) {
 }
 
 SEASTAR_TEST_CASE(segment_lifecycle_fake_recycled_on_removal) {
-    co_await with_local_store([](auto& files, auto&&... shared) {
+    co_await with_local_store([](auto&&... shared) {
         return storage::testing::segment_lifecycle_contract::
-          recycled_on_removal<simulation::monotonic_clock>(
-            files, shared..., watched_writes{files});
+          recycled_on_removal<simulation::monotonic_clock>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_fake_spare_beyond_its_first_step) {
+    for (const bool ahead : {false, true})
+        co_await with_local_store(
+          [ahead](auto& files, auto&&... shared) {
+              return storage::testing::segment_lifecycle_contract::
+                spare_beyond_its_first_step<simulation::monotonic_clock>(
+                  files, shared..., ahead, watched_writes{files});
+          },
+          {.long_run = true});
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_fake_prepared_is_owed_until_made) {
+    co_await with_local_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          prepared_is_owed_until_made<simulation::monotonic_clock>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_fake_creations_on_one_short_share) {
+    co_await with_local_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          creations_on_one_short_share<simulation::monotonic_clock>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_fake_aligned_to_its_device) {
+    co_await with_local_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          aligned_to_its_device<simulation::monotonic_clock>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_fake_group_beyond_a_step) {
+    co_await with_local_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          group_beyond_a_step<simulation::monotonic_clock>(shared...);
     });
 }
 
@@ -355,10 +396,31 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_idle_cost) {
     });
 }
 
+SEASTAR_TEST_CASE(segment_lifecycle_fake_idle_probe_watched) {
+    co_await with_local_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::idle_probe_watched<
+          simulation::monotonic_clock>(shared...);
+    });
+}
+
 SEASTAR_TEST_CASE(segment_lifecycle_fake_device_watched) {
     co_await with_local_store([](auto&&... shared) {
         return storage::testing::segment_lifecycle_contract::device_watched<
           simulation::monotonic_clock>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_fake_promised_a_step_at_a_time) {
+    co_await with_local_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          promised_a_step_at_a_time<simulation::monotonic_clock>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_fake_steps_cut_by_the_share) {
+    co_await with_local_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          steps_cut_by_the_share<simulation::monotonic_clock>(shared...);
     });
 }
 
@@ -493,7 +555,7 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_read_fan_out) {
             simulation::monotonic_clock>(shared..., 96);
       },
       {},
-      {.tasks = 4096});
+      {.tasks = 4096, .bytes = byte_count{40_MiB}});
 }
 
 SEASTAR_TEST_CASE(segment_lifecycle_fake_sealed_retry_lookups) {
@@ -768,6 +830,42 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_failed_write_above_prefix) {
                runtime::file_failure_detail::device_io))))}});
 }
 
+// The failed segment's request write is held for 10 ms, far past the
+// creation's own operations.
+SEASTAR_TEST_CASE(segment_lifecycle_fake_failed_slot_keeps_its_place) {
+    write_target found;
+    co_await with_local_store([&found](auto& files, auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          failed_slot_keeps_its_place<simulation::monotonic_clock>(
+            files, shared..., found.finder(files));
+    });
+    BOOST_REQUIRE_NE(found.object, 0U);
+    const auto next = take(runtime::fault_occurrence::make(found.writes + 1));
+    co_await with_local_store(
+      [](auto&&... shared) {
+          return storage::testing::segment_lifecycle_contract::
+            failed_slot_keeps_its_place<simulation::monotonic_clock>(
+              shared..., [](const runtime::file_path&) { return true; });
+      },
+      {.faults = {take(
+         fault_rule::make(
+           take(fault_rule_id::make(1)),
+           runtime::builtin_fault_point::file_write,
+           runtime::fault_object_key::from_u64(found.object),
+           next,
+           next,
+           fault_selector::once(),
+           runtime::fault_decision::make_delay(
+             runtime::monotonic_duration{10'000'000})))}});
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_fake_creation_waits_for_its_slot) {
+    co_await with_local_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          creation_waits_for_its_slot<simulation::monotonic_clock>(shared...);
+    });
+}
+
 SEASTAR_TEST_CASE(segment_lifecycle_fake_removal_resumed) {
     co_await with_local_store([](auto&&... shared) {
         return storage::testing::segment_lifecycle_contract::removal_resumed<
@@ -782,7 +880,8 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_removal_against_transitions) {
     });
 }
 
-// The failure seal's sealed publication fails its rename for want of space.
+// The failure seal's sealed publication is refused for space at its rename,
+// with both names unchanged.
 SEASTAR_TEST_CASE(segment_lifecycle_fake_failure_seal_pointer_uncertain) {
     write_target found{.point = runtime::builtin_fault_point::file_rename};
     co_await with_local_store([&found](auto& files, auto&&... shared) {
@@ -810,6 +909,39 @@ SEASTAR_TEST_CASE(segment_lifecycle_fake_failure_seal_pointer_uncertain) {
            take(
              runtime::fault_decision::make_file_failure(
                runtime::fault_action::file_failure_before_effect,
+               runtime::file_failure_detail::no_space))))}});
+}
+
+// The failure seal's sealed publication renames its pointer, then answers
+// that space ran out.
+SEASTAR_TEST_CASE(
+  segment_lifecycle_fake_failure_seal_pointer_renamed_uncertain) {
+    write_target found{.point = runtime::builtin_fault_point::file_rename};
+    co_await with_local_store([&found](auto& files, auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          failure_seal_pointer_uncertain<simulation::monotonic_clock>(
+            files, shared..., found.finder(files));
+    });
+    BOOST_REQUIRE_NE(found.object, 0U);
+    BOOST_REQUIRE_NE(found.writes, 0U);
+    const auto last = take(runtime::fault_occurrence::make(found.writes));
+    co_await with_local_store(
+      [](auto&&... shared) {
+          return storage::testing::segment_lifecycle_contract::
+            failure_seal_pointer_uncertain<simulation::monotonic_clock>(
+              shared..., [](const runtime::file_path&) { return true; }, true);
+      },
+      {.faults = {take(
+         fault_rule::make(
+           take(fault_rule_id::make(1)),
+           runtime::builtin_fault_point::file_rename,
+           runtime::fault_object_key::from_u64(found.object),
+           last,
+           last,
+           fault_selector::once(),
+           take(
+             runtime::fault_decision::make_file_failure(
+               runtime::fault_action::file_failure_after_effect,
                runtime::file_failure_detail::no_space))))}});
 }
 
@@ -907,7 +1039,22 @@ SEASTAR_TEST_CASE(local_segment_lifecycle_fake_device_alignment) {
                 take(runtime::file_path::make("/kwaque/store/probe")),
                 {.access = runtime::file_access::read_write, .create = true})));
             const auto geometry = take(file.geometry());
-            const auto chosen = device_segment_alignment(geometry);
+            const auto aligned = [&geometry](std::uint64_t direct_io_offset) {
+                return device_segment_alignment(
+                  {.read = geometry.read_alignment(),
+                   .write = geometry.write_alignment(),
+                   .overwrite = geometry.overwrite_alignment(),
+                   .direct_io_offset = byte_count{direct_io_offset}});
+            };
+            const auto chosen = aligned(0);
+            // A direct I/O offset alignment above the native ones is the
+            // segment alignment, up to what every footer pads to.
+            const auto offset = aligned(16_KiB);
+            if (reported <= 16_KiB) {
+                BOOST_REQUIRE(offset.has_value());
+                BOOST_CHECK_EQUAL(offset->bytes().value(), 16_KiB);
+            }
+            BOOST_CHECK(!aligned(64_KiB).has_value());
             take(co_await drive.lifecycle(file.close()));
             if (reported <= maximum_segment_alignment_bytes.value()) {
                 BOOST_REQUIRE(chosen.has_value());
@@ -941,4 +1088,89 @@ SEASTAR_TEST_CASE(local_segment_lifecycle_fake_device_alignment) {
         co_await drive.lifecycle(target->stop());
         if (failed) std::rethrow_exception(failed);
     }
+}
+
+// The idle probe needs no space: on a device filled until it refuses every
+// allocation, where a probe that creates and truncates its file would fail,
+// the probe's overwrite succeeds. Held, the overwrite is watched as
+// any write-side operation is, and ends the judging once watched past the
+// threshold.
+SEASTAR_TEST_CASE(local_segment_lifecycle_fake_idle_probe_needs_no_space) {
+    // The file system writes through these until it is destroyed.
+    static runtime::stall_stamps stamps{1};
+    auto values = config_values({}, store_profile);
+    values.file.logical_capacity = byte_count{64_KiB};
+    auto target = take(
+      environment::make(take(environment_config::make(std::move(values)))));
+    ordered_driver drive{target->event_scheduler()};
+    co_await target->start();
+    std::exception_ptr failed;
+    try {
+        auto& files = target->file_system();
+        const auto root = take(runtime::file_path::make("/kwaque/store"));
+        take(co_await drive.lifecycle(files.create_directories(root)));
+        take(files.watch_device(
+          root,
+          runtime::file_flight_watch{
+            []() noexcept { return simulation::monotonic_clock::now(); },
+            stamps.at(0, 0)}));
+        auto made = co_await drive.lifecycle(
+          idle_probe::make(
+            files,
+            take(
+              runtime::file_path::make(
+                "/kwaque/store/" + std::string{local_deployment_probe_name})),
+            byte_count{4_KiB}));
+        BOOST_REQUIRE_MESSAGE(
+          made.has_value(),
+          "the probe was not made: "
+            << static_cast<int>(made ? errc::success : made.error().code()));
+        auto& probe = *made;
+        runtime::first_failure closing;
+        try {
+            auto other = take(
+              co_await drive.lifecycle(files.open(
+                take(runtime::file_path::make("/kwaque/store/other")),
+                {.access = runtime::file_access::read_write, .create = true})));
+            // Filled until it refuses to allocate.
+            bool refused = false;
+            for (std::uint64_t at = 0; at < 64_KiB && !refused; at += 4_KiB) {
+                const auto grown = co_await drive.lifecycle(other.write(
+                  runtime::file_position{at},
+                  take(
+                    kwaque::bytes::fragmented_buffer::copy_of(
+                      std::span<const char>{std::string(4_KiB, 'x')}))));
+                refused = !grown;
+            }
+            // Its close reports the refused write again.
+            static_cast<void>(co_await drive.lifecycle(other.close()));
+            BOOST_CHECK(refused);
+            BOOST_CHECK(co_await drive.lifecycle(probe.touch()));
+            auto held = probe.touch();
+            const auto started = stamps.at(0, 0)->start.load();
+            constexpr std::uint64_t second = 1'000'000'000;
+            runtime::stall_reading reading{
+              stamps, 20 * second, second, started};
+            bool early = false;
+            for (std::uint64_t at = 1; at <= 20; ++at)
+                early = early
+                        || reading.read(started + at * second).has_value();
+            const auto found = reading.read(started + 21 * second);
+            const bool held_ended
+              = (co_await drive.lifecycle(std::move(held))).has_value();
+            BOOST_CHECK(held_ended);
+            BOOST_CHECK(started != runtime::no_file_operation_in_flight);
+            BOOST_CHECK(!early);
+            BOOST_CHECK(
+              found == (runtime::stalled_operation{0, 0, 21 * second}));
+        } catch (...) {
+            closing.observe(std::current_exception());
+        }
+        closing.observe(co_await drive.lifecycle(probe.close()));
+        take(closing.outcome());
+    } catch (...) {
+        failed = std::current_exception();
+    }
+    co_await drive.lifecycle(target->stop());
+    if (failed) std::rethrow_exception(failed);
 }

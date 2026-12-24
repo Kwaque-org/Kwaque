@@ -1,8 +1,11 @@
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/future.hh>
+#include <seastar/core/internal/poll.hh>
 #include <seastar/core/memory.hh>
 #include <seastar/core/shard_id.hh>
 #include <seastar/testing/test_case.hh>
+#include <seastar/util/alloc_failure_injector.hh>
+#include <seastar/util/later.hh>
 
 #include <boost/test/unit_test.hpp>
 
@@ -10,6 +13,8 @@
 #include <cstddef>
 #include <cstdlib>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 SEASTAR_TEST_CASE(reactor_runs_a_coroutine) {
     BOOST_REQUIRE_EQUAL(seastar::this_shard_id(), 0U);
@@ -101,5 +106,30 @@ SEASTAR_TEST_CASE(reactor_uses_expected_allocation_policy_and_build_profile) {
         BOOST_CHECK_MESSAGE(
           undefined_behavior_sanitized, "sanitizer profile requires UBSan");
     }
+    co_return;
+}
+
+// A poller is made, added and removed by noexcept code, the adding and the
+// removing in tasks the reactor runs later; none of them may meet an armed
+// allocation failure, or the process ends. More pollers than the reactor's
+// own grow its poller list while a failure is armed.
+SEASTAR_TEST_CASE(reactor_pollers_come_and_go_while_a_failure_is_armed) {
+#if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
+    auto& injector = seastar::memory::local_failure_injector();
+    constexpr std::size_t count = 64;
+    std::vector<seastar::internal::poller> pollers;
+    pollers.reserve(count);
+    for (std::size_t i = 0; i != count; ++i) {
+        auto poll = seastar::internal::make_pollfn([] { return false; });
+        injector.fail_after(0);
+        pollers.emplace_back(std::move(poll));
+        co_await seastar::yield();
+        injector.cancel();
+    }
+    injector.fail_after(0);
+    pollers.clear();
+    co_await seastar::yield();
+    injector.cancel();
+#endif
     co_return;
 }

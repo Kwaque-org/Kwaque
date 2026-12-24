@@ -1,16 +1,18 @@
-#include "src/bytes/test_allocation_profile.h"
+#include "src/base/units.h"
+#include "src/broker/storage_plan.h"
+#include "src/resource/resource_config.h"
+#include "src/resource/resource_manager.h"
+#include "src/resource/workload_class.h"
 #include "src/runtime/fault.h"
-#include "src/runtime/testing/contracts/shard_timer.h"
-#include "src/simulation/environment.h"
 #include "src/simulation/fake_file.h"
 #include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/fault_schedule.h"
 #include "src/simulation/scheduler_driver.h"
 #include "src/simulation/tests/local_store_fixture.h"
 #include "src/simulation/virtual_time.h"
-#include "src/storage/local_engine.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/segment_lifecycle.h"
+#include "src/storage/tests/engine_budgets.h"
 #include "src/storage/tests/local_append_contract.h"
 #include "src/storage/tests/local_engine_contract.h"
 #include "src/storage/tests/local_store_contract.h"
@@ -18,11 +20,14 @@
 #include "src/storage/workload_budget.h"
 
 #include <seastar/testing/test_case.hh>
+#include <seastar/util/defer.hh>
 
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cinttypes>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -41,6 +46,7 @@ using namespace kwaque::simulation;
 using namespace kwaque::storage;
 using namespace kwaque::storage::testing::store_contract;
 using namespace kwaque::simulation::testing::local_store_fixture;
+using storage::testing::local_engine_contract::start_bound;
 
 // Found by a run with nothing set to fail: creation order is deterministic, so
 // a later environment makes the file the same object.
@@ -190,50 +196,256 @@ private:
 } // namespace
 
 SEASTAR_TEST_CASE(local_engine_fake_started_and_restarted) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::started_and_restarted<
           simulation::monotonic_clock>(shared...);
     });
 }
 
+SEASTAR_TEST_CASE(local_engine_fake_start_within_charge) {
+    co_await with_engine_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::start_within_charge<
+          simulation::monotonic_clock>(shared...);
+    });
+}
+
+// A metadata budget of exactly its owners' charge starts; a byte less is
+// refused.
+SEASTAR_TEST_CASE(local_engine_fake_metadata_at_charge) {
+    co_await with_store_classes([](
+                                  auto& files,
+                                  auto& owner,
+                                  auto& spec,
+                                  auto& manager,
+                                  auto drive,
+                                  auto& timer) {
+        return storage::testing::local_engine_contract::metadata_at_charge<
+          simulation::monotonic_clock>(
+          files, owner, spec, manager, drive, timer);
+    });
+}
+
+// A restart that would fold a pin past what the append owner restores is
+// refused with nothing of the store changed: no file made, removed, written,
+// renamed or truncated.
+SEASTAR_TEST_CASE(local_engine_fake_pins_past_restorable) {
+    co_await with_engine_store([](
+                                 auto& files,
+                                 auto& owner,
+                                 auto& spec,
+                                 auto& budgets,
+                                 auto drive,
+                                 auto& timer) {
+        return storage::testing::local_engine_contract::pins_past_restorable<
+          simulation::monotonic_clock>(
+          files, owner, spec, budgets, drive, timer, [&files] {
+              using point = runtime::builtin_fault_point;
+              const auto [objects, made] = fake_file_test_access::object_counts(
+                files);
+              std::array<std::uint64_t, 8> counted{objects, made};
+              std::size_t at = 2;
+              for (const auto changing :
+                   {point::file_write,
+                    point::file_rename,
+                    point::file_truncate,
+                    point::file_remove,
+                    point::directory_create,
+                    point::directory_remove})
+                  counted[at++] = fake_file_test_access::total_occurrences(
+                    files, changing);
+              return counted;
+          });
+    });
+}
+
+// A restart over a catalog of 64 sealed segments and two with tails.
+SEASTAR_TEST_CASE(local_engine_fake_restart_within_lease_charge) {
+    co_await with_engine_store(
+      [](auto&&... shared) {
+          return storage::testing::local_engine_contract::
+            restart_within_lease_charge<simulation::monotonic_clock>(
+              shared..., 64);
+      },
+      {.long_run = true, .maximum_objects = 4096});
+}
+
+// On a lease whose start fits a catalog 16 entries past the table's places, a
+// seal past the catalog the engine derives waits for a place.
+SEASTAR_TEST_CASE(local_engine_fake_seal_past_catalog) {
+    co_await with_engine_store(
+      [](auto&&... shared) {
+          return storage::testing::local_engine_contract::seal_past_catalog<
+            simulation::monotonic_clock>(shared...);
+      },
+      {.long_run = true, .maximum_objects = 4096});
+}
+
+// A restart reads back the largest batch the shard admits, compressed, with
+// its read-back sets at the largest object the store holds.
+SEASTAR_TEST_CASE(local_engine_fake_maximal_prepare_at_floors) {
+    co_await with_engine_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          maximal_prepare_at_floors<simulation::monotonic_clock>(shared...);
+    });
+}
+
+// A device whose files report a 64 KiB DMA memory alignment: each WAL file's
+// completion scratch is rounded up to it.
+SEASTAR_TEST_CASE(local_engine_fake_start_within_charge_wide_alignment) {
+    co_await with_engine_store(
+      [](auto&&... shared) {
+          return storage::testing::local_engine_contract::start_within_charge<
+            simulation::monotonic_clock>(shared...);
+      },
+      {.memory_dma_alignment = 65536});
+}
+
+namespace {
+// The classes of a shard of `memory` bytes, as the broker divides it.
+resource::resource_config classes_of(byte_count memory) {
+    return take(broker::shard_classes(memory));
+}
+// Runs `body(manager)` on a shard whose classes hold every point's budgets.
+template<typename Body>
+seastar::future<> on_points(Body body) {
+    return with_store_classes(
+      [body](auto&, auto&, auto&, auto& manager, auto, auto&) {
+          return seastar::futurize_invoke(body, manager);
+      },
+      {.resource_total_memory = byte_count{16_GiB}});
+}
+} // namespace
+
+// The fitting's catalog is the largest its derivations give, with the sets of
+// the least halving step that reaches it.
+SEASTAR_TEST_CASE(local_engine_fake_fit_takes_largest_catalog) {
+    co_await on_points([](resource::resource_manager& manager) {
+        storage::testing::local_engine_contract::fit_takes_largest_catalog<
+          simulation::monotonic_clock,
+          fake_file_system,
+          ownership_input>(manager, classes_of);
+    });
+}
+
+// A lease short of the least start's tasks or handles is refused naming that
+// unit.
+SEASTAR_TEST_CASE(local_engine_fake_fit_names_lease_units) {
+    co_await on_points([](resource::resource_manager& manager) {
+        storage::testing::local_engine_contract::fit_names_lease_units<
+          simulation::monotonic_clock,
+          fake_file_system,
+          ownership_input>(manager, classes_of);
+    });
+}
+
+// A start is fitted beside what the owners hold at its own writable segments,
+// and an engine is made on the lease that leaves.
+SEASTAR_TEST_CASE(local_engine_fake_fit_beside_fitted_owners) {
+    co_await with_store_classes(
+      [](
+        auto& files,
+        auto& owner,
+        auto& spec,
+        auto& manager,
+        auto /*drive*/,
+        auto& /*timer*/) {
+          storage::testing::local_engine_contract::fit_beside_fitted_owners<
+            simulation::monotonic_clock>(
+            files, owner, spec, manager, classes_of);
+          return seastar::make_ready_future<>();
+      },
+      {.resource_total_memory = byte_count{16_GiB}});
+}
+
+// The first stage cuts a seal slot before the group commit's observers.
+SEASTAR_TEST_CASE(local_engine_fake_fit_cuts_seal_slots_first) {
+    co_await on_points([](resource::resource_manager& manager) {
+        storage::testing::local_engine_contract::fit_cuts_seal_slots_first<
+          simulation::monotonic_clock,
+          fake_file_system,
+          ownership_input>(manager, classes_of);
+    });
+}
+
+// The fitting itself at the smallest point: the start's sets at their floors,
+// and the writable segments lowered on a smaller lease as far as the
+// catalog needs.
+SEASTAR_TEST_CASE(local_engine_fake_fit_lowers_writable) {
+    co_await on_points([](resource::resource_manager& manager) {
+        storage::testing::local_engine_contract::fit_lowers_writable<
+          simulation::monotonic_clock,
+          fake_file_system,
+          ownership_input>(manager, classes_of);
+    });
+}
+
+// The stop's early notice fails nothing accepted.
+SEASTAR_TEST_CASE(local_engine_fake_stop_admission_keeps_accepted) {
+    co_await with_engine_store([](
+                                 auto& files,
+                                 auto& owner,
+                                 auto& spec,
+                                 auto& budgets,
+                                 auto drive,
+                                 auto& timer) {
+        return storage::testing::local_engine_contract::
+          stop_admission_keeps_accepted<simulation::monotonic_clock>(
+            files, owner, spec, budgets, drive, timer);
+    });
+}
+
 SEASTAR_TEST_CASE(local_engine_fake_stopped_while_starting) {
-    co_await with_reserved_store([](
-                                   auto& files,
-                                   auto& owner,
-                                   auto& spec,
-                                   auto& budget,
-                                   auto& reserve,
-                                   auto drive,
-                                   auto& timer) {
+    co_await with_engine_store([](
+                                 auto& files,
+                                 auto& owner,
+                                 auto& spec,
+                                 auto& budgets,
+                                 auto drive,
+                                 auto& timer) {
         return storage::testing::local_engine_contract::stopped_while_starting<
+          simulation::monotonic_clock>(
+          files, owner, spec, budgets, drive, timer, one_event{&drive.events});
+    });
+}
+
+// What a restart has yet to finish never rises from one event to the next.
+SEASTAR_TEST_CASE(local_engine_fake_start_remaining_falls) {
+    co_await with_engine_store([](
+                                 auto& files,
+                                 auto& owner,
+                                 auto& spec,
+                                 auto& budgets,
+                                 auto drive,
+                                 auto& timer) {
+        return storage::testing::local_engine_contract::start_remaining_falls<
           simulation::monotonic_clock>(
           files,
           owner,
           spec,
-          budget,
-          reserve,
+          budgets,
           drive,
           timer,
+          8,
           one_event{&drive.events});
     });
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_prepared_restarted) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::prepared_restarted<
           simulation::monotonic_clock>(shared...);
     });
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_derived_segments) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::derived_segments<
           simulation::monotonic_clock>(shared...);
     });
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_decisions_retired_at_start) {
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [](auto&&... shared) {
           return storage::testing::local_engine_contract::
             decisions_retired_at_start<simulation::monotonic_clock>(shared...);
@@ -242,7 +454,7 @@ SEASTAR_TEST_CASE(local_engine_fake_decisions_retired_at_start) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_recovered_sealed_while_running) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           recovered_sealed_while_running<simulation::monotonic_clock>(
             shared...);
@@ -250,14 +462,14 @@ SEASTAR_TEST_CASE(local_engine_fake_recovered_sealed_while_running) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_failure_seal_holds_cutoff) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           failure_seal_holds_cutoff<simulation::monotonic_clock>(shared...);
     });
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_pending_decision_executed_at_start) {
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [](auto&&... shared) {
           return storage::testing::local_engine_contract::
             pending_decision_executed_at_start<simulation::monotonic_clock>(
@@ -267,7 +479,7 @@ SEASTAR_TEST_CASE(local_engine_fake_pending_decision_executed_at_start) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_live_seal_withheld_on_control_device) {
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [](auto&&... shared) {
           return storage::testing::local_engine_contract::
             live_seal_withheld_on_control_device<simulation::monotonic_clock>(
@@ -277,7 +489,7 @@ SEASTAR_TEST_CASE(local_engine_fake_live_seal_withheld_on_control_device) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_failure_seal_withheld_on_latched_device) {
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [](auto&&... shared) {
           return storage::testing::local_engine_contract::
             failure_seal_withheld_on_latched_device<
@@ -289,13 +501,12 @@ SEASTAR_TEST_CASE(local_engine_fake_failure_seal_withheld_on_latched_device) {
 // The segment on a data device of its own beside the store's.
 SEASTAR_TEST_CASE(
   local_engine_fake_failure_seal_withheld_on_latched_data_device) {
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [](
         auto& files,
         auto&,
         const local_device_spec& spec,
-        workload_budget& budget,
-        workload_budget& reserve,
+        const storage::testing::engine_budgets& budgets,
         auto drive,
         auto& timer) -> seastar::future<> {
           const auto root = take(runtime::file_path::make("/kwaque/data"));
@@ -310,22 +521,49 @@ SEASTAR_TEST_CASE(
           co_await storage::testing::local_engine_contract::
             failure_seal_withheld_on_latched_device<
               simulation::monotonic_clock>(
-              files, both, spec, budget, reserve, drive, timer, &data);
+              files, both, spec, budgets, drive, timer, &data);
       },
       {.long_run = true});
+}
+
+// The index bundle of a failure seal, and the one after it, meet no space at
+// the sync of the bundles' directory.
+SEASTAR_TEST_CASE(local_engine_fake_owed_index_built_while_running) {
+    write_target found{.point = runtime::builtin_fault_point::directory_sync};
+    co_await with_engine_store([&found](auto& files, auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          owed_index_built_while_running<simulation::monotonic_clock>(
+            files, shared..., found.finder(files));
+    });
+    BOOST_REQUIRE_NE(found.object, 0U);
+    const auto refused = [&found](std::uint64_t rule, std::uint64_t after) {
+        return fails_at(
+          rule,
+          found.point,
+          found.object,
+          found.writes + after,
+          runtime::file_failure_detail::no_space);
+    };
+    co_await with_engine_store(
+      [](auto&&... shared) {
+          return storage::testing::local_engine_contract::
+            owed_index_built_while_running<simulation::monotonic_clock>(
+              shared..., [](const runtime::file_path&) { return true; });
+      },
+      {.faults = {refused(1, 2), refused(2, 3)}});
 }
 
 // The sync of the checkpoint bundles' directory after the rename fails for its
 // device.
 SEASTAR_TEST_CASE(local_engine_fake_checkpoint_failure_latches_device) {
     write_target found{.point = runtime::builtin_fault_point::directory_sync};
-    co_await with_reserved_store([&found](auto& files, auto&&... shared) {
+    co_await with_engine_store([&found](auto& files, auto&&... shared) {
         return storage::testing::local_engine_contract::
           checkpoint_failure_latches_device<simulation::monotonic_clock>(
             files, shared..., found.finder(files));
     });
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [](auto&&... shared) {
           return storage::testing::local_engine_contract::
             checkpoint_failure_latches_device<simulation::monotonic_clock>(
@@ -334,8 +572,27 @@ SEASTAR_TEST_CASE(local_engine_fake_checkpoint_failure_latches_device) {
       {.faults = found.fails(runtime::file_failure_detail::device_io)});
 }
 
+// The sync of the shard's directory after the control record's rename fails
+// for its device, in a checkpoint's run.
+SEASTAR_TEST_CASE(local_engine_fake_checkpoint_control_failure_told) {
+    write_target found{.point = runtime::builtin_fault_point::directory_sync};
+    co_await with_engine_store([&found](auto& files, auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          checkpoint_control_failure_told<simulation::monotonic_clock>(
+            files, shared..., found.finder(files));
+    });
+    BOOST_REQUIRE_NE(found.object, 0U);
+    co_await with_engine_store(
+      [](auto&&... shared) {
+          return storage::testing::local_engine_contract::
+            checkpoint_control_failure_told<simulation::monotonic_clock>(
+              shared..., [](const runtime::file_path&) { return true; });
+      },
+      {.faults = found.fails(runtime::file_failure_detail::device_io)});
+}
+
 SEASTAR_TEST_CASE(local_engine_fake_checkpoint_withheld_on_latched_device) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           checkpoint_withheld_on_latched_device<simulation::monotonic_clock>(
             shared...);
@@ -350,8 +607,7 @@ auto with_data_device(Body body) {
              auto& files,
              auto&,
              const local_device_spec& spec,
-             workload_budget& budget,
-             workload_budget& reserve,
+             const storage::testing::engine_budgets& budgets,
              auto drive,
              auto& timer) -> seastar::future<> {
         const auto root = take(runtime::file_path::make("/kwaque/data"));
@@ -363,7 +619,7 @@ auto with_data_device(Body body) {
           root, {1, 2}, 0x55, local_device_role::data);
         const std::array devices{spec, data};
         ownership_input both{devices};
-        co_await body(files, both, spec, data, budget, reserve, drive, timer);
+        co_await body(files, both, spec, data, budgets, drive, timer);
     };
 }
 // A step of the removal fails for its device, as `which` says.
@@ -375,8 +631,7 @@ auto on_data_device(
                               auto& owner,
                               const local_device_spec& spec,
                               const local_device_spec& data,
-                              workload_budget& budget,
-                              workload_budget& reserve,
+                              const storage::testing::engine_budgets& budgets,
                               auto drive,
                               auto& timer) {
         return storage::testing::local_engine_contract::
@@ -385,8 +640,7 @@ auto on_data_device(
             owner,
             spec,
             data,
-            budget,
-            reserve,
+            budgets,
             drive,
             timer,
             found(files),
@@ -400,7 +654,7 @@ seastar::future<> live_seal_withheld_on_data_device(
       .point = which == removal_failure::rename
                  ? runtime::builtin_fault_point::file_rename
                  : runtime::builtin_fault_point::directory_sync};
-    co_await with_reserved_store(
+    co_await with_engine_store(
       on_data_device(
         [&found, which](auto& files) {
             return [finder = found.finder(files),
@@ -417,7 +671,7 @@ seastar::future<> live_seal_withheld_on_data_device(
         which),
       {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       on_data_device(
         [](auto&) { return [](const runtime::file_path&) { return true; }; },
         which),
@@ -439,46 +693,195 @@ SEASTAR_TEST_CASE(local_engine_fake_spare_directory_failure_latches_device) {
         spare_directory);
 }
 
+// Two data devices of their own beside the store's, on the same fake file
+// system.
+namespace {
+template<typename Body>
+auto with_two_data_devices(Body body) {
+    return [body](
+             auto& files,
+             auto&,
+             const local_device_spec& spec,
+             const storage::testing::engine_budgets& budgets,
+             auto drive,
+             auto& timer) -> seastar::future<> {
+        const auto first = take(runtime::file_path::make("/kwaque/data"));
+        const auto second = take(runtime::file_path::make("/kwaque/spare"));
+        take(co_await drive.lifecycle(files.create_directories(first)));
+        take(co_await drive.lifecycle(files.create_directories(second)));
+        take(
+          fake_file_test_access::sync_directory(
+            files, take(fake_file_test_access::resolve(files, "/kwaque"))));
+        const auto data = specification(
+          first, {1, 2}, 0x55, local_device_role::data);
+        const auto spare = specification(
+          second, {1, 3}, 0x66, local_device_role::data);
+        const std::array devices{spec, data, spare};
+        ownership_input owned{devices};
+        co_await body(files, owned, spec, data, spare, budgets, drive, timer);
+    };
+}
+} // namespace
+
+SEASTAR_TEST_CASE(local_engine_fake_device_failed_from_another_shard) {
+    co_await with_engine_store(
+      with_two_data_devices([](
+                              auto& files,
+                              auto& owner,
+                              const local_device_spec& spec,
+                              const local_device_spec& data,
+                              const local_device_spec& spare,
+                              const storage::testing::engine_budgets& budgets,
+                              auto drive,
+                              auto& timer) {
+          return storage::testing::local_engine_contract::
+            device_failed_from_another_shard<simulation::monotonic_clock>(
+              files, owner, spec, data, spare, budgets, drive, timer);
+      }));
+}
+
+// Told at each event of the stop in turn, until the stop ends first.
+SEASTAR_TEST_CASE(local_engine_fake_device_failed_while_stopping) {
+    std::uint32_t steps = 0;
+    for (bool running = true; running && steps != 4096; ++steps) {
+        BOOST_TEST_CONTEXT("told after " << steps << " events")
+        co_await with_engine_store(with_data_device(
+          [steps, &running](
+            auto& files,
+            auto& owner,
+            const local_device_spec& spec,
+            const local_device_spec& data,
+            const storage::testing::engine_budgets& budgets,
+            auto drive,
+            auto& timer) -> seastar::future<> {
+              running = co_await storage::testing::local_engine_contract::
+                device_failed_while_stopping<simulation::monotonic_clock>(
+                  files,
+                  owner,
+                  spec,
+                  data,
+                  budgets,
+                  drive,
+                  timer,
+                  steps,
+                  one_event{&drive.events});
+          }));
+    }
+    BOOST_TEST_MESSAGE("the stop took " << steps << " events");
+    BOOST_CHECK(steps > 4 && steps != 4096);
+}
+
+SEASTAR_TEST_CASE(local_engine_fake_unproved_seal_named) {
+    co_await with_engine_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::unproved_seal_named<
+          simulation::monotonic_clock>(shared...);
+    });
+}
+
+// Each read of the WAL's head in turn fails for its device, in a start that
+// carries out a pending seal of a segment on a data device.
+SEASTAR_TEST_CASE(local_engine_fake_pending_seal_over_unreadable_wal) {
+    write_target head{.point = runtime::builtin_fault_point::file_read};
+    const auto run =
+      [&head](std::uint64_t nth) -> seastar::future<std::optional<bool>> {
+        std::optional<bool> named;
+        environment_options options{.long_run = true};
+        if (nth != 0)
+            options.faults = {fails_at(
+              1,
+              head.point,
+              head.object,
+              head.writes + nth,
+              runtime::file_failure_detail::device_io)};
+        co_await with_engine_store(
+          with_data_device(
+            [&head, &named, nth](
+              auto& files,
+              auto& owner,
+              const local_device_spec& spec,
+              const local_device_spec& data,
+              const storage::testing::engine_budgets& budgets,
+              auto drive,
+              auto& timer) -> seastar::future<> {
+                named = co_await storage::testing::local_engine_contract::
+                  pending_seal_over_unreadable_wal<simulation::monotonic_clock>(
+                    files,
+                    owner,
+                    spec,
+                    data,
+                    budgets,
+                    drive,
+                    timer,
+                    [finder = head.finder(files),
+                     nth](const runtime::file_path& path) mutable {
+                        return finder(path) || nth != 0;
+                    });
+            }),
+          std::move(options));
+        co_return named;
+    };
+    BOOST_REQUIRE(!co_await run(0));
+    BOOST_REQUIRE_NE(head.object, 0U);
+    // The control record's opening, the names' look, the seal's proof and the
+    // merge read it, each naming it when it fails. The head's successor, made
+    // once the plan is ready, reads what they verified once more: the last
+    // read, the one that names no file.
+    std::uint64_t reads = 0;
+    std::vector<std::uint64_t> unnamed;
+    while (reads != 64) {
+        const auto named = co_await run(reads + 1);
+        if (!named) break;
+        ++reads;
+        if (!*named) unnamed.push_back(reads);
+    }
+    BOOST_TEST_MESSAGE(
+      "a start failed at each of " << reads << " reads, and named the WAL's "
+                                   << "file at all but " << unnamed.size());
+    for (const auto read : unnamed)
+        BOOST_TEST_MESSAGE("no file named at read " << read);
+    BOOST_CHECK(reads > 4 && reads != 64);
+    BOOST_CHECK(unnamed == std::vector<std::uint64_t>{reads});
+}
+
 // A segment's write on a data device of its own is refused for want of
 // permission.
 SEASTAR_TEST_CASE(local_engine_fake_data_device_permission_sets_aside) {
     const auto detail = runtime::file_failure_detail::permission;
     write_target found{.point = runtime::builtin_fault_point::file_write};
     const auto run = [&found, detail](bool armed) {
-        return with_data_device([&found, detail, armed](
-                                  auto& files,
-                                  auto& owner,
-                                  const local_device_spec& spec,
-                                  const local_device_spec& data,
-                                  workload_budget& budget,
-                                  workload_budget& reserve,
-                                  auto drive,
-                                  auto& timer) {
-            auto finder = found.finder(files);
-            return storage::testing::local_engine_contract::
-              data_device_failure_sets_aside<simulation::monotonic_clock>(
-                files,
-                owner,
-                spec,
-                data,
-                budget,
-                reserve,
-                drive,
-                timer,
-                [armed, finder](const runtime::file_path& path) mutable {
-                    return armed || finder(path);
-                },
-                detail);
-        });
+        return with_data_device(
+          [&found, detail, armed](
+            auto& files,
+            auto& owner,
+            const local_device_spec& spec,
+            const local_device_spec& data,
+            const storage::testing::engine_budgets& budgets,
+            auto drive,
+            auto& timer) {
+              auto finder = found.finder(files);
+              return storage::testing::local_engine_contract::
+                data_device_failure_sets_aside<simulation::monotonic_clock>(
+                  files,
+                  owner,
+                  spec,
+                  data,
+                  budgets,
+                  drive,
+                  timer,
+                  [armed, finder](const runtime::file_path& path) mutable {
+                      return armed || finder(path);
+                  },
+                  detail);
+          });
     };
-    co_await with_reserved_store(run(false), {.long_run = true});
+    co_await with_engine_store(run(false), {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       run(true), {.faults = found.fails(detail), .long_run = true});
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_removal_withheld_on_latched_device) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           removal_withheld_on_latched_device<simulation::monotonic_clock>(
             shared...);
@@ -486,7 +889,7 @@ SEASTAR_TEST_CASE(local_engine_fake_removal_withheld_on_latched_device) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_found_sealed_reported) {
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [](auto&&... shared) {
           return storage::testing::local_engine_contract::found_sealed_reported<
             simulation::monotonic_clock>(shared...);
@@ -500,7 +903,7 @@ SEASTAR_TEST_CASE(local_engine_fake_recovered_decision_carried_at_start) {
     write_target found;
     // Made on each run's file system, and kept here for as long as it runs.
     std::optional<wal_reads> watched;
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [&found, &watched](auto& files, auto&&... shared) {
           watched.emplace(files);
           return storage::testing::local_engine_contract::
@@ -509,7 +912,7 @@ SEASTAR_TEST_CASE(local_engine_fake_recovered_decision_carried_at_start) {
       },
       {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [&watched](auto& files, auto&&... shared) {
           watched.emplace(files);
           return storage::testing::local_engine_contract::
@@ -523,7 +926,7 @@ SEASTAR_TEST_CASE(local_engine_fake_recovered_decision_carried_at_start) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_two_crashes_taken_in) {
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [](auto&&... shared) {
           return storage::testing::local_engine_contract::two_crashes_taken_in<
             simulation::monotonic_clock>(shared...);
@@ -537,7 +940,7 @@ SEASTAR_TEST_CASE(local_engine_fake_two_crashes_taken_in) {
 namespace {
 seastar::future<> attempt_keeps_cutoff(bool stopped) {
     write_target found;
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [&found, stopped](auto& files, auto&&... shared) {
           return storage::testing::local_engine_contract::
             failure_seal_attempt_keeps_cutoff<simulation::monotonic_clock>(
@@ -545,7 +948,7 @@ seastar::future<> attempt_keeps_cutoff(bool stopped) {
       },
       {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [stopped](auto&&... shared) {
           return storage::testing::local_engine_contract::
             failure_seal_attempt_keeps_cutoff<simulation::monotonic_clock>(
@@ -566,7 +969,7 @@ SEASTAR_TEST_CASE(local_engine_fake_failure_seal_attempt_left_to_start) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_recovered_seals_take_sealed_places) {
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [](auto&&... shared) {
           return storage::testing::local_engine_contract::
             recovered_seals_take_sealed_places<simulation::monotonic_clock>(
@@ -576,35 +979,35 @@ SEASTAR_TEST_CASE(local_engine_fake_recovered_seals_take_sealed_places) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_discard_retired_by_checkpoint) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           discard_retired_by_checkpoint<simulation::monotonic_clock>(shared...);
     });
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_restart_marks_told) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::restart_marks_told<
           simulation::monotonic_clock>(shared...);
     });
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_restart_mark_cadence) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::restart_mark_cadence<
           simulation::monotonic_clock>(shared..., 10, true);
     });
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_release_syncs_holders) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::release_syncs_holders<
           simulation::monotonic_clock>(shared...);
     });
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_release_held_back) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::release_held_back<
           simulation::monotonic_clock>(shared...);
     });
@@ -615,14 +1018,14 @@ SEASTAR_TEST_CASE(local_engine_fake_release_held_back) {
 namespace {
 seastar::future<> own_row(bool waiting) {
     write_target found;
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [&found, waiting](auto& files, auto&&... shared) {
           return storage::testing::local_engine_contract::
             failure_seal_takes_its_own_row<simulation::monotonic_clock>(
               files, shared..., found.finder(files), waiting);
       });
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [waiting](auto&&... shared) {
           return storage::testing::local_engine_contract::
             failure_seal_takes_its_own_row<simulation::monotonic_clock>(
@@ -643,7 +1046,7 @@ SEASTAR_TEST_CASE(local_engine_fake_places_told_for_pinned_cutoff) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_placed_by_default) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::placed_by_default<
           simulation::monotonic_clock>(shared...);
     });
@@ -664,13 +1067,12 @@ SEASTAR_TEST_CASE(local_engine_fake_damaged_head) {
       std::pair{damage::zeroed, alignment(4096)},
       std::pair{damage::junk, alignment(4096)}};
     for (const auto& [kind, unit] : kinds)
-        co_await with_reserved_store(
+        co_await with_engine_store(
           [kind, unit](
             auto& files,
             auto& owner,
             auto& spec,
-            auto& budget,
-            auto& reserve,
+            auto& budgets,
             auto drive,
             auto& timer) -> seastar::future<> {
               co_await storage::testing::local_engine_contract::damaged_head<
@@ -678,8 +1080,7 @@ SEASTAR_TEST_CASE(local_engine_fake_damaged_head) {
                 files,
                 owner,
                 spec,
-                budget,
-                reserve,
+                budgets,
                 drive,
                 timer,
                 kind,
@@ -688,17 +1089,41 @@ SEASTAR_TEST_CASE(local_engine_fake_damaged_head) {
           });
 }
 
+SEASTAR_TEST_CASE(local_engine_fake_refused_start_named) {
+    using damage = storage::testing::local_engine_contract::start_damage;
+    for (const auto kind :
+         {damage::rotated_prepare,
+          damage::rotated_header,
+          damage::head_header,
+          damage::descriptor,
+          damage::published,
+          damage::data_header,
+          damage::conflict,
+          damage::misplaced,
+          damage::checkpoint,
+          damage::checkpoint_page,
+          damage::unlisted}) {
+        BOOST_TEST_CONTEXT("damage " << static_cast<int>(kind))
+        co_await with_engine_store([kind](auto&&... shared) {
+            return storage::testing::local_engine_contract::refused_start_named<
+              simulation::monotonic_clock>(shared..., kind);
+        });
+    }
+}
+
 SEASTAR_TEST_CASE(local_engine_fake_damaged_certified_block) {
     using damage = storage::testing::local_engine_contract::block_damage;
     for (const auto kind :
-         {damage::none, damage::wal_placed, damage::segment_placed})
-        co_await with_reserved_store(
+         {damage::none,
+          damage::wal_placed,
+          damage::segment_placed,
+          damage::both})
+        co_await with_engine_store(
           [kind](
             auto& files,
             auto& owner,
             auto& spec,
-            auto& budget,
-            auto& reserve,
+            auto& budgets,
             auto drive,
             auto& timer) -> seastar::future<> {
               co_await storage::testing::local_engine_contract::
@@ -706,8 +1131,7 @@ SEASTAR_TEST_CASE(local_engine_fake_damaged_certified_block) {
                   files,
                   owner,
                   spec,
-                  budget,
-                  reserve,
+                  budgets,
                   drive,
                   timer,
                   kind,
@@ -716,14 +1140,32 @@ SEASTAR_TEST_CASE(local_engine_fake_damaged_certified_block) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_stale_control_record_refused) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           stale_control_record_refused<simulation::monotonic_clock>(shared...);
     });
 }
 
+SEASTAR_TEST_CASE(local_engine_fake_record_before_rotation_refused) {
+    co_await with_engine_store(
+      [](this auto, auto& files, auto&... shared) -> seastar::future<> {
+          std::uint64_t written = 0;
+          fake_file_test_access::observe_writes(
+            files,
+            [&written](fake_object_id, std::uint64_t, std::size_t) noexcept {
+                ++written;
+            });
+          const auto unwatched = seastar::defer([&files]() noexcept {
+              fake_file_test_access::observe_writes(files, {});
+          });
+          co_await storage::testing::local_engine_contract::
+            record_before_rotation_refused<simulation::monotonic_clock>(
+              files, shared..., [&written] { return written; });
+      });
+}
+
 SEASTAR_TEST_CASE(local_engine_fake_stale_control_check_passes_spares) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           stale_control_check_passes_spares<simulation::monotonic_clock>(
             shared...);
@@ -731,7 +1173,7 @@ SEASTAR_TEST_CASE(local_engine_fake_stale_control_check_passes_spares) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_temporaries_removed_at_start) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           temporaries_removed_at_start<simulation::monotonic_clock>(shared...);
     });
@@ -741,7 +1183,7 @@ SEASTAR_TEST_CASE(local_engine_fake_temporaries_removed_at_start) {
 // more than the fake store fixture's 256 objects.
 
 SEASTAR_TEST_CASE(local_engine_fake_temporaries_kept_before_bootstrap) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           temporaries_kept_before_bootstrap<simulation::monotonic_clock>(
             shared...);
@@ -804,15 +1246,48 @@ SEASTAR_TEST_CASE(local_engine_control_reserve_at_defaults) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_wal_files_held_across_starts) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           wal_files_held_across_starts<simulation::monotonic_clock>(
             shared..., device_filler{});
     });
 }
 
+SEASTAR_TEST_CASE(local_engine_fake_shortfall_owed_until_remade) {
+    co_await with_engine_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          shortfall_owed_until_remade<simulation::monotonic_clock>(
+            shared..., device_filler{});
+    });
+}
+
+// A WAL file size changed between starts, both ways: made at 128 KiB and
+// started at 64 KiB, and made at 64 KiB and started at 128 KiB.
+SEASTAR_TEST_CASE(local_engine_fake_wal_file_size_shrinks_at_start) {
+    co_await with_engine_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          wal_file_size_taken_at_start<simulation::monotonic_clock>(
+            shared..., byte_count{128_KiB}, byte_count{64_KiB});
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_fake_wal_file_size_grows_at_start) {
+    co_await with_engine_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          wal_file_size_taken_at_start<simulation::monotonic_clock>(
+            shared..., byte_count{64_KiB}, byte_count{128_KiB});
+    });
+}
+
+SEASTAR_TEST_CASE(local_engine_fake_small_unsealed_share) {
+    co_await with_engine_store([](auto&&... shared) {
+        return storage::testing::local_engine_contract::small_unsealed_share<
+          simulation::monotonic_clock>(shared...);
+    });
+}
+
 SEASTAR_TEST_CASE(local_engine_fake_failure_seal_wants_room_for_decision) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           failure_seal_wants_room_for_decision<simulation::monotonic_clock>(
             shared..., device_filler{});
@@ -824,13 +1299,12 @@ SEASTAR_TEST_CASE(local_engine_fake_failure_seal_wants_room_for_decision) {
 namespace {
 seastar::future<>
 body_reused(std::vector<fault_rule> faults, std::uint64_t& object, bool finds) {
-    co_await with_store<true>(
+    co_await with_engine_store(
       [&object, finds](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) -> seastar::future<> {
           co_await storage::testing::local_engine_contract::
@@ -838,8 +1312,7 @@ body_reused(std::vector<fault_rule> faults, std::uint64_t& object, bool finds) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               device_filler{},
@@ -877,7 +1350,7 @@ SEASTAR_TEST_CASE(local_engine_fake_abandoned_body_reused) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_rotation_refused_for_space) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         using storage::testing::local_engine_contract::space_refusal_end;
         return storage::testing::local_engine_contract::
           rotation_refused_for_space<simulation::monotonic_clock>(
@@ -885,10 +1358,199 @@ SEASTAR_TEST_CASE(local_engine_fake_rotation_refused_for_space) {
     });
 }
 
+SEASTAR_TEST_CASE(local_engine_fake_fresh_successor_refused_for_space) {
+    for (const bool rotation_first : {false, true})
+        co_await with_engine_store([rotation_first](auto&&... shared) {
+            return storage::testing::local_engine_contract::
+              fresh_successor_refused_for_space<simulation::monotonic_clock>(
+                shared..., rotation_first, device_filler{});
+        });
+}
+
+// Each name a rotation asks for, refused for space once, twice, and after it
+// changed.
+namespace {
+seastar::future<> name_refused(
+  storage::testing::local_engine_contract::wal_name which,
+  storage::testing::local_engine_contract::name_refusal how) {
+    using storage::testing::local_engine_contract::name_refusal;
+    using storage::testing::local_engine_contract::wal_name;
+    const auto point = which == wal_name::directory_made
+                         ? runtime::builtin_fault_point::directory_create
+                         : runtime::builtin_fault_point::file_rename;
+    write_target target{.point = point};
+    co_await with_engine_store(
+      [&target, which, how](auto& files, auto&&... shared) {
+          return storage::testing::local_engine_contract::
+            wal_name_refused_for_space<simulation::monotonic_clock>(
+              files,
+              shared...,
+              which,
+              how,
+              [&target, &files](const std::optional<runtime::file_path>& at) {
+                  if (at) return target.finder(files)(*at);
+                  target.writes = fake_file_test_access::unnamed_occurrences(
+                    files, target.point);
+                  return false;
+              });
+      });
+    const auto first = take(runtime::fault_occurrence::make(target.writes + 1));
+    const auto last = take(
+      runtime::fault_occurrence::make(
+        target.writes + (how == name_refusal::twice ? 2 : 1)));
+    co_await with_engine_store(
+      [which, how](auto&&... shared) {
+          return storage::testing::local_engine_contract::
+            wal_name_refused_for_space<simulation::monotonic_clock>(
+              shared...,
+              which,
+              how,
+              [](const std::optional<runtime::file_path>&) { return true; });
+      },
+      {.faults = {take(
+         fault_rule::make(
+           take(fault_rule_id::make(1)),
+           point,
+           which == wal_name::directory_made
+             ? runtime::fault_object_key::none()
+             : runtime::fault_object_key::from_u64(target.object),
+           first,
+           last,
+           fault_selector::bounded_range(),
+           take(
+             runtime::fault_decision::make_file_failure(
+               how == name_refusal::changed
+                 ? runtime::fault_action::file_failure_after_effect
+                 : runtime::fault_action::file_failure_before_effect,
+               runtime::file_failure_detail::no_space))))}});
+}
+} // namespace
+
+SEASTAR_TEST_CASE(local_engine_fake_spare_taken_refused_for_space) {
+    using namespace storage::testing::local_engine_contract;
+    for (const auto how :
+         {name_refusal::once, name_refusal::twice, name_refusal::changed})
+        co_await name_refused(wal_name::spare_taken, how);
+}
+
+SEASTAR_TEST_CASE(local_engine_fake_successor_named_refused_for_space) {
+    using namespace storage::testing::local_engine_contract;
+    for (const auto how :
+         {name_refusal::once, name_refusal::twice, name_refusal::changed})
+        co_await name_refused(wal_name::successor_named, how);
+}
+
+SEASTAR_TEST_CASE(local_engine_fake_wal_directory_refused_for_space) {
+    using namespace storage::testing::local_engine_contract;
+    for (const auto how : {name_refusal::once, name_refusal::twice})
+        co_await name_refused(wal_name::directory_made, how);
+}
+
+namespace {
+seastar::future<> reclaimed_unlinked(bool restart) {
+    write_target target{.point = runtime::builtin_fault_point::file_rename};
+    const auto body = [](fake_file_system& files) {
+        const auto root = take(runtime::file_path::make("/kwaque/store"));
+        std::optional<runtime::file_path> found;
+        const auto paths = take(local_paths::make(root));
+        const auto buckets = take(paths.buckets(0, local_bucket_kind::wal));
+        const auto listed = [&files](const runtime::file_path& at) {
+            return take(
+              fake_file_test_access::list(
+                files,
+                take(fake_file_test_access::resolve(files, at.value()))));
+        };
+        for (const auto& bucket : listed(buckets)) {
+            const auto under = take(
+              runtime::file_path::make(buckets.value() + "/" + bucket.name));
+            for (const auto& entry : listed(under))
+                if (entry.name.contains(".tmp-"))
+                    found = take(
+                      runtime::file_path::make(
+                        under.value() + "/" + entry.name));
+        }
+        BOOST_REQUIRE(found);
+        return *found;
+    };
+    co_await with_engine_store(
+      [&target, &body, restart](auto& files, auto&&... shared) {
+          return storage::testing::local_engine_contract::
+            reclaimed_unlinked_for_space<simulation::monotonic_clock>(
+              files,
+              shared...,
+              restart,
+              [&target, &files, &body](
+                const std::optional<runtime::file_path>& at) {
+                  return target.finder(files)(at ? *at : body(files));
+              });
+      });
+    BOOST_REQUIRE_NE(target.object, 0U);
+    co_await with_engine_store(
+      [restart](auto&&... shared) {
+          return storage::testing::local_engine_contract::
+            reclaimed_unlinked_for_space<simulation::monotonic_clock>(
+              shared..., restart, [](const std::optional<runtime::file_path>&) {
+                  return true;
+              });
+      },
+      {.faults = target.no_space()});
+}
+} // namespace
+
+SEASTAR_TEST_CASE(local_engine_fake_reclaimed_unlinked_for_space) {
+    co_await reclaimed_unlinked(false);
+}
+
+SEASTAR_TEST_CASE(local_engine_fake_body_unlinked_for_space_at_restart) {
+    co_await reclaimed_unlinked(true);
+}
+
+// The spare a sample makes again meets nothing, a refusal of descriptors, or
+// its device's failure.
+SEASTAR_TEST_CASE(local_engine_fake_remake_makes_what_was_asked) {
+    using storage::testing::local_engine_contract::remake_end;
+    std::uint64_t object = 0;
+    const auto run = [&object](remake_end end, std::vector<fault_rule> faults) {
+        return with_engine_store(
+          [&object, end](auto& files, auto&&... shared) {
+              return storage::testing::local_engine_contract::
+                remake_makes_what_was_asked<simulation::monotonic_clock>(
+                  files,
+                  shared...,
+                  device_filler{},
+                  end,
+                  [&object,
+                   &files](const std::optional<runtime::file_path>& made) {
+                      if (made) object = object_at(files, *made);
+                      return !made;
+                  });
+          },
+          {.faults = std::move(faults)});
+    };
+    co_await run(remake_end::made, {});
+    BOOST_REQUIRE_NE(object, 0U);
+    co_await run(
+      remake_end::refused,
+      {fails_at(
+        1,
+        runtime::builtin_fault_point::file_write,
+        object,
+        1,
+        runtime::file_failure_detail::descriptor_limit)});
+    co_await run(
+      remake_end::device_failed,
+      {fails_at(
+        1,
+        runtime::builtin_fault_point::file_flush,
+        object,
+        1,
+        runtime::file_failure_detail::device_io)});
+}
+
 // Each spare's next open is refused for want of descriptors.
 SEASTAR_TEST_CASE(local_engine_fake_spare_refused_keeps_count) {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> found;
-    co_await with_reserved_store([&found](auto& files, auto&&... shared) {
+    co_await with_engine_store([&found](auto& files, auto&&... shared) {
         return storage::testing::local_engine_contract::
           spare_refused_keeps_count<simulation::monotonic_clock>(
             files,
@@ -921,7 +1583,7 @@ SEASTAR_TEST_CASE(local_engine_fake_spare_refused_keeps_count) {
           found[i].first,
           found[i].second + 1,
           runtime::file_failure_detail::descriptor_limit));
-    co_await with_store<true>(
+    co_await with_engine_store(
       [](auto& files, auto&&... shared) {
           return storage::testing::local_engine_contract::
             spare_refused_keeps_count<simulation::monotonic_clock>(
@@ -935,7 +1597,7 @@ SEASTAR_TEST_CASE(local_engine_fake_spare_refused_keeps_count) {
 // A checkpoint's bundle refused for want of space, with the control reserve
 // held.
 SEASTAR_TEST_CASE(local_engine_fake_bundle_published_in_reserve) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         return storage::testing::local_engine_contract::
           bundle_published_in_reserve<simulation::monotonic_clock>(
             shared..., device_filler{});
@@ -943,7 +1605,7 @@ SEASTAR_TEST_CASE(local_engine_fake_bundle_published_in_reserve) {
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_stopped_while_refused_for_space) {
-    co_await with_reserved_store([](auto&&... shared) {
+    co_await with_engine_store([](auto&&... shared) {
         using storage::testing::local_engine_contract::space_refusal_end;
         return storage::testing::local_engine_contract::
           rotation_refused_for_space<simulation::monotonic_clock>(
@@ -957,7 +1619,7 @@ seastar::future<>
 spare_failed(storage::testing::local_engine_contract::spare_failure how) {
     using storage::testing::local_engine_contract::spare_failure;
     std::uint64_t object = 0;
-    co_await with_reserved_store([&object, how](auto& files, auto&&... shared) {
+    co_await with_engine_store([&object, how](auto& files, auto&&... shared) {
         return storage::testing::local_engine_contract::wal_spare_failed<
           simulation::monotonic_clock>(
           files,
@@ -997,7 +1659,7 @@ spare_failed(storage::testing::local_engine_contract::spare_failure how) {
           object,
           1,
           runtime::file_failure_detail::device_io));
-    co_await with_store<true>(
+    co_await with_engine_store(
       [how](auto&&... shared) {
           return storage::testing::local_engine_contract::wal_spare_failed<
             simulation::monotonic_clock>(
@@ -1031,7 +1693,7 @@ SEASTAR_TEST_CASE(local_engine_fake_wal_spare_left_unlinked) {
 
 SEASTAR_TEST_CASE(local_engine_fake_wal_body_failed_for_device) {
     std::uint64_t object = 0;
-    co_await with_reserved_store([&object](auto& files, auto&&... shared) {
+    co_await with_engine_store([&object](auto& files, auto&&... shared) {
         return storage::testing::local_engine_contract::wal_body_failed<
           simulation::monotonic_clock>(
           files,
@@ -1043,7 +1705,7 @@ SEASTAR_TEST_CASE(local_engine_fake_wal_body_failed_for_device) {
           });
     });
     BOOST_REQUIRE_NE(object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [](auto&&... shared) {
           return storage::testing::local_engine_contract::wal_body_failed<
             simulation::monotonic_clock>(
@@ -1077,13 +1739,12 @@ SEASTAR_TEST_CASE(local_engine_fake_removal_crash_at_every_cut) {
         bool finished = false;
         std::uint32_t cut = 0;
         for (; !finished && cut < 2048; cut += stride)
-            co_await with_reserved_store(
+            co_await with_engine_store(
               [cut, &finished](
                 auto& files,
                 auto& owner,
                 auto& spec,
-                auto& budget,
-                auto& reserve,
+                auto& budgets,
                 auto drive,
                 auto& timer) -> seastar::future<> {
                   finished = co_await storage::testing::local_engine_contract::
@@ -1091,8 +1752,7 @@ SEASTAR_TEST_CASE(local_engine_fake_removal_crash_at_every_cut) {
                       files,
                       owner,
                       spec,
-                      budget,
-                      reserve,
+                      budgets,
                       drive,
                       timer,
                       cut,
@@ -1119,13 +1779,12 @@ SEASTAR_TEST_CASE(
         bool finished = false;
         std::uint32_t cut = 0, named = 0;
         for (; !finished && cut < 2048; cut += stride)
-            co_await with_reserved_store(
+            co_await with_engine_store(
               [cut, &finished, &named](
                 auto& files,
                 auto& owner,
                 auto& spec,
-                auto& budget,
-                auto& reserve,
+                auto& budgets,
                 auto drive,
                 auto& timer) -> seastar::future<> {
                   finished = co_await storage::testing::local_engine_contract::
@@ -1133,8 +1792,7 @@ SEASTAR_TEST_CASE(
                       files,
                       owner,
                       spec,
-                      budget,
-                      reserve,
+                      budgets,
                       drive,
                       timer,
                       cut,
@@ -1158,13 +1816,12 @@ SEASTAR_TEST_CASE(
 // says what follows its recovered boundary.
 SEASTAR_TEST_CASE(local_engine_fake_last_block_damage_told) {
     for (const bool damaged : {false, true})
-        co_await with_reserved_store(
+        co_await with_engine_store(
           [damaged](
             auto& files,
             auto& owner,
             auto& spec,
-            auto& budget,
-            auto& reserve,
+            auto& budgets,
             auto drive,
             auto& timer) -> seastar::future<> {
               co_await storage::testing::local_engine_contract::
@@ -1172,8 +1829,7 @@ SEASTAR_TEST_CASE(local_engine_fake_last_block_damage_told) {
                   files,
                   owner,
                   spec,
-                  budget,
-                  reserve,
+                  budgets,
                   drive,
                   timer,
                   damaged,
@@ -1183,7 +1839,7 @@ SEASTAR_TEST_CASE(local_engine_fake_last_block_damage_told) {
 
 SEASTAR_TEST_CASE(local_engine_fake_decision_unlink_failed_at_start) {
     write_target found{.point = runtime::builtin_fault_point::file_remove};
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [&found](auto& files, auto&&... shared) {
           return storage::testing::local_engine_contract::
             decision_unlink_failed_at_start<simulation::monotonic_clock>(
@@ -1191,7 +1847,7 @@ SEASTAR_TEST_CASE(local_engine_fake_decision_unlink_failed_at_start) {
       },
       {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [](auto&&... shared) {
           return storage::testing::local_engine_contract::
             decision_unlink_failed_at_start<simulation::monotonic_clock>(
@@ -1248,7 +1904,7 @@ seastar::future<> control_device_failure_fails_start(
     const bool forgets = crashed.has_value();
     write_target found{.point = runtime::builtin_fault_point::file_flush};
     if (!forgets)
-        co_await with_reserved_store(
+        co_await with_engine_store(
           [&found, deciding](auto& files, auto&&... shared) {
               return storage::testing::local_engine_contract::
                 control_device_failure_fails_start<simulation::monotonic_clock>(
@@ -1256,13 +1912,12 @@ seastar::future<> control_device_failure_fails_start(
           },
           {.long_run = true});
     else
-        co_await with_reserved_store(
+        co_await with_engine_store(
           [&found, deciding](
             auto& files,
             auto& owner,
             auto& spec,
-            auto& budget,
-            auto& reserve,
+            auto& budgets,
             auto drive,
             auto& timer) {
               return storage::testing::local_engine_contract::
@@ -1270,8 +1925,7 @@ seastar::future<> control_device_failure_fails_start(
                   files,
                   owner,
                   spec,
-                  budget,
-                  reserve,
+                  budgets,
                   drive,
                   timer,
                   deciding,
@@ -1281,7 +1935,7 @@ seastar::future<> control_device_failure_fails_start(
           {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
     if (!forgets) {
-        co_await with_store<true>(
+        co_await with_engine_store(
           [deciding](auto&&... shared) {
               return storage::testing::local_engine_contract::
                 control_device_failure_fails_start<simulation::monotonic_clock>(
@@ -1293,13 +1947,12 @@ seastar::future<> control_device_failure_fails_start(
            .long_run = true});
         co_return;
     }
-    co_await with_store<true>(
+    co_await with_engine_store(
       [deciding](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1307,8 +1960,7 @@ seastar::future<> control_device_failure_fails_start(
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               deciding,
@@ -1359,7 +2011,7 @@ namespace {
 seastar::future<>
 failure_seal_retried_after_failed_flush(fake_failed_flush mode) {
     write_target found{.point = runtime::builtin_fault_point::file_flush};
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [&found](auto& files, auto&&... shared) {
           return storage::testing::local_engine_contract::
             failure_seal_attempt_keeps_cutoff<simulation::monotonic_clock>(
@@ -1367,13 +2019,12 @@ failure_seal_retried_after_failed_flush(fake_failed_flush mode) {
       },
       {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1381,8 +2032,7 @@ failure_seal_retried_after_failed_flush(fake_failed_flush mode) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               [](const runtime::file_path&) { return true; },
@@ -1417,7 +2067,7 @@ SEASTAR_TEST_CASE(
 // failing for its device.
 SEASTAR_TEST_CASE(local_engine_fake_decision_log_fence_told) {
     write_target found{.point = runtime::builtin_fault_point::directory_sync};
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [&found](auto& files, auto&&... shared) {
           return storage::testing::local_engine_contract::
             decision_log_fence_told<simulation::monotonic_clock>(
@@ -1425,7 +2075,7 @@ SEASTAR_TEST_CASE(local_engine_fake_decision_log_fence_told) {
       },
       {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [](auto&&... shared) {
           return storage::testing::local_engine_contract::
             decision_log_fence_told<simulation::monotonic_clock>(
@@ -1459,14 +2109,13 @@ namespace {
 seastar::future<>
 combined_device_segment_failure(runtime::file_failure_detail detail) {
     write_target found{.point = runtime::builtin_fault_point::file_flush};
-    co_await with_reserved_store(
-      [&found, detail](auto& files, auto&&... shared) {
-          return storage::testing::local_engine_contract::
-            combined_device_segment_failure<simulation::monotonic_clock>(
-              files, shared..., found.finder(files), detail);
-      });
+    co_await with_engine_store([&found, detail](auto& files, auto&&... shared) {
+        return storage::testing::local_engine_contract::
+          combined_device_segment_failure<simulation::monotonic_clock>(
+            files, shared..., found.finder(files), detail);
+    });
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [detail](auto&&... shared) {
           return storage::testing::local_engine_contract::
             combined_device_segment_failure<simulation::monotonic_clock>(
@@ -1492,14 +2141,14 @@ SEASTAR_TEST_CASE(local_engine_fake_combined_device_segment_failure_unnamed) {
 // holds the WAL.
 SEASTAR_TEST_CASE(local_engine_fake_creation_failure_latches_device) {
     write_target found{.point = runtime::builtin_fault_point::file_flush};
-    co_await with_reserved_store([&found](auto& files, auto&&... shared) {
+    co_await with_engine_store([&found](auto& files, auto&&... shared) {
         return storage::testing::local_engine_contract::
           creation_failure_latches_device<simulation::monotonic_clock>(
             files, shared..., found.finder(files));
     });
     BOOST_REQUIRE_NE(found.object, 0U);
     BOOST_REQUIRE_NE(found.writes, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [](auto&&... shared) {
           return storage::testing::local_engine_contract::
             creation_failure_latches_device<simulation::monotonic_clock>(
@@ -1521,13 +2170,12 @@ seastar::future<> combined_device_wal_failure(
   runtime::file_failure_detail detail
   = runtime::file_failure_detail::device_io) {
     write_target found{.point = runtime::builtin_fault_point::file_flush};
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [&found](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1535,8 +2183,7 @@ seastar::future<> combined_device_wal_failure(
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               found.finder(files),
@@ -1544,13 +2191,12 @@ seastar::future<> combined_device_wal_failure(
       },
       {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1558,8 +2204,7 @@ seastar::future<> combined_device_wal_failure(
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               [](const runtime::file_path&) { return true; },
@@ -1597,13 +2242,12 @@ SEASTAR_TEST_CASE(local_engine_fake_combined_device_wal_failure_unnamed) {
 namespace {
 seastar::future<> recovered_flush_failed(fake_failed_flush mode) {
     write_target found{.point = runtime::builtin_fault_point::file_flush};
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [&found](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1611,8 +2255,7 @@ seastar::future<> recovered_flush_failed(fake_failed_flush mode) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               found.finder(files),
@@ -1620,13 +2263,12 @@ seastar::future<> recovered_flush_failed(fake_failed_flush mode) {
       },
       {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1634,8 +2276,7 @@ seastar::future<> recovered_flush_failed(fake_failed_flush mode) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               [](const runtime::file_path&) { return true; },
@@ -1650,13 +2291,12 @@ seastar::future<> recovered_flush_failed(fake_failed_flush mode) {
 // device crashes after the barrier, else after a restart.
 seastar::future<> segment_barrier_failed(fake_failed_flush mode, bool crashes) {
     write_target found{.point = runtime::builtin_fault_point::file_flush};
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [&found, crashes](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1664,8 +2304,7 @@ seastar::future<> segment_barrier_failed(fake_failed_flush mode, bool crashes) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               found.finder(files),
@@ -1674,13 +2313,12 @@ seastar::future<> segment_barrier_failed(fake_failed_flush mode, bool crashes) {
       },
       {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [crashes](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1688,8 +2326,7 @@ seastar::future<> segment_barrier_failed(fake_failed_flush mode, bool crashes) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               [](const runtime::file_path&) { return true; },
@@ -1704,13 +2341,12 @@ seastar::future<> segment_placed_barrier_failed(fake_failed_flush mode) {
     const bool keeps = mode == fake_failed_flush::retain
                        || mode == fake_failed_flush::revert;
     write_target found{.point = runtime::builtin_fault_point::file_flush};
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [&found, keeps](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1718,8 +2354,7 @@ seastar::future<> segment_placed_barrier_failed(fake_failed_flush mode) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               found.finder(files),
@@ -1728,13 +2363,12 @@ seastar::future<> segment_placed_barrier_failed(fake_failed_flush mode) {
       },
       {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [keeps](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1742,8 +2376,7 @@ seastar::future<> segment_placed_barrier_failed(fake_failed_flush mode) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               [](const runtime::file_path&) { return true; },
@@ -1790,13 +2423,12 @@ seastar::future<> failure_seal_after_failed_barrier(
   fake_failed_flush mode,
   storage::testing::local_engine_contract::failed_barrier_block held) {
     write_target found{.point = runtime::builtin_fault_point::file_flush};
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [&found, held](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1804,8 +2436,7 @@ seastar::future<> failure_seal_after_failed_barrier(
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               found.finder(files),
@@ -1815,13 +2446,12 @@ seastar::future<> failure_seal_after_failed_barrier(
       },
       {.long_run = true});
     BOOST_REQUIRE_NE(found.object, 0U);
-    co_await with_store<true>(
+    co_await with_engine_store(
       [held](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1829,8 +2459,7 @@ seastar::future<> failure_seal_after_failed_barrier(
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               [](const runtime::file_path&) { return true; },
@@ -1841,71 +2470,6 @@ seastar::future<> failure_seal_after_failed_barrier(
       {.faults = found.no_space(), .long_run = true, .failed_flush = mode});
 }
 
-// The store fixture's, with a third budget of `restart_bytes` for the last
-// start's recovery.
-template<typename Func>
-seastar::future<> with_restart_budget(
-  byte_count restart_bytes,
-  Func function,
-  byte_count bytes = byte_count{32_MiB},
-  std::uint32_t handles = 32,
-  std::uint32_t tasks = 128,
-  environment_options options = {.long_run = true}) {
-    auto target = take(environment::make(config(std::move(options))));
-    ordered_driver drive{target->event_scheduler()};
-    co_await target->start();
-    runtime::testing::shard_timer timer{target->timer(), target->deadlines()};
-    std::exception_ptr first;
-    try {
-        auto foreground = target->resource_manager().acquire_workload(
-          resource::workload_class::foreground_protocol);
-        BOOST_REQUIRE_GE(foreground.hard_budget().value(), bytes.value());
-        workload_budget budget{
-          std::move(foreground),
-          {.tasks = tasks, .bytes = bytes, .handles = handles},
-          bytes::testing::charge};
-        auto lease = target->resource_manager().acquire_workload(
-          resource::workload_class::metadata);
-        const auto share = std::min<std::uint64_t>(
-          lease.hard_budget().value(), 8_MiB);
-        workload_budget reserve{
-          std::move(lease),
-          {.tasks = 64, .bytes = byte_count{share}, .handles = 16},
-          bytes::testing::charge};
-        auto maintenance = target->resource_manager().acquire_workload(
-          resource::workload_class::maintenance);
-        BOOST_REQUIRE_GE(
-          maintenance.hard_budget().value(), restart_bytes.value());
-        workload_budget restart{
-          std::move(maintenance),
-          {.tasks = 128, .bytes = restart_bytes, .handles = 32},
-          bytes::testing::charge};
-        auto& files = target->file_system();
-        const auto root = take(runtime::file_path::make("/kwaque/store"));
-        take(co_await drive.lifecycle(files.create_directories(root)));
-        take(
-          fake_file_test_access::sync_directory(
-            files, take(fake_file_test_access::resolve(files, "/kwaque"))));
-        const auto spec = specification(root, {1, 1}, 68);
-        const std::array specs{spec};
-        ownership_input owner{specs};
-        co_await function(
-          files, owner, spec, budget, reserve, restart, drive, timer);
-        require(
-          fake_file_test_access::open_handles(target->file_system()) == 0
-            && target->file_system().pending_operations() == 0,
-          "a store left a file open or an operation pending");
-        require(
-          budget.snapshot().tasks == 0 && budget.snapshot().bytes == 0
-            && reserve.snapshot().tasks == 0 && reserve.snapshot().bytes == 0
-            && restart.snapshot().tasks == 0 && restart.snapshot().bytes == 0,
-          "a store left a budget charged");
-    } catch (...) {
-        first = std::current_exception();
-    }
-    co_await drive.lifecycle(target->stop());
-    if (first) std::rethrow_exception(first);
-}
 } // namespace
 
 // A start that writes 8,192 batches again keeps nothing that grows with the
@@ -1913,15 +2477,12 @@ seastar::future<> with_restart_budget(
 SEASTAR_TEST_CASE(local_engine_fake_wal_held_batches_rewritten_within_budget) {
     constexpr std::uint32_t batches = 8192;
     constexpr byte_count bytes{7_MiB + 624_KiB};
-    co_await with_restart_budget(
-      bytes,
-      [](
+    co_await with_engine_store(
+      [bytes](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
-        auto& restart,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1930,14 +2491,14 @@ SEASTAR_TEST_CASE(local_engine_fake_wal_held_batches_rewritten_within_budget) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
-              restart,
+              budgets,
+              start_bound{bytes, bytes},
               drive,
               timer,
               batches,
               crash_and_stop(files, drive));
-      });
+      },
+      {.long_run = true});
 }
 
 // A start that fills a held run from the WAL holds at most the tail passes'
@@ -1945,15 +2506,12 @@ SEASTAR_TEST_CASE(local_engine_fake_wal_held_batches_rewritten_within_budget) {
 SEASTAR_TEST_CASE(local_engine_fake_held_run_tail_written_within_budget) {
     constexpr std::uint32_t blocks = 64;
     constexpr byte_count bytes{6_MiB + 544_KiB};
-    co_await with_restart_budget(
-      bytes,
-      [](
+    co_await with_engine_store(
+      [bytes](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
-        auto& restart,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -1961,16 +2519,16 @@ SEASTAR_TEST_CASE(local_engine_fake_held_run_tail_written_within_budget) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
-              restart,
+              budgets,
+              start_bound{bytes},
               drive,
               timer,
               blocks,
               60000,
               crash_and_stop(files, drive));
       },
-      byte_count{64_MiB});
+      {.long_run = true},
+      {.appends = {.tasks = 128, .bytes = byte_count{64_MiB}, .handles = 48}});
 }
 
 namespace {
@@ -1989,18 +2547,19 @@ auto one_settled_event(Driver drive) {
     };
 }
 
-// A failure seal over a held run of `blocks` batches of 60,000 bytes under
+// The bytes of each batch of a held run.
+constexpr std::size_t held_batch_bytes = 60'000;
+// A failure seal over a held run of `blocks` batches of held_batch_bytes under
 // the store fixture's budget, and the seal's need.
 seastar::future<std::uint64_t>
 failure_seal_over_held_run(std::uint32_t blocks) {
     std::uint64_t most = 0;
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [blocks, &most](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           const auto step = one_settled_event(drive);
@@ -2009,12 +2568,11 @@ failure_seal_over_held_run(std::uint32_t blocks) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               blocks,
-              60000,
+              held_batch_bytes,
               step,
               most);
       },
@@ -2039,18 +2597,15 @@ SEASTAR_TEST_CASE(local_engine_fake_failure_seal_over_short_held_run) {
 
 namespace {
 // A start that writes again `batches` small intact batches, and its need of its
-// restart budget.
+// lease.
 seastar::future<std::uint64_t> merge_over_short_run(std::uint32_t batches) {
     std::uint64_t most = 0;
-    co_await with_restart_budget(
-      byte_count{11_MiB},
+    co_await with_engine_store(
       [batches, &most](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
-        auto& restart,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -2059,31 +2614,28 @@ seastar::future<std::uint64_t> merge_over_short_run(std::uint32_t batches) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
-              restart,
+              budgets,
+              start_bound{byte_count{11_MiB}, byte_count{11_MiB}},
               drive,
               timer,
               batches,
               crash_and_stop(files, drive),
               one_settled_event(drive),
               &most);
-      });
+      },
+      {.long_run = true});
     co_return most;
 }
 // A start that fills a lost held run of `blocks` batches from the WAL with a
-// 2 MiB restart write, and its need of its restart budget.
+// 2 MiB restart write, and its need of its lease.
 seastar::future<std::uint64_t> tail_over_short_run(std::uint32_t blocks) {
     std::uint64_t most = 0;
-    co_await with_restart_budget(
-      byte_count{11_MiB},
+    co_await with_engine_store(
       [blocks, &most](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
-        auto& restart,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -2091,9 +2643,8 @@ seastar::future<std::uint64_t> tail_over_short_run(std::uint32_t blocks) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
-              restart,
+              budgets,
+              start_bound{byte_count{11_MiB}, byte_count{11_MiB}},
               drive,
               timer,
               blocks,
@@ -2103,7 +2654,8 @@ seastar::future<std::uint64_t> tail_over_short_run(std::uint32_t blocks) {
               one_settled_event(drive),
               &most);
       },
-      byte_count{64_MiB});
+      {.long_run = true},
+      {.appends = {.tasks = 128, .bytes = byte_count{64_MiB}, .handles = 48}});
     co_return most;
 }
 } // namespace
@@ -2127,7 +2679,7 @@ SEASTAR_TEST_CASE(local_engine_fake_tail_write_sized_to_short_run) {
 namespace {
 using tail_damage = storage::testing::local_engine_contract::tail_damage;
 // A start over `segments` segments whose tails hold `batches` PREPAREs each,
-// under a restart budget of `bytes`, and what it wrote back. With `most`,
+// on a lease of `bytes`, and what it wrote back. With `most`,
 // `most` is its need.
 seastar::future<std::string> streamed_tail(
   std::uint32_t segments,
@@ -2140,15 +2692,12 @@ seastar::future<std::string> streamed_tail(
                          ? std::optional{fake_crash_policy{
                              .data_percent = 100, .eof_percent = 100}}
                          : std::nullopt;
-    co_await with_restart_budget(
-      bytes,
-      [segments, batches, damage, most, &written](
+    co_await with_engine_store(
+      [segments, batches, damage, bytes, most, &written](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
-        auto& restart,
+        auto& budgets,
         auto drive,
         auto& timer) -> seastar::future<> {
           using storage::testing::local_engine_contract::
@@ -2159,9 +2708,8 @@ seastar::future<std::string> streamed_tail(
                 files,
                 owner,
                 spec,
-                budget,
-                reserve,
-                restart,
+                budgets,
+                start_bound{bytes},
                 drive,
                 timer,
                 segments,
@@ -2176,9 +2724,8 @@ seastar::future<std::string> streamed_tail(
                 files,
                 owner,
                 spec,
-                budget,
-                reserve,
-                restart,
+                budgets,
+                start_bound{bytes},
                 drive,
                 timer,
                 segments,
@@ -2186,16 +2733,14 @@ seastar::future<std::string> streamed_tail(
                 damage,
                 crash_and_stop(files, drive));
       },
-      byte_count{32_MiB},
-      32,
-      128,
       {.crash = crash, .long_run = true});
     co_return written;
 }
 } // namespace
 
 // A tail of 16,384 lost PREPAREs is kept as a span and read again from the WAL,
-// never as an entry per PREPARE: the start fits 8 MiB and 416 KiB.
+// never as an entry per PREPARE: the start holds at most 8 MiB and 416 KiB at
+// once.
 SEASTAR_TEST_CASE(
   local_engine_fake_wal_held_tail_streamed_within_budget_unsynced_lost) {
     static_cast<void>(co_await streamed_tail(
@@ -2250,6 +2795,18 @@ environment_options held_store_device(std::uint32_t segments) {
         2_GiB, std::uint64_t{segments} * 32_MiB)},
       .total_events = std::max<std::uint32_t>(100000, segments * 1500)};
 }
+// The budgets of a store of `segments` such segments: the appends what each
+// holds of them, the readers' a place for each.
+storage::testing::engine_budget_limits
+held_store_budgets(std::uint32_t segments) {
+    return {
+      .appends
+      = {.tasks = 8192, .bytes = byte_count{segments * 6_MiB + 32_MiB}, .handles = 3 * segments + 32},
+      .readers = {
+        .tasks = 4096,
+        .bytes = byte_count{segments * 64_KiB + 32_MiB},
+        .handles = 512}};
+}
 } // namespace
 
 // A merge keeps one pool of fixed records for every segment: held runs in 64
@@ -2257,15 +2814,12 @@ environment_options held_store_device(std::uint32_t segments) {
 SEASTAR_TEST_CASE(local_engine_fake_held_runs_within_budget) {
     for (const std::uint32_t segments : {16U, 64U}) {
         std::uint64_t most = 0;
-        co_await with_restart_budget(
-          byte_count{9_MiB + 672_KiB},
+        co_await with_engine_store(
           [segments, &most](
             auto& files,
             auto& owner,
             auto& spec,
-            auto& budget,
-            auto& reserve,
-            auto& restart,
+            auto& budgets,
             auto drive,
             auto& timer) {
               return storage::testing::local_engine_contract::
@@ -2273,9 +2827,9 @@ SEASTAR_TEST_CASE(local_engine_fake_held_runs_within_budget) {
                   files,
                   owner,
                   spec,
-                  budget,
-                  reserve,
-                  restart,
+                  budgets,
+                  start_bound{
+                    byte_count{9_MiB + 672_KiB}, byte_count{9_MiB + 672_KiB}},
                   drive,
                   timer,
                   segments,
@@ -2285,10 +2839,8 @@ SEASTAR_TEST_CASE(local_engine_fake_held_runs_within_budget) {
                   one_settled_event(drive),
                   &most);
           },
-          byte_count{segments * 6_MiB + 32_MiB},
-          2 * segments + 32,
-          8192,
-          held_store_device(segments));
+          held_store_device(segments),
+          held_store_budgets(segments));
         BOOST_TEST_MESSAGE(
           "held runs in " << segments << " segments: restart need " << most);
     }
@@ -2348,15 +2900,12 @@ namespace {
 seastar::future<storage::testing::local_engine_contract::tails_read>
 tails_read(std::uint32_t segments, std::uint32_t batches) {
     storage::testing::local_engine_contract::tails_read read;
-    co_await with_restart_budget(
-      byte_count{12_MiB},
+    co_await with_engine_store(
       [segments, batches, &read](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
-        auto& restart,
+        auto& budgets,
         auto drive,
         auto& timer) -> seastar::future<> {
           read = co_await storage::testing::local_engine_contract::
@@ -2364,9 +2913,8 @@ tails_read(std::uint32_t segments, std::uint32_t batches) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
-              restart,
+              budgets,
+              start_bound{byte_count{12_MiB}, byte_count{12_MiB}},
               drive,
               timer,
               segments,
@@ -2375,10 +2923,8 @@ tails_read(std::uint32_t segments, std::uint32_t batches) {
               counted_reads(files));
           fake_file_test_access::observe_reads(files, {});
       },
-      byte_count{segments * 6_MiB + 32_MiB},
-      2 * segments + 32,
-      8192,
-      held_store_device(segments));
+      held_store_device(segments),
+      held_store_budgets(segments));
     co_return read;
 }
 } // namespace
@@ -2410,18 +2956,15 @@ SEASTAR_TEST_CASE(local_engine_fake_interleaved_tails_read_once) {
 
 namespace {
 // A start over `segments` interleaved tails of four lost PREPAREs each under a
-// restart budget of `bytes`. With `most`, `most` is its need.
+// lease of `bytes`. With `most`, `most` is its need.
 seastar::future<> short_tails(
   std::uint32_t segments, byte_count bytes, std::uint64_t* most = nullptr) {
-    co_await with_restart_budget(
-      bytes,
-      [segments, most](
+    co_await with_engine_store(
+      [segments, bytes, most](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
-        auto& restart,
+        auto& budgets,
         auto drive,
         auto& timer) -> seastar::future<> {
           using storage::testing::local_engine_contract::
@@ -2432,9 +2975,8 @@ seastar::future<> short_tails(
                 files,
                 owner,
                 spec,
-                budget,
-                reserve,
-                restart,
+                budgets,
+                start_bound{bytes, bytes},
                 drive,
                 timer,
                 segments,
@@ -2449,9 +2991,8 @@ seastar::future<> short_tails(
                 files,
                 owner,
                 spec,
-                budget,
-                reserve,
-                restart,
+                budgets,
+                start_bound{bytes, bytes},
                 drive,
                 timer,
                 segments,
@@ -2459,14 +3000,12 @@ seastar::future<> short_tails(
                 tail_damage::unsynced_lost,
                 crash_and_stop(files, drive)));
       },
-      byte_count{segments * 6_MiB + 32_MiB},
-      2 * segments + 32,
-      8192,
-      held_store_device(segments));
+      held_store_device(segments),
+      held_store_budgets(segments));
 }
 } // namespace
 
-// Short tails in 64 and 256 segments fit one restart budget: nothing grows with
+// Short tails in 64 and 256 segments fit one lease: nothing grows with
 // the PREPAREs.
 SEASTAR_TEST_CASE(local_engine_fake_short_tails_within_budget) {
     for (const std::uint32_t segments : {64U, 256U})
@@ -2478,15 +3017,12 @@ namespace {
 seastar::future<storage::testing::local_engine_contract::apart_read>
 read_apart(bool damaged) {
     storage::testing::local_engine_contract::apart_read read;
-    co_await with_restart_budget(
-      byte_count{11_MiB},
+    co_await with_engine_store(
       [damaged, &read](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
-        auto& restart,
+        auto& budgets,
         auto drive,
         auto& timer) -> seastar::future<> {
           read = co_await storage::testing::local_engine_contract::
@@ -2494,9 +3030,8 @@ read_apart(bool damaged) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
-              restart,
+              budgets,
+              start_bound{byte_count{11_MiB}, byte_count{11_MiB}},
               drive,
               timer,
               768,
@@ -2505,11 +3040,9 @@ read_apart(bool damaged) {
               counted_reads(files));
           fake_file_test_access::observe_reads(files, {});
       },
-      byte_count{64_MiB},
-      64,
-      8192,
       {.crash = fake_crash_policy{.data_percent = 100, .eof_percent = 100},
-       .long_run = true});
+       .long_run = true},
+      {.appends = {.tasks = 8192, .bytes = byte_count{64_MiB}, .handles = 64}});
     co_return read;
 }
 } // namespace
@@ -2539,13 +3072,12 @@ SEASTAR_TEST_CASE(local_engine_fake_tail_pass_crash_at_every_write) {
     std::uint32_t cut = 1;
     for (; !finished && cut < 4096; ++cut) {
         std::string written;
-        co_await with_reserved_store(
+        co_await with_engine_store(
           [cut, &finished, &written](
             auto& files,
             auto& owner,
             auto& spec,
-            auto& budget,
-            auto& reserve,
+            auto& budgets,
             auto drive,
             auto& timer) -> seastar::future<> {
               finished = co_await storage::testing::local_engine_contract::
@@ -2553,8 +3085,7 @@ SEASTAR_TEST_CASE(local_engine_fake_tail_pass_crash_at_every_write) {
                   files,
                   owner,
                   spec,
-                  budget,
-                  reserve,
+                  budgets,
                   drive,
                   timer,
                   batches,
@@ -2568,9 +3099,10 @@ SEASTAR_TEST_CASE(local_engine_fake_tail_pass_crash_at_every_write) {
               fake_file_test_access::observe_writes(files, {});
           },
           device,
-          {.handles = 2 * segments + 32,
-           .tasks = 4096,
-           .bytes = byte_count{segments * 6_MiB + 32_MiB}});
+          {.appends = {
+             .tasks = 4096,
+             .bytes = byte_count{segments * 6_MiB + 32_MiB},
+             .handles = 3 * segments + 32}});
         if (!first) first = written;
         BOOST_REQUIRE_MESSAGE(
           written == *first,
@@ -2594,13 +3126,12 @@ SEASTAR_TEST_CASE(local_engine_fake_streamed_tail_crash_at_every_write) {
     std::uint32_t cut = 1;
     for (; !finished && cut < 1024; ++cut) {
         std::string written;
-        co_await with_reserved_store(
+        co_await with_engine_store(
           [cut, &finished, &written](
             auto& files,
             auto& owner,
             auto& spec,
-            auto& budget,
-            auto& reserve,
+            auto& budgets,
             auto drive,
             auto& timer) -> seastar::future<> {
               finished = co_await storage::testing::local_engine_contract::
@@ -2608,8 +3139,7 @@ SEASTAR_TEST_CASE(local_engine_fake_streamed_tail_crash_at_every_write) {
                   files,
                   owner,
                   spec,
-                  budget,
-                  reserve,
+                  budgets,
                   drive,
                   timer,
                   512,
@@ -2644,15 +3174,12 @@ SEASTAR_TEST_CASE(local_engine_fake_merge_suspension_crash_at_every_write) {
     std::uint32_t cut = 1;
     for (; !finished && cut < 1024; ++cut) {
         std::string written;
-        co_await with_restart_budget(
-          byte_count{11_MiB},
+        co_await with_engine_store(
           [cut, &finished, &written](
             auto& files,
             auto& owner,
             auto& spec,
-            auto& budget,
-            auto& reserve,
-            auto&,
+            auto& budgets,
             auto drive,
             auto& timer) -> seastar::future<> {
               finished = co_await storage::testing::local_engine_contract::
@@ -2660,8 +3187,7 @@ SEASTAR_TEST_CASE(local_engine_fake_merge_suspension_crash_at_every_write) {
                   files,
                   owner,
                   spec,
-                  budget,
-                  reserve,
+                  budgets,
                   drive,
                   timer,
                   4,
@@ -2673,11 +3199,10 @@ SEASTAR_TEST_CASE(local_engine_fake_merge_suspension_crash_at_every_write) {
                   written);
               fake_file_test_access::observe_writes(files, {});
           },
-          byte_count{32_MiB},
-          48,
-          4096,
           {.crash = fake_crash_policy{.data_percent = 50, .eof_percent = 50},
-           .long_run = true});
+           .long_run = true},
+          {.appends = {
+             .tasks = 4096, .bytes = byte_count{32_MiB}, .handles = 64}});
         if (!first) first = written;
         BOOST_REQUIRE_MESSAGE(
           written == *first,
@@ -2695,15 +3220,12 @@ SEASTAR_TEST_CASE(local_engine_fake_held_runs_folded) {
     std::optional<std::string> whole;
     for (const std::uint32_t records : {2048U, 64U}) {
         std::string written;
-        co_await with_restart_budget(
-          byte_count{11_MiB},
+        co_await with_engine_store(
           [records, &written](
             auto& files,
             auto& owner,
             auto& spec,
-            auto& budget,
-            auto& reserve,
-            auto& restart,
+            auto& budgets,
             auto drive,
             auto& timer) -> seastar::future<> {
               written = co_await storage::testing::local_engine_contract::
@@ -2711,9 +3233,8 @@ SEASTAR_TEST_CASE(local_engine_fake_held_runs_folded) {
                   files,
                   owner,
                   spec,
-                  budget,
-                  reserve,
-                  restart,
+                  budgets,
+                  start_bound{byte_count{11_MiB}, byte_count{11_MiB}},
                   drive,
                   timer,
                   4,
@@ -2721,9 +3242,9 @@ SEASTAR_TEST_CASE(local_engine_fake_held_runs_folded) {
                   records,
                   crash_and_stop(files, drive));
           },
-          byte_count{32_MiB},
-          48,
-          4096);
+          {.long_run = true},
+          {.appends = {
+             .tasks = 4096, .bytes = byte_count{32_MiB}, .handles = 64}});
         if (!whole)
             whole = written;
         else
@@ -2736,13 +3257,12 @@ SEASTAR_TEST_CASE(local_engine_fake_held_runs_folded) {
 
 // A segment's pinned footer damaged before a tail of 100 PREPAREs.
 SEASTAR_TEST_CASE(local_engine_fake_damaged_pin_before_streamed_tail) {
-    co_await with_reserved_store(
+    co_await with_engine_store(
       [](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) {
           return storage::testing::local_engine_contract::
@@ -2750,8 +3270,7 @@ SEASTAR_TEST_CASE(local_engine_fake_damaged_pin_before_streamed_tail) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               crash_and_stop(files, drive));
@@ -2759,19 +3278,16 @@ SEASTAR_TEST_CASE(local_engine_fake_damaged_pin_before_streamed_tail) {
       {.long_run = true});
 }
 
-// The restart budget's need across one to four segments is told, not bounded.
+// The lease's need across one to four segments is told, not bounded.
 SEASTAR_TEST_CASE(local_engine_fake_held_runs_across_segments) {
     for (std::uint32_t segments = 1; segments <= 4; ++segments) {
         std::uint64_t most = 0;
-        co_await with_restart_budget(
-          byte_count{11_MiB},
+        co_await with_engine_store(
           [segments, &most](
             auto& files,
             auto& owner,
             auto& spec,
-            auto& budget,
-            auto& reserve,
-            auto& restart,
+            auto& budgets,
             auto drive,
             auto& timer) {
               return storage::testing::local_engine_contract::
@@ -2779,9 +3295,8 @@ SEASTAR_TEST_CASE(local_engine_fake_held_runs_across_segments) {
                   files,
                   owner,
                   spec,
-                  budget,
-                  reserve,
-                  restart,
+                  budgets,
+                  start_bound{byte_count{11_MiB}, byte_count{11_MiB}},
                   drive,
                   timer,
                   segments,
@@ -2791,11 +3306,11 @@ SEASTAR_TEST_CASE(local_engine_fake_held_runs_across_segments) {
                   one_settled_event(drive),
                   &most);
           },
-          byte_count{32_MiB},
-          48,
-          // Three segments' held runs at once hold more of the appends'
-          // budget's tasks than the fixture's 128.
-          4096);
+          {.long_run = true},
+          {// Three segments' held runs at once hold more of the appends'
+           // budget's tasks than the fixture's 128.
+           .appends = {
+             .tasks = 4096, .bytes = byte_count{32_MiB}, .handles = 64}});
         BOOST_TEST_MESSAGE(
           "held runs in " << segments << " segments: restart need " << most);
     }
@@ -2848,17 +3363,21 @@ seastar::future<
   storage::testing::local_engine_contract::successor_order_outcome>
 successor_order_under(byte_count bytes, bool shared, std::uint32_t blocks = 2) {
     storage::testing::local_engine_contract::successor_order_outcome outcome;
-    co_await with_restart_budget(
-      bytes,
-      [shared, blocks, &outcome](
+    co_await with_store_classes(
+      [bytes, shared, blocks, &outcome](
         auto& files,
         auto& owner,
         auto& spec,
-        auto& budget,
-        auto& reserve,
-        auto& restart,
+        resource::resource_manager& manager,
         auto drive,
         auto& timer) -> seastar::future<> {
+          const storage::testing::engine_budgets budgets{
+            manager,
+            {.appends = {
+               .tasks = 1024, .bytes = byte_count{64_MiB}, .handles = 64}}};
+          const auto restart = storage::testing::manager_cut(manager)(
+            resource::workload_class::maintenance,
+            {.tasks = 128, .bytes = bytes, .handles = 32});
           write_order order{files};
           outcome
             = co_await storage::testing::local_engine_contract::successor_order<
@@ -2866,20 +3385,19 @@ successor_order_under(byte_count bytes, bool shared, std::uint32_t blocks = 2) {
               files,
               owner,
               spec,
-              budget,
-              reserve,
-              shared ? restart : budget,
-              restart,
+              budgets,
+              shared ? *restart : budgets.appends,
+              *restart,
               drive,
               timer,
               blocks,
               60000,
               crash_and_stop(files, drive),
               order.writes());
+          budgets.require_released();
+          storage::testing::require_released("restart", *restart);
       },
-      byte_count{64_MiB},
-      32 + 16,
-      1024);
+      {.long_run = true});
     co_return outcome;
 }
 std::string described(
@@ -2900,7 +3418,7 @@ std::string described(
 // once, its activation would be refused queue_full and the start fail.
 SEASTAR_TEST_CASE(local_engine_fake_successor_after_publications_when_shared) {
     const auto outcome = co_await successor_order_under(
-      byte_count{4_MiB}, true);
+      byte_count{5_MiB}, true);
     BOOST_TEST_MESSAGE("shared: " << described(outcome));
     BOOST_REQUIRE_MESSAGE(
       !outcome.failure && outcome.prepared && outcome.activated
@@ -2914,7 +3432,7 @@ SEASTAR_TEST_CASE(local_engine_fake_successor_after_publications_when_shared) {
 // before the publication's last.
 SEASTAR_TEST_CASE(local_engine_fake_successor_beside_publications_when_apart) {
     const auto outcome = co_await successor_order_under(
-      byte_count{4_MiB}, false);
+      byte_count{5_MiB}, false);
     BOOST_TEST_MESSAGE("apart: " << described(outcome));
     BOOST_REQUIRE_MESSAGE(
       !outcome.failure && outcome.prepared && outcome.activated
@@ -2957,80 +3475,48 @@ seastar::future<pools_run> restart_pools_under(
   Before before,
   std::uint32_t finding_tasks = 256) {
     pools_run output;
-    auto target = take(
-      environment::make(
-        config({.faults = std::move(faults), .long_run = true})));
-    ordered_driver drive{target->event_scheduler()};
-    co_await target->start();
-    runtime::testing::shard_timer timer{target->timer(), target->deadlines()};
-    std::exception_ptr first;
-    try {
-        auto foreground = target->resource_manager().acquire_workload(
-          resource::workload_class::foreground_protocol);
-        workload_budget budget{
-          std::move(foreground),
-          {.tasks = 1024, .bytes = byte_count{32_MiB}, .handles = 48},
-          bytes::testing::charge};
-        auto lease = target->resource_manager().acquire_workload(
-          resource::workload_class::metadata);
-        const auto share = std::min<std::uint64_t>(
-          lease.hard_budget().value(), 8_MiB);
-        workload_budget reserve{
-          std::move(lease),
-          {.tasks = 64, .bytes = byte_count{share}, .handles = 16},
-          bytes::testing::charge};
-        workload_budget finds{
-          target->resource_manager().acquire_workload(
-            resource::workload_class::maintenance),
-          {.tasks = finding_tasks, .bytes = finding, .handles = 64},
-          bytes::testing::charge};
-        workload_budget publications{
-          target->resource_manager().acquire_workload(
-            resource::workload_class::maintenance),
-          {.tasks = 256, .bytes = publishing, .handles = 64},
-          bytes::testing::charge};
-        auto& files = target->file_system();
-        const auto root = take(runtime::file_path::make("/kwaque/store"));
-        take(co_await drive.lifecycle(files.create_directories(root)));
-        take(
-          fake_file_test_access::sync_directory(
-            files, take(fake_file_test_access::resolve(files, "/kwaque"))));
-        const auto spec = specification(root, {1, 1}, 68);
-        const std::array specs{spec};
-        ownership_input owner{specs};
-        output.outcome
-          = co_await storage::testing::local_engine_contract::restart_pools<
-            simulation::monotonic_clock>(
-            files,
-            owner,
-            spec,
-            budget,
-            reserve,
-            finds,
-            publications,
-            drive,
-            timer,
-            sealed,
-            unsealed,
-            simulation::testing::scheduler_driver{target->event_scheduler()},
-            [&files, &before](const local_paths& paths) {
-                before(files, paths);
-            });
-        output.finding_refused = finds.snapshot().rejected;
-        output.publishing_refused = publications.snapshot().rejected;
-        require(
-          fake_file_test_access::open_handles(target->file_system()) == 0
-            && target->file_system().pending_operations() == 0,
-          "a store left a file open or an operation pending");
-        for (const auto* each : {&budget, &reserve, &finds, &publications})
-            require(
-              each->snapshot().tasks == 0 && each->snapshot().bytes == 0,
-              "a store left a budget charged");
-    } catch (...) {
-        first = std::current_exception();
-    }
-    co_await drive.lifecycle(target->stop());
-    if (first) std::rethrow_exception(first);
+    co_await with_store_classes(
+      [&](
+        auto& files,
+        auto& owner,
+        auto& spec,
+        resource::resource_manager& manager,
+        auto drive,
+        auto& timer) -> seastar::future<> {
+          const storage::testing::engine_budgets budgets{
+            manager,
+            {.appends = {
+               .tasks = 1024, .bytes = byte_count{32_MiB}, .handles = 64}}};
+          const auto finds = storage::testing::manager_cut(manager)(
+            resource::workload_class::maintenance,
+            {.tasks = finding_tasks, .bytes = finding, .handles = 64});
+          const auto publications = storage::testing::manager_cut(manager)(
+            resource::workload_class::maintenance,
+            {.tasks = 256, .bytes = publishing, .handles = 64});
+          output.outcome
+            = co_await storage::testing::local_engine_contract::restart_pools<
+              simulation::monotonic_clock>(
+              files,
+              owner,
+              spec,
+              budgets,
+              *finds,
+              *publications,
+              drive,
+              timer,
+              sealed,
+              unsealed,
+              simulation::testing::scheduler_driver{drive.events},
+              [&files, &before](const local_paths& paths) {
+                  before(files, paths);
+              });
+          output.finding_refused = finds->snapshot().rejected;
+          output.publishing_refused = publications->snapshot().rejected;
+          budgets.require_released();
+          storage::testing::require_released("finds'", *finds);
+          storage::testing::require_released("publications'", *publications);
+      },
+      {.faults = std::move(faults), .long_run = true});
     co_return output;
 }
 std::string described(const pools_run& run) {

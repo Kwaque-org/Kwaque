@@ -1,12 +1,17 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/storage/local_paths.h"
 #include "src/storage/tests/local_installation_contract.h"
 #include "src/storage/tests/wal_test_support.h"
 #include "src/storage/wal_writer.h"
 
 #include <seastar/core/preempt.hh>
 #include <seastar/util/alloc_failure_injector.hh>
+
+#include <cstdint>
+#include <map>
+#include <string>
 
 namespace kwaque::storage::testing::wal_writer_contract {
 using store_contract::require;
@@ -38,6 +43,39 @@ inline wal_writer_config with_defaults() {
     return config;
 }
 
+// The size of each of a shard's WAL files as found: the chain's (with any
+// successor made ahead) and the spares', by name.
+struct wal_file_sizes final {
+    std::map<std::string, std::uint64_t> chain, spares;
+};
+template<typename Backend, typename Driver>
+seastar::future<wal_file_sizes>
+wal_sizes_found(Backend& files, const local_device_spec& spec, Driver drive) {
+    const auto paths = take(local_paths::make(spec.root));
+    wal_file_sizes found;
+    const auto sizes =
+      [&](
+        const runtime::file_path& directory,
+        std::map<std::string, std::uint64_t>& into) -> seastar::future<> {
+        if (!take(co_await drive.lifecycle(files.exists(directory)))) co_return;
+        const auto listed = take(
+          co_await drive.lifecycle(files.list(directory, {})));
+        for (const auto& entry : listed.entries()) {
+            const auto at = take(local_child_path(directory, entry.name));
+            const auto status = take(co_await drive.lifecycle(files.stat(at)));
+            if (status.kind != runtime::file_kind::regular) continue;
+            into.emplace(std::string{entry.name.value()}, status.size.value());
+        }
+    };
+    const auto buckets = take(paths.buckets(0, local_bucket_kind::wal));
+    const auto listed = take(co_await drive.lifecycle(files.list(buckets, {})));
+    for (const auto& bucket : listed.entries())
+        co_await sizes(
+          take(local_child_path(buckets, bucket.name)), found.chain);
+    co_await sizes(take(paths.spares(0, local_spare_kind::wal)), found.spares);
+    co_return found;
+}
+
 // How many files a WAL holds on its device, under its own names and among
 // its spares, and their bytes together.
 struct held_files final {
@@ -47,26 +85,13 @@ struct held_files final {
 template<typename Backend, typename Driver>
 seastar::future<held_files>
 wal_files_held(Backend& files, const local_device_spec& spec, Driver drive) {
-    const auto paths = take(local_paths::make(spec.root));
+    const auto found = co_await wal_sizes_found(files, spec, drive);
     held_files held;
-    const auto count =
-      [&](const runtime::file_path& directory) -> seastar::future<> {
-        if (!take(co_await drive.lifecycle(files.exists(directory)))) co_return;
-        const auto listed = take(
-          co_await drive.lifecycle(files.list(directory, {})));
-        for (const auto& entry : listed.entries()) {
-            const auto at = take(local_child_path(directory, entry.name));
-            const auto status = take(co_await drive.lifecycle(files.stat(at)));
-            if (status.kind != runtime::file_kind::regular) continue;
+    for (const auto* sizes : {&found.chain, &found.spares})
+        for (const auto& [name, bytes] : *sizes) {
             ++held.files;
-            held.bytes += status.size.value();
+            held.bytes += bytes;
         }
-    };
-    const auto buckets = take(paths.buckets(0, local_bucket_kind::wal));
-    const auto listed = take(co_await drive.lifecycle(files.list(buckets, {})));
-    for (const auto& bucket : listed.entries())
-        co_await count(take(local_child_path(buckets, bucket.name)));
-    co_await count(take(paths.spares(0, local_spare_kind::wal)));
     co_return held;
 }
 inline wal_child_expectation child_context(model::cluster_id cluster) {
@@ -255,6 +280,8 @@ seastar::future<> exercise(
             invalid.completion = limits;
             co_await check_invalid(invalid);
         }
+        // A writer of zeros is lent them.
+        co_await check_invalid(with_defaults());
 #if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
         const auto baseline = budget.snapshot();
         for (std::size_t at = 0; at != 8; ++at) {
@@ -285,7 +312,7 @@ seastar::future<> exercise(
             *control,
             *ids,
             budget,
-            config,
+            store_contract::zeros_lent(config, budget),
             wal_start_intent::known_unactivated));
         require(
           !writer->positions() && !writer->capture(),

@@ -11,16 +11,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from bazel.native_test_environment import resolve_runfile
+
 # The test macros export the reactor backend selected for this build.
 REACTOR_BACKEND = os.environ.get("KWAQUE_REACTOR_BACKEND", "epoll")
-
-
-def runfile(path: str) -> Path:
-    if root := os.environ.get("RUNFILES_DIR"):
-        candidate = Path(root) / "_main" / path
-        if candidate.exists():
-            return candidate
-    return Path(path).resolve()
 
 
 def crc32c(data: bytes) -> int:
@@ -36,7 +30,7 @@ class CrashRecorderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        cls.binary = runfile("src/broker/crash_recorder_probe")
+        cls.binary = resolve_runfile("src/broker/crash_recorder_probe")
 
     def run_probe(self, scenario: str, shards: int = 1):
         with tempfile.TemporaryDirectory() as directory:

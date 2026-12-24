@@ -1,9 +1,9 @@
 #include "src/base/allocation.h"
 #include "src/base/error.h"
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer.h"
 #include "src/bytes/fragmented_buffer_parser.h"
-#include "src/bytes/test_allocation_profile.h"
 #include "src/codec/collection.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/crc32c.h"
@@ -64,9 +64,9 @@ namespace testing = codec::testing;
 using kwaque::byte_count;
 using kwaque::errc;
 using kwaque::item_count;
+using kwaque::bytes::charge;
 using kwaque::bytes::fragmented_buffer;
 using kwaque::bytes::fragmented_buffer_parser;
-using kwaque::bytes::testing::charge;
 using kwaque::literals::operator""_MiB;
 using testing::measure;
 using testing::opaque;
@@ -498,6 +498,69 @@ void collection(std::string_view scenario) {
         result->pop_front();
     }
 }
+// What the allocator serves for each request, plain and aligned, is within what
+// a budget charges for it: every size the small pools serve, and about each
+// eighth of every larger class. An aligned request is at least its alignment.
+// The native allocator has a class of every power of two, which costs its
+// charge exactly.
+void served_sizes() {
+#if defined(SEASTAR_DEFAULT_ALLOCATOR) || defined(KWAQUE_HEAP_PROFILING)
+    constexpr bool exact = false;
+#else
+    constexpr bool exact = true;
+#endif
+    std::uint64_t checked = 0;
+    const auto check = [&checked](void* pointer, std::size_t request) {
+        if (!pointer) std::abort();
+        opaque(pointer);
+        const auto served = ::malloc_usable_size(pointer);
+        const auto charged = charge(byte_count{request}).value();
+        if (
+          served > charged
+          || (exact && request >= 16 && std::has_single_bit(request) && served != charged))
+            throw std::runtime_error(
+              "a request of " + std::to_string(request) + " bytes is served "
+              + std::to_string(served) + " and charged "
+              + std::to_string(charged));
+        ++checked;
+    };
+    const auto request = [&check](std::size_t size) {
+        auto* made = ::operator new(size);
+        check(made, size);
+        ::operator delete(made);
+        auto* plain = std::malloc(size);
+        check(plain, size);
+        std::free(plain);
+        for (std::size_t alignment = sizeof(void*);
+             alignment <= kwaque::maximum_contiguous_allocation_bytes;
+             alignment *= 2) {
+            void* aligned = nullptr;
+            require(
+              ::posix_memalign(&aligned, alignment, size) == 0,
+              "an aligned request was refused");
+            check(aligned, std::max(size, alignment));
+            std::free(aligned);
+            const std::align_val_t over{alignment};
+            const auto whole = std::max(size, alignment);
+            auto* object = ::operator new(whole, over);
+            check(object, whole);
+            ::operator delete(object, over);
+        }
+        seastar::thread::maybe_yield();
+    };
+    constexpr std::size_t small = 16'384;
+    for (std::size_t size = 1; size <= small; ++size)
+        request(size);
+    for (std::size_t size = small; size <= std::size_t{1} << 20U; size *= 2)
+        for (std::size_t eighth = 0; eighth != 8; ++eighth)
+            for (const std::size_t around : {0U, 1U, 2U})
+                request(size + eighth * size / 8 + around - 1);
+    testing::begin_allocation_observation();
+    auto* last = std::malloc(small);
+    check(last, small);
+    std::free(last);
+    report("served-sizes", checked, {}, testing::end_allocation_observation());
+}
 int exercise(
   std::string_view scenario, std::unique_ptr<char[]>& startup_owner) {
     report_profile();
@@ -519,6 +582,8 @@ int exercise(
         envelope(scenario);
     else if (scenario == "xxh3-owner")
         xxh3_owner();
+    else if (scenario == "served-sizes")
+        served_sizes();
     else if (scenario == "staging-fragments")
         staging();
     else if (scenario == "collection-8192" || scenario == "collection-pressure")

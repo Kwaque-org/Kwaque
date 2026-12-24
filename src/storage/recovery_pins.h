@@ -257,7 +257,7 @@ open_recovery_generation(
     if (!published) co_return runtime::failure(published.error());
     auto selected = co_await load_local_metadata_file(
       files,
-      spec,
+      spec.root,
       *published,
       budget,
       limits,

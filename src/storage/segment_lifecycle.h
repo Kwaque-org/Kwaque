@@ -53,6 +53,7 @@
 #include "src/storage/sparse_index_owner.h"
 #include "src/storage/unsealed_bytes.h"
 #include "src/storage/workload_budget.h"
+#include "src/storage/zero_fill.h"
 
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/chunked_vector.hh>
@@ -284,9 +285,7 @@ enum class segment_failure_kind : std::uint8_t {
 };
 [[nodiscard]] inline segment_failure_kind
 classify_segment_failure(const runtime::first_failure& failure) noexcept {
-    auto error = failure.error();
-    if (!error && failure.exception())
-        error = detail::recognized(failure.exception());
+    const auto error = detail::recognized(failure);
     if (!error) return segment_failure_kind::internal;
     if (fails_device(*error)) return segment_failure_kind::device;
     if (refuses_space(*error)) return segment_failure_kind::space;
@@ -578,6 +577,9 @@ public:
         // close().
         const local_control_owner<Backend, Owner>* control{nullptr};
         recovery_decision_log<Backend, Owner>* decisions{nullptr};
+        // The shard's zeros, lent to every writer made here; required of a
+        // table that makes segments with a window.
+        zero_chunk_ptr zeros{};
     };
 
     [[nodiscard]] static runtime::result<std::unique_ptr<segment_table>>
@@ -586,31 +588,10 @@ public:
             return runtime::failure(valid.error());
         if (given.devices.size() > maximum_local_devices)
             return runtime::failure(detail::path_error(errc::invalid_argument));
-        // Segments that left the append owner are remembered for as many
-        // as the table opens: see quieted().
-        const auto recent = std::size_t{config.maximum_writable}
-                            + config.maximum_open_sealed;
-        const auto capacity = recent + config.maximum_writable
-                              + config.maximum_prepared
-                              + config.maximum_deleting;
-        const auto instance = given.writing.allocation_charge(
-          byte_count{sizeof(segment_table)});
-        const auto slots = given.writing.allocation_charge(
-          byte_count{capacity * sizeof(std::unique_ptr<owner>)});
-        const auto each = given.writing.allocation_charge(
-          byte_count{sizeof(owner)});
-        const auto marks = chunked_allocation_charge(
-          given.writing, recent, sizeof(std::optional<quiet_mark>));
-        const auto grants = given.writing.allocation_charge(
-          byte_count{config.maximum_seals * sizeof(segment_seal_grants)});
-        const auto unpassed = unpassed_restart_marks::charge(
-          given.writing, config.restart_marks());
-        if (!instance) return runtime::failure(instance.error());
-        if (!slots) return runtime::failure(slots.error());
-        if (!each) return runtime::failure(each.error());
-        if (!marks) return runtime::failure(marks.error());
-        if (!grants) return runtime::failure(grants.error());
-        if (!unpassed) return runtime::failure(unpassed.error());
+        const auto recent = recent_owners(config);
+        const auto capacity = owner_capacity(config);
+        const auto owned = owned_charge(given.writing, given.reading, config);
+        if (!owned) return runtime::failure(owned.error());
         // Every data device's latch, made with the table: a removal step
         // that fails its device always finds it to keep the failure in.
         for (const auto& spec : given.devices)
@@ -620,11 +601,10 @@ public:
                     spec.owner.device());
                   !latch)
                     return runtime::failure(latch.error());
-        auto held = given.writing.try_reserve(
-          byte_count{
-            instance->value() + slots->value() + capacity * each->value()
-            + marks->value() + grants->value() + unpassed->value()});
+        auto held = given.writing.try_reserve(owned->writing);
         if (!held) return runtime::failure(held.error());
+        auto companions = given.reading.try_reserve(owned->reading);
+        if (!companions) return runtime::failure(companions.error());
         try {
             // Before the table exists: nothing unjoined is left behind.
             std::vector<std::unique_ptr<owner>> owners;
@@ -646,6 +626,7 @@ public:
               given,
               config,
               std::move(*held),
+              std::move(*companions),
               std::move(owners),
               std::move(quiet),
               std::move(sealing),
@@ -657,11 +638,97 @@ public:
     }
     segment_table(const segment_table&) = delete;
     segment_table& operator=(const segment_table&) = delete;
+    // What each owner the table may hold costs it, reserved when it is
+    // made: the owner, and the two root lists of the sealed expectation it
+    // may keep, of at most four roots each.
     [[nodiscard]] static runtime::result<byte_count>
     owner_charge(const workload_budget& budget) noexcept {
-        return budget.allocation_charge(
-          byte_count{sizeof(owner) + sizeof(std::unique_ptr<owner>)});
+        byte_count total{};
+        for (const auto request :
+             {sizeof(owner),
+              maximum_publication_roots * sizeof(local_bundle_context),
+              maximum_publication_roots * sizeof(local_root_reference)}) {
+            const auto charge = budget.allocation_charge(byte_count{request});
+            if (!charge) return runtime::failure(charge.error());
+            total = byte_count{total.value() + charge->value()};
+        }
+        return total;
     }
+    // What make() reserves: of `writing`, the table, an owner for each
+    // segment it may hold, its quiet and restart marks and every seal
+    // slot's grants; of `reading`, a run feed and a sealed index for each
+    // owner that may hold one (recent_owners()).
+    struct table_charge final {
+        byte_count writing, reading;
+    };
+    // What the table's marks of sealed segments a start would still look for
+    // take of `writing`: within the reservation table_charge::writing counts,
+    // and the only part of it the restart catalog sizes.
+    [[nodiscard]] static runtime::result<byte_count> marks_charge(
+      const workload_budget& writing, const segment_table_config& config) {
+        return unpassed_restart_marks::charge(writing, config.restart_marks());
+    }
+    [[nodiscard]] static runtime::result<table_charge> charge(
+      const workload_budget& writing,
+      const workload_budget& reading,
+      const segment_table_config& config) {
+        if (auto valid = config.validate(); !valid)
+            return runtime::failure(valid.error());
+        const auto owned = owned_charge(writing, reading, config);
+        if (!owned) return runtime::failure(owned.error());
+        const auto held = writing.reservation_charge(owned->writing);
+        const auto companions = reservation_cost(reading, owned->reading);
+        const auto grants = segment_seal_grants::charge(
+          writing, config.metadata);
+        if (!held) return runtime::failure(held.error());
+        if (!companions) return runtime::failure(companions.error());
+        if (!grants) return runtime::failure(grants.error());
+        return table_charge{
+          byte_count{
+            held->value() + config.maximum_seals * grants->bytes.value()},
+          *companions};
+    }
+    // The most the table's reads hold of `reading` at once beside that, with a
+    // cache of `load_slots` and `streams` consume streams:
+    // - each sealed segment kept open: its generation with its roots, the pin
+    //   the table keeps of it, and the two roots its index may have open;
+    // - in each load slot the largest of what runs in one: a run's check; an
+    //   index or retry page's read under a pin of its root; an index root's
+    //   opening; or a sealed segment's, for its first reader or for a removal
+    //   that proves it and keeps nothing open;
+    // - in each seal slot the opening of the segment it sealed, for readers
+    //   that came before the seal;
+    // - for each stream the pins of its session and of its fetch, of a
+    //   generation and of a root.
+    [[nodiscard]] static runtime::result<workload_charge> reads_charge(
+      const workload_budget& reading,
+      const segment_table_config& config,
+      std::uint32_t load_slots,
+      std::uint32_t streams) {
+        const auto generation = local_sealed_generation_charge(
+          reading, index_type::maximum_root_pages);
+        const auto root = local_root_charge(
+          reading, local_root_kind::index, index_type::maximum_root_pages);
+        const auto pin = reservation_units(reading, local_pin_bytes);
+        const auto run = segment_runs::load_charge(reading, config.runs);
+        const auto page = local_root_page_charge(reading, config.metadata);
+        const auto root_opening = local_root_opening_charge(
+          reading, config.metadata);
+        const auto opening = local_generation_opening_charge(
+          reading, config.metadata);
+        for (const auto* part :
+             {&generation, &root, &pin, &run, &page, &root_opening, &opening})
+            if (!*part) return runtime::failure(part->error());
+        const auto kept = *generation + *pin + 2 * *root;
+        const auto loading = either(
+          {*run, *pin + *page, *root_opening, *generation + *pin + *opening});
+        return config.maximum_open_sealed * kept + load_slots * loading
+               + config.maximum_seals * *opening
+               + std::uint64_t{stream_pins} * streams * *pin;
+    }
+    // The pins one consume stream may hold at once: its session's and its
+    // fetch's, each of a generation and of a root.
+    static constexpr std::uint32_t stream_pins = 4;
     ~segment_table() {
         assert_current();
         KWAQUE_INVARIANT(
@@ -950,18 +1017,98 @@ public:
         for (const auto& held : owners_) {
             const auto pool = placement_->pool(held->device->owner.device());
             if (!pool) continue;
-            const auto more = held->writer
-                                  && held->life != segment_life::creating
-                                ? held->writer->owed()
-                              : held->life == segment_life::creating
+            // One being created, prepared or activated owes what it took of the
+            // share: its files are not all there yet.
+            const auto more = held->making
+                                  || held->life == segment_life::creating
                                 ? held->bound
-                                : byte_count{};
+                              : held->writer ? held->writer->owed()
+                                             : byte_count{};
             if (const auto sum = pools[*pool].checked_add(more))
                 pools[*pool] = *sum;
         }
         return pools;
     }
 
+    // Whether a segment of `config` is promised its space a step at a time:
+    // it has a creation window and extends it.
+    [[nodiscard]] static bool
+    steps(const segment_writer_config& config) noexcept {
+        return config.preallocation_bytes.value() != 0
+               && config.preallocation_extension_bytes.value() != 0;
+    }
+    // Chooses a new segment's device and its first promise there: its header
+    // and one creation window, cut by the device's share (device_table::
+    // step()), with the seal's bytes for that extent; its whole bound when it
+    // takes no steps. Waits, at most one sampler pass, while the shard's
+    // window has no room for it. Sets the writer's grant and creation window
+    // to match, and answers the promise.
+    // Nothing is taken here: its caller reads the share and the window again
+    // with no wait before it takes them as the owner is made.
+    seastar::future<runtime::result<byte_count>> grant(
+      const local_segment_descriptor& descriptor,
+      segment_writer_config& config,
+      std::optional<device_store_id> named,
+      seastar::abort_source* abort) {
+        using output = runtime::result<byte_count>;
+        const bool stepped = steps(config);
+        // A first step of `window`: its extent, and what it promises.
+        struct opening final {
+            byte_count window, extent, promise;
+        };
+        const auto of = [&descriptor, &config](
+                          byte_count window) -> runtime::result<opening> {
+            const auto extent = writer_type::first_extent(
+              descriptor, config, window);
+            if (!extent) return runtime::failure(extent.error());
+            const auto promised = writer_type::promise(
+              descriptor, config, *extent);
+            if (!promised) return runtime::failure(promised.error());
+            return opening{window, *extent, *promised};
+        };
+        // A device is eligible when its share covers the least first step,
+        // which is then cut for it; or the whole bound, with no steps.
+        opening least;
+        if (stepped) {
+            auto first = of(writer_type::minimum_step(descriptor, config));
+            if (!first) co_return output{runtime::failure(first.error())};
+            least = *first;
+        } else {
+            auto whole = writer_type::disk_bound(descriptor, config);
+            if (!whole) co_return output{runtime::failure(whole.error())};
+            least.promise = *whole;
+        }
+        for (;;) {
+            const auto chosen = placement_->choose(
+              least.promise, Clock::now(), named);
+            if (!chosen) co_return output{runtime::failure(chosen.error())};
+            auto first = least;
+            if (stepped) {
+                const auto cut = of(placement_->step(
+                  *chosen, config.preallocation_bytes, least.window));
+                if (!cut) co_return output{runtime::failure(cut.error())};
+                // A share that holds its cut step but not that step's seal
+                // holds the least one.
+                if (cut->promise <= placement_->share(*chosen)) first = *cut;
+            }
+            if (placement_->fits_window(*chosen, first.promise)) {
+                config.space = segment_space_grant{
+                  stepped ? placement_ : nullptr, *chosen, first.extent};
+                if (stepped) {
+                    const auto unit = descriptor.alignment.bytes().value();
+                    config.preallocation_bytes = byte_count{
+                      (first.window.value() + unit - 1) / unit * unit};
+                }
+                co_return output{first.promise};
+            }
+            runtime::waiter<void> waiting;
+            if (
+              auto ended = co_await placement_->await_window(waiting, abort);
+              !ended)
+                co_return output{runtime::failure(ended.error())};
+            if (closing_) co_return output{failed(errc::closed)};
+        }
+    }
     // Takes in a segment a restart found unsealed: appended to no more, holding
     // nothing open. It counts among the recovering, not the writable; with no
     // place free it is kept and taken in, in order, ahead of waiting creations.
@@ -1034,8 +1181,10 @@ public:
           recovered_end(*found), found->recovered_end, found->recovered_times};
     }
     // A data device the start set aside: nothing is placed on it, and sessions,
-    // lookups and seals of segments taken in there stop unavailable. Told
-    // before the first segment is taken in or created.
+    // lookups and seals of segments taken in there stop unavailable, as do
+    // removals there when it is not there (is_gone()); one that failed keeps
+    // its latched failure. Told before the first segment is taken in or
+    // created.
     void set_aside(
       device_store_id device, const runtime::operation_error& why) noexcept {
         assert_current();
@@ -1095,7 +1244,9 @@ public:
 
     // Creates and attaches a segment from a whole descriptor; already_exists
     // for a known context. Waits, in arrival order, while creation, recovering
-    // or writable places are full; `abort` ends a wait with nothing made. A
+    // or writable places are full; `abort` ends a wait with nothing made. Its
+    // files made, it waits for its slot of the append owner while the segment
+    // that held it last is still leaving it; `abort` ends that wait too. A
     // creation that fails after making files leaves a failed owner. It seals
     // nothing: a successor may be appended to while its predecessor still is.
     [[nodiscard]] seastar::future<runtime::result<local_append_target>> create(
@@ -1141,25 +1292,42 @@ public:
         if (closing_) co_return output{failed(errc::closed)};
         if (find(context)) co_return output{failed(errc::already_exists)};
         // Its device: the one its caller named, or the one the device
-        // table chooses, where its whole bound fits the shard's share.
+        // table chooses, where its first promise fits the shard's share.
         byte_count bound;
         if (placement_) {
-            const auto whole = writer_type::disk_bound(
-              request.descriptor, request.writer);
-            if (!whole) co_return output{runtime::failure(whole.error())};
-            bound = *whole;
-            const auto chosen = placement_->choose(
-              bound, Clock::now(), request.device);
-            if (!chosen) co_return output{runtime::failure(chosen.error())};
-            request.device = *chosen;
+            const auto window = request.writer.preallocation_bytes;
+            for (;;) {
+                request.writer.preallocation_bytes = window;
+                auto granted = co_await grant(
+                  request.descriptor, request.writer, request.device, abort);
+                if (!granted)
+                    co_return output{runtime::failure(granted.error())};
+                if (closing_) co_return output{failed(errc::closed)};
+                if (find(context))
+                    co_return output{failed(errc::already_exists)};
+                bound = *granted;
+                // From here to the owner nothing waits: the share and the
+                // window are read again as they are now, so no creation or
+                // step between them promises the same bytes, and the bound
+                // is placed as the owner that owes it is made. Short of it,
+                // another took some meanwhile: the step is cut again.
+                const auto chosen = request.writer.space.device;
+                if (
+                  placement_->offers(chosen, bound, Clock::now())
+                  && placement_->fits_window(chosen, bound)) {
+                    request.device = chosen;
+                    break;
+                }
+            }
         }
         if (!request.device) co_return output{failed(errc::invalid_argument)};
         const auto* device = store(*request.device);
         if (!device) co_return output{failed(errc::wrong_context)};
+        if (!written_whole(request.descriptor, *device))
+            co_return output{failed(errc::invalid_argument)};
         auto* made = insert(context, *device, segment_life::creating);
         if (!made) co_return output{failed(errc::resource_exhausted)};
         if (placement_) {
-            // Taken from the share at once: the next creation sees it.
             placement_->placed(*request.device, bound);
             made->bound = bound;
             made->placed = true;
@@ -1173,7 +1341,8 @@ public:
         taking.reset();
         settle(*made);
         try {
-            created = co_await create_owned(*made, std::move(request), work);
+            created = co_await create_owned(
+              *made, std::move(request), work, abort);
         } catch (...) {
             created = runtime::failure(detail::answer_thrown(made->failure));
         }
@@ -1188,9 +1357,14 @@ public:
               cause != device_failure::none)
                 created = runtime::failure(device_failure_error(cause));
         if (made->writer && placement_)
+            // What a spare held of its extent was space taken before; its
+            // seal's bytes were not.
             placement_->given(
               made->device->owner.device(),
-              std::min(made->bound, made->writer->spare_bytes()));
+              std::min(
+                {made->bound,
+                 made->writer->granted_extent(),
+                 made->writer->spare_bytes()}));
         if (created) {
             made->life = segment_life::writable;
             settle(*made);
@@ -1257,40 +1431,62 @@ public:
         }
         if (closing_) co_return failed(errc::closed);
         if (find(context)) co_return failed(errc::already_exists);
-        // Its files take their window and the unit its header begins.
-        const auto unit = request.descriptor.alignment.bytes().value();
-        const auto limit = request.descriptor.maximum_data_bytes.value() / unit
-                           * unit;
-        const auto window = std::min(
-                              request.writer.preallocation_bytes.value(), limit)
-                            / unit * unit;
-        const byte_count files{std::min(limit, unit + window)};
+        // Its files take their header and their window.
+        const auto whole_files = writer_type::first_extent(
+          request.descriptor,
+          request.writer,
+          request.writer.preallocation_bytes);
+        if (!whole_files) co_return runtime::failure(whole_files.error());
         // A spare as large as the files, on a device with no room left,
         // covers them: they need no new space.
-        byte_count taken = files;
+        byte_count taken = *whole_files;
         if (placement_) {
-            const auto whole = writer_type::disk_bound(
-              request.descriptor, request.writer);
-            if (!whole) co_return runtime::failure(whole.error());
-            auto chosen = placement_->choose(
-              *whole, Clock::now(), request.device);
-            if (!chosen && chosen.error().code() == errc::resource_exhausted)
+            const auto configured = request.writer.preallocation_bytes;
+            for (;;) {
+                request.writer.preallocation_bytes = configured;
+                auto granted = co_await grant(
+                  request.descriptor, request.writer, request.device, abort);
                 if (
-                  const auto covered = covering_spare(files, request.device)) {
-                    chosen = *covered;
-                    taken = {};
+                  !granted
+                  && granted.error().code() == errc::resource_exhausted)
+                    if (
+                      const auto covered = covering_spare(
+                        *whole_files, request.device)) {
+                        request.writer.preallocation_bytes = configured;
+                        request.writer.space = {};
+                        request.device = *covered;
+                        taken = {};
+                        break;
+                    }
+                if (!granted) co_return runtime::failure(granted.error());
+                if (closing_) co_return failed(errc::closed);
+                if (find(context)) co_return failed(errc::already_exists);
+                taken = steps(request.writer) ? request.writer.space.granted
+                                              : *whole_files;
+                // As a creation: read again with nothing waiting until the
+                // files are taken as the owner is made.
+                const auto chosen = request.writer.space.device;
+                if (
+                  placement_->offers(chosen, *granted, Clock::now())
+                  && placement_->fits_window(chosen, taken)) {
+                    request.device = chosen;
+                    break;
                 }
-            if (!chosen) co_return runtime::failure(chosen.error());
-            request.device = *chosen;
+            }
         }
+        if (closing_) co_return failed(errc::closed);
+        if (find(context)) co_return failed(errc::already_exists);
         if (!request.device) co_return failed(errc::invalid_argument);
         const auto* device = store(*request.device);
         if (!device) co_return failed(errc::wrong_context);
+        if (!written_whole(request.descriptor, *device))
+            co_return failed(errc::invalid_argument);
         auto* made = insert(context, *device, segment_life::prepared);
         if (!made) co_return failed(errc::resource_exhausted);
-        if (placement_) placement_->taken(*request.device, taken);
+        if (placement_ && taken.value() != 0)
+            placement_->taken(*request.device, taken);
         made->making = true;
-        made->prepared_bytes = files;
+        made->bound = taken;
         made->held.creation = std::move(*creation);
         made->held.prepared = std::move(*prepared_place);
         taking.reset();
@@ -1306,7 +1502,9 @@ public:
             prepared = runtime::failure(detail::answer_thrown(made->failure));
             touched = true;
         }
+        // Its files hold what it took, or it makes none: it owes nothing now.
         made->making = false;
+        made->bound = {};
         settle(*made);
         inside.reset();
         if (prepared) {
@@ -1334,8 +1532,9 @@ public:
     }
     // Activates a prepared segment at `activation`'s origin, writing nothing,
     // and attaches it as a creation is; not_found or closed when not prepared.
-    // Waits for recovering and writable places. A refusal or a failure not of
-    // its device leaves it prepared.
+    // Waits for recovering and writable places, and for its slot as a
+    // creation does. A refusal or a failure not of its device leaves it
+    // prepared.
     [[nodiscard]] seastar::future<runtime::result<local_append_target>>
     activate(
       segment_context context,
@@ -1376,19 +1575,33 @@ public:
         found = find(context);
         if (!found) co_return output{failed(errc::not_found)};
         if (!activatable()) co_return output{failed(errc::closed)};
-        // What its files took is placed already: the rest of its bound must
-        // fit now.
+        // What its files took is placed already: the rest of its first
+        // promise must fit now, within the shard's window.
         byte_count rest;
         if (placement_) {
-            const auto whole = writer_type::disk_bound(
-              *found->descriptor, found->config);
-            if (!whole) co_return output{runtime::failure(whole.error())};
-            rest = whole->checked_sub(found->prepared_bytes)
-                     .value_or(byte_count{});
-            const auto chosen = placement_->choose(
-              rest, Clock::now(), found->device->owner.device());
-            if (!chosen) co_return output{runtime::failure(chosen.error())};
-            placement_->placed(*chosen, rest);
+            const auto device = found->device->owner.device();
+            for (;;) {
+                auto promised = activation_promise(*found);
+                if (!promised)
+                    co_return output{runtime::failure(promised.error())};
+                rest = promised->checked_sub(found->prepared_bytes)
+                         .value_or(byte_count{});
+                const auto chosen = placement_->choose(
+                  rest, Clock::now(), device);
+                if (!chosen) co_return output{runtime::failure(chosen.error())};
+                if (placement_->fits_window(device, rest)) break;
+                runtime::waiter<void> waiting;
+                if (
+                  auto ended = co_await placement_->await_window(
+                    waiting, abort);
+                  !ended)
+                    co_return output{runtime::failure(ended.error())};
+                if (closing_) co_return output{failed(errc::closed)};
+                found = find(context);
+                if (!found) co_return output{failed(errc::not_found)};
+                if (!activatable()) co_return output{failed(errc::closed)};
+            }
+            placement_->placed(device, rest);
             found->bound = rest;
             found->placed = true;
         }
@@ -1400,7 +1613,8 @@ public:
         std::optional<stay> inside{std::in_place, *this, *found};
         runtime::result<void> activated = failed(errc::resource_exhausted);
         try {
-            activated = co_await activate_owned(*found, activation, work);
+            activated = co_await activate_owned(
+              *found, activation, work, abort);
         } catch (...) {
             activated = runtime::failure(detail::answer_thrown(found->failure));
         }
@@ -1692,6 +1906,19 @@ public:
         check_places();
         tell_places();
     }
+    // The prepared and removal places a start's rows seeded under `mark`
+    // hold until a checkpoint passes it (seed_restart_marks()).
+    struct owed_places final {
+        std::uint32_t prepared{0}, removals{0};
+    };
+    [[nodiscard]] owed_places
+    owed_under(const restart_mark& mark) const noexcept {
+        assert_current();
+        for (const auto& owed : owed_)
+            if (owed && owed->mark == mark)
+                return {owed->prepared, owed->deleting};
+        return {};
+    }
     // A start's catalog besides its sealed segments.
     struct restart_listing final {
         std::uint32_t unsealed{0}, prepared{0}, removing{0};
@@ -1955,8 +2182,16 @@ public:
         co_return co_await std::move(joined);
     }
 
-    // Refuses everything new, joins every attempt and closes every owner. One
-    // that could not close an owner leaves the table open, and may be retried.
+    // The most owners a close closes at once. Each writable one writes its
+    // open run's footer, so a close of many waits on as many writes, which
+    // the devices serve together; the bound keeps what they hold at once,
+    // and what the reactor runs at once, to this many closes.
+    static constexpr std::uint32_t parallel_closes = 128;
+
+    // Refuses everything new, joins every attempt and closes every owner, at
+    // most parallel_closes at once. An owner that could not close (one the
+    // append owner still holds) stays, failed, while the rest close: the
+    // table is then left open, and the close may be retried.
     [[nodiscard]] seastar::future<runtime::result<void>> close() {
         assert_current();
         if (closed_) co_return runtime::result<void>{};
@@ -1969,17 +2204,7 @@ public:
                 runtime::operation_error{
                   errc::closed, runtime::operation_kind::runtime})));
         runtime::first_failure kept;
-        while (!owners_.empty()) {
-            const auto before = owners_.size();
-            const auto context = owners_.back()->context;
-            try {
-                kept.observe(co_await close_segment(context));
-            } catch (...) {
-                kept.observe(std::current_exception());
-            }
-            // An owner that could not go ends the attempt: the rest stay.
-            if (owners_.size() == before && find(context)) break;
-        }
+        co_await close_owners(kept);
         if (owners_.empty()) {
             // With the owners gone no checkpoint passes a mark, so every place
             // is free and every waiting caller is told.
@@ -2030,6 +2255,63 @@ public:
 
 private:
     friend class segment_table_test_access;
+
+    // Begins each owner's close, the last in canonical order first, with at
+    // most parallel_closes running, and returns once every one begun has
+    // ended; what each ends with is kept. Each owner is begun once: one that
+    // stays is not begun again by this call. A close whose frame or
+    // continuation cannot be made begins no more, and the owners not begun
+    // stay. Allocates each close's frame and continuation and nothing else:
+    // no list of the owners.
+    seastar::future<> close_owners(runtime::first_failure& kept) {
+        struct running_closes final {
+            runtime::first_failure* kept;
+            std::uint32_t running{0};
+            std::optional<seastar::promise<>> freed;
+
+            void ended(seastar::future<runtime::result<void>> closed) noexcept {
+                try {
+                    kept->observe(closed.get());
+                } catch (...) {
+                    kept->observe(std::current_exception());
+                }
+                --running;
+                if (freed) {
+                    freed->set_value();
+                    freed.reset();
+                }
+            }
+        };
+        running_closes closes{&kept};
+        std::optional<segment_context> below;
+        for (;;) {
+            if (closes.running == parallel_closes) {
+                closes.freed.emplace();
+                co_await closes.freed->get_future();
+                continue;
+            }
+            const auto at = below ? position(*below) : owners_.end();
+            if (at == owners_.begin()) break;
+            const auto context = (*std::prev(at))->context;
+            below = context;
+            ++closes.running;
+            try {
+                static_cast<void>(close_segment(context).then_wrapped(
+                  [&closes](
+                    seastar::future<runtime::result<void>> closed) noexcept {
+                      closes.ended(std::move(closed));
+                  }));
+            } catch (...) {
+                --closes.running;
+                kept.observe(std::current_exception());
+                break;
+            }
+        }
+        while (closes.running != 0) {
+            closes.freed.emplace();
+            co_await closes.freed->get_future();
+        }
+    }
     // Callers that wait on one owner's state, or for a place among the
     // sealed: each a node in its caller's frame.
     using waiter_list = boost::intrusive::
@@ -2155,12 +2437,13 @@ private:
         segment_roll_reasons told, untold;
         boost::intrusive::list_member_hook<> telling;
         lifetime_entry lifetime;
-        // Its device-table count: the whole bound, or what its prepared files
-        // left.
+        // What it took of its device's share for what its files do not hold
+        // yet: its first promise, what its prepared files left of it, or,
+        // while they are made, what they take.
         byte_count bound;
         bool placed{false};
-        // A prepared segment's descriptor and config; `making`: files being
-        // made.
+        // A prepared segment's descriptor and config, and what its files take
+        // on its device; `making`: files being made.
         std::optional<local_segment_descriptor> descriptor;
         segment_writer_config config;
         byte_count prepared_bytes;
@@ -2196,6 +2479,25 @@ private:
         std::optional<seastar::shared_promise<segment_removal>> removing;
         bool drained{false}, resolved{false}, brought{false};
     };
+    // A prepared segment's first promise: the extent its files were made to,
+    // and the seal's bytes for it; its whole bound when it takes no steps.
+    // Sets its writer's grant to match.
+    runtime::result<byte_count> activation_promise(owner& found) {
+        auto& config = found.config;
+        const auto& descriptor = *found.descriptor;
+        if (!steps(config)) {
+            config.space = {};
+            return writer_type::disk_bound(descriptor, config);
+        }
+        auto first = writer_type::first_extent(
+          descriptor, config, config.preallocation_bytes);
+        if (!first) return runtime::failure(first.error());
+        const auto extent = std::max(*first, found.prepared_bytes);
+        config.space = segment_space_grant{
+          placement_, found.device->owner.device(), extent};
+        return writer_type::promise(descriptor, config, extent);
+    }
+
     // A segment that left the append owner, and where the WAL ended then.
     struct quiet_mark final {
         segment_context segment;
@@ -2301,7 +2603,8 @@ private:
     // none; then a place among those being removed; a creation; a prepared
     // place; a place among what a restart would take in; a writable place;
     // a seal slot; an owner's turn; a held cutoff, which waits only for a
-    // checkpoint's head replacement; a removal's turn.
+    // checkpoint's head replacement; a removal's turn; one of the cache's load
+    // slots, whose holders wait for nothing of the table.
     enum class rank : std::uint8_t {
         state,
         room,
@@ -2315,6 +2618,7 @@ private:
         turn,
         hold,
         removal_turn,
+        load_slot,
     };
     // One caller's waits, checked against that order where debug
     // assertions are built: each later than what it holds. Waits on an
@@ -2337,17 +2641,66 @@ private:
         std::optional<rank> last_;
     };
 
+    // Segments that left the append owner are remembered for as many as
+    // the table opens (see quieted()); each of them may hold a run feed and
+    // a sealed index.
+    [[nodiscard]] static std::size_t
+    recent_owners(const segment_table_config& config) noexcept {
+        return std::size_t{config.maximum_writable}
+               + config.maximum_open_sealed;
+    }
+    [[nodiscard]] static std::size_t
+    owner_capacity(const segment_table_config& config) noexcept {
+        return recent_owners(config) + config.maximum_writable
+               + config.maximum_prepared + config.maximum_deleting;
+    }
+    // What make() charges of each budget, before the reservations' own
+    // state; the seal slots' grants are reserved apart.
+    [[nodiscard]] static runtime::result<table_charge> owned_charge(
+      const workload_budget& writing,
+      const workload_budget& reading,
+      const segment_table_config& config) {
+        const auto recent = recent_owners(config);
+        const auto capacity = owner_capacity(config);
+        const auto instance = writing.allocation_charge(
+          byte_count{sizeof(segment_table)});
+        const auto slots = writing.allocation_charge(
+          byte_count{capacity * sizeof(std::unique_ptr<owner>)});
+        const auto each = owner_charge(writing);
+        const auto marks = chunked_allocation_charge(
+          writing, recent, sizeof(std::optional<quiet_mark>));
+        const auto grants = writing.allocation_charge(
+          byte_count{config.maximum_seals * sizeof(segment_seal_grants)});
+        const auto unpassed = marks_charge(writing, config);
+        const auto runs = segment_runs::object_charge(reading);
+        const auto index = index_type::object_charge(reading);
+        if (!instance) return runtime::failure(instance.error());
+        if (!slots) return runtime::failure(slots.error());
+        if (!each) return runtime::failure(each.error());
+        if (!marks) return runtime::failure(marks.error());
+        if (!grants) return runtime::failure(grants.error());
+        if (!unpassed) return runtime::failure(unpassed.error());
+        if (!runs) return runtime::failure(runs.error());
+        if (!index) return runtime::failure(index.error());
+        return table_charge{
+          byte_count{
+            instance->value() + slots->value() + capacity * each->value()
+            + marks->value() + grants->value() + unpassed->value()},
+          byte_count{recent * (runs->value() + index->value())}};
+    }
     // Not noexcept: the task scope, made last, allocates. If it cannot,
     // nothing made before it needs closing and make() answers the failure.
     segment_table(
       providers given,
       segment_table_config config,
       workload_reservation held,
+      workload_reservation companions,
       std::vector<std::unique_ptr<owner>> owners,
       seastar::chunked_vector<std::optional<quiet_mark>> quiet,
       std::vector<segment_seal_grants> sealing,
       unpassed_restart_marks marks)
       : held_(std::move(held))
+      , companions_(std::move(companions))
       , files_(given.files)
       , ownership_(given.ownership)
       , devices_(given.devices)
@@ -2356,6 +2709,7 @@ private:
       , checkpoint_(given.checkpoint)
       , control_(given.control)
       , decisions_(given.decisions)
+      , zeros_(std::move(given.zeros))
       , ids_(given.ids)
       , cache_(given.cache)
       , residency_(given.residency)
@@ -2431,10 +2785,13 @@ private:
           }));
     }
     // What each bound counts, from an owner's state; settle() gives back the
-    // rest. Writable: being created, or a writer open that has not failed.
+    // rest. Writable: being created, a writer open that has not failed, or,
+    // whatever its life, a slot of the append owner still attached: the
+    // append owner has a slot for each writable place.
     [[nodiscard]] static bool counts_writable(const owner& of) noexcept {
         return of.life == segment_life::creating
-               || (of.writer && of.life != segment_life::failed && !of.discarding);
+               || (of.writer && of.life != segment_life::failed && !of.discarding)
+               || of.target;
     }
     // Recovering: created, written or sealed, found unsealed, or failed and not
     // published sealed. A seal that lent its row counts as sealed; one sealed
@@ -2507,9 +2864,9 @@ private:
         count_unsealed(told);
         return kept && unsealed_.over();
     }
-    // Every life change and writer reset passes here: places the state no
-    // longer counts in go back, granting waiters, and state waiters are told.
-    // It never takes a place.
+    // Every life change, writer reset and detach passes here: places the state
+    // no longer counts in go back, granting waiters, and state waiters are
+    // told. It never takes a place.
     void settle(owner& of) noexcept {
         count_unsealed(of);
         if (!counts_writable(of)) of.held.writable.return_all();
@@ -2861,12 +3218,14 @@ private:
         return latch;
     }
     // A writer made here shares the latch of its device with the WAL
-    // writer and every other writer there, from before its first write.
+    // writer and every other writer there, from before its first write, and
+    // the shard's zeros with them all.
     runtime::result<void>
-    share_latch(segment_writer_config& config, const local_device_spec& on) {
+    lend(segment_writer_config& config, const local_device_spec& on) {
         auto latch = latch_for(on);
         if (!latch) return runtime::failure(latch.error());
         config.device_latch = std::move(*latch);
+        config.zeros = zeros_;
         return {};
     }
     // A removal step's outcome, kept in its device's latch (latched()).
@@ -2889,7 +3248,7 @@ private:
         const auto reserved = co_await ids_.allocate_object(work);
         if (!reserved) co_return runtime::failure(reserved.error());
         request.writer.retry_object = *reserved;
-        if (auto shared = share_latch(request.writer, *made.device); !shared)
+        if (auto shared = lend(request.writer, *made.device); !shared)
             co_return runtime::failure(shared.error());
         made.descriptor = request.descriptor;
         made.config = request.writer;
@@ -2914,6 +3273,14 @@ private:
             co_return runtime::failure(closed.error());
         co_return prepared_files{*files, spare};
     }
+    // Whether a new segment's writes are whole units of its device: below the
+    // device's segment alignment they would share its blocks, or leave direct
+    // I/O.
+    [[nodiscard]] static bool written_whole(
+      const local_segment_descriptor& descriptor,
+      const local_device_spec& on) noexcept {
+        return descriptor.alignment.bytes() >= on.segment_alignment.bytes();
+    }
     // A data device with no room left whose oldest spare is at least
     // `bytes`, among those `named` allows.
     [[nodiscard]] std::optional<device_store_id> covering_spare(
@@ -2932,7 +3299,8 @@ private:
     seastar::future<runtime::result<void>> activate_owned(
       owner& made,
       const segment_activation& activation,
-      codec::cooperative_work& work) {
+      codec::cooperative_work& work,
+      seastar::abort_source* abort) {
         if (!made.config.retry_object) {
             const auto reserved = co_await ids_.allocate_object(work);
             if (!reserved) co_return runtime::failure(reserved.error());
@@ -2952,7 +3320,7 @@ private:
         } catch (const std::bad_alloc&) {
             co_return failed(errc::resource_exhausted);
         }
-        if (auto shared = share_latch(made.config, *made.device); !shared)
+        if (auto shared = lend(made.config, *made.device); !shared)
             co_return shared;
         auto writer = writer_type::make_new(
           files_,
@@ -2967,14 +3335,18 @@ private:
         if (!writer) co_return runtime::failure(writer.error());
         made.writer = std::move(*writer);
         co_return co_await attach_owned(
-          made, activation.readers, [&made, &work] {
-              return made.writer->activate_prepared(work);
-          });
+          made,
+          activation.readers,
+          [&made, &work] { return made.writer->activate_prepared(work); },
+          abort);
     }
     // What follows a writer's making for a creation and an activation.
     template<typename Open>
-    seastar::future<runtime::result<void>>
-    attach_owned(owner& made, std::uint32_t readers, Open open) {
+    seastar::future<runtime::result<void>> attach_owned(
+      owner& made,
+      std::uint32_t readers,
+      Open open,
+      seastar::abort_source* abort) {
         // Before the first group, so that the lifetime's beginning is not
         // missed.
         if (told_) {
@@ -3003,17 +3375,30 @@ private:
             made.runs->observer(*made.feeding));
           !observed)
             co_return observed;
-        const auto target = append_.attach(*made.writer);
+        // Every attached segment holds a writable place, and the append
+        // owner has a slot for each place: this one, holding its place,
+        // finds a slot free, or one still leaving the segment that last
+        // held it, and waits for that one under its caller's abort.
+        auto target = append_.attach(*made.writer);
+        while (!target && target.error().code() == errc::queue_full) {
+            const auto vacant = co_await append_.vacancy(abort);
+            if (!vacant) co_return runtime::failure(vacant.error());
+            if (!*vacant) break;
+            target = append_.attach(*made.writer);
+        }
         if (!target) co_return runtime::failure(target.error());
         made.target = *target;
         co_return runtime::result<void>{};
     }
     seastar::future<runtime::result<void>> create_owned(
-      owner& made, segment_creation request, codec::cooperative_work& work) {
+      owner& made,
+      segment_creation request,
+      codec::cooperative_work& work,
+      seastar::abort_source* abort) {
         const auto reserved = co_await ids_.allocate_object(work);
         if (!reserved) co_return runtime::failure(reserved.error());
         request.writer.retry_object = *reserved;
-        if (auto shared = share_latch(request.writer, *made.device); !shared)
+        if (auto shared = lend(request.writer, *made.device); !shared)
             co_return shared;
         try {
             auto fed = active_sparse_index::make(
@@ -3043,9 +3428,12 @@ private:
         made.writer = std::move(*writer);
         auto* spares = spares_on(*made.device);
         co_return co_await attach_owned(
-          made, request.readers, [&made, &work, spares] {
+          made,
+          request.readers,
+          [&made, &work, spares] {
               return made.writer->create_new(work, spares);
-          });
+          },
+          abort);
     }
 
     // seal_failed() and seal_recovered() share this body; they differ in layout
@@ -3243,7 +3631,7 @@ private:
             co_return output;
         }
         config.retry_object = *reserved;
-        if (auto shared = share_latch(config, *found->device); !shared) {
+        if (auto shared = lend(config, *found->device); !shared) {
             output.failure.observe(shared.error());
             co_return output;
         }
@@ -3941,7 +4329,10 @@ private:
         if (gone()) co_return nullptr;
         codec::cooperative_work work{config_.policy, ended};
         if (!sealed.pin) {
-            if (const auto opened = co_await open_sealed(sealed, work); !opened)
+            order.next(rank::load_slot);
+            if (
+              const auto opened = co_await open_in_slot(sealed, work, &ended);
+              !opened)
                 co_return nullptr;
             settle(sealed);
             if (gone()) co_return nullptr;
@@ -3983,7 +4374,7 @@ private:
         segment_writer_config publishing;
         publishing.metadata = config_.metadata;
         publishing.policy = config_.policy;
-        if (!share_latch(publishing, *sealed.device)) co_return nullptr;
+        if (!lend(publishing, *sealed.device)) co_return nullptr;
         auto opened = co_await writer_type::open_existing(
           files_,
           ownership_,
@@ -4236,6 +4627,19 @@ private:
         co_return made;
     }
 
+    // The same in one of the cache's load slots, whose working set funds the
+    // opening (reads_charge()). A seal's own open takes none: no seal waits on
+    // readers.
+    seastar::future<runtime::result<void>> open_in_slot(
+      owner& sealed,
+      codec::cooperative_work& work,
+      seastar::abort_source* abort) {
+        const auto turn = co_await cache_.take_turn(abort);
+        if (!turn) co_return runtime::failure(turn.error());
+        if (sealed.closing) co_return failed(errc::closed);
+        co_return co_await open_sealed(sealed, work);
+    }
+
     // Its caller is inside `read`, which stays in the table across every
     // wait here.
     seastar::future<runtime::result<segment_reader>> open_owned(
@@ -4330,7 +4734,10 @@ private:
             if (read.closing || read.life != segment_life::sealed)
                 co_return output{failed(errc::closed)};
             if (!read.pin) {
-                if (auto opened = co_await open_sealed(read, work); !opened)
+                order.next(rank::load_slot);
+                if (
+                  auto opened = co_await open_in_slot(read, work, abort);
+                  !opened)
                     co_return output{runtime::failure(opened.error())};
                 adopt_fed(read);
                 // Its caller's word is borne out: a removal that waited
@@ -4556,7 +4963,10 @@ private:
                 seastar::abort_source unused;
                 codec::cooperative_work work{
                   config_.policy, abort != nullptr ? *abort : unused};
-                if (auto opened = co_await open_sealed(read, work); !opened)
+                order.next(rank::load_slot);
+                if (
+                  auto opened = co_await open_in_slot(read, work, abort);
+                  !opened)
                     co_return output{runtime::failure(opened.error())};
                 adopt_fed(read);
                 settle(read);
@@ -4670,10 +5080,14 @@ private:
                     }
                 } else {
                     // Let go without a detach: nothing says where the WAL
-                    // ended for it, nor for any segment after it.
+                    // ended for it, nor for any segment after it. The append
+                    // owner is closing, and attaches nothing more.
                     quiet_lost_ = true;
                 }
-                if (!held) closed.target.reset();
+                if (!held) {
+                    closed.target.reset();
+                    settle(closed);
+                }
             }
         } catch (...) {
             kept.observe(std::current_exception());
@@ -4842,10 +5256,15 @@ private:
     unsynced(const owner& on) noexcept {
         return unsynced_[static_cast<std::size_t>(on.device - devices_.data())];
     }
-    // Whether a removal on `on`'s device may go on and answer from it: not
-    // once a removal's directory sync failed there (unsynced()), nor once
-    // its latch holds a failure of the device (latch_proof()).
+    // Whether a removal on `on`'s device may go on and answer from it: not on
+    // a device the start set aside as not there, which this process holds no
+    // lock on and whose segments wait for a start that has it (unavailable,
+    // as a session there is); not once a removal's directory sync failed
+    // there (unsynced()), nor once its latch holds a failure of the device
+    // (latch_proof()).
     runtime::result<void> removable(const owner& on) {
+        if (gone_[static_cast<std::size_t>(on.device - devices_.data())])
+            return runtime::failure(detail::path_error(errc::unavailable));
         if (const auto& failed = unsynced(on)) return runtime::failure(*failed);
         const auto latch = latch_for(*on.device);
         if (!latch) return runtime::failure(latch.error());
@@ -4904,6 +5323,7 @@ private:
                         failed.durable = gone->boundary;
                         failed.target.reset();
                         failed.quiet = quieted(failed.context);
+                        settle(failed);
                     } else {
                         failed.debt.observe(gone.error());
                     }
@@ -4933,11 +5353,15 @@ private:
                     == std::optional{expected.extent.coverage.bytes().end()};
     }
     // Checks a caller's word about a sealed segment against its device: reads
-    // its publication and root; nothing stays open.
+    // its publication and root in one of the cache's load slots (see
+    // open_in_slot()); nothing stays open.
     seastar::future<runtime::result<void>> prove_sealed(
       const local_device_spec& device,
       const sealed_segment_expectation& expected,
-      codec::cooperative_work& work) {
+      codec::cooperative_work& work,
+      seastar::abort_source* abort) {
+        const auto turn = co_await cache_.take_turn(abort);
+        if (!turn) co_return runtime::failure(turn.error());
         const local_generation_expectation against{
           expected.generation,
           expected.publication,
@@ -5033,7 +5457,8 @@ private:
                 co_return refused;
             }
             if (
-              const auto proved = co_await prove_sealed(*on, *claimed, work);
+              const auto proved = co_await prove_sealed(
+                *on, *claimed, work, caller);
               !proved) {
                 if (proved.error().code() == errc::wrong_context)
                     refused.verdict = authorization_verdict::wrong_identity;
@@ -5384,8 +5809,9 @@ private:
             outcome.failure.observe(why);
             removed.debt.observe(why);
         };
-        // After a failed sync or a latched device failure nothing on the device
-        // proves anything: the next start decides.
+        // On a device that is not there nothing is asked of it, and after a
+        // failed sync or a latched device failure nothing on the device proves
+        // anything: the segment stays deleting, and the next start decides.
         if (const auto refused = removable(removed); !refused) {
             outcome.failure.observe(refused);
             co_return outcome;
@@ -5611,6 +6037,8 @@ private:
     }
 
     workload_reservation held_;
+    // The run feeds and sealed indexes of the recent owners, prepaid.
+    workload_reservation companions_;
     Backend& files_;
     Owner& ownership_;
     std::span<const local_device_spec> devices_;
@@ -5619,6 +6047,7 @@ private:
     checkpoint_type* checkpoint_;
     const local_control_owner<Backend, Owner>* control_;
     recovery_decision_log<Backend, Owner>* decisions_;
+    zero_chunk_ptr zeros_;
     allocator_type& ids_;
     page_cache& cache_;
     sparse_index_residency& residency_;

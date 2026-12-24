@@ -1,8 +1,8 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer_builder.h"
-#include "src/bytes/test_allocation_profile.h"
 #include "src/storage/segment_format.h"
 
 #include <seastar/core/abort_source.hh>
@@ -22,7 +22,7 @@
 #include <string_view>
 
 namespace kwaque::storage::testing {
-using kwaque::bytes::testing::charge;
+using kwaque::bytes::charge;
 inline codec::decode_budget budget() {
     return {byte_count{32_MiB}, byte_count{1_MiB}, charge};
 }
@@ -207,6 +207,31 @@ inline std::string submitted_of(std::string_view assigned) {
       model::assigned_batch_fixed_bytes.value()
         - model::submitted_batch_fixed_bytes.value());
     return frame(std::move(body), 1, 32);
+}
+// `child` with its records in one LZ4 frame, as a producer compresses them: it
+// expands to the records it held, whose semantic digest it keeps.
+inline std::string compressed_child(std::string child) {
+    const auto h = static_cast<std::size_t>(get(child, 10, 2));
+    const auto raw = child.substr(h + 184);
+    LZ4F_preferences_t prefs{};
+    prefs.frameInfo.blockSizeID = LZ4F_max64KB;
+    prefs.frameInfo.blockMode = LZ4F_blockIndependent;
+    prefs.frameInfo.contentChecksumFlag = LZ4F_contentChecksumEnabled;
+    prefs.frameInfo.blockChecksumFlag = LZ4F_blockChecksumEnabled;
+    prefs.frameInfo.contentSize = raw.size();
+    std::string records(LZ4F_compressFrameBound(raw.size(), &prefs), '\0');
+    const auto size = LZ4F_compressFrame(
+      records.data(), records.size(), raw.data(), raw.size(), &prefs);
+    if (LZ4F_isError(size)) throw std::runtime_error(LZ4F_getErrorName(size));
+    records.resize(size);
+    child.resize(h + 184);
+    child += records;
+    put(child, h + 156, 1, 1);
+    put(child, h + 160, records.size(), 4);
+    put(child, h + 164, raw.size(), 4);
+    put(child, 12, child.size() - h, 4);
+    repair(child);
+    return child;
 }
 inline model::producer_stream_binding
 child_binding(std::uint64_t generation = 1, std::uint8_t segment = 0x30) {

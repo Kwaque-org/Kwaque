@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/storage/local_metadata_file.h"
 #include "src/storage/local_root.h"
 #include "src/storage/local_segment.h"
 #include "src/storage/segment_data.h"
@@ -18,6 +19,20 @@ struct local_generation_expectation final {
     // joins.
     std::span<const local_bundle_context> roots;
 };
+// What an open generation keeps until its last pin is gone: itself, with its
+// data file, and the sealed boundary of a segment whose retry summary has
+// `retry_pages` pages. Its roots keep their own (local_root_charge()).
+[[nodiscard]] runtime::result<byte_count> local_generation_kept_bytes(
+  const workload_budget& budget, std::uint32_t retry_pages);
+// What an open sealed generation keeps with the roots its publication names,
+// each at its most pages: its retry summary's, and an index of at most
+// `index_pages`.
+[[nodiscard]] runtime::result<workload_charge> local_sealed_generation_charge(
+  const workload_budget& budget, std::uint32_t index_pages);
+// What opening a generation holds beside what it and its roots keep: one
+// metadata file, its boundary or one root read and decoded at a time.
+[[nodiscard]] runtime::result<workload_charge> local_generation_opening_charge(
+  const workload_budget& budget, const local_store_io_limits& limits);
 namespace detail {
 struct local_generation_state;
 [[nodiscard]] seastar::future<runtime::result<local_boundary_metadata>>
@@ -84,7 +99,8 @@ private:
     seastar::gate::holder holder_;
 };
 
-// Each generation consumes a nonwaiting workload slot/bytes/handles; old and
+// Each generation consumes a nonwaiting workload slot/bytes/handles, no more
+// than it holds once open (local_generation_kept_bytes()); old and
 // new generations therefore share a real finite bound. Replacement first
 // durably publishes the new pointer, then retires old admission. Live-pin
 // drain never proves durable reference discharge or authorizes unlink.
@@ -119,7 +135,7 @@ private:
     local_generation_owner();
     static std::unique_ptr<local_generation_owner> adopt(
       workload_reservation&,
-      local_loaded_metadata&,
+      local_metadata_record&,
       std::optional<runtime::file>&,
       std::optional<local_boundary_metadata>&,
       std::array<std::unique_ptr<local_root_owner>, 4>&,
@@ -148,13 +164,16 @@ local_generation_owner::open(
     if (
       !expected.generation.is_valid()
       || expected.publication.segment != expected.descriptor.segment
-      || expected.publication.roots.size() > 4
+      || expected.publication.roots.size() > maximum_publication_roots
       || expected.roots.size() != expected.publication.roots.size())
         co_return runtime::failure(detail::path_error(errc::invalid_argument));
-    auto held = budget.try_reserve(
-      byte_count{
-        limits.operation_bytes.value() + limits.execution_bytes.value()
-        + 32_KiB});
+    std::uint32_t retry_pages = 0;
+    for (const auto& root : expected.publication.roots)
+        if (root.kind() == local_root_kind::sealed_retry)
+            retry_pages = root.pages().value();
+    const auto kept = local_generation_kept_bytes(budget, retry_pages);
+    if (!kept) co_return runtime::failure(kept.error());
+    auto held = budget.try_reserve(*kept);
     if (!held) co_return runtime::failure(held.error());
     if (auto handles = held->try_acquire_handles(1); !handles)
         co_return runtime::failure(handles.error());
@@ -164,21 +183,25 @@ local_generation_owner::open(
       expected.descriptor.profile);
     if (!header)
         co_return runtime::failure(detail::path_error(errc::invalid_argument));
-    auto segment = co_await load_local_segment(
-      files,
-      ownership,
-      spec,
-      shard,
-      expected.descriptor,
-      *header,
-      budget,
-      limits,
-      work);
-    if (!segment) co_return runtime::failure(segment.error());
+    runtime::file_position data_start;
+    {
+        const auto segment = co_await load_local_segment(
+          files,
+          ownership,
+          spec,
+          shard,
+          expected.descriptor,
+          *header,
+          budget,
+          limits,
+          work);
+        if (!segment) co_return runtime::failure(segment.error());
+        data_start = segment->header.bytes.end();
+    }
     const segment_history_context history{
       expected.descriptor.segment,
       expected.descriptor.alignment,
-      segment->header.bytes.end(),
+      data_start,
       expected.logical_origin,
       expected.descriptor.physical_origin,
       expected.descriptor.profile};
@@ -193,27 +216,37 @@ local_generation_owner::open(
                              spec.shard_owner(shard).value(),
                              expected.generation)
                              .value();
-    auto publication = co_await load_local_metadata_file(
-      files,
-      spec,
-      *path,
-      budget,
-      limits,
-      work,
-      local_metadata_extent::exact_file,
-      [metadata_header, alignment = spec.identity.metadata_alignment, history](
-        auto& input, byte_count, codec::decode_budget memory, auto& work) {
-          return decode_local_metadata(
-            input,
-            {metadata_header, alignment, history.segment, history.alignment},
-            memory,
-            work,
-            {},
-            codec::input_boundary::complete);
-      });
-    if (!publication) co_return runtime::failure(publication.error());
+    // The record alone is kept: what it was read under is given back here.
+    std::optional<local_metadata_record> publication;
+    {
+        auto loaded = co_await load_local_metadata_file(
+          files,
+          spec.root,
+          *path,
+          budget,
+          limits,
+          work,
+          local_metadata_extent::exact_file,
+          [metadata_header,
+           alignment = spec.identity.metadata_alignment,
+           history](
+            auto& input, byte_count, codec::decode_budget memory, auto& work) {
+              return decode_local_metadata(
+                input,
+                {metadata_header,
+                 alignment,
+                 history.segment,
+                 history.alignment},
+                memory,
+                work,
+                {},
+                codec::input_boundary::complete);
+          });
+        if (!loaded) co_return runtime::failure(loaded.error());
+        publication.emplace(std::move(loaded->value));
+    }
     if (
-      std::get<local_object_publication>(publication->value.payload())
+      std::get<local_object_publication>(publication->payload())
       != expected.publication)
         co_return runtime::failure(detail::path_error(errc::wrong_context));
     std::optional<runtime::file> data;
@@ -243,6 +276,12 @@ local_generation_owner::open(
                     break;
                 }
                 data.emplace(std::move(*file));
+                const auto reading = budget.try_reserve(
+                  local_owner_open_bytes(limits));
+                if (!reading) {
+                    failed.observe(reading);
+                    break;
+                }
                 auto decoded = co_await detail::read_local_boundary(
                   *data, history, *expected.publication.boundary, limits, work);
                 if (!decoded) {

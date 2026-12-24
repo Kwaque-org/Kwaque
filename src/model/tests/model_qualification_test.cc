@@ -2,20 +2,17 @@
 #include "src/model/record_scan.h"
 #include "src/model/tests/model_bench_fixture.h"
 #include "src/model/tests/model_bench_reference.h"
+#include "src/runtime/testing/control_progress.h"
 
 #include <seastar/core/abort_source.hh>
-#include <seastar/core/coroutine.hh>
 #include <seastar/core/memory.hh>
-#include <seastar/core/preempt.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/core/thread.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
 #include <array>
-#include <chrono>
 #include <exception>
 #include <malloc.h>
 #include <optional>
@@ -273,17 +270,12 @@ TEST(
     }
 }
 
-seastar::future<> observe(bool& active, std::uint64_t& ticks) {
-    while (active) {
-        co_await seastar::yield();
-        if (active) ++ticks;
-    }
-}
 TEST(
   ModelQualificationTest,
   MaximumDecodeAllowsControlProgressAndReportsKnownBacking) {
     bench::model_fixture fixture{8, 1048565, 65536};
     fixture.initialize().get();
+    kwaque::runtime::testing::control_progress control;
     std::uint64_t observed_backing = 0;
     // copy_layout created these exact allocation bases; never measure an
     // interior pointer from a returned slice with malloc_usable_size.
@@ -296,15 +288,7 @@ TEST(
     const auto budget = codec::reserve_decode_input(
                           input, work.policy(), fixture.memory())
                           .value();
-    const auto deadline = std::chrono::steady_clock::now()
-                          + std::chrono::seconds{2};
-    while (!seastar::need_preempt()
-           && std::chrono::steady_clock::now() < deadline) {
-    }
-    ASSERT_TRUE(seastar::need_preempt());
-    bool active = true;
-    std::uint64_t ticks = 0;
-    auto observer = observe(active, ticks);
+    ASSERT_TRUE(control.start());
     std::optional<codec::result<model::decoded_assigned_batch>> result;
     std::exception_ptr exception;
     bool pending = false;
@@ -316,11 +300,8 @@ TEST(
     } catch (...) {
         exception = std::current_exception();
     }
-    // The suspended observer reads this flag before get() joins it.
-
-    // NOLINTNEXTLINE(clang-analyzer-deadcode.DeadStores)
-    active = false;
-    observer.get();
+    control.stop();
+    const auto ticks = control.ticks();
     if (exception) std::rethrow_exception(exception);
     EXPECT_TRUE(pending);
     EXPECT_GT(ticks, 0U);

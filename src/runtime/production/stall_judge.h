@@ -4,59 +4,54 @@
 #include "src/runtime/error.h"
 #include "src/runtime/stall_watch.h"
 
-#include <chrono>
 #include <condition_variable>
-#include <cstdint>
+#include <memory>
 #include <mutex>
-#include <optional>
 #include <thread>
 
 namespace kwaque::runtime::production {
 
-struct stall_judge_config final {
-    // An operation in flight for longer than this ends the judging: what
-    // its owner does then is `ended`.
-    std::chrono::nanoseconds threshold{std::chrono::seconds{20}};
-    // How often the stamps are read.
-    std::chrono::milliseconds period{1000};
-};
-
-// The one thread that is no shard's, which judges whether a file operation has
-// been in flight too long: a shard cannot judge its own, as it may be asleep
-// inside that submission. It calls `ended` once for the first operation past
-// the threshold, and takes no lock a shard holds. `ended` may not return. Start
-// it before the first file is opened and stop it after the last is closed.
+// The one thread that is no shard's, which judges whether a write-side file
+// operation is held by its device: a shard cannot judge its own, as it may be
+// asleep inside that submission. Each period it reads every stamp
+// (stall_reading), which publishes each device's longest watched time for
+// every shard's placement, and tells `stalled` what that reading found held
+// past the threshold, until it finds nothing; it takes no lock a shard holds.
+// `stalled` may not return. Start it before the first file is opened and stop
+// it after the last is closed.
 class stall_judge final {
 public:
-    using ended_fn = void (*)(void* context, const stalled_operation&) noexcept;
+    using stalled_fn
+      = void (*)(void* context, const stalled_operation&) noexcept;
 
     stall_judge(
-      const stall_stamps& stamps,
+      stall_stamps& stamps,
       stall_judge_config config,
-      ended_fn ended,
+      stalled_fn stalled,
       void* context) noexcept;
     stall_judge(const stall_judge&) = delete;
     stall_judge& operator=(const stall_judge&) = delete;
     ~stall_judge();
 
     // Refused for a threshold or a period that is not positive, and when
-    // already started. The thread takes no signal: those stay the shards'.
+    // already started; resource_exhausted when the credit table (a slot for
+    // each shard's devices) or the thread cannot be made. The thread takes no
+    // signal: those stay the shards'.
     [[nodiscard]] result<void> start();
-    // Joins the thread. A stop after `ended` returned finds it gone.
+    // Joins the thread.
     void stop() noexcept;
-    [[nodiscard]] std::optional<stalled_operation> ended() const;
 
 private:
     void run() noexcept;
 
-    const stall_stamps& stamps_;
+    stall_stamps& stamps_;
     stall_judge_config config_;
-    ended_fn ended_;
+    stalled_fn stalled_;
     void* context_;
-    mutable std::mutex mutex_;
+    std::mutex mutex_;
     std::condition_variable wake_;
+    std::unique_ptr<stall_reading> reading_;
     std::thread thread_;
-    std::optional<stalled_operation> found_;
     bool stopping_{false};
 };
 

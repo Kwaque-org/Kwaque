@@ -360,9 +360,14 @@ struct local_retention_pressure final {
     // nobody reclaims this WAL (closed), the run failed, or a file below the
     // cutoff could not be removed.
     std::optional<runtime::operation_error> reclaim;
+    // The limit no longer refuses: the pressure told before is over, with
+    // nothing else set. Told once a refusal stood, when the reclaimer
+    // releases a file below the limit.
+    bool cleared{false};
 };
-// Receives every such refusal, on the owner's shard, after the owner's state
-// is consistent, so it may call back into the owner. It must not throw.
+// Receives every such refusal, and the end of each, on the owner's shard,
+// after the owner's state is consistent, so it may call back into the owner.
+// It must not throw.
 using local_retention_sink = seastar::noncopyable_function<void(
   const local_retention_pressure&) noexcept>;
 
@@ -498,55 +503,9 @@ public:
       local_retention_sink pressure = {}) {
         if (auto valid = config.validate(); !valid)
             return runtime::failure(valid.error());
-        auto instance = budget.allocation_charge(
-          byte_count{sizeof(local_append)});
-        // Each slot is an allocation of its own, so no table of them
-        // outgrows one allocation at any segment count.
-        auto slots = budget.allocation_charge(
-          byte_count{
-            config.maximum_segments * sizeof(std::unique_ptr<segment_slot>)});
-        auto slot = budget.allocation_charge(byte_count{sizeof(segment_slot)});
-        auto forming = budget.allocation_charge(
-          byte_count{
-            maximum_wal_group_members * sizeof(detail::local_append_item_ptr)});
-        // The obligation table is fixed (obligation_rows), in fragments of
-        // at most 128 KiB, with a stack of the rows that are free.
-        static_assert(
-          chunked_fragment_elements(sizeof(obligation_row))
-            * sizeof(obligation_row)
-          <= maximum_contiguous_allocation_bytes
-               - maximum_allocation_overhead_bytes);
-        auto table = chunked_allocation_charge(
-          budget, obligation_rows(config), sizeof(obligation_row));
-        if (table) {
-            const auto stack = budget.allocation_charge(
-              byte_count{obligation_rows(config) * sizeof(std::uint32_t)});
-            table = stack ? table->checked_add(*stack).value_or(byte_count{})
-                          : runtime::result<byte_count>{
-                              runtime::failure(stack.error())};
-        }
-        // Attachments waiting for a sync, each at most once.
-        auto waiters = budget.allocation_charge(
-          byte_count{config.maximum_segments * sizeof(std::uint32_t)});
-        if (!instance) return runtime::failure(instance.error());
-        if (!slots) return runtime::failure(slots.error());
-        if (!slot) return runtime::failure(slot.error());
-        if (!forming) return runtime::failure(forming.error());
-        if (!table) return runtime::failure(table.error());
-        if (!waiters) return runtime::failure(waiters.error());
-        auto admission = budget.allocation_charge(
-          byte_count{sizeof(detail::admission_family) + 64});
-        if (!admission) return runtime::failure(admission.error());
-        auto latch = budget.allocation_charge(
-          byte_count{sizeof(device_latch) + 64});
-        if (!latch) return runtime::failure(latch.error());
-        const byte_count own{
-          (config.admission_bytes.value() != 0 ? admission->value() : 0)
-          + instance->value() + slots->value()
-          + config.maximum_segments * slot->value() + forming->value()
-          + table->value() + waiters->value()
-          + maximum_local_devices * latch->value()
-          + (config.maximum_segments + 1U) * config.execution_bytes.value()};
+        const auto owned = owned_charge(budget, config);
+        if (!owned) return runtime::failure(owned.error());
+        const auto own = *owned;
         if (config.admission_bytes.value() != 0)
             if (
               auto held = admission_holds(budget, commit, writer, config, own);
@@ -572,6 +531,17 @@ public:
     }
     local_append(const local_append&) = delete;
     local_append& operator=(const local_append&) = delete;
+    // What make() reserves of `budget`: the owner, a slot for each segment
+    // it may attach, its obligation table and its device latches, in one
+    // reservation.
+    [[nodiscard]] static runtime::result<byte_count>
+    charge(const workload_budget& budget, const local_append_config& config) {
+        if (auto valid = config.validate(); !valid)
+            return runtime::failure(valid.error());
+        const auto owned = owned_charge(budget, config);
+        if (!owned) return runtime::failure(owned.error());
+        return budget.reservation_charge(*owned);
+    }
     // What each segment this owner may attach costs it, reserved when it is
     // made.
     [[nodiscard]] static runtime::result<byte_count> segment_charge(
@@ -725,9 +695,18 @@ public:
         return latches_.of(device);
     }
 
+    // The latch of `device` when this owner's WAL writer or an attachment
+    // made one; none when no owner here has files there.
+    [[nodiscard]] device_latch_ptr
+    held_device_latch(device_store_id device) const noexcept {
+        assert_current();
+        return latches_.find(device);
+    }
+
     // A writable owner of the WAL's cluster; attached until detach()/close().
     // It was made with its device's latch here (device_latch_of()); one made
-    // with no latch, or another, is refused (wrong_context).
+    // with no latch, or another, is refused (wrong_context). Refused
+    // queue_full when no slot is free (vacancy()).
     [[nodiscard]] runtime::result<local_append_target>
     attach(segment_type& segment) {
         assert_current();
@@ -948,6 +927,33 @@ public:
         return detached;
     }
 
+    // Whether attach() finds a slot once this resolves: true at once when a
+    // slot is free, otherwise once one is; false when every slot holds an
+    // attached segment, which no wait here frees. A detached slot is free
+    // only once its barrier loop has returned and no request of its last
+    // attachment waits on or holds its order (detach() stops both); until
+    // then it is leaving. True once the owner closes, and attach() refuses;
+    // refused when `abort` ends the wait.
+    [[nodiscard]] seastar::future<runtime::result<bool>>
+    vacancy(seastar::abort_source* abort = nullptr) {
+        assert_current();
+        for (;;) {
+            if (closing_ || closed_) co_return runtime::result<bool>{true};
+            bool leaving = false;
+            for (const auto& slot : slots_) {
+                if (slot->free()) co_return runtime::result<bool>{true};
+                leaving = leaving || !slot->writer;
+            }
+            if (!leaving) co_return runtime::result<bool>{false};
+            runtime::waiter<void> freed;
+            if (
+              auto told = co_await freed.enlist(
+                vacancies_, abort, no_wheel(), std::nullopt);
+              !told)
+                co_return runtime::failure(told.error());
+        }
+    }
+
     // The facts of the batches an attachment published durable, the last R
     // of each stream, derived as each was published. Borrowed until the next
     // call into the owner.
@@ -1014,6 +1020,12 @@ public:
         return std::ranges::any_of(
           rows_, [](const auto& row) { return row.pinned != 0; });
     }
+    // The most obligations restore_pinned() installs for `config`: every row
+    // of the table, all free before any request.
+    [[nodiscard]] static std::size_t
+    restorable_pins(const local_append_config& config) noexcept {
+        return obligation_rows(config);
+    }
     // Before any request: installs the obligations recovery rebuilt after a
     // restart. Each pins its WAL file exactly as a failed group's does until
     // a supplied resolution discharges it; nothing expires it. A table
@@ -1044,7 +1056,7 @@ public:
                     return runtime::failure(error(errc::invalid_argument));
         }
         if (restored.size() > free)
-            return runtime::failure(error(errc::resource_exhausted));
+            return runtime::failure(detail::bound_error(free));
         // Each one's place in WAL order among them: older than any group.
         const auto place =
           [&](std::size_t i) -> runtime::result<std::uint64_t> {
@@ -1280,11 +1292,12 @@ public:
         return writer_.retained();
     }
     const storage::retained_wal& retained_wal() const&& = delete;
-    // The reclaimer removed the oldest of those files.
-    void wal_released() noexcept {
+    // The reclaimer took the oldest of those files out of the chain: `kept`
+    // among the spares, or unlinked.
+    void wal_released(bool kept) noexcept {
         assert_current();
-        writer_.release_oldest();
-        if (!writer_.retention().full()) pressure_.reset();
+        writer_.release_oldest(kept);
+        if (!writer_.retention().full()) pressure_cleared();
         maybe_form();
     }
     // The WAL's spares, which the reclaimer moves a file into instead of
@@ -1397,6 +1410,8 @@ public:
             co_return close_outcome_.outcome();
         }
         closing_ = true;
+        // No attach is taken from here on.
+        tell_vacancies();
         // No formation is retried from here on: close forms what it can.
         static_cast<void>(retry_.cancel());
         break_orders();
@@ -1486,6 +1501,14 @@ public:
                                          - retained.below(*oldest);
         }
         return counted;
+    }
+    // Room came back on the WAL's device, as a sample shows: a rotation that
+    // waited for it forms now, not at its retry.
+    void room_returned() noexcept {
+        assert_current();
+        if (!room_at_) return;
+        room_at_.reset();
+        maybe_form();
     }
 
 private:
@@ -1741,6 +1764,59 @@ private:
         std::uint64_t first_pending{0};
         std::optional<local_wal_cursor> pending_begin;
     };
+    // What make() charges, before the reservation's own state.
+    static runtime::result<byte_count> owned_charge(
+      const workload_budget& budget, const local_append_config& config) {
+        auto instance = budget.allocation_charge(
+          byte_count{sizeof(local_append)});
+        // Each slot is an allocation of its own, so no table of them
+        // outgrows one allocation at any segment count.
+        auto slots = budget.allocation_charge(
+          byte_count{
+            config.maximum_segments * sizeof(std::unique_ptr<segment_slot>)});
+        auto slot = budget.allocation_charge(byte_count{sizeof(segment_slot)});
+        auto forming = budget.allocation_charge(
+          byte_count{
+            maximum_wal_group_members * sizeof(detail::local_append_item_ptr)});
+        // The obligation table is fixed (obligation_rows), in fragments of
+        // at most 128 KiB, with a stack of the rows that are free.
+        static_assert(
+          chunked_fragment_elements(sizeof(obligation_row))
+            * sizeof(obligation_row)
+          <= maximum_contiguous_allocation_bytes
+               - maximum_allocation_overhead_bytes);
+        auto table = chunked_allocation_charge(
+          budget, obligation_rows(config), sizeof(obligation_row));
+        if (table) {
+            const auto stack = budget.allocation_charge(
+              byte_count{obligation_rows(config) * sizeof(std::uint32_t)});
+            table = stack ? table->checked_add(*stack).value_or(byte_count{})
+                          : runtime::result<byte_count>{
+                              runtime::failure(stack.error())};
+        }
+        // Attachments waiting for a sync, each at most once.
+        auto waiters = budget.allocation_charge(
+          byte_count{config.maximum_segments * sizeof(std::uint32_t)});
+        if (!instance) return runtime::failure(instance.error());
+        if (!slots) return runtime::failure(slots.error());
+        if (!slot) return runtime::failure(slot.error());
+        if (!forming) return runtime::failure(forming.error());
+        if (!table) return runtime::failure(table.error());
+        if (!waiters) return runtime::failure(waiters.error());
+        auto admission = budget.allocation_charge(
+          byte_count{sizeof(detail::admission_family) + 64});
+        if (!admission) return runtime::failure(admission.error());
+        auto latch = budget.allocation_charge(
+          byte_count{sizeof(device_latch) + 64});
+        if (!latch) return runtime::failure(latch.error());
+        return byte_count{
+          (config.admission_bytes.value() != 0 ? admission->value() : 0)
+          + instance->value() + slots->value()
+          + config.maximum_segments * slot->value() + forming->value()
+          + table->value() + waiters->value()
+          + maximum_local_devices * latch->value()
+          + (config.maximum_segments + 1U) * config.execution_bytes.value()};
+    }
     // A row per open WAL file and segment pair, at most one per live
     // request, plus per segment one row in a closed file whose groups wait
     // for their barrier and one pinned row.
@@ -2406,8 +2482,10 @@ private:
         // until the request has joined or been rejected.
         auto& ordering = *slots_[target.slot_];
         ++ordering.ordered;
-        const auto left = seastar::defer(
-          [&ordering] noexcept { --ordering.ordered; });
+        const auto left = seastar::defer([this, &ordering] noexcept {
+            --ordering.ordered;
+            vacated(ordering);
+        });
         if (auto turn = co_await ordering.order->wait(1, abort); !turn)
             co_return reject(
               turn.error().code() == errc::closed ? error(errc::closed)
@@ -3182,6 +3260,14 @@ private:
         fail_pressured(reason(refused));
         if (pressure_sink_) pressure_sink_(*pressure_);
     }
+    // The pressure a refusal left stands no more: told once, before anything
+    // forms again, so a refusal that follows is told after it.
+    void pressure_cleared() noexcept {
+        if (!pressure_) return;
+        pressure_.reset();
+        if (pressure_sink_)
+            pressure_sink_(local_retention_pressure{.cleared = true});
+    }
 
     // Moves the WAL to its next file. retry: it moved. blocked: the rotation
     // was refused while both WAL owners stayed healthy; that is pressure, and
@@ -3217,7 +3303,13 @@ private:
         auto rotated = co_await commit_.rotate(writer_, required, execution_);
         if (rotated) {
             rotation_bytes_.reset();
-            pressure_.reset();
+            // A refusal is told only while the chain is at its limit with no
+            // rotation pending, and what ends that, a released file, cleared
+            // it (wal_released()).
+            KWAQUE_INVARIANT(
+              invariant_id{"KQ-LOCAL-APPEND-PRESSURE-CLEARED"},
+              !pressure_,
+              "a rotation ended while the WAL's pressure still stood");
             static_cast<void>(request_closed_syncs());
             offer_reclaim();
             co_return formation::retry;
@@ -3982,6 +4074,7 @@ private:
         }
         slot.looping = false;
         holders_settled();
+        vacated(slot);
     }
     // An attachment's part of the round sync_holders() started is over.
     static bool holding_settled(const segment_slot& slot) noexcept {
@@ -4130,6 +4223,15 @@ private:
     void stop_loop(segment_slot& slot) noexcept {
         slot.stop = true;
         slot.wake.signal();
+    }
+    // A slot may have left its last attachment for good: whoever waits in
+    // vacancy() looks again once it has.
+    void vacated(const segment_slot& slot) noexcept {
+        if (slot.free()) tell_vacancies();
+    }
+    void tell_vacancies() noexcept {
+        while (!vacancies_.empty())
+            static_cast<void>(vacancies_.front().tell({}));
     }
 
     static local_durable_boundary boundary_of(
@@ -4343,6 +4445,8 @@ private:
     runtime::unit_queue form_lock_{1};
     seastar::gate operations_;
     seastar::condition_variable drained_;
+    // vacancy() waits here while no slot is free and one is leaving.
+    waiter_list vacancies_;
     // quiesce() waits here for its attachment to be idle, and sync() for its
     // barrier, while any does.
     seastar::condition_variable quiet_;

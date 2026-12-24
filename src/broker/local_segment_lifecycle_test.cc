@@ -82,6 +82,42 @@ SEASTAR_TEST_CASE(segment_lifecycle_native_recycled_on_removal) {
     });
 }
 
+SEASTAR_TEST_CASE(segment_lifecycle_native_spare_beyond_its_first_step) {
+    for (const bool ahead : {false, true})
+        co_await with_append_store([ahead](auto&&... shared) {
+            return storage::testing::segment_lifecycle_contract::
+              spare_beyond_its_first_step<clock_type>(shared..., ahead);
+        });
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_native_prepared_is_owed_until_made) {
+    co_await with_append_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          prepared_is_owed_until_made<clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_native_creations_on_one_short_share) {
+    co_await with_append_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          creations_on_one_short_share<clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_native_aligned_to_its_device) {
+    co_await with_append_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          aligned_to_its_device<clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_native_group_beyond_a_step) {
+    co_await with_append_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          group_beyond_a_step<clock_type>(shared...);
+    });
+}
+
 SEASTAR_TEST_CASE(segment_lifecycle_native_failure_kinds) {
     co_await with_append_store([](auto&&... shared) {
         return storage::testing::segment_lifecycle_contract::failure_kinds<
@@ -169,10 +205,24 @@ SEASTAR_TEST_CASE(segment_lifecycle_native_idle_cost) {
     });
 }
 
+SEASTAR_TEST_CASE(segment_lifecycle_native_idle_probe_watched) {
+    co_await with_append_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::idle_probe_watched<
+          clock_type>(shared...);
+    });
+}
+
 SEASTAR_TEST_CASE(segment_lifecycle_native_device_watched) {
     co_await with_append_store([](auto&&... shared) {
         return storage::testing::segment_lifecycle_contract::device_watched<
           clock_type>(shared...);
+    });
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_native_promised_a_step_at_a_time) {
+    co_await with_append_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          promised_a_step_at_a_time<clock_type>(shared...);
     });
 }
 
@@ -295,6 +345,9 @@ SEASTAR_TEST_CASE(segment_lifecycle_native_sealed_room_wait_given_up) {
     });
 }
 
+// As many streams as the fixture's budget holds reads for. Below 52 MiB a
+// shuffled task order runs out of cache room: a load then funded by its own
+// reader is not waited for, and the streams that ask for its page are refused.
 SEASTAR_TEST_CASE(segment_lifecycle_native_read_fan_out) {
     co_await with_append_store(
       [](auto&&... shared) {
@@ -302,7 +355,8 @@ SEASTAR_TEST_CASE(segment_lifecycle_native_read_fan_out) {
             clock_type>(shared..., 200);
       },
       32,
-      4096);
+      4096,
+      byte_count{56_MiB});
 }
 
 SEASTAR_TEST_CASE(segment_lifecycle_native_sealed_retry_lookups) {
@@ -375,5 +429,22 @@ SEASTAR_TEST_CASE(segment_lifecycle_native_revoked_in_flight) {
     co_await with_append_store([](auto&&... shared) {
         return storage::testing::segment_lifecycle_contract::revoked_in_flight<
           clock_type>(shared...);
+    });
+}
+
+// A native device's write cannot be held: the failed segment's request runs as
+// the device takes it.
+SEASTAR_TEST_CASE(segment_lifecycle_native_failed_slot_keeps_its_place) {
+    co_await with_append_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          failed_slot_keeps_its_place<clock_type>(
+            shared..., [](const runtime::file_path&) { return false; });
+    });
+}
+
+SEASTAR_TEST_CASE(segment_lifecycle_native_creation_waits_for_its_slot) {
+    co_await with_append_store([](auto&&... shared) {
+        return storage::testing::segment_lifecycle_contract::
+          creation_waits_for_its_slot<clock_type>(shared...);
     });
 }

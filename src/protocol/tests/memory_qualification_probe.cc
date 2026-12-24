@@ -1,5 +1,6 @@
 #include "src/base/error.h"
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer.h"
 #include "src/bytes/fragmented_buffer_parser.h"
 #include "src/codec/cooperative.h"
@@ -40,9 +41,9 @@ namespace observation = codec::testing;
 namespace fixture = protocol::testing::frame_fixture;
 using kwaque::byte_count;
 using kwaque::errc;
+using kwaque::bytes::charge;
 using kwaque::bytes::fragmented_buffer;
 using kwaque::bytes::fragmented_buffer_parser;
-using kwaque::bytes::testing::charge;
 using kwaque::literals::operator""_MiB;
 using observation::measure;
 using observation::require;

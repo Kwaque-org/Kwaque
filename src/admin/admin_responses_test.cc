@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <string>
 
 namespace {
@@ -60,14 +61,14 @@ TEST(AdminResponsesTest, ProblemJsonBoundsAndEscapesNonAsciiInput) {
 }
 
 TEST(AdminResponsesTest, HealthResponsesReflectLifecycleState) {
-    const auto starting = kwaque::admin::readiness_response(false);
+    const auto starting = kwaque::admin::readiness_response(false, 0, 0, {});
     EXPECT_EQ(starting.status, 503);
     EXPECT_EQ(starting.content_type, "application/problem+json");
     EXPECT_EQ(
       starting.body,
       R"({"type":"about:blank","title":"Service Unavailable","status":503,"detail":"broker is not ready","code":"broker_not_ready"})");
 
-    const auto ready = kwaque::admin::readiness_response(true);
+    const auto ready = kwaque::admin::readiness_response(true, 0, 0, {});
     EXPECT_EQ(ready.status, 200);
     EXPECT_EQ(ready.content_type, "application/json");
     EXPECT_EQ(ready.body, R"({"status":"ready"})");
@@ -84,7 +85,7 @@ TEST(AdminResponsesTest, AWithdrawnReadinessNamesItsReasons) {
     using kwaque::readiness_bit;
     using kwaque::readiness_reason;
     const auto one = kwaque::admin::readiness_response(
-      false, readiness_bit(readiness_reason::no_space));
+      false, readiness_bit(readiness_reason::no_space), 0, {});
     EXPECT_EQ(one.status, 503);
     EXPECT_EQ(
       one.body,
@@ -93,10 +94,33 @@ TEST(AdminResponsesTest, AWithdrawnReadinessNamesItsReasons) {
       false,
       static_cast<kwaque::readiness_reasons>(
         readiness_bit(readiness_reason::no_space)
-        | readiness_bit(readiness_reason::wal_ceiling)));
+        | readiness_bit(readiness_reason::wal_ceiling)),
+      0,
+      {});
     EXPECT_NE(
       both.body.find(R"("reasons":["wal_ceiling","no_space"])"),
       std::string::npos);
+}
+
+// A reason inside its restore delay is named restoring, and each reason the
+// storage devices it is held for, by configured index.
+TEST(AdminResponsesTest, AWithdrawnReadinessNamesRestoringReasonsAndDevices) {
+    using kwaque::readiness_bit;
+    using kwaque::readiness_reason;
+    const auto wal = readiness_bit(readiness_reason::wal_ceiling);
+    const auto space = readiness_bit(readiness_reason::no_space);
+    const std::array<kwaque::readiness_devices, 8> devices{0b101, 0b10};
+    const auto named = kwaque::admin::readiness_response(
+      false, static_cast<kwaque::readiness_reasons>(wal | space), wal, devices);
+    EXPECT_EQ(named.status, 503);
+    EXPECT_EQ(
+      named.body,
+      R"({"type":"about:blank","title":"Service Unavailable","status":503,"detail":"broker withdrew its readiness","code":"broker_not_ready","reasons":["wal_ceiling","no_space"],"restoring":["wal_ceiling"],"devices":{"wal_ceiling":[0,2],"no_space":[1]}})");
+    // A reason held for no device names none.
+    const auto bare = kwaque::admin::readiness_response(
+      false, space, 0, std::array<kwaque::readiness_devices, 8>{0b1});
+    EXPECT_EQ(bare.body.find("devices"), std::string::npos);
+    EXPECT_EQ(bare.body.find("restoring"), std::string::npos);
 }
 
 TEST(AdminResponsesTest, RoutingProblemsUseTheirHttpStatusTitles) {

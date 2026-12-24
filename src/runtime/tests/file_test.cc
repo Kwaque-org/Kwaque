@@ -1,4 +1,5 @@
 #include "src/base/units.h"
+#include "src/bytes/fragmented_buffer_builder.h"
 #include "src/runtime/file.h"
 #include "src/runtime/file_error_internal.h"
 #include "src/runtime/file_test_support.h"
@@ -2247,6 +2248,137 @@ SEASTAR_TEST_CASE(file_pipeline_honors_reduced_allocation_through_short_write) {
     }
 }
 
+// What a short write left is written from where it lies in its buffer, and
+// copied first only where the device's memory alignment does not divide those
+// it writes by: there alone is each native request counted twice.
+SEASTAR_TEST_CASE(file_write_layout_counts_the_copies_of_short_writes) {
+    using namespace kwaque;
+    struct geometry final {
+        unsigned memory, write, overwrite;
+    };
+    struct request final {
+        std::uint64_t position, bytes;
+    };
+    for (const auto& device :
+         {geometry{512, 512, 512},
+          geometry{512, 4096, 512},
+          geometry{4096, 4096, 4096},
+          geometry{4096, 4096, 512},
+          geometry{8192, 4096, 4096}})
+        for (const auto& asked :
+             {// Whole blocks, in one native request and in several.
+              request{4096, 32768},
+              request{0, 3 * 32768},
+              // Inside the file, with a partial block at each end.
+              request{1024, 40960},
+              // Past its end.
+              request{65536 - 512, 40960}})
+            for (const bool fragmented : {false, true}) {
+                file_probe probe;
+                probe.memory_alignment = device.memory;
+                probe.write_alignment = device.write;
+                probe.overwrite_alignment = device.overwrite;
+                probe.read_alignment = 512;
+                probe.write_max_length = 32768;
+                probe.storage.assign(65536, 'p');
+                probe.size = probe.storage.size();
+                const bool aligned = asked.position % device.write == 0
+                                     && asked.bytes % device.write == 0;
+                const bool inside = asked.position + asked.bytes <= probe.size;
+                // The least the device may write of a request.
+                const std::size_t least = !aligned && inside ? device.overwrite
+                                                             : device.write;
+                probe.maximum_write_result = least;
+                auto owner = make_file(probe);
+                const auto serial = owner.limit_write_concurrency(1);
+                BOOST_REQUIRE(serial.has_value());
+                const auto layout = owner.geometry().value().write_buffers(
+                  runtime::file_position{asked.position},
+                  byte_count{asked.bytes});
+                const auto written = co_await owner.write(
+                  runtime::file_position{asked.position},
+                  staging_data(fragmented, asked.bytes));
+                const auto closed = co_await owner.close();
+                BOOST_REQUIRE(written.has_value() && closed.has_value());
+                BOOST_TEST_INFO_SCOPE(
+                  "memory " << device.memory << ", write " << device.write
+                            << ", overwrite " << device.overwrite << ", "
+                            << asked.bytes << " bytes at " << asked.position);
+                BOOST_CHECK(
+                  std::string_view(probe.storage.data(), probe.storage.size())
+                    .substr(asked.position, asked.bytes)
+                  == staging_contents(asked.bytes));
+                unsigned again = 0, copied = 0;
+                for (std::size_t i = 1; i < probe.writes.size(); ++i) {
+                    const auto& before = probe.writes[i - 1];
+                    const auto& now = probe.writes[i];
+                    BOOST_CHECK_EQUAL(now.address % device.memory, 0U);
+                    if (
+                      now.position != before.position + least
+                      || now.size + least != before.size)
+                        continue;
+                    ++again;
+                    copied += now.address != before.address + least;
+                }
+                BOOST_CHECK_GT(again, 0U);
+                BOOST_TEST_INFO(
+                  copied << " of " << again << " rewrites were copied");
+                BOOST_CHECK_LE(copied == 0 ? 1U : 2U, layout.allocations);
+                // No request is counted twice on a device that never needs it.
+                if (
+                  device.write % device.memory == 0
+                  && device.overwrite % device.memory == 0)
+                    BOOST_CHECK_EQUAL(layout.allocations, 1U);
+            }
+}
+
+// Bytes that are all the same are written from their own fragments alone: what
+// a short write left is sent again from the start of one, where a device whose
+// memory alignment is above its write alignment would need a copy.
+SEASTAR_TEST_CASE(file_uniform_writes_are_never_copied) {
+    using namespace kwaque;
+    constexpr std::size_t share = 64_KiB;
+    for (const auto concurrency : {1U, 4U}) {
+        for (const auto shares : {1U, 8U}) {
+            file_probe probe;
+            probe.memory_alignment = 8192;
+            probe.write_max_length = share;
+            probe.maximum_write_result = 12288;
+            auto owner = make_file(probe);
+            const auto window = owner.limit_write_concurrency(concurrency);
+            BOOST_REQUIRE(window.has_value());
+            auto zeros = runtime::zeroed_buffer(byte_count{share});
+            const auto begin = reinterpret_cast<std::uintptr_t>(
+              (*zeros.begin()).data());
+            const std::size_t size = shares * share;
+            bytes::fragmented_buffer_builder request{
+              {.initial_fragment_bytes = byte_count{1},
+               .max_fragment_bytes = byte_count{1},
+               .max_total_bytes = byte_count{size},
+               .max_retained_bytes = byte_count{size},
+               .max_fragments = shares}};
+            for (unsigned i = 0; i != shares; ++i)
+                BOOST_REQUIRE(request.append_buffer(zeros.share()).has_value());
+            const auto written = co_await owner.write(
+              runtime::file_position{4096},
+              request.finish().value(),
+              runtime::file_write_contents::uniform);
+            const auto closed = co_await owner.close();
+            BOOST_REQUIRE(written.has_value());
+            BOOST_CHECK_EQUAL(written->value(), size);
+            BOOST_CHECK(closed.has_value());
+            BOOST_CHECK_EQUAL(begin % share, 0U);
+            // Each share takes six writes of at most three blocks.
+            BOOST_CHECK_EQUAL(probe.writes.size(), 6U * shares);
+            for (const auto& call : probe.writes)
+                BOOST_CHECK_EQUAL(call.address, begin);
+            BOOST_CHECK(
+              std::string_view(probe.storage.data(), probe.storage.size())
+              == std::string(4096 + size, '\0'));
+        }
+    }
+}
+
 SEASTAR_TEST_CASE(file_pipeline_bounds_reversed_completion_and_joined_close) {
     using namespace kwaque;
     for (unsigned mode = 0; mode != 4; ++mode) {
@@ -2295,7 +2427,7 @@ SEASTAR_TEST_CASE(file_pipeline_bounds_reversed_completion_and_joined_close) {
         BOOST_CHECK_EQUAL(
           initial,
           byte_limited ? 2U : (mode == 2 ? 8U : (mode == 3 ? 3U : 4U)));
-        BOOST_CHECK_EQUAL(layout.allocations, 2U * initial);
+        BOOST_CHECK_EQUAL(layout.allocations, initial);
         BOOST_CHECK_LE(
           layout.allocation_bytes.value() * layout.allocations,
           limits.write_buffer_bytes.value());

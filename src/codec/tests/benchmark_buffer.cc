@@ -2,8 +2,8 @@
 
 #include "src/base/allocation.h"
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer_builder.h"
-#include "src/bytes/test_allocation_profile.h"
 
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/deleter.hh>
@@ -24,7 +24,7 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 byte_count capacity_bound(byte_count request) noexcept {
-    return bytes::testing::charge(request);
+    return bytes::charge(request);
 }
 
 namespace {

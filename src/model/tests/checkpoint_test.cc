@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/model/checkpoint_codec.h"
 #include "src/model/fingerprint.h"
 #include "src/model/tests/checkpoint_test_support.h"
@@ -9,7 +9,6 @@
 #include <seastar/core/preempt.hh>
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/util/alloc_failure_injector.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
@@ -35,9 +34,9 @@ namespace codec = kwaque::codec;
 using kwaque::byte_count;
 using kwaque::errc;
 using kwaque::item_count;
+using kwaque::bytes::charge;
 using kwaque::bytes::fragmented_buffer;
 using kwaque::bytes::fragmented_buffer_parser;
-using kwaque::bytes::testing::charge;
 using kwaque::literals::operator""_KiB;
 using kwaque::literals::operator""_MiB;
 using namespace kwaque::model::testing::checkpoint_fixture;
@@ -659,7 +658,9 @@ TEST(CheckpointTest, DecodeAllocationFailuresNeverCommitOrPublishPartialState) {
 #endif
 }
 
-TEST(CheckpointTest, QueuedCancellationIsJoinedBeforeValueOrCursorPublication) {
+TEST(
+  CheckpointTest,
+  CancellationOfPendingWorkIsJoinedBeforeValueOrCursorPublication) {
     std::vector<model::range_cursor> entries;
     entries.reserve(4096);
     for (std::uint32_t i = 1; i <= 4096; ++i)
@@ -676,6 +677,9 @@ TEST(CheckpointTest, QueuedCancellationIsJoinedBeforeValueOrCursorPublication) {
     const auto reserved = codec::reserve_decode_input(
       input, setup.policy(), memory(), context);
     ASSERT_TRUE(reserved);
+    // Each operation's abort is asked for while it is seen waiting: with the
+    // native quota used up it waits at its first refill, so the abort comes
+    // during its work whatever order the reactor runs its tasks in.
     const auto exercise = [&](auto start) {
         seastar::abort_source abort;
         codec::cooperative_work work{codec::limits::defaults(), abort};
@@ -685,23 +689,20 @@ TEST(CheckpointTest, QueuedCancellationIsJoinedBeforeValueOrCursorPublication) {
                && std::chrono::steady_clock::now() < deadline) {
         }
         ASSERT_TRUE(seastar::need_preempt());
-        bool observed = false;
-        auto observer = seastar::yield().then([&] {
-            observed = true;
-            abort.request_abort();
-        });
         std::optional<codec::error> failed;
         std::exception_ptr exception;
+        bool pending = false;
         try {
-            auto result = start(work).get();
+            auto waiting = start(work);
+            pending = !waiting.available();
+            abort.request_abort();
+            auto result = waiting.get();
             if (!result) failed = result.error();
         } catch (...) {
             exception = std::current_exception();
         }
-        const bool during = observed;
-        observer.get();
         if (exception) std::rethrow_exception(exception);
-        EXPECT_TRUE(during);
+        EXPECT_TRUE(pending);
         ASSERT_TRUE(failed);
         EXPECT_EQ(failed->code(), errc::aborted);
     };

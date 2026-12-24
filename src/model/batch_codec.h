@@ -1,5 +1,6 @@
 #pragma once
 
+#include "src/codec/envelope.h"
 #include "src/codec/envelope_encode.h"
 #include "src/codec/transaction.h"
 #include "src/compression/compression.h"
@@ -127,6 +128,37 @@ decode_submitted_batch(
   codec::cooperative_work& work,
   codec::field_context context = {},
   codec::input_boundary boundary = codec::input_boundary::open);
+
+// What a check of an assigned batch read back from a store gives: every fact
+// its fixed body states, with the digest as carried.
+struct checked_assigned_batch final {
+    assigned_batch_context context;
+    codec::semantic_batch_digest fingerprint;
+    item_count header_count;
+    bool operator==(const checked_assigned_batch&) const noexcept = default;
+};
+
+// Checks the assigned envelope of `length` bytes where it lies in the body of a
+// container read back from a store, whose verified sum is `cover`'s: its header
+// by its own CRC32C; its body, the compressed record region with it, by its own
+// too, though no byte of it is read again (see
+// codec::detail::inspect_covered_envelope_in_transaction()); and its fixed body
+// against `expected` and the policy, as decode_assigned_batch() checks it. No
+// record is walked and nothing is decompressed, as recovery from a log checks
+// each batch it reads back by its checksum: what only the records could show is
+// the full decode's, which every batch passed when it entered the shard. So
+// this is for what the shard wrote and reads back; bytes from anywhere else go
+// through decode_assigned_batch(). The same transaction contract as it; nothing
+// is retained.
+[[nodiscard]] seastar::future<codec::result<checked_assigned_batch>>
+check_assigned_batch(
+  bytes::fragmented_buffer_parser& input,
+  byte_count length,
+  batch_decode_expectation expected,
+  codec::envelope_cover cover,
+  codec::decode_budget memory,
+  codec::cooperative_work& work,
+  codec::field_context context = {});
 
 [[nodiscard]] seastar::future<codec::result<decoded_assigned_batch>>
 decode_assigned_batch(

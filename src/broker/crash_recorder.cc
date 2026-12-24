@@ -343,7 +343,7 @@ seastar::future<> crash_recorder::start(
     if (!directory_.empty()) {
         throw std::logic_error("crash recorder already started");
     }
-    directory_ = data_directory / "crash_reports";
+    directory_ = data_directory / crash_report_directory_name;
     co_await seastar::recursive_touch_directory(
       directory_.native(), seastar::file_permissions::user_permissions);
     abort.check();

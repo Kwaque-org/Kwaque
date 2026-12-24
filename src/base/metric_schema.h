@@ -70,43 +70,43 @@ enum class metric_id : std::uint16_t {
     fake_file_active = 43,
     fake_network_active = 44,
     fake_dns_active = 45,
-    storage_active = 46,
-    storage_accepted_total = 47,
-    storage_completed_total = 48,
-    storage_rejected_total = 49,
-    storage_succeeded_total = 50,
-    storage_failed_total = 51,
-    storage_uncertain_total = 52,
-    storage_durable_total = 53,
-    storage_reserved_tasks = 54,
-    storage_reserved_bytes = 55,
-    storage_reserved_handles = 56,
-    broker_process_readiness = 57,
-    broker_draining = 58,
-    broker_shards = 59,
-    broker_startup_duration_seconds = 60,
-    broker_start_time_seconds = 61,
-    storage_wal_placed_portions_total = 62,
-    storage_segment_placed_portions_total = 63,
-    storage_wal_placed_bytes_total = 64,
-    storage_segment_placed_bytes_total = 65,
-    storage_held_portions_total = 66,
-    storage_held_portion_bytes_total = 67,
-    storage_runs_filled_total = 68,
-    storage_runs_wanted_total = 69,
-    storage_runs_limited_total = 70,
-    storage_runs_synced_total = 71,
-    storage_runs_pressed_total = 72,
-    storage_segment_barriers_total = 73,
-    storage_segment_syncs_total = 74,
-    storage_sync_rounds_total = 75,
-    storage_round_syncs_total = 76,
-    storage_held_bytes = 77,
-    storage_held_runs = 78,
-    storage_unsynced_bytes = 79,
-    storage_unsynced_wal_files = 80,
-    observability_events_suppressed_total = 81,
-    storage_tail_device_reads_total = 82,
+    storage_reserved_tasks = 46,
+    storage_reserved_bytes = 47,
+    storage_reserved_handles = 48,
+    broker_process_readiness = 49,
+    broker_draining = 50,
+    broker_shards = 51,
+    broker_startup_duration_seconds = 52,
+    broker_start_time_seconds = 53,
+    storage_wal_placed_portions_total = 54,
+    storage_segment_placed_portions_total = 55,
+    storage_wal_placed_bytes_total = 56,
+    storage_segment_placed_bytes_total = 57,
+    storage_held_portions_total = 58,
+    storage_held_portion_bytes_total = 59,
+    storage_runs_filled_total = 60,
+    storage_runs_wanted_total = 61,
+    storage_runs_limited_total = 62,
+    storage_runs_synced_total = 63,
+    storage_runs_pressed_total = 64,
+    storage_segment_barriers_total = 65,
+    storage_segment_syncs_total = 66,
+    storage_sync_rounds_total = 67,
+    storage_round_syncs_total = 68,
+    storage_held_bytes = 69,
+    storage_held_runs = 70,
+    storage_unsynced_bytes = 71,
+    storage_unsynced_wal_files = 72,
+    observability_events_suppressed_total = 73,
+    storage_tail_device_reads_total = 74,
+    storage_device_state = 75,
+    storage_device_share_bytes = 76,
+    storage_device_available_bytes = 77,
+    storage_device_capacity_bytes = 78,
+    storage_space_sample_failures_total = 79,
+    storage_space_shortfall_bytes = 80,
+    storage_start_remaining_entries = 81,
+    storage_wal_renames_refused_total = 82,
 };
 
 struct metric_descriptor final {
@@ -138,6 +138,17 @@ inline constexpr std::size_t metric_workload_values
 inline constexpr std::string_view metric_device_label{"device"};
 inline constexpr std::array<std::string_view, 8> metric_device_label_values{
   "0", "1", "2", "3", "4", "5", "6", "7"};
+// The values of storage_device_state, worst last: the worst state a device
+// is in is its value. Only configured devices have a series.
+enum class metric_device_state : std::int8_t {
+    healthy = 0,
+    alert = 1,
+    low = 2,
+    stale = 3,
+    full = 4,
+    stalled = 5,
+    failed = 6,
+};
 inline constexpr std::string_view metric_chain_step_label{"chain_step"};
 // In chain order; the event texts for these steps use the same words.
 inline constexpr std::array<std::string_view, 7> metric_chain_step_label_values{
@@ -174,7 +185,7 @@ inline constexpr std::array<std::string_view, 21> metric_refusal_label_values{
   "closed",
   "unknown_producer",
 };
-inline constexpr std::size_t metric_series_per_shard{110};
+inline constexpr std::size_t metric_series_per_shard{138};
 
 // What one broker shard may register: three quarters of the admin scrape caps,
 // so a scrape never nears a cap. Each Kwaque group has a budget its descriptors
@@ -185,10 +196,30 @@ inline constexpr std::size_t metric_shard_series_cap{768};
 // families and 216 enabled series, of which Kwaque's were 34 and 62.
 inline constexpr std::size_t metric_native_families{69};
 inline constexpr std::size_t metric_native_series{154};
-// Seastar's I/O queue registers 17 families when a class first issues I/O on a
-// device; the families are reserved here, the series, which grow with classes
-// and devices, are not.
-inline constexpr std::size_t metric_io_queue_families{17};
+// Seastar's I/O queue registers 21 families on each queue, as each class first
+// issues I/O there, and series for each class and queue. The broker keeps the
+// families an operator reads (metric_io_queue_kept) and drops the rest by name,
+// so its series are bounded: a queue for each disk the I/O properties name, of
+// which Seastar takes at most eight (its reactor's max_queues, refusing more at
+// its start), and the default queue; and in each the kept per-class families
+// of every scheduling group a process makes (Seastar's main and exit groups, a
+// group for each workload class, the admin's), and the per-queue one.
+inline constexpr std::array<std::string_view, 3> metric_io_queue_kept{
+  "io_queue_total_bytes", "io_queue_total_operations", "io_queue_flow_ratio"};
+inline constexpr std::size_t metric_io_queue_families{
+  metric_io_queue_kept.size()};
+inline constexpr std::size_t metric_io_queues{8 + 1};
+inline constexpr std::size_t metric_io_queue_groups{
+  2 + metric_workload_values + 1};
+// The most series a kept per-class family holds: one for each queue and group.
+inline constexpr std::size_t metric_io_queue_family_series{
+  metric_io_queues * metric_io_queue_groups};
+inline constexpr std::size_t metric_io_queue_series{
+  metric_io_queues * (metric_io_queue_groups * 2 + 1)};
+// A queue's series carry its mount points, joined, as one label; the broker
+// starts only with mount point labels of at most this many bytes, which the
+// admin's snapshot and response bounds price.
+inline constexpr std::size_t metric_io_queue_mountpoint_bytes{128};
 inline constexpr std::size_t metric_build_info_families{1};
 inline constexpr std::size_t metric_build_info_series{1};
 
@@ -209,9 +240,9 @@ inline constexpr std::array metric_group_budgets{
   metric_group_budget{"broker", 5, 5},
   metric_group_budget{"observability", 1, 1},
   // Allocations for the components that will register more.
-  metric_group_budget{"storage", 37, 320},
+  metric_group_budget{"storage", 53, 113},
   metric_group_budget{"metadata", 11, 64},
-  metric_group_budget{"range", 15, 159},
+  metric_group_budget{"range", 13, 159},
 };
 
 // Groups only a simulation registers, outside a broker shard's budget.

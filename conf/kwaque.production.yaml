@@ -8,18 +8,23 @@ kwaque:
   admin:
     # The admin API has no authentication or TLS; keep it on loopback.
     address: "127.0.0.1"
-    port: 9644
+    port: 7825
   developer_mode: false
   # Startup refuses after this many consecutive unclean exits. Clean
-  # shutdown, a configuration change, or an hour without a start resets it.
+  # shutdown, a configuration change, or an hour without a start resets it. A
+  # start refused for its configuration, host or store is not one of them, nor
+  # one a stop request ended.
   crash_loop_limit: 5
   # When enabled, .kwaque_data_dir must already exist in data_directory, so
-  # an unmounted filesystem is not mistaken for an empty data directory.
-  storage_strict_data_init: false
+  # an unmounted filesystem is not mistaken for an empty data directory. The
+  # operator creates it on the mounted filesystem; nothing in Kwaque does.
+  storage_strict_data_init: true
   storage:
     # One to eight absolute device paths; exactly one holds the WAL and
     # control records (role wal_control or all), the rest hold data (role
-    # data). A device may be the data directory itself.
+    # data). A device may be the data directory itself. A device on a file
+    # system of its own takes a mount_marker, a file the operator makes at that
+    # file system's root, and its path in the unit's RequiresMountsFor=.
     devices:
       - path: "/var/lib/kwaque"
         role: all

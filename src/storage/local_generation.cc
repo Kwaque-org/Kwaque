@@ -7,7 +7,7 @@ namespace detail {
 struct local_generation_state final : runtime::shard_affine {
     local_generation_state(
       workload_reservation& reservation,
-      local_loaded_metadata& record,
+      local_metadata_record& record,
       std::optional<runtime::file>& file,
       std::optional<local_boundary_metadata>& footer,
       std::array<std::unique_ptr<local_root_owner>, 4>& owners,
@@ -30,7 +30,7 @@ struct local_generation_state final : runtime::shard_affine {
           "generation destroyed before joined close");
     }
     workload_reservation held;
-    local_loaded_metadata publication;
+    local_metadata_record publication;
     std::optional<runtime::file> data;
     std::optional<local_boundary_metadata> boundary;
     std::array<std::unique_ptr<local_root_owner>, 4> roots;
@@ -155,6 +155,45 @@ runtime::result<void> validate_generation_root(
     return {};
 }
 } // namespace detail
+runtime::result<byte_count> local_generation_kept_bytes(
+  const workload_budget& budget, std::uint32_t retry_pages) {
+    byte_count total = local_open_file_bytes;
+    for (const auto request :
+         {sizeof(local_generation_owner),
+          // Its shared allocation's count beside it.
+          sizeof(detail::local_generation_state) + sizeof(std::max_align_t),
+          maximum_publication_roots * sizeof(local_root_reference),
+          retry_pages * sizeof(page_ref)}) {
+        if (request == 0) continue;
+        const auto charge = budget.allocation_charge(byte_count{request});
+        if (!charge) return runtime::failure(charge.error());
+        total = byte_count{total.value() + charge->value()};
+    }
+    return total;
+}
+runtime::result<workload_charge> local_sealed_generation_charge(
+  const workload_budget& budget, std::uint32_t index_pages) {
+    const auto kept = local_generation_kept_bytes(budget, maximum_object_pages);
+    if (!kept) return runtime::failure(kept.error());
+    const auto generation = reservation_units(budget, *kept, 1);
+    const auto retries = local_root_charge(
+      budget, local_root_kind::sealed_retry);
+    const auto index = local_root_charge(
+      budget, local_root_kind::index, index_pages);
+    for (const auto* part : {&generation, &retries, &index})
+        if (!*part) return runtime::failure(part->error());
+    return *generation + *retries + *index;
+}
+runtime::result<workload_charge> local_generation_opening_charge(
+  const workload_budget& budget, const local_store_io_limits& limits) {
+    const auto file = local_metadata_read_charge(budget, limits);
+    const auto boundary = reservation_units(
+      budget, local_owner_open_bytes(limits));
+    const auto root = local_root_opening_charge(budget, limits);
+    for (const auto* part : {&file, &boundary, &root})
+        if (!*part) return runtime::failure(part->error());
+    return either({*file, *boundary, *root});
+}
 local_generation_owner::local_generation_owner() = default;
 local_generation_pin::local_generation_pin(local_generation_pin&&) noexcept
   = default;
@@ -174,7 +213,7 @@ local_generation_owner::~local_generation_owner() {
 }
 std::unique_ptr<local_generation_owner> local_generation_owner::adopt(
   workload_reservation& held,
-  local_loaded_metadata& publication,
+  local_metadata_record& publication,
   std::optional<runtime::file>& data,
   std::optional<local_boundary_metadata>& boundary,
   std::array<std::unique_ptr<local_root_owner>, 4>& roots,
@@ -193,7 +232,7 @@ runtime::result<local_generation_pin> local_generation_owner::pin() {
         return runtime::failure(detail::path_error(errc::closed));
     if (state_->readers.get_count() >= state_->limits.maximum_pins)
         return runtime::failure(detail::path_error(errc::queue_full));
-    auto held = state_->budget.try_reserve(byte_count{512});
+    auto held = state_->budget.try_reserve(local_pin_bytes);
     if (!held) return runtime::failure(held.error());
     return local_generation_pin{
       std::move(*held), state_, state_->readers.hold()};
@@ -247,18 +286,17 @@ runtime::result<local_generation_pin> local_generation_pin::share() const {
     state_->assert_current();
     if (state_->readers.get_count() >= state_->limits.maximum_pins)
         return runtime::failure(detail::path_error(errc::queue_full));
-    auto held = state_->budget.try_reserve(byte_count{512});
+    auto held = state_->budget.try_reserve(local_pin_bytes);
     if (!held) return runtime::failure(held.error());
     return local_generation_pin{std::move(*held), state_, holder_};
 }
 local_publication_generation local_generation_pin::generation() const {
     state_->assert_current();
-    return state_->publication.value.header().generation();
+    return state_->publication.header().generation();
 }
 const local_object_publication& local_generation_pin::publication() const& {
     state_->assert_current();
-    return std::get<local_object_publication>(
-      state_->publication.value.payload());
+    return std::get<local_object_publication>(state_->publication.payload());
 }
 const std::optional<local_boundary_metadata>&
 local_generation_pin::boundary() const& {
@@ -303,10 +341,9 @@ local_generation_pin::read_data(
     const auto state = state_;
     const auto holder = holder_;
     // Nothing lies past a sealed extent's end but its root.
-    const bool sealed = std::get<local_object_publication>(
-                          state->publication.value.payload())
-                          .state
-                        == local_object_state::sealed;
+    const bool sealed
+      = std::get<local_object_publication>(state->publication.payload()).state
+        == local_object_state::sealed;
     if (!state->data || (sealed && bound > data_end().value_or(bound)))
         co_return runtime::failure(detail::path_error(errc::out_of_range));
     co_return co_await read_segment_data(*state->data, position, length, bound);

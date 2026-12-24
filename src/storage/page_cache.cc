@@ -166,18 +166,17 @@ bool cache_entry::evicted_from(cache_queue from) noexcept {
 } // namespace detail
 
 runtime::result<void> page_cache_config::validate() const noexcept {
-    // The cache has two queues, and neither is the whole of it.
     if (
-      capacity.value() < 2 || load_slots == 0
+      capacity < minimum_cache_capacity || load_slots == 0
       || load_slots > maximum_cache_load_slots)
         return runtime::failure(detail::cache_error(errc::invalid_argument));
     return {};
 }
 
-runtime::result<std::unique_ptr<page_cache>>
-page_cache::make(workload_budget& budget, page_cache_config config) {
-    if (auto valid = config.validate(); !valid)
-        return runtime::failure(valid.error());
+namespace {
+// What make() charges, before the reservation's own state.
+runtime::result<byte_count>
+owned_charge(const workload_budget& budget, const page_cache_config& config) {
     const auto instance = budget.allocation_charge(
       byte_count{sizeof(page_cache)});
     const auto account = budget.allocation_charge(
@@ -188,6 +187,25 @@ page_cache::make(workload_budget& budget, page_cache_config config) {
     if (total) total = total->checked_add(*account);
     if (!total)
         return runtime::failure(detail::cache_error(errc::out_of_range));
+    return *total;
+}
+} // namespace
+
+runtime::result<byte_count> page_cache::charge(
+  const workload_budget& budget, const page_cache_config& config) {
+    if (auto valid = config.validate(); !valid)
+        return runtime::failure(valid.error());
+    const auto owned = owned_charge(budget, config);
+    if (!owned) return runtime::failure(owned.error());
+    return reservation_cost(budget, *owned);
+}
+
+runtime::result<std::unique_ptr<page_cache>>
+page_cache::make(workload_budget& budget, page_cache_config config) {
+    if (auto valid = config.validate(); !valid)
+        return runtime::failure(valid.error());
+    const auto total = owned_charge(budget, config);
+    if (!total) return runtime::failure(total.error());
     auto held = budget.try_reserve(*total);
     if (!held) return runtime::failure(held.error());
     auto shared = seastar::make_lw_shared<detail::cache_account>(
@@ -226,6 +244,21 @@ page_cache_snapshot page_cache::snapshot() const noexcept {
       .main_bytes = queued.main_queue_size,
       .remembered = queued.ghost_queue_entries,
       .evicted = account.evicted};
+}
+
+seastar::future<runtime::result<page_cache::read_turn>>
+page_cache::take_turn(seastar::abort_source* abort) {
+    using output = runtime::result<read_turn>;
+    assert_current();
+    auto entered = loads_.try_hold();
+    if (!entered)
+        co_return output{runtime::failure(detail::cache_error(errc::closed))};
+    if (auto waited = co_await slots_.wait(1, abort); !waited)
+        co_return output{runtime::failure(
+          detail::cache_error(
+            abort != nullptr && abort->abort_requested() ? errc::aborted
+                                                         : errc::closed))};
+    co_return output{read_turn{std::move(*entered), slot{slots_, 1}}};
 }
 
 seastar::future<> page_cache::stop() {

@@ -20,6 +20,7 @@ kwaque_cc_seastar_test(
     deps = [
         "//src/base",
         "//src/base:error",
+        "//src/bytes:allocation_profile",
         "//src/runtime:error",
         "//src/runtime:fault",
         "//src/runtime:file",
@@ -30,6 +31,41 @@ kwaque_cc_seastar_test(
         "//src/simulation:fault_schedule",
         "//src/simulation:scheduler_driver",
         "//src/storage/tests:completion_contract",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "storage_stage_test",
+    srcs = ["storage_stage_test.cc"],
+    memory = "512MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":local_store_fixture",
+        "//src/base",
+        "//src/base:readiness",
+        "//src/broker:fatal_action",
+        "//src/broker:storage_plan",
+        "//src/broker:storage_stage",
+        "//src/broker:storage_stage_plan_test_support",
+        "//src/codec:cooperative",
+        "//src/resource:workload_class",
+        "//src/runtime:fault_api",
+        "//src/runtime:file",
+        "//src/runtime:sharded_service",
+        "//src/runtime:stall_watch",
+        "//src/runtime/testing:test_directory",
+        "//src/simulation:environment",
+        "//src/simulation:fake_file",
+        "//src/simulation:fake_file_test_support",
+        "//src/simulation:fault_schedule",
+        "//src/storage:idle_probe",
+        "//src/storage:local_paths",
+        "//src/storage:local_store_bootstrap",
+        "//src/storage/tests:engine_budgets",
+        "//src/storage/tests:local_append_contract",
+        "//src/storage/tests:local_engine_test_access",
+        "//src/storage/tests:local_store_contract",
+        "//src/storage/tests:local_store_walks",
     ],
 )
 
@@ -53,6 +89,8 @@ test_suite(
     name = "storage_crash_tests",
     tags = ["manual"],
     tests = [
+        ":engine_history_damage_test",
+        ":engine_history_start_test",
         ":engine_history_test",
         ":local_append_test",
         ":local_engine_test",
@@ -88,6 +126,7 @@ test_suite(
     tests = [
         ":engine_allocation_test",
         ":engine_churn_test",
+        ":local_engine_scale_test",
     ],
     visibility = ["//src/storage/suites:__pkg__"],
 )
@@ -176,10 +215,7 @@ kwaque_cc_binary(
 kwaque_py_native_test(
     name = "fuzz_reproduction_test",
     timeout = "moderate",
-    srcs = [
-        "fuzz_reproduction_test.py",
-        "//bazel:fuzz_test_wrapper.py",
-    ],
+    srcs = ["fuzz_reproduction_test.py"],
     data = [
         ":fuzz_replay",
         ":fuzz_semantic_canary",
@@ -910,7 +946,7 @@ kwaque_cc_seastar_test(
         ":local_store_fixture",
         "//src/base",
         "//src/base:error",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/codec:cooperative",
         "//src/resource:resource_manager",
         "//src/resource:workload_class",
@@ -936,11 +972,11 @@ kwaque_cc_library(
     hdrs = ["local_store_fixture.h"],
     deps = [
         "//src/base",
-        "//src/bytes:allocation_test_profile",
         "//src/resource:resource_manager",
         "//src/resource:workload_class",
         "//src/runtime:fault_api",
         "//src/runtime:file",
+        "//src/runtime:file_error",
         "//src/runtime/testing:reactor_tasks",
         "//src/runtime/testing/contracts:shard_timer",
         "//src/simulation:environment",
@@ -950,6 +986,7 @@ kwaque_cc_library(
         "//src/simulation:scheduler",
         "//src/simulation:scheduler_driver",
         "//src/storage:workload_budget",
+        "//src/storage/tests:engine_budgets",
         "//src/storage/tests:local_store_contract",
         "@seastar",
     ],
@@ -962,7 +999,7 @@ kwaque_cc_library(
     deps = [
         ":local_store_fixture",
         "//src/base",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/resource:workload_class",
         "//src/runtime:fault_api",
         "//src/runtime:file",
@@ -1131,6 +1168,28 @@ kwaque_cc_seastar_gtest(
     ],
 )
 
+# What the history tests that cut a history share.
+kwaque_cc_library(
+    name = "engine_history_sweep",
+    testonly = True,
+    hdrs = ["engine_history_sweep.h"],
+    deps = [
+        ":engine_history_fixture",
+        "//src/simulation:fake_file",
+        "//src/simulation:fake_file_test_support",
+        "//src/storage:local_paths",
+        "//src/storage:local_store_config",
+        "//src/storage/tests:engine_history",
+        "//src/storage/tests:engine_history_contract",
+        "//src/storage/tests:engine_ledger",
+        "//src/storage/tests:local_append_contract",
+        "//src/storage/tests:local_store_contract",
+        "@boost//:test.so",
+        "@seastar",
+    ],
+)
+
+# The histories cut at every change, and whole lives read back.
 kwaque_cc_seastar_test(
     name = "engine_history_test",
     # Every crash sweep runs one store per cut.
@@ -1140,6 +1199,61 @@ kwaque_cc_seastar_test(
     tags = ["simulated_storage"],
     deps = [
         ":engine_history_fixture",
+        ":engine_history_sweep",
+        ":local_store_fixture",
+        "//src/base",
+        "//src/simulation:environment",
+        "//src/simulation:fake_file",
+        "//src/simulation:fake_file_test_support",
+        "//src/simulation:virtual_time",
+        "//src/storage:local_paths",
+        "//src/storage:local_store_config",
+        "//src/storage/tests:engine_history",
+        "//src/storage/tests:engine_history_contract",
+        "//src/storage/tests:engine_ledger",
+        "//src/storage/tests:local_append_contract",
+        "//src/storage/tests:local_store_contract",
+    ],
+)
+
+# The histories cut with their writes damaged, and their restarts crashed.
+kwaque_cc_seastar_test(
+    name = "engine_history_damage_test",
+    # Every crash sweep runs one store per cut.
+    timeout = "long",
+    srcs = ["engine_history_damage_test.cc"],
+    memory = "256MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":engine_history_fixture",
+        ":engine_history_sweep",
+        ":local_store_fixture",
+        "//src/base",
+        "//src/simulation:environment",
+        "//src/simulation:fake_file",
+        "//src/simulation:fake_file_test_support",
+        "//src/simulation:virtual_time",
+        "//src/storage:local_paths",
+        "//src/storage:local_store_config",
+        "//src/storage/tests:engine_history",
+        "//src/storage/tests:engine_history_contract",
+        "//src/storage/tests:engine_ledger",
+        "//src/storage/tests:local_append_contract",
+        "//src/storage/tests:local_store_contract",
+    ],
+)
+
+# The histories cut at the first start, the names, a removal and a wait.
+kwaque_cc_seastar_test(
+    name = "engine_history_start_test",
+    # Every crash sweep runs one store per cut.
+    timeout = "long",
+    srcs = ["engine_history_start_test.cc"],
+    memory = "256MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":engine_history_fixture",
+        ":engine_history_sweep",
         ":local_store_fixture",
         "//src/base",
         "//src/simulation:environment",
@@ -1170,6 +1284,7 @@ kwaque_cc_seastar_test(
         "//src/storage/tests:engine_history",
         "//src/storage/tests:engine_history_contract",
         "//src/storage/tests:engine_ledger",
+        "//src/storage/tests:local_engine_contract",
         "//src/storage/tests:local_store_contract",
     ],
 )
@@ -1203,23 +1318,50 @@ kwaque_cc_seastar_test(
     tags = ["simulated_storage"],
     deps = [
         ":local_store_fixture",
-        "//src/bytes:allocation_test_profile",
+        "//src/base",
+        "//src/broker:storage_plan",
+        "//src/resource:resource_config",
+        "//src/resource:resource_manager",
+        "//src/resource:workload_class",
         "//src/runtime:fault_api",
-        "//src/runtime/testing/contracts:shard_timer",
-        "//src/simulation:environment",
         "//src/simulation:fake_file",
         "//src/simulation:fake_file_test_support",
         "//src/simulation:fault_schedule",
         "//src/simulation:scheduler_driver",
         "//src/simulation:virtual_time",
-        "//src/storage:local_engine",
         "//src/storage:local_paths",
         "//src/storage:segment_lifecycle",
         "//src/storage:workload_budget",
+        "//src/storage/tests:engine_budgets",
         "//src/storage/tests:local_append_contract",
         "//src/storage/tests:local_engine_contract",
         "//src/storage/tests:local_store_contract",
         "//src/storage/tests:wal_writer_contract",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "local_engine_scale_test",
+    # Hundreds of segments made, and a start over all of them, once for each
+    # allocation of that start a sweep fails.
+    timeout = "long",
+    srcs = ["local_engine_scale_test.cc"],
+    memory = "3GiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":local_store_fixture",
+        "//src/base",
+        "//src/broker:storage_plan",
+        "//src/bytes:allocation_profile",
+        "//src/resource:resource_config",
+        "//src/resource:workload_class",
+        "//src/runtime/testing:allocation_failures",
+        "//src/simulation:fake_file",
+        "//src/simulation:fake_file_test_support",
+        "//src/simulation:virtual_time",
+        "//src/storage:local_engine_fitting",
+        "//src/storage/tests:engine_budgets",
+        "//src/storage/tests:local_engine_contract",
     ],
 )
 
@@ -1232,7 +1374,7 @@ kwaque_cc_seastar_test(
     deps = [
         ":local_store_environment",
         "//src/base",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/resource:workload_class",
         "//src/simulation:fake_file_test_support",
         "//src/simulation:scheduler_driver",
@@ -1278,10 +1420,14 @@ kwaque_cc_seastar_test(
         ":local_store_fixture",
         "//src/runtime:error",
         "//src/runtime:file",
+        "//src/runtime:first_failure",
+        "//src/runtime:stall_watch",
         "//src/simulation:environment",
         "//src/simulation:fake_file_test_support",
         "//src/simulation:virtual_time",
         "//src/storage:footer_format",
+        "//src/storage:idle_probe",
+        "//src/storage:local_paths",
         "//src/storage:local_segment",
         "//src/storage/tests:local_store_contract",
         "//src/storage/tests:segment_lifecycle_contract",
@@ -1332,6 +1478,10 @@ kwaque_cc_seastar_test(
     deps = [
         ":local_store_environment",
         "//src/base",
+        "//src/bytes:allocation_profile",
+        "//src/runtime:fault_api",
+        "//src/runtime:file",
+        "//src/runtime:file_error",
         "//src/simulation:environment",
         "//src/simulation:fake_file_test_support",
         "//src/simulation:scheduler_driver",
@@ -1339,6 +1489,7 @@ kwaque_cc_seastar_test(
         "//src/storage/tests:local_qualification_contract",
         "//src/storage/tests:local_reader_contract",
         "//src/storage/tests:local_store_contract",
+        "//src/storage/tests:local_store_walks",
     ],
 )
 
@@ -1352,7 +1503,7 @@ kwaque_cc_seastar_test(
     deps = [
         "//src/base",
         "//src/base:error",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/codec:cooperative",
         "//src/codec:xxh3",
         "//src/resource:resource_manager",

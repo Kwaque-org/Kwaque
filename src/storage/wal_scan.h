@@ -2,6 +2,7 @@
 
 #include "src/base/invariant.h"
 #include "src/base/units.h"
+#include "src/codec/limits.h"
 #include "src/codec/transaction.h"
 #include "src/storage/local_discovery.h"
 #include "src/storage/page_internal.h"
@@ -115,6 +116,8 @@ struct wal_file_scan final {
 
 enum class wal_scan_verdict : std::uint8_t {
     intact,
+    // A file's content stopped short of its sealed end: the last file visited
+    // says which, and where.
     corrupt,
 };
 struct wal_scan_result final {
@@ -147,6 +150,7 @@ struct wal_scan_limits final {
     // complete write lies past one that is still running.
     std::optional<local_wal_cursor> live_end{};
 
+    bool operator==(const wal_scan_limits&) const noexcept = default;
     [[nodiscard]] runtime::result<void> validate() const noexcept;
 };
 
@@ -158,6 +162,49 @@ struct wal_chain_link final {
     replay_profile profile;
     runtime::file_position data_start;
 };
+// The chain's links are reserved a batch at a time, before the first link
+// of each batch is kept.
+inline constexpr std::size_t wal_chain_batch = 64;
+} // namespace detail
+
+// The most scan_local_wal() holds of `budget` at once over a chain of at
+// most `files` files over objects no larger than `objects`, beside what its
+// resolver and its visitors hold: its working set and the chain's links, and
+// either the chain's walk or one file's handle with one reader (the head's
+// content is found by a reader closed before the scan's own opens, and a
+// probe's reader opens only once the scan's is closed) and the object it holds
+// beyond its windows.
+[[nodiscard]] inline runtime::result<workload_charge> wal_scan_charge(
+  const workload_budget& budget,
+  const wal_scan_limits& limits,
+  byte_count objects,
+  std::uint64_t files) {
+    if (auto valid = limits.validate(); !valid)
+        return runtime::failure(valid.error());
+    const auto bytes = scan_working_bytes(
+      limits.working_bytes, limits.decode_metadata_bytes);
+    if (!bytes) return runtime::failure(bytes.error());
+    const auto batches = (files + detail::wal_chain_batch - 1)
+                         / detail::wal_chain_batch;
+    const auto working = reservation_units(budget, *bytes);
+    const auto chain = reservation_units(
+      budget,
+      byte_count{
+        batches * detail::wal_chain_batch * sizeof(detail::wal_chain_link)});
+    const auto walk = wal_chain_walk_charge(budget, limits.metadata);
+    // A file is scanned under a reservation that holds its handle.
+    const auto handle = reservation_units(
+      budget, limits.metadata.execution_bytes, 1);
+    const auto reader = scan_reader::charge(budget, limits.reader);
+    const auto object = scan_reader::object_charge(
+      budget, limits.reader, objects);
+    for (const auto* part :
+         {&working, &chain, &walk, &handle, &reader, &object})
+        if (!*part) return runtime::failure(part->error());
+    return *working + *chain + either({*walk, *handle + *reader + *object});
+}
+
+namespace detail {
 
 struct wal_resolution final {
     model::wal_incarnation_id incarnation;
@@ -181,6 +228,17 @@ struct wal_resolution final {
     }
 };
 
+// Whether a PREPARE that claims `claims` is one written at `at` into the file
+// `identity` names.
+[[nodiscard]] inline bool written_here(
+  const wal_resolution& identity,
+  const wal_prepare_claims& claims,
+  runtime::file_position at) noexcept {
+    return claims.incarnation == identity.incarnation
+           && claims.wal_position == at
+           && claims.alignment == identity.alignment
+           && claims.profile == identity.profile;
+}
 [[nodiscard]] wal_scan_stop wal_decode_stop(const codec::error&) noexcept;
 
 // WAL identity comes from the scan, never from the claims: a PREPARE of
@@ -194,11 +252,7 @@ seastar::future<codec::result<wal_prepare_expectation>> resolve_wal_prepare(
     const auto refuse = [](errc code) {
         return codec::failure(codec::error{code});
     };
-    if (
-      claims.incarnation != state.incarnation
-      || claims.wal_position != state.position
-      || claims.alignment != state.alignment
-      || claims.profile != state.profile) {
+    if (!written_here(state, claims, state.position)) {
         state.foreign = true;
         co_return refuse(errc::wrong_context);
     }
@@ -245,6 +299,58 @@ seastar::future<codec::result<wal_prepare_expectation>> resolve_wal_prepare(
       target.profile};
 }
 
+// What one object of a WAL file says of itself: an intact PREPARE's claims, or
+// why its bytes are none.
+struct wal_object_claims final {
+    std::optional<wal_prepare_claims> claims;
+    std::optional<codec::error> cause;
+};
+// Reads the claims of the object `reader` is at. Refusing them ends the decode
+// before any child.
+inline seastar::future<runtime::result<wal_object_claims>> read_wal_claims(
+  scan_reader& reader,
+  const scan_slot& slot,
+  const wal_scan_limits& limits,
+  codec::cooperative_work& work) {
+    auto bytes = reader.object();
+    if (!bytes) co_return runtime::failure(bytes.error());
+    bytes::fragmented_buffer_parser input{std::move(*bytes)};
+    auto memory = codec::reserve_decode_input(
+      input,
+      work.policy(),
+      {byte_count{
+         slot.prefix->encoded_bytes().value() + limits.working_bytes.value()},
+       limits.decode_metadata_bytes,
+       limits.metadata.charge},
+      {},
+      codec::input_boundary::complete);
+    if (!memory) co_return runtime::failure(path_error(memory.error().code()));
+    wal_object_claims output;
+    // `claims` tells that refusal from a failure.
+    wal_prepare_resolver claims_only{
+      [&output](const wal_prepare_claims& claims) {
+          output.claims = claims;
+          return seastar::make_ready_future<
+            codec::result<wal_prepare_expectation>>(
+            codec::failure(codec::error{errc::aborted}));
+      }};
+    const auto decoded = co_await decode_wal_prepare_resolved(
+      input,
+      claims_only,
+      *memory,
+      work,
+      {.origin = slot.position.value()},
+      codec::input_boundary::complete);
+    if (output.claims) co_return output;
+    const auto code = decoded.error().code();
+    if (
+      code == errc::unsupported_format || code == errc::resource_exhausted
+      || code == errc::aborted || code == errc::invalid_argument)
+        co_return runtime::failure(path_error(code));
+    output.cause = decoded.error();
+    co_return output;
+}
+
 struct wal_head_content final {
     runtime::file_position end;
     wal_scan_stop stop{wal_scan_stop::end};
@@ -266,15 +372,6 @@ inline seastar::future<runtime::result<wal_head_content>> scan_wal_head_content(
     auto made = scan_reader::make(file, budget, begin, end, limits.reader);
     if (!made) co_return runtime::failure(made.error());
     auto reader = std::move(*made);
-    std::optional<wal_prepare_claims> seen;
-    // The claims are all this pass needs: refusing them ends the decode
-    // before any child, with `seen` telling that refusal from a failure.
-    wal_prepare_resolver claims_only{[&seen](const wal_prepare_claims& claims) {
-        seen = claims;
-        return seastar::make_ready_future<
-          codec::result<wal_prepare_expectation>>(
-          codec::failure(codec::error{errc::aborted}));
-    }};
     wal_head_content output{begin};
     bool open = !identity.alignment.aligned(begin);
     runtime::first_failure failed;
@@ -308,52 +405,18 @@ inline seastar::future<runtime::result<wal_head_content>> scan_wal_head_content(
                 }
                 break;
             }
-            auto bytes = reader->object();
-            if (!bytes) {
-                failed.observe(bytes);
+            const auto read = co_await read_wal_claims(
+              *reader, *slot, limits, work);
+            if (!read) {
+                failed.observe(read);
                 break;
             }
-            bytes::fragmented_buffer_parser input{std::move(*bytes)};
-            auto memory = codec::reserve_decode_input(
-              input,
-              work.policy(),
-              {byte_count{
-                 slot->prefix->encoded_bytes().value()
-                 + limits.working_bytes.value()},
-               limits.decode_metadata_bytes,
-               limits.metadata.charge},
-              {},
-              codec::input_boundary::complete);
-            if (!memory) {
-                failed.observe(path_error(memory.error().code()));
+            if (read->cause) {
+                output.cause = read->cause;
+                output.stop = wal_decode_stop(*read->cause);
                 break;
             }
-            seen.reset();
-            auto decoded = co_await decode_wal_prepare_resolved(
-              input,
-              claims_only,
-              *memory,
-              work,
-              {.origin = slot->position.value()},
-              codec::input_boundary::complete);
-            if (!seen) {
-                const auto code = decoded.error().code();
-                if (
-                  code == errc::unsupported_format
-                  || code == errc::resource_exhausted || code == errc::aborted
-                  || code == errc::invalid_argument) {
-                    failed.observe(path_error(code));
-                    break;
-                }
-                output.cause = decoded.error();
-                output.stop = wal_decode_stop(decoded.error());
-                break;
-            }
-            if (
-              seen->incarnation != identity.incarnation
-              || seen->wal_position != slot->position
-              || seen->alignment != identity.alignment
-              || seen->profile != identity.profile) {
+            if (!written_here(identity, *read->claims, slot->position)) {
                 output.stop = wal_scan_stop::foreign;
                 break;
             }
@@ -361,7 +424,7 @@ inline seastar::future<runtime::result<wal_head_content>> scan_wal_head_content(
                 failed.observe(moved);
                 break;
             }
-            open = !seen->stamps.ends_write;
+            open = !read->claims->stamps.ends_write;
             if (!open) output.end = reader->position();
         }
     } catch (...) {
@@ -387,13 +450,6 @@ seastar::future<runtime::result<bool>> probe_wal_head(
   codec::cooperative_work& work,
   wal_file_scan& report,
   Visitor& visit) {
-    std::optional<wal_prepare_claims> seen;
-    wal_prepare_resolver claims_only{[&seen](const wal_prepare_claims& claims) {
-        seen = claims;
-        return seastar::make_ready_future<
-          codec::result<wal_prepare_expectation>>(
-          codec::failure(codec::error{errc::aborted}));
-    }};
     const auto unit = identity.alignment.bytes().value();
     for (;;) {
         auto slot = co_await reader.next(work);
@@ -408,41 +464,10 @@ seastar::future<runtime::result<bool>> probe_wal_head(
                 co_return runtime::failure(skipped.error());
             continue;
         }
-        auto bytes = reader.object();
-        if (!bytes) co_return runtime::failure(bytes.error());
-        bytes::fragmented_buffer_parser input{std::move(*bytes)};
-        auto memory = codec::reserve_decode_input(
-          input,
-          work.policy(),
-          {byte_count{
-             slot->prefix->encoded_bytes().value()
-             + limits.working_bytes.value()},
-           limits.decode_metadata_bytes,
-           limits.metadata.charge},
-          {},
-          codec::input_boundary::complete);
-        if (!memory)
-            co_return runtime::failure(path_error(memory.error().code()));
-        seen.reset();
-        auto decoded = co_await decode_wal_prepare_resolved(
-          input,
-          claims_only,
-          *memory,
-          work,
-          {.origin = slot->position.value()},
-          codec::input_boundary::complete);
-        if (!seen) {
-            const auto code = decoded.error().code();
-            if (
-              code == errc::unsupported_format
-              || code == errc::resource_exhausted || code == errc::aborted
-              || code == errc::invalid_argument)
-                co_return runtime::failure(path_error(code));
-        } else if (
-          seen->incarnation == identity.incarnation
-          && seen->wal_position == slot->position
-          && seen->alignment == identity.alignment
-          && seen->profile == identity.profile) {
+        const auto read = co_await read_wal_claims(reader, *slot, limits, work);
+        if (!read) co_return runtime::failure(read.error());
+        const auto& seen = read->claims;
+        if (seen && written_here(identity, *seen, slot->position)) {
             report.proven_end = std::max(
               report.proven_end, seen->stamps.wal_certified_end);
             const auto begin = local_wal_cursor::make(
@@ -473,6 +498,108 @@ seastar::future<runtime::result<bool>> probe_wal_head(
 }
 } // namespace detail
 
+// Whether the shard's WAL file of `incarnation` holds a group of its own: at
+// its data start, where the first one goes, an intact PREPARE of that
+// incarnation. Zeros there, a tear, damage, or another incarnation's PREPARE,
+// which a file made of an earlier one keeps, are none. A header that does not
+// decode is a failure, as at the store's inspection. Reads the header, and past
+// it only the units that the first PREPARE lies in. Holds no more of `budget`
+// than a scan.
+template<runtime::file_system_backend Backend>
+seastar::future<runtime::result<bool>> holds_own_group(
+  Backend& files,
+  const local_device_spec& spec,
+  std::uint32_t shard,
+  model::wal_incarnation_id incarnation,
+  workload_budget& budget,
+  const wal_scan_limits& limits,
+  codec::cooperative_work& work) {
+    if (auto valid = limits.validate(); !valid)
+        co_return runtime::failure(valid.error());
+    const auto loaded = co_await load_local_wal_file(
+      files,
+      spec,
+      shard,
+      incarnation,
+      std::nullopt,
+      budget,
+      limits.metadata,
+      work);
+    if (!loaded) co_return runtime::failure(loaded.error());
+    const auto& descriptor = std::get<local_wal_descriptor>(
+      loaded->value.payload());
+    if (loaded->file_bytes <= descriptor.data_start.value()) co_return false;
+    const auto reserved = scan_working_bytes(
+      limits.working_bytes, limits.decode_metadata_bytes);
+    if (!reserved) co_return runtime::failure(reserved.error());
+    const auto working = budget.try_reserve(*reserved);
+    if (!working) co_return runtime::failure(working.error());
+    auto handle = budget.try_reserve(limits.metadata.execution_bytes);
+    if (!handle) co_return runtime::failure(handle.error());
+    if (auto held = handle->try_acquire_handles(1); !held)
+        co_return runtime::failure(held.error());
+    const auto path = local_paths::make(spec.root).value().wal(
+      shard, incarnation);
+    if (!path) co_return runtime::failure(path.error());
+    auto opened = co_await files.open(*path, {});
+    if (!opened) co_return runtime::failure(opened.error());
+    auto file = std::move(*opened);
+    bool holds = false;
+    runtime::first_failure failed;
+    std::unique_ptr<scan_reader> reader;
+    try {
+        do {
+            auto windows = limits.reader;
+            windows.window_bytes = std::min(
+              windows.window_bytes, descriptor.alignment.bytes());
+            windows.read_ahead = 0;
+            auto made = scan_reader::make(
+              file,
+              budget,
+              descriptor.data_start,
+              runtime::file_position{loaded->file_bytes},
+              windows);
+            if (!made) {
+                failed.observe(made);
+                break;
+            }
+            reader = std::move(*made);
+            const auto slot = co_await reader->next(work);
+            if (!slot) {
+                failed.observe(slot);
+                break;
+            }
+            if (slot->kind != scan_slot_kind::object) break;
+            const auto read = co_await detail::read_wal_claims(
+              *reader, *slot, limits, work);
+            if (!read) {
+                failed.observe(read);
+                break;
+            }
+            holds = read->claims
+                    && detail::written_here(
+                      {descriptor.incarnation,
+                       descriptor.alignment,
+                       descriptor.profile,
+                       descriptor.data_start,
+                       descriptor.data_start},
+                      *read->claims,
+                      slot->position);
+        } while (false);
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    if (reader) co_await reader->close();
+    reader.reset();
+    try {
+        failed.observe(co_await file.close());
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    if (failed.failed()) co_return runtime::failure(failed.outcome().error());
+    co_return holds;
+}
+
 // Scans the pinned chain in WAL order, from the checkpoint cutoff (or the
 // oldest file) to the head. A rotated file is scanned exactly to its sealed
 // end: any damage there is corruption of certified bytes and stops the scan.
@@ -485,7 +612,8 @@ seastar::future<runtime::result<bool>> probe_wal_head(
 // future<result<optional<wal_target>>>, with nullopt for an unknown target
 // and an error for an unavailable one; it stays alive and exclusive until
 // joined completion. Prepare visitors return future<result<bool>> (false
-// stops), file visitors future<result<void>>.
+// stops), file visitors future<result<void>>. `reading`, when given, is the
+// file being read: the one a failure that is no visitor's is of.
 template<
   runtime::file_system_backend Backend,
   local_directory_owner Owner,
@@ -505,22 +633,24 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
   Resolver& resolve,
   PrepareVisitor visit_prepare,
   FileVisitor visit_file,
-  local_discovery_limits bounds = {}) {
+  local_discovery_limits bounds = {},
+  std::optional<model::wal_incarnation_id>* reading = nullptr) {
     static_assert(sizeof(PrepareVisitor) + sizeof(FileVisitor) <= 8_KiB);
     if (auto valid = limits.validate(); !valid)
         co_return runtime::failure(valid.error());
-    auto working = budget.try_reserve(
-      byte_count{
-        limits.working_bytes.value() + limits.decode_metadata_bytes.value()});
+    const auto reserved = scan_working_bytes(
+      limits.working_bytes, limits.decode_metadata_bytes);
+    if (!reserved) co_return runtime::failure(reserved.error());
+    auto working = budget.try_reserve(*reserved);
     if (!working) co_return runtime::failure(working.error());
     // The walk visits the head first; the scan needs WAL order.
     seastar::chunked_vector<detail::wal_chain_link> chain;
     std::optional<workload_reservation> chain_bytes;
-    auto collect = [&](const local_wal_chain_entry& entry)
+    auto collect = [&](this auto, const local_wal_chain_entry& entry)
       -> seastar::future<runtime::result<bool>> {
         const auto& descriptor = std::get<local_wal_descriptor>(
           entry.record.value.payload());
-        constexpr std::size_t batch = 64;
+        constexpr auto batch = detail::wal_chain_batch;
         if (chain.size() % batch == 0) {
             auto more = budget.try_reserve(
               byte_count{batch * sizeof(detail::wal_chain_link)});
@@ -551,7 +681,8 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
       limits.metadata,
       work,
       std::move(collect),
-      bounds);
+      bounds,
+      reading);
     if (!walked) co_return runtime::failure(walked.error());
     wal_scan_result output;
     // Only a visitor that stops leaves a walk incomplete, and this one
@@ -582,6 +713,7 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
     for (auto link = chain.rbegin(); link != chain.rend(); ++link) {
         if (auto ready = co_await detail::path_checkpoint(work); !ready)
             co_return runtime::failure(ready.error());
+        if (reading) *reading = link->incarnation;
         const bool head = link + 1 == chain.rend();
         const bool bounded = limits.live_end
                              && limits.live_end->incarnation()
@@ -928,18 +1060,41 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
     co_return output;
 }
 
+namespace detail {
+// Whether `order`, indices sorted by the canonical order of the segment
+// `segment_of(index)` names, names each segment once.
+template<typename Order, typename SegmentOf>
+[[nodiscard]] bool
+segments_distinct(const Order& order, const SegmentOf& segment_of) noexcept {
+    for (std::size_t i = 1; i < order.size(); ++i)
+        if (segment_of(order[i - 1]) == segment_of(order[i])) return false;
+    return true;
+}
+} // namespace detail
+
+// One target a catalog resolves: its independent descriptor and header.
+struct local_wal_target_entry final {
+    local_segment_descriptor descriptor;
+    segment_header header;
+};
+// What a catalog of `count` targets reserves when it is made: its
+// resolutions and its canonical order.
+[[nodiscard]] inline runtime::result<byte_count> local_wal_target_catalog_bytes(
+  const workload_budget& budget, std::size_t count) {
+    return chunked_tables_charge(
+      budget,
+      {{count, sizeof(std::optional<wal_target>)},
+       {count, sizeof(std::uint32_t)}});
+}
 // Resolves claimed targets against a caller-supplied catalog of expected
-// descriptors and headers. A claim outside the catalog is unknown; a catalog
-// entry missing from every device, or on an unavailable device, is an error.
-// Backend, ownership, devices, catalog, budget and work outlive this object
-// and the scan using it.
+// descriptors and headers, which names each segment once. A claim outside the
+// catalog is unknown; a catalog entry missing from every device, or on an
+// unavailable device, is an error. Backend, ownership, devices, catalog, budget
+// and work outlive this object and the scan using it.
 template<runtime::file_system_backend Backend, local_directory_owner Owner>
 class local_wal_target_catalog final {
 public:
-    struct entry final {
-        local_segment_descriptor descriptor;
-        segment_header header;
-    };
+    using entry = local_wal_target_entry;
     [[nodiscard]] static runtime::result<
       std::unique_ptr<local_wal_target_catalog>>
     make(
@@ -951,14 +1106,10 @@ public:
       workload_budget& budget,
       local_store_io_limits limits,
       codec::cooperative_work& work) {
-        const auto resolved = chunked_allocation_charge(
-          budget, catalog.size(), sizeof(std::optional<wal_target>));
-        const auto order = chunked_allocation_charge(
-          budget, catalog.size(), sizeof(std::uint32_t));
-        if (!resolved) return runtime::failure(resolved.error());
-        if (!order) return runtime::failure(order.error());
-        auto reservation = budget.try_reserve(
-          resolved->checked_add(*order).value_or(byte_count{}));
+        const auto charged = local_wal_target_catalog_bytes(
+          budget, catalog.size());
+        if (!charged) return runtime::failure(charged.error());
+        auto reservation = budget.try_reserve(*charged);
         if (!reservation) return runtime::failure(reservation.error());
         auto output = std::unique_ptr<local_wal_target_catalog>(
           new local_wal_target_catalog(
@@ -984,20 +1135,33 @@ public:
               return catalog[a].descriptor.segment.canonical_less(
                 catalog[b].descriptor.segment);
           });
+        if (!detail::segments_distinct(
+              output->order_,
+              [&catalog](std::uint32_t index) -> const segment_context& {
+                  return catalog[index].descriptor.segment;
+              }))
+            return runtime::failure(detail::path_error(errc::invalid_argument));
         return output;
     }
 
-    seastar::future<runtime::result<std::optional<wal_target>>>
-    operator()(const segment_context& claimed) {
+    // The index of the entry that names `segment`, when one does.
+    [[nodiscard]] std::optional<std::uint32_t>
+    find(const segment_context& segment) const noexcept {
         const auto at = std::lower_bound(
           order_.begin(),
           order_.end(),
-          claimed,
+          segment,
           [this](std::uint32_t index, const segment_context& wanted) {
               return catalog_[index].descriptor.segment.canonical_less(wanted);
           });
-        if (at == order_.end() || catalog_[*at].descriptor.segment != claimed)
-            co_return std::optional<wal_target>{};
+        if (at == order_.end() || catalog_[*at].descriptor.segment != segment)
+            return std::nullopt;
+        return *at;
+    }
+    seastar::future<runtime::result<std::optional<wal_target>>>
+    operator()(const segment_context& claimed) {
+        const auto at = find(claimed);
+        if (!at) co_return std::optional<wal_target>{};
         const auto i = *at;
         if (!resolved_[i]) {
             auto located = co_await resolve_local_segment(

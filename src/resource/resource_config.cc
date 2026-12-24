@@ -36,19 +36,6 @@ result<resource_config> resource_config::from_total_memory(
         .reactor_headroom = reactor_headroom, .admin_memory = byte_count{}});
 }
 
-result<resource_config> resource_config::from_production_memory(
-  byte_count total_memory, memory_reservations reservations) noexcept {
-    const auto required = production_baseline_memory().checked_add(
-      reservations.admin_memory);
-    if (!required) {
-        return failure(errc::out_of_range);
-    }
-    if (total_memory < *required) {
-        return failure(errc::resource_exhausted);
-    }
-    return from_total_memory(total_memory, reservations);
-}
-
 result<resource_config> resource_config::from_total_memory(
   byte_count total_memory, memory_reservations reservations) noexcept {
     if (total_memory < minimum_total_memory()) {

@@ -245,7 +245,7 @@ seastar::future<codec::result<void>> validate_local_payload(
             static_cast<std::uint8_t>(value->state), 4, c);
           !code)
             co_return code;
-        if (value->roots.size() > 4)
+        if (value->roots.size() > maximum_publication_roots)
             co_return codec::failure(page_error(errc::resource_exhausted, c));
         if (!value->boundary && !value->roots.empty()) co_return bad();
         if (value->boundary) {

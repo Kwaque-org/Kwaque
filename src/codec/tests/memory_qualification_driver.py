@@ -10,11 +10,14 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from bazel.native_test_environment import resolve_runfile
+
 # The test macros export the reactor backend selected for this build.
 REACTOR_BACKEND = os.environ.get("KWAQUE_REACTOR_BACKEND", "epoll")
 
 SCENARIOS = (
     "observer-control",
+    "served-sizes",
     "crc-cold-32",
     "crc-cold-4096",
     "crc-warm-4096",
@@ -101,14 +104,6 @@ def observations(output: str, native: bool) -> list[dict[str, str | int | bool]]
                 raise ValueError("inconsistent live/peak allocation observation")
         result.append(sample)
     return result
-
-
-def runfile(path: str) -> Path:
-    if directory := os.environ.get("RUNFILES_DIR"):
-        candidate = Path(directory) / "_main" / path
-        if candidate.exists():
-            return candidate
-    return Path(path).resolve()
 
 
 class MemoryQualificationTest(unittest.TestCase):
@@ -227,7 +222,7 @@ class MemoryQualificationTest(unittest.TestCase):
         return bounds
 
     def test_native_owner_reservations(self) -> None:
-        binary = runfile(self.binary_path)
+        binary = resolve_runfile(self.binary_path)
         output_root = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR")
         directory = Path(output_root) if output_root else None
         if directory is not None:
@@ -257,7 +252,7 @@ class MemoryQualificationTest(unittest.TestCase):
 
         def probe(scenario: str, native: bool = False) -> str:
             path = self.probe_path(scenario)
-            selected = runfile(path)
+            selected = resolve_runfile(path)
             if path not in evidence["binaries"]:
                 with selected.open("rb") as stream:
                     evidence["binaries"][path] = hashlib.file_digest(

@@ -15,6 +15,7 @@ exports_files([
     "seastar-http-resource-limits.patch",
     "seastar-file-removal-kind.patch",
     "seastar-metrics-registration-exception-safety.patch",
+    "seastar-poller-critical-allocations.patch",
     "seastar-scheduling-group-rollback.patch",
     "seastar-spinlock-include.patch",
     "seastar-task-queue-shuffle-seed.patch",

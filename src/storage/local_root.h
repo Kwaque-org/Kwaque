@@ -2,12 +2,60 @@
 
 #include "src/base/units.h"
 #include "src/storage/local_bundle.h"
+#include "src/storage/local_metadata_file.h"
+#include "src/storage/workload_budget.h"
 
 #include <seastar/core/shared_ptr.hh>
 
 #include <memory>
 
 namespace kwaque::storage {
+// What a bundle's bytes cost once read: a root reference names at most
+// 64 KiB (read_local_extent()), which the runtime reads in at most two
+// native reads of at most one allocation each, with their descriptors and
+// share controls.
+[[nodiscard]] inline runtime::result<byte_count>
+local_root_bundle_bytes(const workload_budget& budget) {
+    const auto largest = largest_chargeable(budget, byte_count{4_KiB});
+    if (!largest) return runtime::failure(largest.error());
+    const auto backing = budget.allocation_charge(*largest);
+    const auto listed = budget.allocation_charge(byte_count{4_KiB});
+    const auto control = budget.allocation_charge(byte_count{512});
+    if (!backing) return runtime::failure(backing.error());
+    if (!listed) return runtime::failure(listed.error());
+    if (!control) return runtime::failure(control.error());
+    return byte_count{
+      2 * backing->value() + listed->value() + 2 * control->value()};
+}
+// The files an open root of `kind` holds: its pages, and a retry summary's
+// data file beside them.
+[[nodiscard]] constexpr std::uint32_t
+local_root_handles(local_root_kind kind) noexcept {
+    return kind == local_root_kind::sealed_retry ? 2 : 1;
+}
+// What one open file allocates besides the owner it lies in: the native file
+// and its state.
+inline constexpr byte_count local_open_file_bytes{1_KiB};
+// What an open root keeps until its last pin is gone: its owner and state, a
+// place and a first anchor for each of its `pages` pages, and its files. What
+// its opening reads and decodes with is given back once it is open.
+[[nodiscard]] runtime::result<byte_count> local_root_kept_bytes(
+  const workload_budget& budget, local_root_kind kind, std::uint32_t pages);
+[[nodiscard]] runtime::result<workload_charge> local_root_charge(
+  const workload_budget& budget,
+  local_root_kind kind,
+  std::uint32_t pages = maximum_object_pages);
+// What opening a root holds beside what it keeps: the allowance its extent is
+// read under, which then passes to its bundle's, its bytes and the one page
+// that is read and checked at a time.
+[[nodiscard]] runtime::result<workload_charge> local_root_opening_charge(
+  const workload_budget& budget, const local_store_io_limits& limits);
+// What one page read of an open root holds (local_root_pin::read_index(),
+// read_retries(), read()): the page and its decode, and the pin it keeps.
+[[nodiscard]] runtime::result<workload_charge> local_root_page_charge(
+  const workload_budget& budget, const local_store_io_limits& limits);
+// What one pin of a root or a generation holds.
+inline constexpr byte_count local_pin_bytes{512};
 // The most consume streams one shard serves at once.
 inline constexpr std::uint32_t maximum_consume_streams = 1'000'000;
 // The most pins of one root or generation any configuration allows: what a
@@ -94,10 +142,11 @@ struct local_retry_page final {
     std::span<const completed_retry> entries() const&& = delete;
 };
 
-// One immutable opened root with its exact page file. Retirement stops new
-// pins, close drains all pin/operation descendants before checked file close.
-// Close never unlinks. Workload and directory ownership outlive this owner,
-// its pins and returned pages.
+// One immutable opened root with its exact page file, which keeps no more of
+// its budget than it holds once open (local_root_charge()). Retirement stops
+// new pins, close drains all pin/operation descendants before checked file
+// close. Close never unlinks. Workload and directory ownership outlive this
+// owner, its pins and returned pages.
 class local_root_owner final : public runtime::shard_affine {
 public:
     local_root_owner(const local_root_owner&) = delete;
@@ -171,16 +220,22 @@ local_root_owner::open(
     if (reference.bytes() > limits.operation_bytes)
         co_return runtime::failure(
           detail::path_error(errc::resource_exhausted));
-    auto held = budget.try_reserve(
-      byte_count{
-        limits.operation_bytes.value() + limits.execution_bytes.value()
-        + 32_KiB});
+    const auto kept = local_root_kept_bytes(
+      budget, reference.kind(), reference.pages().value());
+    if (!kept) co_return runtime::failure(kept.error());
+    auto held = budget.try_reserve(*kept);
     if (!held) co_return runtime::failure(held.error());
     if (
       auto handles = held->try_acquire_handles(
-        reference.kind() == local_root_kind::sealed_retry ? 2 : 1);
+        local_root_handles(reference.kind()));
       !handles)
         co_return runtime::failure(handles.error());
+    std::optional<workload_reservation> reading;
+    {
+        auto taken = budget.try_reserve(local_owner_open_bytes(limits));
+        if (!taken) co_return runtime::failure(taken.error());
+        reading.emplace(std::move(*taken));
+    }
     auto valid = co_await ownership.validate(spec);
     if (!valid) co_return runtime::failure(valid.error());
     std::optional<runtime::file> page_file, data_file;
@@ -237,6 +292,9 @@ local_root_owner::open(
                 failed.observe(raw);
                 break;
             }
+            // The bytes just read and everything read from here on are the
+            // bundle's allowance's, until the root is open.
+            reading.reset();
             auto frozen = co_await local_bundle::make(
               reference,
               std::move(context),

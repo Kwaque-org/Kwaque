@@ -5,6 +5,7 @@
 
 #include <seastar/core/coroutine.hh>
 #include <seastar/util/defer.hh>
+#include <seastar/util/noncopyable_function.hh>
 
 #include <cstddef>
 #include <cstdint>
@@ -26,15 +27,22 @@ public:
         ~held_order() {
             units_.return_all();
             --*ordered_;
+            left_();
         }
 
     private:
         friend class local_append_test_access;
-        held_order(runtime::unit_queue& order, std::uint32_t& ordered) noexcept
+        held_order(
+          runtime::unit_queue& order,
+          std::uint32_t& ordered,
+          seastar::noncopyable_function<void()> left)
           : units_(order, 1)
-          , ordered_(&ordered) {}
+          , ordered_(&ordered)
+          , left_(std::move(left)) {}
         runtime::unit_queue::units units_;
         std::uint32_t* ordered_;
+        // Tells the owner, as a request leaving its order does.
+        seastar::noncopyable_function<void()> left_;
     };
     template<
       runtime::file_system_backend Backend,
@@ -48,8 +56,8 @@ public:
             --slot.ordered;
             throw std::runtime_error("an order was broken while held for");
         }
-        co_return std::unique_ptr<held_order>{
-          new held_order{*slot.order, slot.ordered}};
+        co_return std::unique_ptr<held_order>{new held_order{
+          *slot.order, slot.ordered, [&owner, &slot] { owner.vacated(slot); }}};
     }
     // The slot an attachment occupies, and whether a slot is free for the
     // next attach: detached, its loop returned and its order unheld.
@@ -189,6 +197,15 @@ public:
     static wal_group_commit&
     commit(local_append<Backend, Owner, Clock>& owner) {
         return owner.commit_;
+    }
+    // The segments the owner holds a slot for.
+    template<
+      runtime::file_system_backend Backend,
+      typename Owner,
+      runtime::monotonic_clock Clock>
+    static std::size_t
+    slots(const local_append<Backend, Owner, Clock>& owner) noexcept {
+        return owner.slots_.size();
     }
     // Asks every attachment for a sync through its newest frozen group, as
     // sync() asks one.

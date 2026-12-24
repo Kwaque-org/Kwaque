@@ -137,6 +137,32 @@ SEASTAR_TEST_CASE(
       roll.reasons == segment_roll_reasons{segment_roll_reason::size});
 }
 
+// The root a fresh segment's first group leaves room for is worked out once for
+// each count of batches, and kept, that none fits included.
+SEASTAR_TEST_CASE(segment_capacity_keeps_the_root_of_each_group_size) {
+    segment_admission_limits limits;
+    limits.maximum_retry_entries = 2;
+    auto fixed = storage::detail::segment_capacity_constants::make(
+                   descriptor(),
+                   runtime::file_position{512},
+                   limits,
+                   codec::limits::defaults(),
+                   charge,
+                   alignment(4096),
+                   byte_count{256_KiB})
+                   .value();
+    for (const int asked : {1, 2})
+        for (std::size_t batches = 0;
+             batches <= maximum_segment_group_blocks + 1;
+             ++batches) {
+            BOOST_TEST_INFO(batches << " batches, asked " << asked);
+            const auto root = fixed.fresh_root(batches);
+            BOOST_CHECK_EQUAL(root.has_value(), batches <= 2);
+            if (root) BOOST_CHECK(root == fixed.sealed_root(batches));
+        }
+    return seastar::make_ready_future<>();
+}
+
 // k blocks of one group lie back to back from the span's aligned start and
 // one footer pads them to the next boundary: the span is
 // ceil((k * (c + 176) + 248) / A) units, at 512 and at 4,096.

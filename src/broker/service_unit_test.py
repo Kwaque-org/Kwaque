@@ -26,8 +26,9 @@ def unit_settings(text: str) -> dict[str, list[str]]:
 class ServiceUnitTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        unit, exit_codes, host_checks = (Path(value) for value in sys.argv[1:4])
+        unit, exit_codes, host_checks, guide = (Path(value) for value in sys.argv[1:5])
         cls.settings = unit_settings(unit.read_text(encoding="utf-8"))
+        cls.guide = guide.read_text(encoding="utf-8")
         cls.exit_codes = {
             name: int(value)
             for name, value in re.findall(
@@ -56,8 +57,48 @@ class ServiceUnitTest(unittest.TestCase):
         retried = {self.exit_codes["SUCCESS"], self.exit_codes["FAILURE"]}
         self.assertEqual(prevented, set(self.exit_codes.values()) - retried)
 
+    def test_the_operations_guide_states_the_same_contract(self) -> None:
+        # The operations guide's table of exit statuses: one row a status, and whether
+        # the service manager retries it.
+        rows = {
+            match.group(1): match.group(2).strip()
+            for match in re.finditer(
+                r"^\| (\d+|Killed by `SIGABRT`) \|[^|]*\|([^|]*)\|$",
+                self.guide,
+                re.MULTILINE,
+            )
+        }
+        prevented = {
+            int(value)
+            for value in self.setting("Service.RestartPreventExitStatus").split()
+        }
+        self.assertEqual(
+            {int(status) for status in rows if status.isdigit()},
+            set(self.exit_codes.values()),
+        )
+        self.assertIn("Killed by `SIGABRT`", rows)
+        for status, retried in rows.items():
+            if status.isdigit() and int(status) in prevented:
+                self.assertTrue(retried.startswith("No"), status)
+            elif status != str(self.exit_codes["SUCCESS"]):
+                self.assertEqual(retried, "Yes", status)
+        sentence = re.findall(r"`RestartPreventExitStatus=([0-9 ]+)`", self.guide)
+        self.assertEqual(sentence, [self.setting("Service.RestartPreventExitStatus")])
+
     def test_the_broker_reports_readiness_to_systemd(self) -> None:
         self.assertEqual(self.setting("Service.Type"), "notify")
+
+    def test_timeouts_bound_a_start_and_a_stop(self) -> None:
+        # A start extends its timeout only while its file operations
+        # advance, so a finite TimeoutStartSec still ends one that stopped.
+        start = self.setting("Service.TimeoutStartSec")
+        self.assertTrue(start.isdigit(), start)
+        self.assertEqual(int(start), 900)
+        # The longest stop deadline a range may be given (840 s) and 60 s for
+        # the steps after it.
+        stop = self.setting("Service.TimeoutStopSec")
+        self.assertTrue(stop.isdigit(), stop)
+        self.assertGreaterEqual(int(stop), 840 + 60)
 
     def test_it_starts_the_launcher_with_the_installed_configuration(self) -> None:
         command = self.setting("Service.ExecStart").split()

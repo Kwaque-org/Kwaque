@@ -10,6 +10,8 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from bazel.native_test_environment import resolve_runfile
+
 # The test macros export the reactor backend selected for this build.
 REACTOR_BACKEND = os.environ.get("KWAQUE_REACTOR_BACKEND", "epoll")
 
@@ -33,14 +35,6 @@ COUNTERS = {
     "foreign_allocations",
     "fallback_allocations",
 }
-
-
-def runfile(path: str) -> Path:
-    if root := os.environ.get("RUNFILES_DIR"):
-        candidate = Path(root) / "_main" / path
-        if candidate.exists():
-            return candidate
-    return Path(path).resolve()
 
 
 def fields(line: str) -> dict[str, str]:
@@ -92,7 +86,7 @@ class ValueAllocationTest(unittest.TestCase):
         return result
 
     def test_cold_and_warm_value_allocations(self) -> None:
-        binary = runfile("src/model/tests/value_allocation_probe")
+        binary = resolve_runfile("src/model/tests/value_allocation_probe")
         with binary.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         output_root = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR")

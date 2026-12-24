@@ -28,6 +28,7 @@ struct envelope_body_extent final {
     byte_count bytes;
     byte_count encoded_bytes;
     field_context context;
+    verified_body_sum sum;
 };
 
 [[nodiscard]] seastar::future<result<envelope_body_extent>>
@@ -40,6 +41,24 @@ inspect_envelope_in_transaction(
   field_context context,
   input_boundary boundary);
 
+// The same of an envelope of `length` bytes inside a container whose body sum
+// `cover` holds verified, with no byte of its own body read again. Its header
+// states the body's sum; the container's sum is made again as its writer made
+// it, from what `cover` holds, the header's bytes and that stated sum. Only one
+// sum of those body bytes gives the container's, the bytes' own, so one that
+// does not agree is refused corrupt_data exactly where summing the body again
+// would refuse it.
+[[nodiscard]] seastar::future<result<envelope_body_extent>>
+inspect_covered_envelope_in_transaction(
+  bytes::fragmented_buffer_parser& input,
+  byte_count length,
+  format_family expected_family,
+  envelope_extent_limits owner_limits,
+  envelope_cover cover,
+  decode_budget memory,
+  cooperative_work& work,
+  field_context context);
+
 // The parent is already reserved. Only additional child descriptors are
 // debited; reported backing is checked without charging its known alias twice.
 [[nodiscard]] result<decode_budget> admit_envelope_child(
@@ -50,27 +69,35 @@ inspect_envelope_in_transaction(
   const limits& policy,
   field_context context);
 
+template<typename T, typename Decoder, typename... Sum>
+concept envelope_body_callable = std::invocable<
+                                   std::decay_t<Decoder>&,
+                                   bytes::fragmented_buffer_parser&,
+                                   field_context,
+                                   input_boundary,
+                                   decode_budget,
+                                   cooperative_work&,
+                                   Sum...>
+                                 && std::same_as<
+                                   std::invoke_result_t<
+                                     std::decay_t<Decoder>&,
+                                     bytes::fragmented_buffer_parser&,
+                                     field_context,
+                                     input_boundary,
+                                     decode_budget,
+                                     cooperative_work&,
+                                     Sum...>,
+                                   seastar::future<result<T>>>;
+// A body that contains envelopes is handed its verified sum last.
+template<typename T, typename Decoder>
+concept envelope_container_decoder
+  = envelope_body_callable<T, Decoder, verified_body_sum>;
 template<typename T, typename Decoder>
 concept envelope_body_decoder
   = owning_decode_result<result<T>>::value
     && std::constructible_from<std::decay_t<Decoder>, Decoder&&>
     && std::is_nothrow_destructible_v<std::decay_t<Decoder>>
-    && std::invocable<
-      std::decay_t<Decoder>&,
-      bytes::fragmented_buffer_parser&,
-      field_context,
-      input_boundary,
-      decode_budget,
-      cooperative_work&>
-    && std::same_as<
-      std::invoke_result_t<
-        std::decay_t<Decoder>&,
-        bytes::fragmented_buffer_parser&,
-        field_context,
-        input_boundary,
-        decode_budget,
-        cooperative_work&>,
-      seastar::future<result<T>>>;
+    && (envelope_body_callable<T, Decoder> || envelope_container_decoder<T, Decoder>);
 
 } // namespace detail
 
@@ -177,14 +204,25 @@ requires detail::envelope_body_decoder<T, Decoder>
                 failed = ready.error();
                 break;
             }
-            outcome.emplace(
-              co_await std::invoke(
-                *callback,
-                *child,
-                body_context,
-                input_boundary::complete,
-                *remaining,
-                work));
+            if constexpr (detail::envelope_container_decoder<T, Decoder>)
+                outcome.emplace(
+                  co_await std::invoke(
+                    *callback,
+                    *child,
+                    body_context,
+                    input_boundary::complete,
+                    *remaining,
+                    work,
+                    framing->sum));
+            else
+                outcome.emplace(
+                  co_await std::invoke(
+                    *callback,
+                    *child,
+                    body_context,
+                    input_boundary::complete,
+                    *remaining,
+                    work));
             KWAQUE_INVARIANT(
               invariant_id{"KQ-ENVELOPE-CHILD-EXTENT"},
               child->total_bytes() == body_bytes,

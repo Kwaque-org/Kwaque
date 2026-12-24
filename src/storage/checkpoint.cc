@@ -219,10 +219,8 @@ checkpoint_capture::install(const local_footer_reference& reference) {
     return {};
 }
 
-runtime::result<checkpoint_pins>
-checkpoint_pins::make(workload_budget& budget, checkpoint_pin_limits limits) {
-    if (auto valid = limits.validate(); !valid)
-        return runtime::failure(valid.error());
+runtime::result<byte_count> checkpoint_pins::held_bytes(
+  const workload_budget& budget, checkpoint_pin_limits limits) {
     const auto footers = table_charge<local_durable_boundary>(
       budget, limits.segments);
     const auto discards = table_charge<held_discard>(budget, limits.decisions);
@@ -244,6 +242,53 @@ checkpoint_pins::make(workload_budget& budget, checkpoint_pin_limits limits) {
     const auto both = covered->checked_add(*retiring);
     const auto whole = both ? charge->checked_add(*both) : std::nullopt;
     if (!whole) return runtime::failure(detail::path_error(errc::out_of_range));
+    return *whole;
+}
+
+runtime::result<byte_count> checkpoint_pins::cut_bytes(
+  const workload_budget& budget, std::size_t entries, std::size_t footers) {
+    const auto table = table_charge<local_checkpoint_entry>(
+      budget, std::max<std::size_t>(entries, 1));
+    if (!table) return runtime::failure(table.error());
+    const auto pinned = table_charge<local_durable_boundary>(budget, footers);
+    if (!pinned) return runtime::failure(pinned.error());
+    const auto both = table->checked_add(*pinned);
+    if (!both) return runtime::failure(detail::path_error(errc::out_of_range));
+    return *both;
+}
+
+runtime::result<workload_charge> checkpoint_pins::cut_charge(
+  const workload_budget& budget, checkpoint_pin_limits limits) {
+    if (auto valid = limits.validate(); !valid)
+        return runtime::failure(valid.error());
+    const auto segments = std::size_t{limits.segments};
+    const auto bytes = cut_bytes(
+      budget, 2 * segments + limits.decisions, segments);
+    if (!bytes) return runtime::failure(bytes.error());
+    return reservation_units(budget, *bytes);
+}
+
+runtime::result<workload_charge> checkpoint_pins::charge(
+  const workload_budget& budget, checkpoint_pin_limits limits) {
+    if (auto valid = limits.validate(); !valid)
+        return runtime::failure(valid.error());
+    const auto whole = held_bytes(budget, limits);
+    if (!whole) return runtime::failure(whole.error());
+    const auto made = reservation_units(budget, *whole);
+    const auto kept = cut_charge(budget, limits);
+    if (!made) return runtime::failure(made.error());
+    if (!kept) return runtime::failure(kept.error());
+    return *made + *kept;
+}
+
+runtime::result<checkpoint_pins>
+checkpoint_pins::make(workload_budget& budget, checkpoint_pin_limits limits) {
+    if (auto valid = limits.validate(); !valid)
+        return runtime::failure(valid.error());
+    const auto whole = held_bytes(budget, limits);
+    if (!whole) return runtime::failure(whole.error());
+    const auto counted = std::min<std::size_t>(
+      limits.segments, maximum_covered_segments);
     auto held = budget.try_reserve(*whole);
     if (!held) return runtime::failure(held.error());
     std::vector<segment_context> kept;
@@ -490,24 +535,12 @@ runtime::result<checkpoint_capture> checkpoint_pins::capture(
             return runtime::failure(detail::path_error(errc::wrong_context));
         if (*order == std::strong_ordering::less) ++passed;
     }
-    // An empty cut still holds one entry's worth.
     const auto count = entries_.size() + pending_.size() + passed;
-    const auto table = table_charge<local_checkpoint_entry>(
-      *budget_, std::max<std::size_t>(count, 1));
-    if (!table) return runtime::failure(table.error());
-    auto charge = *table;
-    if (!pending_.empty()) {
-        const auto footers = table_charge<local_durable_boundary>(
-          *budget_, pending_.size());
-        if (!footers) return runtime::failure(footers.error());
-        const auto both = charge.checked_add(*footers);
-        if (!both)
-            return runtime::failure(detail::path_error(errc::out_of_range));
-        charge = *both;
-    }
+    const auto charge = cut_bytes(*budget_, count, pending_.size());
+    if (!charge) return runtime::failure(charge.error());
     if (cut_ == std::numeric_limits<std::uint64_t>::max())
         return runtime::failure(detail::path_error(errc::out_of_range));
-    auto held = budget_->try_reserve(charge);
+    auto held = budget_->try_reserve(*charge);
     if (!held) return runtime::failure(held.error());
     checkpoint_capture output{std::move(*held), end, cut_ + 1};
     output.entries_.reserve(count);
@@ -630,8 +663,10 @@ runtime::result<void> checkpoint_pins::restore(loaded_checkpoint&& durable) {
         }
         previous = &entry;
     }
-    if (segments > limits_.segments || decisions > limits_.decisions)
-        return runtime::failure(detail::path_error(errc::resource_exhausted));
+    if (segments > limits_.segments)
+        return runtime::failure(detail::bound_error(limits_.segments));
+    if (decisions > limits_.decisions)
+        return runtime::failure(detail::bound_error(limits_.decisions));
     entries_ = std::move(durable.entries);
     table_held_.emplace(std::move(durable.held));
     segments_ = segments;
@@ -643,11 +678,12 @@ runtime::result<void> checkpoint_pins::restore(loaded_checkpoint&& durable) {
 runtime::result<checkpoint_resume> resume_from_checkpoint(
   const seastar::chunked_vector<local_checkpoint_entry>& table,
   recovery_inventory& inventory,
-  table_view<recovery_decision_record> decisions) {
+  table_view<recovery_decision_record> decisions,
+  std::optional<segment_context>& reading) {
     checkpoint_resume output;
     recovery_entry* found = nullptr;
-    std::size_t target = 0;
     for (const auto& entry : table) {
+        reading = entry.segment;
         // A relocated candidate is recognized and unsupported: a restart
         // cannot resume past WAL that only such an entry would replace.
         if (
@@ -656,15 +692,8 @@ runtime::result<checkpoint_resume> resume_from_checkpoint(
             return runtime::failure(
               detail::path_error(errc::unsupported_format));
         if (!found || found->history.segment != entry.segment) {
-            found = nullptr;
-            target = 0;
-            for (auto& candidate : inventory.entries) {
-                if (candidate.history.segment == entry.segment) {
-                    found = &candidate;
-                    break;
-                }
-                if (candidate.state == recovery_entry_state::target) ++target;
-            }
+            const auto at = inventory.find(entry.segment);
+            found = at ? &inventory.entries[*at] : nullptr;
         }
         // What replaced the reclaimed WAL is gone, and nothing here explains
         // it.
@@ -700,13 +729,7 @@ runtime::result<checkpoint_resume> resume_from_checkpoint(
             if (entry.device != found->device)
                 return runtime::failure(
                   detail::path_error(errc::wrong_context));
-            // The target is found by counting; it must be this segment's.
-            if (
-              target >= inventory.targets.size()
-              || inventory.targets[target].descriptor.segment != entry.segment)
-                return runtime::failure(
-                  detail::path_error(errc::wrong_context));
-            auto& pin = inventory.targets[target].pin;
+            auto& pin = inventory.targets[found->target].pin;
             if (!pin || pin->position() < reference->position()) {
                 pin = *reference;
                 ++output.raised;
@@ -715,11 +738,16 @@ runtime::result<checkpoint_resume> resume_from_checkpoint(
                 return runtime::failure(detail::path_error(errc::corrupt_data));
             continue;
         }
-        const auto decided = std::find_if(
-          decisions.begin(), decisions.end(), [&entry](const auto& record) {
-              return record.pin.sequence.value() == entry.locator;
+        const auto decided = std::lower_bound(
+          decisions.begin(),
+          decisions.end(),
+          entry.locator,
+          [](const recovery_decision_record& record, std::uint64_t wanted) {
+              return record.pin.sequence.value() < wanted;
           });
-        if (decided == decisions.end())
+        if (
+          decided == decisions.end()
+          || decided->pin.sequence.value() != entry.locator)
             return runtime::failure(detail::path_error(errc::not_found));
         if (
           decided->pin.digest != entry.digest
@@ -729,16 +757,22 @@ runtime::result<checkpoint_resume> resume_from_checkpoint(
             return runtime::failure(detail::path_error(errc::wrong_context));
         ++output.discards;
     }
+    reading.reset();
     return output;
 }
 
 namespace detail {
+runtime::result<byte_count>
+checkpoint_table_bytes(const workload_budget& budget, std::size_t entries) {
+    return table_charge<local_checkpoint_entry>(
+      budget, std::max<std::size_t>(entries, 1));
+}
+
 runtime::result<loaded_checkpoint> admit_checkpoint_table(
   workload_budget& budget,
   const local_root_reference& reference,
   const local_checkpoint_root& root) {
-    const auto charge = table_charge<local_checkpoint_entry>(
-      budget, std::max<std::size_t>(root.entry_count, 1));
+    const auto charge = checkpoint_table_bytes(budget, root.entry_count);
     if (!charge) return runtime::failure(charge.error());
     auto held = budget.try_reserve(*charge);
     if (!held) return runtime::failure(held.error());

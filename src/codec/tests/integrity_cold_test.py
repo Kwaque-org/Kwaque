@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from bazel.native_test_environment import resolve_runfile
+
 # The test macros export the reactor backend selected for this build.
 REACTOR_BACKEND = os.environ.get("KWAQUE_REACTOR_BACKEND", "epoll")
 
@@ -182,19 +184,11 @@ class MeasurementParserTest(unittest.TestCase):
                 parse_measurement(invalid)
 
 
-def runfile(path: str) -> Path:
-    if root := os.environ.get("RUNFILES_DIR"):
-        candidate = Path(root) / "_main" / path
-        if candidate.exists():
-            return candidate
-    return Path(path).resolve()
-
-
 class IntegrityColdTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        cls.binary = runfile("src/codec/tests/integrity_cold_probe")
+        cls.binary = resolve_runfile("src/codec/tests/integrity_cold_probe")
 
     def run_probe(
         self, scenario: str, *options: str

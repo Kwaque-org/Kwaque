@@ -308,6 +308,10 @@ public:
         }
         return owner;
     }
+    // What make() reserves of `budget`: the owner, its lifetime, its queue
+    // chunks, the close waiters' storage and every observer's execution.
+    [[nodiscard]] static runtime::result<byte_count> charge(
+      const workload_budget& budget, const wal_group_commit_config& config);
     wal_group_commit(const wal_group_commit&) = delete;
     wal_group_commit& operator=(const wal_group_commit&) = delete;
     ~wal_group_commit();
@@ -640,6 +644,9 @@ private:
     [[nodiscard]] static runtime::result<std::unique_ptr<wal_group_commit>>
     make_bound(
       workload_budget&, wal_captured_boundary, wal_group_commit_config, bool*);
+    // What make_bound() charges, before the reservation's own state.
+    [[nodiscard]] static runtime::result<byte_count>
+    owned_charge(const workload_budget&, const wal_group_commit_config&);
     wal_group_commit(
       workload_budget&,
       wal_captured_boundary,

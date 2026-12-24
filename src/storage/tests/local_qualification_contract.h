@@ -2,6 +2,7 @@
 
 #include "src/base/units.h"
 #include "src/storage/tests/local_reader_contract.h"
+#include "src/storage/tests/local_store_walks.h"
 
 #include <seastar/util/alloc_failure_injector.hh>
 
@@ -471,10 +472,11 @@ seastar::future<> discovery_cancel_and_unsupported(
           files,
           owner,
           specs,
-          {local_store_intent::create_or_resume, false},
+          {local_store_intent::create_or_resume},
           budget,
           limits(),
-          retry));
+          retry,
+          storage::testing::local_walks_here{}));
         require(
           refused.failure.failed() && !refused.mutation_attempted
             && refused.reports[0].state == local_store_state::unsupported,

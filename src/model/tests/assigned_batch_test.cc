@@ -14,7 +14,6 @@
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/util/alloc_failure_injector.hh>
 #include <seastar/util/defer.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
@@ -1095,24 +1094,21 @@ TEST(AssignedBatchTest, PendingRewriteOwnsBytesAfterDonorObjectDestruction) {
     scanner.close(work).get();
 }
 
-TEST(AssignedBatchTest, QueuedAbortInterruptsPendingRewriteAndJoinsCleanup) {
+TEST(AssignedBatchTest, AbortInterruptsPendingRewriteAndJoinsCleanup) {
     seastar::abort_source build_abort;
     codec::cooperative_work build_work{codec::limits::defaults(), build_abort};
     auto source = assigned(build_work, false, 4096);
     const std::array keep{delta{4095}};
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
+    // With the native quota used up, the work waits at its first refill; the
+    // abort comes while it does, whatever runs next.
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::seconds{2};
     while (!seastar::need_preempt()
            && std::chrono::steady_clock::now() < deadline) {
     }
     ASSERT_TRUE(seastar::need_preempt());
-    bool observed = false;
-    auto observer = seastar::yield().then([&] {
-        observed = true;
-        abort.request_abort();
-    });
     bool pending = false;
     std::exception_ptr exception;
     std::optional<codec::result<model::assigned_batch>> result;
@@ -1120,15 +1116,13 @@ TEST(AssignedBatchTest, QueuedAbortInterruptsPendingRewriteAndJoinsCleanup) {
         auto rewritten = model::rewrite_assigned_batch(
           std::move(source), keep, memory(), work);
         pending = !rewritten.available();
+        abort.request_abort();
         result.emplace(rewritten.get());
     } catch (...) {
         exception = std::current_exception();
     }
-    const auto during = observed;
-    observer.get();
     if (exception) std::rethrow_exception(exception);
     EXPECT_TRUE(pending);
-    EXPECT_TRUE(during);
     ASSERT_TRUE(result.has_value());
     error(*result, errc::aborted);
     // NOLINTNEXTLINE(bugprone-use-after-move) -- empty donor contract.

@@ -40,6 +40,13 @@ runtime::result<void> scan_reader_limits::validate() const noexcept {
     return {};
 }
 
+runtime::result<byte_count>
+scan_working_bytes(byte_count working, byte_count metadata) noexcept {
+    const auto bytes = working.checked_add(metadata);
+    if (!bytes) return runtime::failure(path_error(errc::out_of_range));
+    return *bytes;
+}
+
 runtime::result<std::unique_ptr<scan_reader>> scan_reader::make(
   runtime::file& file,
   workload_budget& budget,
@@ -50,6 +57,16 @@ runtime::result<std::unique_ptr<scan_reader>> scan_reader::make(
         return runtime::failure(valid.error());
     if (end < begin)
         return runtime::failure(path_error(errc::invalid_argument));
+    const auto bytes = reserved_bytes(limits);
+    if (!bytes) return runtime::failure(bytes.error());
+    auto reservation = budget.try_reserve(*bytes);
+    if (!reservation) return runtime::failure(reservation.error());
+    return std::unique_ptr<scan_reader>(new scan_reader(
+      file, budget, std::move(*reservation), begin, end, limits));
+}
+
+runtime::result<byte_count>
+scan_reader::reserved_bytes(const scan_reader_limits& limits) noexcept {
     // In flight: the read-ahead plus the window being parsed. Buffered: an
     // object no larger than a window can straddle two more. Larger objects
     // add their own reservation while they are examined.
@@ -57,10 +74,39 @@ runtime::result<std::unique_ptr<scan_reader>> scan_reader::make(
     const auto bytes = windows ? windows->checked_add(limits.execution_bytes)
                                : std::nullopt;
     if (!bytes) return runtime::failure(path_error(errc::out_of_range));
-    auto reservation = budget.try_reserve(*bytes);
-    if (!reservation) return runtime::failure(reservation.error());
-    return std::unique_ptr<scan_reader>(new scan_reader(
-      file, budget, std::move(*reservation), begin, end, limits));
+    return *bytes;
+}
+
+runtime::result<workload_charge> scan_reader::charge(
+  const workload_budget& budget, const scan_reader_limits& limits) {
+    if (auto valid = limits.validate(); !valid)
+        return runtime::failure(valid.error());
+    const auto bytes = reserved_bytes(limits);
+    if (!bytes) return runtime::failure(bytes.error());
+    return reservation_units(budget, *bytes);
+}
+
+byte_count scan_reader::largest_object(
+  const scan_reader_limits& limits, const codec::limits& policy) noexcept {
+    // classify() peeks the prefix with the reader's bound as both the body's
+    // and the object's; the codec refuses a header, a body or an object past
+    // its own (envelope.cc, the extent check).
+    const auto config = policy.config();
+    const auto body = std::min(
+      config.max_encoded_body_bytes, limits.maximum_object_bytes);
+    return std::min(
+      {limits.maximum_object_bytes,
+       config.max_retained_bytes,
+       byte_count{config.max_header_bytes.value() + body.value()}});
+}
+
+runtime::result<workload_charge> scan_reader::object_charge(
+  const workload_budget& budget,
+  const scan_reader_limits& limits,
+  byte_count objects) {
+    const auto largest = std::min(objects, limits.maximum_object_bytes);
+    if (largest <= limits.window_bytes) return workload_charge{.tasks = 1};
+    return reservation_units(budget, largest);
 }
 
 scan_reader::scan_reader(

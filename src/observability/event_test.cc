@@ -124,6 +124,7 @@ SEASTAR_TEST_CASE(event_descriptor_registries_are_stable_and_bounded) {
       std::string_view{"fault_decision"},
       std::string_view{"readiness_changed"},
       std::string_view{"append_refused"},
+      std::string_view{"device_state_changed"},
     };
     constexpr std::array expected_event_fields{
       kwaque::observability::event_field_mask_of(
@@ -193,6 +194,10 @@ SEASTAR_TEST_CASE(event_descriptor_registries_are_stable_and_bounded) {
         event_field_key::suppressed,
         event_field_key::topic_id,
         event_field_key::range_id),
+      kwaque::observability::event_field_mask_of(
+        event_field_key::state,
+        event_field_key::reason,
+        event_field_key::device),
     };
     const auto events = kwaque::observability::event_descriptors();
     BOOST_REQUIRE(events.size() == expected_event_names.size());
@@ -222,43 +227,27 @@ SEASTAR_TEST_CASE(event_descriptor_registries_are_stable_and_bounded) {
       == nullptr);
 
     constexpr std::array expected_field_names{
-      std::string_view{"state"},
-      std::string_view{"outcome"},
-      std::string_view{"operation"},
-      std::string_view{"reason"},
-      std::string_view{"bytes"},
-      std::string_view{"items"},
-      std::string_view{"duration_ns"},
-      std::string_view{"stable_id"},
-      std::string_view{"occurrence"},
-      std::string_view{"limit"},
-      std::string_view{"expected"},
-      std::string_view{"actual"},
-      std::string_view{"delta"},
-      std::string_view{"enabled"},
-      std::string_view{"suppressed"},
-      std::string_view{"topic_id"},
-      std::string_view{"range_id"},
-      std::string_view{"reasons"},
+      std::string_view{"state"},       std::string_view{"outcome"},
+      std::string_view{"operation"},   std::string_view{"reason"},
+      std::string_view{"bytes"},       std::string_view{"items"},
+      std::string_view{"duration_ns"}, std::string_view{"stable_id"},
+      std::string_view{"occurrence"},  std::string_view{"limit"},
+      std::string_view{"expected"},    std::string_view{"actual"},
+      std::string_view{"delta"},       std::string_view{"enabled"},
+      std::string_view{"suppressed"},  std::string_view{"topic_id"},
+      std::string_view{"range_id"},    std::string_view{"reasons"},
+      std::string_view{"device"},
     };
     constexpr std::array expected_field_types{
-      event_field_type::bounded_string,
-      event_field_type::bounded_string,
-      event_field_type::bounded_string,
-      event_field_type::bounded_string,
-      event_field_type::unsigned_integer,
-      event_field_type::unsigned_integer,
-      event_field_type::unsigned_integer,
-      event_field_type::stable_id,
-      event_field_type::unsigned_integer,
-      event_field_type::unsigned_integer,
-      event_field_type::unsigned_integer,
-      event_field_type::unsigned_integer,
-      event_field_type::signed_integer,
-      event_field_type::boolean,
-      event_field_type::unsigned_integer,
-      event_field_type::object_id,
-      event_field_type::object_id,
+      event_field_type::bounded_string,   event_field_type::bounded_string,
+      event_field_type::bounded_string,   event_field_type::bounded_string,
+      event_field_type::unsigned_integer, event_field_type::unsigned_integer,
+      event_field_type::unsigned_integer, event_field_type::stable_id,
+      event_field_type::unsigned_integer, event_field_type::unsigned_integer,
+      event_field_type::unsigned_integer, event_field_type::unsigned_integer,
+      event_field_type::signed_integer,   event_field_type::boolean,
+      event_field_type::unsigned_integer, event_field_type::object_id,
+      event_field_type::object_id,        event_field_type::unsigned_integer,
       event_field_type::unsigned_integer,
     };
     const auto fields = kwaque::observability::event_field_descriptors();
@@ -304,7 +293,7 @@ SEASTAR_TEST_CASE(event_descriptor_registries_are_stable_and_bounded) {
       long_field_name, event_field_name_bytes_max));
 
     const auto texts = kwaque::observability::event_text_descriptors();
-    BOOST_REQUIRE(texts.size() == 89U);
+    BOOST_REQUIRE(texts.size() == 102U);
     for (std::size_t index = 0; index < texts.size(); ++index) {
         BOOST_CHECK(static_cast<std::uint16_t>(texts[index].id) == index + 1U);
         BOOST_CHECK(

@@ -43,6 +43,8 @@ enum class event_kind : std::uint16_t {
     // Samples of one request each: at most one a second of each kind on a
     // shard, the next one admitted carrying how many were dropped.
     append_refused = 10,
+    // A state change, never dropped: a storage device's broker-wide state.
+    device_state_changed = 11,
 };
 
 [[nodiscard]] constexpr bool
@@ -51,7 +53,7 @@ event_kind_is_rate_bounded(event_kind kind) noexcept {
 }
 
 // The highest event kind; kinds are numbered from 1 with no gap.
-inline constexpr std::uint16_t event_kind_count{10};
+inline constexpr std::uint16_t event_kind_count{11};
 
 // Each rate-bounded kind's place among them, in kind order.
 [[nodiscard]] constexpr std::size_t
@@ -108,6 +110,8 @@ enum class event_field_key : std::uint16_t {
     range_id = 17,
     // A set of readiness reasons, one bit each.
     reasons = 18,
+    // A storage device, by its index in the configured device list.
+    device = 19,
 };
 
 [[nodiscard]] constexpr std::optional<event_field_type>
@@ -127,6 +131,7 @@ event_field_type_for(event_field_key key) noexcept {
     case event_field_key::actual:
     case event_field_key::suppressed:
     case event_field_key::reasons:
+    case event_field_key::device:
         return event_field_type::unsigned_integer;
     case event_field_key::stable_id:
         return event_field_type::stable_id;
@@ -231,6 +236,11 @@ allowed_event_fields(event_kind kind) noexcept {
           event_field_key::suppressed,
           event_field_key::topic_id,
           event_field_key::range_id);
+    case event_kind::device_state_changed:
+        return event_field_mask_of(
+          event_field_key::state,
+          event_field_key::reason,
+          event_field_key::device);
     }
     return 0;
 }
@@ -333,6 +343,20 @@ enum class event_public_text : std::uint16_t {
     outcome_aborted_before_acceptance = 87,
     outcome_closed = 88,
     outcome_unknown_producer = 89,
+    // A storage device's states, and what caused each.
+    state_in_service = 90,
+    state_low = 91,
+    state_full = 92,
+    state_stale = 93,
+    state_set_aside = 94,
+    reason_space = 95,
+    reason_quota = 96,
+    reason_inodes = 97,
+    reason_unsampled = 98,
+    reason_io_error = 99,
+    reason_read_only = 100,
+    reason_gone = 101,
+    reason_permission = 102,
 };
 
 struct event_text_descriptor final {

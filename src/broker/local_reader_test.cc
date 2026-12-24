@@ -1,5 +1,6 @@
 #include "src/base/units.h"
-#include "src/broker/storage_directories.h"
+#include "src/broker/device_lock_test_support.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/resource/resource_registry.h"
 #include "src/runtime/production/clocks.h"
 #include "src/runtime/production/file.h"
@@ -56,13 +57,13 @@ with_readers_and_resources(std::uint8_t device, Func function) {
                     {status.device_id, status.inode_number},
                     device);
                 const std::array specs{spec};
-                auto ownership = take(
-                  co_await broker::storage_directories::acquire(specs));
+                auto ownership = co_await broker::testing::locked_devices(
+                  specs);
                 runtime::production::file_system files;
                 storage::workload_budget budget{
                   manager.acquire_workload(resource::workload_class::metadata),
                   {.tasks = 16, .bytes = byte_count{8_MiB}, .handles = 32},
-                  bytes::testing::charge};
+                  bytes::charge};
                 co_await function(
                   files, *ownership, spec, budget, native_driver{}, manager);
                 BOOST_CHECK_EQUAL(budget.snapshot().tasks, 0U);
@@ -240,13 +241,12 @@ SEASTAR_TEST_CASE(
                     {sb.device_id, sb.inode_number},
                     0x55,
                     storage::local_device_role::data)};
-                auto owner = take(
-                  co_await broker::storage_directories::acquire(specs));
+                auto owner = co_await broker::testing::locked_devices(specs);
                 runtime::production::file_system files;
                 storage::workload_budget budget{
                   manager.acquire_workload(resource::workload_class::metadata),
                   {.tasks = 16, .bytes = byte_count{8_MiB}, .handles = 32},
-                  bytes::testing::charge};
+                  bytes::charge};
                 co_await storage::testing::reader_contract::cold_resolution(
                   files, *owner, specs, budget, native_driver{});
                 BOOST_CHECK_EQUAL(budget.snapshot().tasks, 0U);
@@ -408,7 +408,7 @@ SEASTAR_TEST_CASE(local_recovered_write_staging_held_native) {
           storage::workload_budget other{
             manager.acquire_workload(resource::workload_class::maintenance),
             {.tasks = 4, .bytes = byte_count{1_MiB}, .handles = 4},
-            bytes::testing::charge};
+            bytes::charge};
           co_await storage::testing::recovery_contract::
             recovered_write_staging_held<runtime::production::monotonic_clock>(
               files, owner, spec, budget, drive, other);
@@ -501,13 +501,12 @@ SEASTAR_TEST_CASE(local_recovery_device_gate_native) {
                     {sb.device_id, sb.inode_number},
                     0x55,
                     storage::local_device_role::data)};
-                auto owner = take(
-                  co_await broker::storage_directories::acquire(specs));
+                auto owner = co_await broker::testing::locked_devices(specs);
                 runtime::production::file_system files;
                 storage::workload_budget budget{
                   manager.acquire_workload(resource::workload_class::metadata),
                   {.tasks = 16, .bytes = byte_count{8_MiB}, .handles = 32},
-                  bytes::testing::charge};
+                  bytes::charge};
                 co_await storage::testing::recovery_contract::device_gate(
                   files,
                   *owner,

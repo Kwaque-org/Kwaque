@@ -44,6 +44,9 @@ template<
 class segment_writer;
 
 inline constexpr std::uint32_t maximum_segment_group_blocks = 64;
+// What a segment's run feed keeps of each block of a group it is fed, until
+// the group is copied: one allocation a group, charged with the group.
+inline constexpr std::size_t segment_feed_block_bytes = 112;
 // The most a run of held groups may hold before it is written: its copies
 // then take at most half of one write's fragments.
 inline constexpr byte_count maximum_segment_hold_bytes{8_MiB};
@@ -265,7 +268,8 @@ enum class segment_capacity_decision : std::uint8_t {
 };
 // Why a segment that is appended to takes a request no more, so that
 // whoever owns the segments follows it with another. A request an empty
-// segment could not take either is impossible, and has none of these.
+// segment could not take either is impossible, or refused for space, and has
+// none of these.
 enum class segment_roll_reason : std::uint8_t {
     // Its extent has no room for the group, the footer after it and the
     // root its seal writes.
@@ -475,9 +479,12 @@ struct segment_capacity_constants final {
     std::optional<byte_count> descriptor_bytes;
     // Retry entries per page on the wire; zero when none fit.
     std::uint32_t retry_wire_capacity{0};
-    std::array<std::optional<byte_count>, maximum_segment_group_blocks + 1>
-      fresh_roots{};
-    std::array<bool, maximum_segment_group_blocks + 1> fresh_known{};
+    // fresh_root() for each count of batches a group may hold, once it was
+    // asked: its bytes, or that none fits.
+    static constexpr std::uint32_t root_unasked = 0;
+    static constexpr std::uint32_t root_unfit
+      = std::numeric_limits<std::uint32_t>::max();
+    std::array<std::uint32_t, maximum_segment_group_blocks + 1> fresh_roots{};
     std::optional<std::uint64_t> root_asked;
     std::optional<byte_count> root_kept;
     retry_search_start joined_search;

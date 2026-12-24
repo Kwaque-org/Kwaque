@@ -12,14 +12,18 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
+#include <sys/sysmacros.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <fcntl.h>
 #include <limits>
+#include <string>
 #include <system_error>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace kwaque::broker {
 namespace {
@@ -213,6 +217,107 @@ seastar::future<std::optional<std::uint64_t>> cgroup_limit(
     co_return std::nullopt;
 }
 
+// `device` is the root's st_dev, which also selects the runtime's I/O queue
+// for files on that filesystem; absent when the root is unreadable, and then
+// nothing about its filesystem is known.
+seastar::future<detail::filesystem_snapshot> observe_filesystem(
+  const std::filesystem::path& root,
+  std::optional<std::uint64_t> device,
+  const seastar::abort_source& abort) {
+    detail::filesystem_snapshot snapshot;
+    if (!device) {
+        co_return snapshot;
+    }
+    try {
+        snapshot.filesystem = co_await seastar::file_system_at(root.native());
+        abort.check();
+        snapshot.free_disk_bytes = co_await seastar::fs_free(root.native());
+    } catch (const std::system_error&) {
+        // Unavailable host observations cannot certify storage suitability.
+    }
+    abort.check();
+    const auto* queue = seastar::engine().try_get_io_queue(
+      static_cast<dev_t>(*device));
+    snapshot.io_device_match = queue != nullptr && queue->get_config().id != 0U;
+    if (snapshot.io_device_match) {
+        const auto& config = queue->get_config();
+        const auto finite = [](std::size_t value) {
+            return value != 0U
+                   && value != std::numeric_limits<std::size_t>::max();
+        };
+        snapshot.io_rates_finite = finite(config.read_bytes_rate)
+                                   && finite(config.write_bytes_rate)
+                                   && finite(config.read_req_rate)
+                                   && finite(config.write_req_rate);
+    }
+    co_return snapshot;
+}
+
+// Roots with one st_dev share one filesystem, graded once from the first.
+seastar::future<> inspect_devices(
+  std::span<const std::filesystem::path> roots,
+  bool io_calibration_configured,
+  const seastar::abort_source& abort,
+  host_check_report& report) {
+    std::vector<std::optional<std::uint64_t>> filesystem_devices;
+    filesystem_devices.reserve(roots.size());
+    report.filesystems.reserve(roots.size());
+    report.devices.reserve(roots.size());
+    for (const auto& root : roots) {
+        abort.check();
+        host_device_report device{.root = root};
+        std::optional<std::uint64_t> mounted;
+        try {
+            const auto status = co_await seastar::file_stat(root.native());
+            mounted = status.device_id;
+            if (status.type == seastar::directory_entry_type::directory) {
+                device.identity = device_root_identity{
+                  .device = status.device_id, .inode = status.inode_number};
+            } else {
+                device.identity = std::unexpected(
+                  std::make_error_code(std::errc::not_a_directory));
+            }
+        } catch (const std::system_error& error) {
+            device.identity = std::unexpected(error.code());
+        }
+        abort.check();
+        device.check = detail::evaluate_device_root(device.identity);
+        const auto shared = mounted
+                              ? std::ranges::find(filesystem_devices, mounted)
+                              : filesystem_devices.end();
+        if (shared != filesystem_devices.end()) {
+            device.filesystem = static_cast<std::size_t>(
+              shared - filesystem_devices.begin());
+        } else {
+            device.filesystem = report.filesystems.size();
+            report.filesystems.push_back(
+              detail::evaluate_filesystem_checks(
+                co_await observe_filesystem(root, mounted, abort),
+                io_calibration_configured));
+            filesystem_devices.push_back(mounted);
+        }
+        report.devices.push_back(std::move(device));
+    }
+}
+
+void log_check(
+  seastar::logger& logger,
+  const host_check_result& check,
+  std::string_view subject) {
+    const auto level = check.severity == host_check_severity::error
+                         ? seastar::log_level::error
+                       : check.severity == host_check_severity::warning
+                         ? seastar::log_level::warn
+                         : seastar::log_level::info;
+    logger.log(
+      level,
+      "host check {}{} observed={} expected={}",
+      check.name,
+      subject,
+      check.observed,
+      check.expected);
+}
+
 } // namespace
 
 namespace detail {
@@ -308,18 +413,12 @@ std::optional<std::string> read_host_file(
     return std::nullopt;
 }
 
-host_check_report evaluate_host_checks(const host_snapshot& state) {
+std::array<host_check_result, host_check_count>
+evaluate_host_checks(const host_snapshot& state) {
     using severity = host_check_severity;
     const auto checked = [](bool ok) {
         return ok ? severity::info : severity::warning;
     };
-    const auto fs_severity = !state.filesystem ? severity::warning
-                             : *state.filesystem == seastar::fs_type::xfs
-                               ? severity::info
-                             : *state.filesystem == seastar::fs_type::ext2
-                                 || *state.filesystem == seastar::fs_type::ext4
-                               ? severity::warning
-                               : severity::error;
     const auto host_memory
       = state.physical_memory_bytes && state.cgroup_memory_bytes
           ? std::optional{std::min(
@@ -339,18 +438,7 @@ host_check_report evaluate_host_checks(const host_snapshot& state) {
                                     != std::string::npos
                                   || state.hugepages.find("[madvise]")
                                        != std::string::npos;
-    const bool calibrated = state.io_calibration_configured
-                            && state.io_device_match && state.io_rates_finite;
-    return {{{
-      {"filesystem",
-       fs_severity,
-       state.filesystem ? std::string(filesystem_name(*state.filesystem))
-                        : "unobserved",
-       "xfs preferred; ext4 warning; other unsupported"},
-      {"disk_free_bytes",
-       checked(state.free_disk_bytes && *state.free_disk_bytes >= 10_GiB),
-       observed(state.free_disk_bytes),
-       ">=10 GiB warning only"},
+    return {{
       {"host_physical_memory_bytes",
        checked(state.physical_memory_bytes.has_value()),
        observed(state.physical_memory_bytes),
@@ -409,55 +497,67 @@ host_check_report evaluate_host_checks(const host_snapshot& state) {
        checked(state.io_calibration_configured),
        state.io_calibration_configured ? "true" : "false",
        "explicit runtime I/O properties"},
+    }};
+}
+
+host_filesystem_report evaluate_filesystem_checks(
+  const filesystem_snapshot& state, bool io_calibration_configured) {
+    using severity = host_check_severity;
+    const auto checked = [](bool ok) {
+        return ok ? severity::info : severity::warning;
+    };
+    const auto fs_severity = !state.filesystem ? severity::warning
+                             : *state.filesystem == seastar::fs_type::xfs
+                               ? severity::info
+                             : *state.filesystem == seastar::fs_type::ext2
+                                 || *state.filesystem == seastar::fs_type::ext4
+                               ? severity::warning
+                               : severity::error;
+    const bool calibrated = io_calibration_configured && state.io_device_match
+                            && state.io_rates_finite;
+    return {{{
+      {"filesystem",
+       fs_severity,
+       state.filesystem ? std::string(filesystem_name(*state.filesystem))
+                        : "unobserved",
+       "xfs preferred; ext4 warning; other unsupported"},
+      {"disk_free_bytes",
+       checked(state.free_disk_bytes && *state.free_disk_bytes >= 10_GiB),
+       observed(state.free_disk_bytes),
+       ">=10 GiB warning only"},
       {"io_calibration_device",
        checked(calibrated),
        std::string("device_match=") + (state.io_device_match ? "true" : "false")
          + " rates_finite=" + (state.io_rates_finite ? "true" : "false"),
        "matching finite configured rates; throughput remains unqualified"},
-      {"data_mount_device",
-       checked(state.data_device.has_value()),
-       observed(state.data_device),
-       "observed device identity; mount intent requires configured marker"},
     }}};
+}
+
+host_check_result
+evaluate_device_root(const device_root_observation& identity) {
+    return {
+      "device_root",
+      identity ? host_check_severity::info : host_check_severity::warning,
+      identity ? "device=" + std::to_string(::major(identity->device)) + ":"
+                   + std::to_string(::minor(identity->device))
+                   + " inode=" + std::to_string(identity->inode)
+               : "unobserved (" + identity.error().message() + ")",
+      "a directory; the store's device lock compares this identity"};
 }
 
 } // namespace detail
 
 seastar::future<host_check_report> inspect_host(
-  const std::filesystem::path& data_directory,
+  std::span<const std::filesystem::path> device_roots,
   bool io_calibration_configured,
   const seastar::abort_source& startup_abort,
   std::filesystem::path kernel_root) {
     startup_abort.check();
+    host_check_report report;
+    co_await inspect_devices(
+      device_roots, io_calibration_configured, startup_abort, report);
     detail::host_snapshot snapshot;
     snapshot.io_calibration_configured = io_calibration_configured;
-    try {
-        snapshot.filesystem = co_await seastar::file_system_at(
-          data_directory.native());
-        startup_abort.check();
-        snapshot.free_disk_bytes = co_await seastar::fs_free(
-          data_directory.native());
-        startup_abort.check();
-        const auto stat = co_await seastar::file_stat(data_directory.native());
-        snapshot.data_device = stat.device_id;
-        const auto* queue = seastar::engine().try_get_io_queue(
-          static_cast<dev_t>(stat.device_id));
-        snapshot.io_device_match = queue != nullptr
-                                   && queue->get_config().id != 0U;
-        if (snapshot.io_device_match) {
-            const auto& config = queue->get_config();
-            const auto finite = [](std::size_t value) {
-                return value != 0U
-                       && value != std::numeric_limits<std::size_t>::max();
-            };
-            snapshot.io_rates_finite = finite(config.read_bytes_rate)
-                                       && finite(config.write_bytes_rate)
-                                       && finite(config.read_req_rate)
-                                       && finite(config.write_req_rate);
-        }
-    } catch (const std::system_error&) {
-        // Unavailable host observations cannot certify storage suitability.
-    }
     startup_abort.check();
     struct sysinfo memory{};
     if (::sysinfo(&memory) == 0) {
@@ -587,22 +687,31 @@ seastar::future<host_check_report> inspect_host(
         snapshot.hugepages = bounded_text(*hugepages);
     }
     startup_abort.check();
-    co_return detail::evaluate_host_checks(snapshot);
+    report.checks = detail::evaluate_host_checks(snapshot);
+    report.physical_memory_bytes = snapshot.physical_memory_bytes;
+    co_return report;
 }
 
 void log_host_checks(const host_check_report& report, seastar::logger& logger) {
     for (const auto& check : report.checks) {
-        const auto level = check.severity == host_check_severity::error
-                             ? seastar::log_level::error
-                           : check.severity == host_check_severity::warning
-                             ? seastar::log_level::warn
-                             : seastar::log_level::info;
-        logger.log(
-          level,
-          "host check {} observed={} expected={}",
-          check.name,
-          check.observed,
-          check.expected);
+        log_check(logger, check, {});
+    }
+    for (std::size_t index = 0; index < report.filesystems.size(); ++index) {
+        std::string devices = " devices=";
+        bool first = true;
+        for (const auto& device : report.devices) {
+            if (device.filesystem == index) {
+                devices += first ? "" : ",";
+                devices += device.root.native();
+                first = false;
+            }
+        }
+        for (const auto& check : report.filesystems[index].checks) {
+            log_check(logger, check, devices);
+        }
+    }
+    for (const auto& device : report.devices) {
+        log_check(logger, device.check, " device=" + device.root.native());
     }
 }
 

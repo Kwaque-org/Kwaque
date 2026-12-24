@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/admin/admin_limits.h"
+#include "src/admin/admin_state.h"
 #include "src/base/readiness.h"
 #include "src/runtime/shard_affinity.h"
 
@@ -30,7 +31,12 @@ struct admin_shards;
 // and the range engine never depend on admin.
 class readiness_reporter final {
 public:
-    void operator()(readiness_reason reason, bool held) const noexcept;
+    // `devices` names the storage devices, by configured index, the reason
+    // is held for.
+    void operator()(
+      readiness_reason reason,
+      bool held,
+      readiness_devices devices) const noexcept;
 
 private:
     friend class admin_server;
@@ -51,12 +57,13 @@ public:
     admin_server(admin_server&&) = delete;
     admin_server& operator=(admin_server&&) = delete;
 
-    // A supplied abort source belongs to the calling shard and must outlive
-    // the returned future.
+    // On shard 0. A supplied abort source belongs to the calling shard and
+    // must outlive the returned future.
     [[nodiscard]] seastar::future<> start(
       std::string address,
       std::uint16_t port,
       unsigned shard_count,
+      readiness_restores restores,
       const seastar::abort_source* startup_abort = nullptr,
       std::uint64_t reservation_bytes = admin_reservation_bytes);
     // The start finished: the broker is ready unless a reason is held.

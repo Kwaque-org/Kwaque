@@ -9,6 +9,7 @@
 #include "src/storage/retry_lookup.h"
 #include "src/storage/segment_leaf.h"
 #include "src/storage/sparse_index.h"
+#include "src/storage/tests/local_store_walks.h"
 #include "src/storage/tests/retry_test_support.h"
 #include "src/storage/tests/seeded_stream.h"
 #include "src/storage/tests/segment_scan_contract.h"
@@ -21,11 +22,15 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -926,6 +931,7 @@ seastar::future<> merge_cases(
           {},
           budget,
           limits(),
+          merge_limits().segment,
           work));
         require(
           !found && found.error().code() == errc::invalid_argument
@@ -1143,8 +1149,13 @@ seastar::future<> plan_cases(
         && !planned.ready()
         && (co_await read_bytes(files, wal_path, drive)) == proven,
       "proven head corruption became a plan or changed the head");
+    require(
+      planned.wal().damaged_file == wal(1)
+        && planned.wal().damage == runtime::file_position{8192},
+      "a WAL stopped for corruption did not name where its damage begins");
 
-    // The same damage in a rotated file's sealed prefix is proven corruption.
+    // The same damage in a rotated file's sealed prefix is proven corruption,
+    // of that file and not of the head.
     co_await put_wal(
       files, spec, wal(9), local_fixture::read("wal_successor_gap"), drive);
     planned = co_await counted_plan(
@@ -1154,6 +1165,10 @@ seastar::future<> plan_cases(
         && planned.wal().reason == recovery_plan_reason::corruption
         && !planned.ready(),
       "damage in a sealed prefix became a plan");
+    require(
+      planned.wal().damaged_file == wal(1)
+        && planned.wal().damage == runtime::file_position{8192},
+      "a WAL stopped for damage in a sealed prefix did not name its place");
     co_await put_wal(files, spec, wal(1), interleaved(), drive);
 
     // Damage to the pinned footer is proven corruption of that segment.
@@ -1883,6 +1898,18 @@ seastar::future<> decisions(
         auto rejected = co_await drive.lifecycle(
           log->adopt(forged, descriptor(), work));
         require(!rejected, "a pin with another identity was adopted");
+        failed.observe(co_await drive.lifecycle(log->close()));
+        log.reset();
+        log = take(
+          log_type::make(files, owner, spec, 0, *ids, budget, {limits(), 1}));
+        take(
+          co_await drive.lifecycle(
+            log->adopt(created.record.pin, descriptor(), work)));
+        const auto past = co_await drive.lifecycle(
+          log->adopt(discarded.record.pin, descriptor_b(), work));
+        require(
+          !past && store_contract::refused_at(past.error(), 1),
+          "a log took in more decisions than it holds");
     } catch (...) {
         failed.observe(std::current_exception());
     }
@@ -2212,26 +2239,35 @@ seastar::future<> decision_collection(
               listed.begin(), listed.begin() + count / 4);
             std::uint32_t held = 0;
             std::vector<local_decision_sequence> unmatched;
-            unmatched.reserve(count);
-            const auto narrow = take(
-              co_await drive.lifecycle(discover_recovery_decisions(
-                files,
-                owner,
-                spec,
-                0,
-                fields,
-                table_view<local_segment_descriptor>{quarter},
-                budget,
-                {limits(), count / 8},
-                work,
-                [&held](const recovery_decision_record&) {
-                    ++held;
-                    return seastar::make_ready_future<runtime::result<bool>>(
-                      true);
-                },
-                [&unmatched](local_decision_sequence sequence) noexcept {
-                    unmatched.push_back(sequence);
-                })));
+            const auto discover = [&](std::uint32_t most) {
+                held = 0;
+                unmatched.clear();
+                unmatched.reserve(count);
+                return drive.lifecycle(discover_recovery_decisions(
+                  files,
+                  owner,
+                  spec,
+                  0,
+                  fields,
+                  table_view<local_segment_descriptor>{quarter},
+                  budget,
+                  {limits(), most},
+                  work,
+                  [&held](const recovery_decision_record&) {
+                      ++held;
+                      return seastar::make_ready_future<runtime::result<bool>>(
+                        true);
+                  },
+                  [&unmatched](local_decision_sequence sequence) noexcept {
+                      unmatched.push_back(sequence);
+                  }));
+            };
+            const auto past = co_await discover(count / 8 - 1);
+            require(
+              !past && store_contract::refused_at(past.error(), count / 8 - 1),
+              "more decisions than a start reads back were not refused at that "
+              "bound");
+            const auto narrow = take(co_await discover(count / 8));
             require(
               narrow.complete && narrow.decisions == count / 8
                 && held == count / 8 && narrow.unmatched == 3 * count / 8
@@ -3236,6 +3272,7 @@ seastar::future<runtime::result<recovery_inventory>> inventory(
       decisions,
       budget,
       limits(),
+      merge_limits().segment,
       work));
 }
 template<
@@ -3623,15 +3660,18 @@ seastar::future<> device_gate(
           files,
           owner,
           specs,
-          {local_store_intent::create_or_resume, false},
+          {local_store_intent::create_or_resume},
           budget,
           limits(),
-          work));
+          work,
+          storage::testing::local_walks_here{}));
     };
     take((co_await initialize()).failure.outcome());
-    const auto inspect = [&] {
-        return drive.lifecycle(
-          inspect_local_recovery(files, owner, specs, budget, limits(), work));
+    // Shard `shard`'s restart: each device's root and that shard's own
+    // directory there.
+    const auto inspect = [&](std::uint32_t shard) {
+        return drive.lifecycle(inspect_local_recovery(
+          files, owner, specs, shard, budget, limits(), work));
     };
     const auto verdicts = [](
                             const recovery_store_report& report,
@@ -3641,7 +3681,7 @@ seastar::future<> device_gate(
                && report.devices[0].verdict == all
                && report.devices[1].verdict == data;
     };
-    auto report = take(co_await inspect());
+    auto report = take(co_await inspect(0));
     require(
       verdicts(
         report, recovery_store_verdict::ready, recovery_store_verdict::ready)
@@ -3663,7 +3703,7 @@ seastar::future<> device_gate(
              recovery_store_verdict::corrupt},
             {other, recovery_store_verdict::corrupt}}}) {
         co_await write_bytes(files, marker, bytes, drive);
-        report = take(co_await inspect());
+        report = take(co_await inspect(0));
         require(
           verdicts(report, recovery_store_verdict::ready, expected)
             && report.devices[1].error
@@ -3676,7 +3716,7 @@ seastar::future<> device_gate(
       take(local_paths::make(specs[0].root)).control(1));
     const auto fields = co_await read_bytes(files, control, drive);
     take(co_await drive.lifecycle(files.remove_file(control)));
-    report = take(co_await inspect());
+    report = take(co_await inspect(1));
     require(
       verdicts(
         report,
@@ -3684,6 +3724,13 @@ seastar::future<> device_gate(
         recovery_store_verdict::ready)
         && !take(co_await drive.lifecycle(files.exists(control))),
       "a missing control was not incomplete");
+    // Shard 1's control is shard 1's to find: shard 0's restart walks no other
+    // shard's directory.
+    report = take(co_await inspect(0));
+    require(
+      verdicts(
+        report, recovery_store_verdict::ready, recovery_store_verdict::ready),
+      "a restart judged another shard's directory");
     co_await write_bytes(files, control, fields, drive);
 
     // The data device's disk is replaced by an empty one.
@@ -3699,7 +3746,7 @@ seastar::future<> device_gate(
       co_await drive.lifecycle(files.remove_directory(parent_of(
         parent_of(take(data_paths.buckets(0, local_bucket_kind::segment)))))));
     take(co_await drive.lifecycle(files.remove_file(marker)));
-    report = take(co_await inspect());
+    report = take(co_await inspect(0));
     require(
       verdicts(
         report, recovery_store_verdict::ready, recovery_store_verdict::lost)
@@ -3728,7 +3775,7 @@ seastar::future<> device_gate(
       1);
     co_await write_bytes(
       files, temporary, local_fixture::read("data_header_a"), drive);
-    report = take(co_await inspect());
+    report = take(co_await inspect(0));
     require(
       verdicts(
         report, recovery_store_verdict::ready, recovery_store_verdict::ready)
@@ -4668,9 +4715,48 @@ seastar::future<> materialization(
           !planned.ready()
             && planned.segments()[0].action == recovery_plan_action::stop
             && planned.segments()[0].reason == recovery_plan_reason::conflict
+            && planned.segments()[0].at == runtime::file_position{4495}
             && (co_await read_bytes(files, data, drive)) == differing
             && (co_await read_bytes(files, published, drive)) == before,
-          "an intact differing block was written over or published");
+          "an intact differing block was written over or published, or not "
+          "named");
+        // So does a PREPARE naming the slot a verified footer occupies.
+        const auto taken = active_a();
+        co_await write_bytes(files, data, taken, drive);
+        co_await put_wal(
+          files,
+          spec,
+          wal(1),
+          local_fixture::read("wal_header") + local_fixture::read("prepare_a1")
+            + prepare_at(
+              local_fixture::read("child_a2"), 8192, segment(), 1, 4894, 2),
+          drive);
+        planned = co_await plan(files, owner, spec, budget, targets, drive);
+        require(
+          !planned.ready()
+            && planned.segments()[0].reason == recovery_plan_reason::conflict
+            && planned.segments()[0].at == runtime::file_position{4894}
+            && (co_await read_bytes(files, data, drive)) == taken,
+          "a PREPARE naming a footer's slot did not stop the plan there");
+        // With one out of the WAL's order before it, the stop names the lower.
+        co_await put_wal(
+          files,
+          spec,
+          wal(1),
+          local_fixture::read("wal_header")
+            + prepare_at(
+              local_fixture::read("child_a2"), 4096, segment(), 1, 4495, 2)
+            + prepare_at(
+              local_fixture::read("child_a1"), 8192, segment(), 0, 4096)
+            + prepare_at(
+              local_fixture::read("child_a2"), 12288, segment(), 1, 4894, 2),
+          drive);
+        planned = co_await plan(files, owner, spec, budget, targets, drive);
+        require(
+          !planned.ready()
+            && planned.segments()[0].reason == recovery_plan_reason::conflict
+            && planned.segments()[0].at == runtime::file_position{4096},
+          "a plan stopped for two slots did not name the lower one");
     }
 }
 
@@ -5319,7 +5405,7 @@ seastar::future<> bounded_scanning(
           work, bounded, observed_merge{&out, &budget, &peak});
         if (rows)
             require(
-              !merged && merged.error().code() == errc::resource_exhausted,
+              !merged && store_contract::refused_at(merged.error(), 1),
               "a merge grew past its obligation bound");
         else {
             auto sorted = out;
@@ -5671,9 +5757,9 @@ struct watched_owner final {
         return owner.validate(spec);
     }
 };
-// While it lives an inventory holds only its entries' and targets' charge; its
-// table of finds is charged apart and released when it returns, also when a
-// find fails or throws.
+// While it lives an inventory holds only the charge of its entries, its targets
+// and their order; its table of finds is charged apart and released when it
+// returns, also when a find fails or throws.
 template<typename Backend, typename Owner, typename Driver>
 seastar::future<> inventory_charge(
   Backend& files,
@@ -5692,8 +5778,11 @@ seastar::future<> inventory_charge(
           chunked_allocation_charge(budget, count, sizeof(recovery_entry)));
         const auto targets = take(
           chunked_allocation_charge(budget, count, sizeof(recovery_target)));
+        const auto order = take(
+          chunked_allocation_charge(budget, count, sizeof(std::uint32_t)));
         return take(budget.reservation_charge(
-                      byte_count{entries.value() + targets.value()}))
+                      byte_count{
+                        entries.value() + targets.value() + order.value()}))
           .value();
     };
     // The catalog entry of sealed_target(index), which no device holds.
@@ -5746,8 +5835,8 @@ seastar::future<> inventory_charge(
             throw std::runtime_error(
               "an inventory over a catalog of " + std::to_string(listed)
               + " kept " + std::to_string(held.bytes - base.bytes)
-              + " bytes of the budget, where its entries and its targets "
-                "are charged "
+              + " bytes of the budget, where its entries, its targets and "
+                "their order are charged "
               + std::to_string(kept(listed)));
         require(
           watched.seen && watched.seen->bytes > held.bytes
@@ -5792,6 +5881,428 @@ seastar::future<> inventory_charge(
           thrown && watched.seen && unchanged(),
           "an inventory whose find threw left the budget charged");
     }
+}
+
+// What a walk's run writer reserves over a file of this device, for each size
+// its write may take, is within what the writer is charged: a device that
+// takes chunks smaller than the allocations they are staged in has more of
+// them in flight than the write has allocations.
+template<typename Backend, typename Owner, typename Driver>
+seastar::future<> run_writer_charge(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive) {
+    using writer_type = storage::detail::recovery_run_writer;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await seed_targets(files, owner, spec, budget, drive);
+    auto handle = take(budget.try_reserve(limits().execution_bytes));
+    auto file = take(
+      co_await drive.lifecycle(
+        storage::detail::open_local_segment_data(
+          files,
+          owner,
+          spec,
+          0,
+          segment_scan_contract::history_a(),
+          handle,
+          work,
+          runtime::file_access::read_write)));
+    runtime::first_failure failed;
+    try {
+        const auto unit = alignment(4096);
+        for (byte_count bytes = maximum_segment_alignment_bytes;
+             bytes <= byte_count{storage::detail::recovery_write_bytes};
+             bytes = byte_count{2 * bytes.value()}) {
+            const auto before = budget.snapshot().bytes;
+            const auto staging = take(
+              writer_type::file_staging(budget, file, unit, bytes));
+            const auto writer = take(
+              writer_type::make(budget, unit, bytes, staging));
+            const auto held = budget.snapshot().bytes - before;
+            const auto most = take(writer_type::charge(budget, bytes));
+            std::printf(
+              "a run writer of %llu bytes: staging %llu, %llu of %llu bytes\n",
+              static_cast<unsigned long long>(bytes.value()),
+              static_cast<unsigned long long>(staging.value()),
+              static_cast<unsigned long long>(held),
+              static_cast<unsigned long long>(most.bytes.value()));
+            require(
+              held <= most.bytes.value(),
+              "a run writer held more than it is charged");
+        }
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(file.close()));
+    take(failed.outcome());
+}
+
+// Each step of a restart runs on a budget of exactly what it is charged, which
+// `cut` makes of that charge, so a reservation its charge leaves out is
+// refused. A charge adds the most each of its parts holds, and of parts never
+// held together takes the most of each unit; `spare` is how many of its tasks
+// and handles the step never holds in this store, so one the charge drops, or
+// counts and no step makes, is seen as well. The store is segment A with a
+// suffix the WAL holds and segment B whole. What a step is given is held on
+// `budget`.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Cut,
+  typename Driver>
+seastar::future<> step_charges(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Cut cut,
+  Driver drive) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    // No object of this store is larger, and its chain is one file.
+    constexpr byte_count objects{4_KiB};
+    struct unused final {
+        std::uint64_t tasks{0}, handles{0};
+    };
+    // The steps that held something else.
+    std::string wrong;
+    const auto step = [&cut, &wrong](
+                        std::string_view name,
+                        runtime::result<workload_charge> charged,
+                        unused spare,
+                        auto run) -> seastar::future<> {
+        const auto most = take(std::move(charged));
+        const auto exact = cut(most);
+        co_await run(*exact);
+        const auto held = exact->snapshot();
+        std::printf(
+          "%.*s: %llu of %llu bytes, %llu of %llu tasks, %llu of %llu "
+          "handles\n",
+          static_cast<int>(name.size()),
+          name.data(),
+          static_cast<unsigned long long>(held.peak_bytes),
+          static_cast<unsigned long long>(most.bytes.value()),
+          static_cast<unsigned long long>(held.peak_tasks),
+          static_cast<unsigned long long>(most.tasks),
+          static_cast<unsigned long long>(held.peak_handles),
+          static_cast<unsigned long long>(most.handles));
+        require(
+          held.rejected == 0 && held.tasks == 0 && held.bytes == 0
+            && held.handles == 0,
+          "a restart's step was refused within its charge, or kept some of it");
+        if (
+          held.peak_tasks + spare.tasks != most.tasks
+          || held.peak_handles + spare.handles != most.handles)
+            wrong += std::string{name} + "; ";
+    };
+
+    // A window holds no whole object, each PREPARE runs its segment's walk
+    // through the one before it, and a tail pass holds one at a time.
+    auto merging = merge_limits();
+    merging.wal.reader.window_bytes = byte_count{256};
+    merging.segment.reader.window_bytes = byte_count{256};
+    merging.pending = 1;
+    merging.tail_window = minimum_recovery_tail_window;
+    // Both segments' files are longer than the most a walk joins into a write.
+    merging.write_bytes = byte_count{64_KiB};
+    const std::string unwritten(2 * merging.write_bytes.value(), '\0');
+
+    const auto bound = [&merging](recovery_tails& tails) {
+        bound_tails(tails, merging);
+    };
+
+    co_await seed_targets(files, owner, spec, budget, drive);
+    const auto data = data_path(spec, segment());
+    const auto header_a = local_fixture::read("data_header_a");
+    co_await put_wal(files, spec, wal(1), interleaved(), drive);
+    co_await write_bytes(files, data, active_a() + unwritten, drive);
+    co_await write_bytes(
+      files,
+      data_path(spec, segment_b()),
+      segment_b_bytes() + unwritten,
+      drive);
+    const std::array specs{spec};
+    const std::array targets{target_a(), target_b()};
+
+    co_await step(
+      "a WAL scan",
+      wal_scan_charge(budget, merging.wal, objects, 1),
+      {},
+      [&](workload_budget& exact) -> seastar::future<> {
+          using catalog_type = local_wal_target_catalog<Backend, Owner>;
+          const std::array<typename catalog_type::entry, 2> entries{
+            {{descriptor(), segment_head()},
+             {descriptor_b(), segment_head_b()}}};
+          auto catalog = take(
+            catalog_type::make(
+              files,
+              owner,
+              std::span<const local_device_spec>{specs},
+              0,
+              std::span<const typename catalog_type::entry>{entries},
+              budget,
+              limits(),
+              work));
+          scan_contract::observed out;
+          take(
+            co_await scan_contract::scan(
+              files,
+              owner,
+              spec,
+              exact,
+              head_control(),
+              *catalog,
+              out,
+              drive,
+              std::nullopt,
+              merging.wal));
+      });
+    co_await step(
+      "a segment's walk",
+      segment_walk_charge(budget, merging.segment, objects),
+      {},
+      [&](workload_budget& exact) -> seastar::future<> {
+          std::vector<segment_scan_contract::scanned> out;
+          take(
+            co_await drive.lifecycle(scan_local_segment(
+              files,
+              owner,
+              spec,
+              0,
+              segment_scan_contract::history_a(),
+              std::nullopt,
+              exact,
+              merging.segment,
+              work,
+              segment_scan_contract::observe_objects{&out})));
+      });
+    const auto merged =
+      [&](std::string_view name, recovery_writes writes, unused spare) {
+          return step(
+            name,
+            recovery_merge_charge(
+              budget, merging, objects, {2, 2, 1, merging.obligations}, writes),
+            spare,
+            [&, writes](workload_budget& exact) -> seastar::future<> {
+                std::vector<std::string> out;
+                recovery_tails kept;
+                std::size_t seen = 0;
+                take(
+                  co_await drive.lifecycle(reconcile_local_recovery(
+                    files,
+                    owner,
+                    std::span<const local_device_spec>{specs},
+                    spec,
+                    0,
+                    head_control(),
+                    std::nullopt,
+                    table_view<recovery_target>{targets},
+                    exact,
+                    merging,
+                    work,
+                    record{
+                      &out,
+                      nullptr,
+                      std::numeric_limits<std::size_t>::max(),
+                      &seen},
+                    writes,
+                    std::nullopt,
+                    &kept)));
+            });
+      };
+    // A block of segment A that differs from its PREPARE, which the merge reads
+    // again to name the difference while the scan, its PREPARE and both walks
+    // are open.
+    const auto b1 = local_fixture::read("child_b1");
+    co_await put_wal(
+      files,
+      spec,
+      wal(1),
+      local_fixture::read("wal_header")
+        + prepare_at(b1, 4096, segment_b(), 0, 4096)
+        + prepare_at(b1, 8192, segment_b(), 0, 4096)
+        + prepare_at(local_fixture::read("child_a1"), 12288, segment(), 0, 4096)
+        + prepare_at(
+          local_fixture::read("child_a2"), 16384, segment(), 1, 4495, 2)
+        + prepare_at(data_child(102), 20480, segment(), 2, 8192, 2),
+      drive);
+    co_await write_bytes(
+      files,
+      data,
+      header_a + local_fixture::read("block_a1")
+        + block_a(101, 1, 4495, true, 2) + unwritten,
+      drive);
+    co_await merged(
+      "a merge that writes and names a difference",
+      recovery_writes::rewrite,
+      {.tasks = 2, .handles = 2});
+    co_await put_wal(files, spec, wal(1), interleaved(), drive);
+    // Segment A short of its second block, which the WAL holds: a tail the
+    // merge proves and the start writes.
+    const auto short_a = header_a + local_fixture::read("block_a1") + unwritten;
+    co_await write_bytes(files, data, short_a, drive);
+    co_await merged(
+      "a merge that proves a tail",
+      recovery_writes::none,
+      {.tasks = 5, .handles = 3});
+    {
+        recovery_tails tails;
+        const auto planned = co_await plan(
+          files, owner, spec, budget, targets, drive, head_control(), &tails);
+        require(planned.ready() && tails.find(0), "segment A had no tail");
+        bound(tails);
+        co_await step(
+          "a tail pass that writes",
+          detail::recovery_tail_pass_charge(
+            budget, tails, objects, 1, 1, recovery_writes::rewrite),
+          {},
+          [&](workload_budget& exact) -> seastar::future<> {
+              take(
+                co_await drive.lifecycle(write_tail(
+                  files, owner, spec, tails, *tails.find(0), exact, work)));
+          });
+        co_await write_bytes(files, data, short_a, drive);
+    }
+
+    co_await put_publication(
+      files, spec, local_object_state::active, std::nullopt, 1, drive);
+    const std::array catalog{
+      recovery_catalog_entry{descriptor(), segment_head(), origin()}};
+    const auto inventoried = [&](std::string_view name, unused spare) {
+        return step(
+          name,
+          [&]() -> runtime::result<workload_charge> {
+              const auto find = detail::recovery_find_charge(
+                budget, limits(), {.metadata = limits()}, objects);
+              if (!find) return runtime::failure(find.error());
+              return recovery_inventory_charge(budget, 1, 1, *find);
+          }(),
+          spare,
+          [&](workload_budget& exact) -> seastar::future<> {
+              take(
+                co_await inventory(
+                  files,
+                  owner,
+                  spec,
+                  exact,
+                  catalog,
+                  std::span<const recovery_decision_record>{},
+                  drive));
+          });
+    };
+    co_await inventoried(
+      "an inventory of a written segment", {.tasks = 2, .handles = 2});
+    {
+        auto found = take(
+          co_await inventory(
+            files,
+            owner,
+            spec,
+            budget,
+            catalog,
+            std::span<const recovery_decision_record>{},
+            drive));
+        recovery_tails tails;
+        const auto planned = co_await plan(
+          files,
+          owner,
+          spec,
+          budget,
+          found.targets,
+          drive,
+          head_control(),
+          &tails);
+        bound(tails);
+        co_await step(
+          "a planner",
+          recovery_planner::charge(budget, found.targets.size()),
+          {},
+          [&](workload_budget& exact) -> seastar::future<> {
+              take(recovery_planner::make(found.targets, exact));
+              co_return;
+          });
+        const auto job = take(
+          recovered_publication_job_charge<Clock, Backend, Owner>(
+            budget, seal_config(80)));
+        co_await step(
+          "a recovered segment's tail written and published",
+          recovered_publications_charge(
+            budget, tails, objects, {}, 1, 1, 1, job),
+          {.handles = 2},
+          [&](workload_budget& exact) -> seastar::future<> {
+              const auto outcome = take(
+                co_await publish<Clock>(
+                  files,
+                  owner,
+                  spec,
+                  exact,
+                  planned,
+                  found,
+                  tails,
+                  std::span<const recovery_visibility>{},
+                  80,
+                  drive));
+              require(
+                outcome.complete, "the recovered segment was not published");
+          });
+    }
+
+    // Sealed under a decision at A3's closing footer, which the seal writes
+    // again from the WAL.
+    co_await put_publication(
+      files, spec, local_object_state::active, active_boundary(), 1, drive);
+    co_await write_bytes(files, data, active_a() + unwritten, drive);
+    co_await put_wal(files, spec, wal(1), interleaved() + prepare_a3(), drive);
+    const auto decision = co_await put_decision(
+      files,
+      spec,
+      64,
+      local_recovery_action::seal_at,
+      12288,
+      seal_plan(12288, active_boundary(), planned_a(3)),
+      20480,
+      drive);
+    const auto sealing = seal_config(50);
+    co_await step(
+      "a recovered seal",
+      recovered_seal_charge<Clock, Backend, Owner>(
+        budget,
+        sealing,
+        segment_scan_contract::scan_limits(),
+        scan_contract::scan_limits(),
+        recovery_tails{}.write_bytes,
+        objects,
+        1,
+        false),
+      {.tasks = 9, .handles = 4},
+      [&](workload_budget& exact) -> seastar::future<> {
+          auto index = take(
+            active_sparse_index::make(
+              {byte_count{0}},
+              std::min(
+                sealing.admission.maximum_blocks, maximum_object_entries),
+              exact));
+          take(
+            co_await execute_seal<Clock>(
+              files,
+              owner,
+              spec,
+              exact,
+              decision,
+              50,
+              drive,
+              local_object_state::active,
+              sparse_index_seal{
+                &index, take(local_object_sequence::make(90))}));
+      });
+    co_await inventoried(
+      "an inventory of a sealed segment", {.tasks = 1, .handles = 1});
+    if (!wrong.empty())
+        throw std::runtime_error("held other than their charges: " + wrong);
 }
 
 } // namespace kwaque::storage::testing::recovery_contract

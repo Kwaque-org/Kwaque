@@ -1,7 +1,7 @@
 #pragma once
 
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/cooperative.h"
 #include "src/resource/resource_config.h"
 #include "src/resource/resource_manager.h"
@@ -18,11 +18,14 @@
 #include "src/storage/local_store_config.h"
 #include "src/storage/recovery_inventory.h"
 #include "src/storage/segment_lifecycle.h"
+#include "src/storage/tests/engine_budgets.h"
 #include "src/storage/tests/local_append_contract.h"
 #include "src/storage/tests/local_engine_contract.h"
 #include "src/storage/tests/local_storage_bench_file.h"
 #include "src/storage/tests/local_store_contract.h"
+#include "src/storage/tests/local_store_walks.h"
 #include "src/storage/tests/segment_lifecycle_contract.h"
+#include "src/storage/tests/uniform_shares.h"
 #include "src/storage/workload_budget.h"
 
 #include <seastar/core/abort_source.hh>
@@ -59,11 +62,14 @@ using runtime::testing::native_timer;
 
 // Identities come from the control record in the product's blocks of 256: a
 // block that runs out is replaced by a durable control publication, which
-// the tests' block of 4 would put into one creation or seal in four.
+// the tests' block of 4 would put into one creation or seal in four. A batch is
+// as large as the product's topics admit, which a start's read-back sets are
+// sized for.
 inline local_engine_config configuration(std::uint32_t writable) {
     auto config = engines::configuration();
     config.table.maximum_writable = writable;
     config.id_block = 256;
+    config.maximum_batch_bytes = default_shard_batch_bytes;
     return config;
 }
 
@@ -88,12 +94,11 @@ struct bench_store final {
     measured::file_system& files;
     owner_type& owner;
     std::span<const local_device_spec> devices;
-    workload_budget& appends;
-    workload_budget& reserve;
+    const engine_budgets& budgets;
     native_timer& timer;
     seastar::abort_source& abort;
     local_engine_config config;
-    std::unique_ptr<engine_type> engine;
+    engines::leased_engine<engine_type> engine{};
     lifecycle::told heard;
 };
 
@@ -101,19 +106,14 @@ struct bench_store final {
 inline seastar::future<engine_start>
 start(bench_store& store, std::span<const recovery_catalog_entry> catalog) {
     require(!store.engine, "a store is started by one engine at a time");
-    store.engine = take(
-      engine_type::make(
-        {store.files,
-         store.owner,
-         store.devices,
-         store.devices.front(),
-         0,
-         store.appends,
-         store.appends,
-         store.reserve,
-         store.appends},
-        store.config));
-    co_return co_await store.engine->start(
+    store.engine = engines::made_engine<clock>(
+      store.files,
+      store.owner,
+      store.devices,
+      store.devices.front(),
+      store.budgets,
+      store.config);
+    co_return co_await store.engine.start(
       store.timer,
       store.timer.deadlines(),
       catalog,
@@ -132,8 +132,7 @@ inline seastar::future<> stop(bench_store& store) {
 inline void share(bench_store& store, byte_count each) {
     auto* placement = store.engine->placement();
     require(placement != nullptr, "the shard is not ready");
-    std::vector<device_pool_share> shares(
-      placement->pools(), device_pool_share{true, false, each});
+    const auto shares = uniform_shares(*placement, each);
     placement->sampled(shares, clock::now());
 }
 
@@ -145,7 +144,8 @@ inline seastar::future<runtime::result<local_append_target>> create(
   std::optional<device_store_id> device = std::nullopt) {
     auto* table = store.engine->table();
     require(table != nullptr, "the shard is not ready");
-    auto made = lifecycle::creation(store.devices.front(), generation);
+    auto made = lifecycle::whole_bound_creation(
+      store.devices.front(), generation);
     made.device = device;
     codec::cooperative_work work{store.config.policy, store.abort};
     co_return co_await table->create(std::move(made), work);
@@ -164,7 +164,7 @@ inline seastar::future<local_append_outcome> append(
     auto stages = owner->append(
       target,
       co_await appends::request(
-        appends::child_wire(logical, generation), store.appends, work),
+        appends::child_wire(logical, generation), store.budgets.appends, work),
       work);
     static_cast<void>(co_await std::move(stages.accepted));
     co_return co_await std::move(stages.result);
@@ -226,28 +226,21 @@ seastar::future<> with_bench_store(
     }
     owner_type owner{devices};
     measured::file_system files{observe, 0};
-    // Appends take the shard's whole foreground lease, as a shard gives
-    // them: requests a slow device holds back stay admitted until they are
-    // durable. Each writable segment takes 16 handles; the WAL's owners take
-    // 32. The engine keeps a writable segment for every six tasks of half
-    // the budget's, so each takes twelve beside the requests'.
+    // Appends take the whole foreground class here, where a broker's plan
+    // gives them at most half of it (planned_split()): requests a slow device
+    // holds back stay admitted until they are durable. Each writable segment
+    // takes 16 handles; the WAL's owners take 32. The engine keeps a writable
+    // segment for every six tasks of half the budget's, so each takes twelve
+    // beside the requests'.
     const std::uint64_t writable = config.table.maximum_writable;
-    auto appends = manager.acquire_workload(
-      resource::workload_class::foreground_protocol);
-    const auto foreground = appends.hard_budget();
-    workload_budget budget{
-      std::move(appends),
-      {.tasks = static_cast<std::uint32_t>(1024 + 12 * writable),
-       .bytes = foreground,
-       .handles = static_cast<std::uint32_t>(32 + 16 * writable)},
-      bytes::testing::charge};
-    auto lease = manager.acquire_workload(resource::workload_class::metadata);
-    const auto held = std::min<std::uint64_t>(
-      lease.hard_budget().value(), 32_MiB);
-    workload_budget reserve{
-      std::move(lease),
-      {.tasks = 64, .bytes = byte_count{held}, .handles = 32},
-      bytes::testing::charge};
+    const engine_budgets budgets{
+      manager,
+      {.appends
+       = {.tasks = static_cast<std::uint32_t>(1024 + 12 * writable), .bytes = manager.hard_budget(resource::workload_class::foreground_protocol), .handles = static_cast<std::uint32_t>(32 + 16 * writable)},
+       .readers = {.tasks = 4096, .bytes = byte_count{32_MiB}, .handles = 512},
+       .metadata = {.tasks = 64, .bytes = byte_count{32_MiB}, .handles = 32},
+       .maintenance
+       = {.tasks = 256, .bytes = byte_count{32_MiB}, .handles = 64}}};
     seastar::abort_source abort;
     {
         // The configured set is initialized together, as the shard's
@@ -258,14 +251,15 @@ seastar::future<> with_bench_store(
           files,
           owner,
           std::span<const local_device_spec>{devices},
-          {local_store_intent::create_or_resume, false},
-          budget,
+          {local_store_intent::create_or_resume},
+          budgets.metadata,
           store_contract::limits(),
-          work);
+          work,
+          storage::testing::local_walks_here{});
         take(initialized.failure.outcome());
     }
     bench_store store{
-      files, owner, devices, budget, reserve, timer, abort, std::move(config)};
+      files, owner, devices, budgets, timer, abort, std::move(config)};
     std::exception_ptr failure;
     try {
         co_await function(store);
@@ -278,11 +272,7 @@ seastar::future<> with_bench_store(
         if (!failure) failure = std::current_exception();
     }
     if (failure) std::rethrow_exception(failure);
-    require(
-      budget.snapshot().tasks == 0 && budget.snapshot().bytes == 0
-        && budget.snapshot().handles == 0 && reserve.snapshot().tasks == 0
-        && reserve.snapshot().bytes == 0,
-      "a store left a budget charged");
+    budgets.require_released();
 }
 
 // Runs `function(manager, timer)` with one shard's resource owners started

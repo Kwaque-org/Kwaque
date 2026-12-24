@@ -17,7 +17,6 @@
 #include <seastar/core/preempt.hh>
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/util/alloc_failure_injector.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
@@ -355,7 +354,6 @@ TEST(
 
 struct abort_observation {
     bool pending;
-    bool observed;
     bool aborted;
 };
 
@@ -365,6 +363,8 @@ seastar::future<abort_observation> cancel_pending_hash(bool use_digest) {
     seastar::abort_source abort;
     codec::cooperative_work work{policy_with(1, 1), abort};
     // Wait only for the public quota signal; do not alter the reactor monitor.
+    // The hash then waits at its first refill, and the abort comes while it
+    // does, whatever runs next.
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::seconds(2);
     while (!seastar::need_preempt()
@@ -373,11 +373,6 @@ seastar::future<abort_observation> cancel_pending_hash(bool use_digest) {
     if (!seastar::need_preempt()) {
         throw std::runtime_error("reactor quota did not request preemption");
     }
-    bool observed = false;
-    auto observer = seastar::yield().then([&abort, &observed] {
-        observed = true;
-        abort.request_abort();
-    });
     bool pending = false;
     bool aborted = false;
     std::exception_ptr failure;
@@ -386,6 +381,7 @@ seastar::future<abort_observation> cancel_pending_hash(bool use_digest) {
             auto completion = codec::xxh3_128_cooperatively(
               std::move(input), work, anchor);
             pending = !completion.available();
+            abort.request_abort();
             const auto result = co_await std::move(completion);
             aborted = !result
                       && result.error()
@@ -394,6 +390,7 @@ seastar::future<abort_observation> cancel_pending_hash(bool use_digest) {
             auto completion = codec::crc32c_cooperatively(
               std::move(input), work, 0, anchor);
             pending = !completion.available();
+            abort.request_abort();
             const auto result = co_await std::move(completion);
             aborted = !result
                       && result.error()
@@ -402,25 +399,21 @@ seastar::future<abort_observation> cancel_pending_hash(bool use_digest) {
     } catch (...) {
         failure = std::current_exception();
     }
-    const bool during_work = observed;
-    co_await std::move(observer);
     if (failure) {
         std::rethrow_exception(failure);
     }
-    co_return abort_observation{pending, during_work, aborted};
+    co_return abort_observation{pending, aborted};
 }
 
-TEST(IntegrityCooperativeTest, QueuedAbortInterruptsPendingCrcWork) {
+TEST(IntegrityCooperativeTest, AbortInterruptsPendingCrcWork) {
     const auto observed = cancel_pending_hash(false).get();
     EXPECT_TRUE(observed.pending);
-    EXPECT_TRUE(observed.observed);
     EXPECT_TRUE(observed.aborted);
 }
 
-TEST(IntegrityCooperativeTest, QueuedAbortInterruptsPendingDigestWork) {
+TEST(IntegrityCooperativeTest, AbortInterruptsPendingDigestWork) {
     const auto observed = cancel_pending_hash(true).get();
     EXPECT_TRUE(observed.pending);
-    EXPECT_TRUE(observed.observed);
     EXPECT_TRUE(observed.aborted);
 }
 

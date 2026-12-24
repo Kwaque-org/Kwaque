@@ -73,6 +73,18 @@ public:
     arriving(const segment_table<Backend, Owner, Clock>& table) noexcept {
         return table.arriving_;
     }
+    // The owners closing now.
+    template<
+      runtime::file_system_backend Backend,
+      typename Owner,
+      runtime::monotonic_clock Clock>
+    static std::size_t
+    closing(const segment_table<Backend, Owner, Clock>& table) noexcept {
+        std::size_t count = 0;
+        for (const auto& held : table.owners_)
+            if (held->closing) ++count;
+        return count;
+    }
     // Whether a segment's owner was chosen to be let go for a place among
     // the sealed and still points at whoever chose it.
     template<
@@ -84,6 +96,25 @@ public:
       const segment_context& context) {
         const auto* found = table.find(context);
         return found && found->freed_for != nullptr;
+    }
+    // What a writable segment's device promised it, its data file's granted
+    // extent, and its reserved end: what its admitted groups write up to.
+    struct space_grant final {
+        std::uint64_t extent{0}, reserved{0};
+    };
+    template<
+      runtime::file_system_backend Backend,
+      typename Owner,
+      runtime::monotonic_clock Clock>
+    static std::optional<space_grant> granted(
+      const segment_table<Backend, Owner, Clock>& table,
+      const segment_context& context) {
+        const auto* found = table.find(context);
+        if (!found || !found->writer) return std::nullopt;
+        const auto& at = found->writer->progress();
+        return space_grant{
+          found->writer->granted_extent().value(),
+          at ? at->reserved.bytes.value() : 0};
     }
     // Whether a segment's owner was made for a reader whose word the device
     // has not yet borne out.

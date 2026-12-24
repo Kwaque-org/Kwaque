@@ -1,11 +1,13 @@
 #pragma once
 
+#include "src/base/error.h"
 #include "src/base/units.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/digest.h"
 #include "src/codec/limits.h"
 #include "src/model/position.h"
 #include "src/runtime/file.h"
+#include "src/runtime/first_failure.h"
 #include "src/runtime/time.h"
 #include "src/storage/device_placement.h"
 #include "src/storage/format_context.h"
@@ -17,17 +19,23 @@
 #include "src/storage/local_store_config.h"
 #include "src/storage/local_store_inspection.h"
 #include "src/storage/recovery_inventory.h"
+#include "src/storage/recovery_merge.h"
 #include "src/storage/retention.h"
 #include "src/storage/segment_lifecycle.h"
 #include "src/storage/segment_reader.h"
+#include "src/storage/space_sampler.h"
+#include "src/storage/tests/engine_budgets.h"
 #include "src/storage/tests/engine_history.h"
 #include "src/storage/tests/engine_ledger.h"
 #include "src/storage/tests/local_append_contract.h"
 #include "src/storage/tests/local_engine_contract.h"
 #include "src/storage/tests/local_installation_contract.h"
 #include "src/storage/tests/local_store_contract.h"
+#include "src/storage/tests/local_store_walks.h"
 #include "src/storage/tests/segment_lifecycle_contract.h"
+#include "src/storage/tests/segment_table_test_access.h"
 #include "src/storage/tests/segment_test_support.h"
+#include "src/storage/tests/wal_writer_contract.h"
 #include "src/storage/workload_budget.h"
 
 #include <seastar/core/abort_source.hh>
@@ -71,6 +79,8 @@ inline constexpr std::size_t maximum_history_segments = 8;
 // sweep that takes every count takes every crash there is.
 struct history_cuts final {
     std::size_t from{0};
+    // The first life's changes are counted from its start's first.
+    bool first_start{false};
     std::array<std::optional<std::uint64_t>, history_cut_lives> at{};
 };
 // What a test looks at or does around each crash and step, called with the
@@ -90,30 +100,52 @@ struct history_step final {
     std::size_t index{0};
     bool operator==(const history_step&) const = default;
 };
+// `files` is how many WAL files the device holds, whatever each one is: the
+// chain's, a successor under its own name or a temporary one, and spares.
+// `available` is what is free on it, or nothing while an operation is in flight
+// there.
 struct history_hooks final {
     history_hook before_crash;
     history_hook after_crash;
     history_hook before_start;
     seastar::noncopyable_function<std::uint64_t()> changes;
+    seastar::noncopyable_function<std::uint32_t()> files;
+    seastar::noncopyable_function<std::optional<byte_count>()> available;
     std::function<void(const std::string&)> told;
     seastar::noncopyable_function<seastar::future<>()> acknowledged;
     std::function<void(const history_step&)> asking;
     std::function<bool(const history_step&, bool)> ended;
 };
 // A small request is placed in the WAL and held in a run of 16 KiB, a large one
-// in its segment alone, so a history's runs close every way a run can.
+// in its segment alone, so a history's runs close every way a run can. The WAL
+// holds four small files and a control reserve from its first start, so a
+// history rotates it, keeps spares and makes successors ahead.
 inline local_engine_config history_configuration() {
     auto config = engines::configuration();
     config.append.segment_placement_bytes = appends::middle_placement;
     config.append.held_run_bytes = byte_count{16_KiB};
+    config.wal = wal_writer_contract::with_defaults();
+    config.wal.capacity_bytes = byte_count{32_KiB};
+    // As many as any merge rebuilds, beyond any history's segments in its
+    // files.
+    config.merge.obligations = maximum_recovery_obligations;
     return config;
 }
+// The part of the device no share holds, which control records, checkpoints and
+// the segments' own descriptors are written from: more than a history writes of
+// them at once.
+inline constexpr byte_count history_floor{512_KiB};
+// What a tight device holds: the floor (512 KiB), the WAL's four files of
+// 32 KiB and its control reserve (768 KiB at the history's limits), and three
+// segments' first steps with their seals, each at least the least step a share
+// is cut to (1,548,288 bytes with its seal at the fixtures' alignment):
+// 6,086,656 bytes, and no room for a fourth.
+inline constexpr byte_count tight_history_device{6_MiB};
+// Scheduler events from one of the sampler's passes to the next.
+inline constexpr unsigned history_pass_events = 12;
 struct history_settings final {
     local_engine_config engine{history_configuration()};
     std::size_t segments{maximum_history_segments};
-    // The sampler's part before each operation too: the device stays healthy
-    // for as long as a run takes.
-    bool sampled_each_operation{false};
 };
 struct history_report final {
     engine_ledger::verdict verdict{engine_ledger::verdict::holds};
@@ -131,6 +163,11 @@ struct history_report final {
     // Temporaries of interrupted publications the starts' store steps
     // removed.
     std::uint32_t temporaries{0};
+    // Creations given up while they waited for a place, and those refused for
+    // space.
+    std::uint32_t given_up{0}, refused_space{0};
+    // Of the lives that stopped, the WAL's rotations.
+    std::uint64_t rotations{0};
 };
 
 // One run of a history over one shard's storage, with a ledger of what its
@@ -151,16 +188,14 @@ public:
       Backend& files,
       Owner& owner,
       const local_device_spec& spec,
-      workload_budget& budget,
-      workload_budget& reserve,
+      const engine_budgets& budgets,
       Driver drive,
       Timer& timer,
       Step step)
       : files_(files)
       , owner_(owner)
       , devices_{spec}
-      , budget_(budget)
-      , reserve_(reserve)
+      , budgets_(budgets)
       , drive_(drive)
       , timer_(timer)
       , step_(step)
@@ -236,6 +271,11 @@ private:
     // The run is over: what it left open is closed before its failure is
     // told, whatever that closing fails with.
     seastar::future<> close_failed() {
+        started_ = false;
+        if (passing_) {
+            abandon(std::move(*passing_));
+            passing_.reset();
+        }
         for (auto& request : outstanding_) {
             abandon(std::move(request.accepted));
             abandon(std::move(request.result));
@@ -257,7 +297,7 @@ private:
     lives(const engine_history& history, history_cuts cuts) {
         history_report report;
         co_await installation_contract::bootstrap(
-          files_, owner_, spec(), budget_, work_, drive_);
+          files_, owner_, spec(), budgets_.metadata, work_, drive_);
         require(
           static_cast<bool>(hooks_.changes)
             || std::ranges::none_of(
@@ -268,7 +308,7 @@ private:
             cut_ = life_ < cuts.at.size() ? cuts.at[life_] : std::nullopt;
             // A start that follows a life is under test from its beginning.
             counting_ = false;
-            if (life_ != 0) count();
+            if (life_ != 0 || cuts.first_start) count();
             ++report.lives;
             const bool after_crash = std::exchange(crashed_, false);
             // What ends this life when it is not a cut.
@@ -324,6 +364,9 @@ private:
         report.writable = most_writable_;
         report.recovered_sealed = recovered_sealed_;
         report.temporaries = temporaries_;
+        report.given_up = given_up_;
+        report.rotations = rotations_;
+        report.refused_space = refused_space_;
         co_return report;
     }
 
@@ -381,6 +424,8 @@ private:
     template<typename T>
     seastar::future<bool> reach(seastar::future<T>& pending) {
         while (!cut_reached()) {
+            sampling();
+            looked_at();
             if (!co_await step_(pending)) {
                 require(
                   pending.available(),
@@ -439,29 +484,25 @@ private:
               engines::listed(segment.generation, segment.authorization));
         }
         heard_.emplace();
-        engine_ = take(
-          engine_type::make(
-            {files_,
-             owner_,
-             devices_,
-             spec(),
-             0,
-             budget_,
-             budget_,
-             reserve_,
-             budget_},
-            settings_.engine));
+        kept_promised_space();
+        failed_for_space_ = false;
+        engine_ = engines::made_engine<Clock>(
+          files_, owner_, devices_, spec(), budgets_, settings_.engine);
         // As a broker's start: the store step first, then the engine. Its
         // closure is the coroutine's own copy: nothing reads the temporary
         // after the first suspension.
         auto starting = [this](this auto) -> seastar::future<engine_start> {
             co_await store_step();
-            co_return co_await engine_->start(
+            co_return co_await engine_.start(
               timer_,
               timer_.deadlines(),
               catalog_,
               {heard_->sink(),
-               {},
+               [this](const local_storage_failure& failure) noexcept {
+                   const auto& why = failure.failure.error();
+                   failed_for_space_ = failed_for_space_
+                                       || (why && refuses_space(*why));
+               },
                {},
                {},
                [this](const segment_expectation_report& report) noexcept {
@@ -476,28 +517,141 @@ private:
             co_return false;
         }
         const auto began = co_await std::move(starting);
-        take(began.failure.outcome());
+        lifecycle::succeeded("a start", began.failure.outcome());
         require(
           began.state == engine_state::ready,
           "a start did not leave the shard ready");
-        sample();
+        // The sampler starts after the engine, and its first pass ends before
+        // anything is asked of the shard.
+        started_ = true;
+        co_return co_await passed();
+    }
+    // The broker's sampler, over this one shard: a pass asks the engine what it
+    // owes, reads the device's file system and hands the share. Its passes run
+    // beside whatever else the shard does.
+    [[nodiscard]] std::unique_ptr<space_sampler> sampler() {
+        using owed_bytes = space_sampler::owed_bytes;
+        space_sampler_config config;
+        config.floor_percent = 0;
+        config.floor_minimum = history_floor;
+        config.inode_floor_percent = 0;
+        return take(
+          space_sampler::make(
+            {.pools = std::span{&devices_[0].root, 1},
+             .filesystems = std::span{&devices_[0].directory.device, 1},
+             .shards = 1,
+             .space =
+               [this](std::size_t) {
+                   return files_.space(devices_[0].root).then([](auto read) {
+                       return space_sampler::space_read{std::move(read)};
+                   });
+               },
+             .owed =
+               [this](std::uint32_t) {
+                   return seastar::make_ready_future<
+                     runtime::result<owed_bytes>>(engine_->space_owed(
+                     std::span{&devices_[0].directory.device, 1}));
+               },
+             .hand =
+               [this](std::uint32_t, const space_sampler::pool_shares& shares) {
+                   engine_->space_sampled(std::span{shares}.first(1));
+                   return seastar::make_ready_future<>();
+               },
+             .failed = [](const runtime::first_failure&) noexcept {}},
+            config));
+    }
+    // One pass to its end, after the one in flight; false when the life's cut
+    // comes first.
+    seastar::future<bool> passed() {
+        for (bool last = false; !last;) {
+            last = !passing_;
+            auto pass = passing_ ? std::move(*passing_) : sampler_->sample();
+            passing_.reset();
+            held_back_ = true;
+            const bool whole = co_await reach(pass);
+            held_back_ = false;
+            if (!whole) {
+                abandon(std::move(pass));
+                co_return false;
+            }
+            co_await std::move(pass);
+        }
         co_return true;
+    }
+    // Called between two events: a pass every history_pass_events of them, as
+    // one runs every period beside the shard's work.
+    void sampling() {
+        if (!started_ || held_back_) return;
+        if (passing_) {
+            if (!passing_->available()) return;
+            passing_->get();
+            passing_.reset();
+        }
+        if (++since_pass_ < history_pass_events) return;
+        since_pass_ = 0;
+        passing_.emplace(sampler_->sample());
+    }
+    // Called between two events of a shard that serves: its WAL never has more
+    // files on the device than it keeps, whatever moves one of them.
+    void looked_at() {
+        if (!started_ || !hooks_.files || !hooks_.changes) return;
+        const auto seen = hooks_.changes();
+        if (std::exchange(looked_, seen) == seen) return;
+        const auto held = hooks_.files();
+        require(
+          held <= settings_.engine.wal.retained_files,
+          "the WAL has more files on its device than it keeps");
+    }
+    // Called between two operations. At a sampler's pass the shard's share is
+    // what its device has free past the floor and what it owes
+    // (divide_space()), so the shard's promises, its share, its segments'
+    // promises and what its WAL is short of then come to the device's free
+    // bytes less the floor. Between two passes they pass that only by what was
+    // written outside every promise: the control plane's records, checkpoints
+    // and descriptors, which the floor is kept for, and anything the shard
+    // wrote and did not count as owed. So they fit what the device has free.
+    // Not asked while a file is being made or a window extended, whose bytes
+    // are owed until the last is written and taken from the device before.
+    void fits_the_device() {
+        kept_promised_space();
+        if (
+          !started_ || !hooks_.available || !outstanding_.empty() || passing_
+          || local_engine_test_access::remaking(*engine_)
+          || segment_table_test_access::extensions(*engine_->table()) != 0)
+            return;
+        const auto available = hooks_.available();
+        if (!available) return;
+        const auto share
+          = engine_->placement()->share(spec().owner.device()).value();
+        const auto owed = engine_->table()->owed()[0].value()
+                          + engine_->wal_shortfall().value();
+        require(
+          owed + share <= available->value(),
+          "a shard was promised more than its device has free");
+    }
+    // No write inside promised space met no space on its device: checked
+    // between operations, at a stop and at a crash, and before a start
+    // forgets it.
+    void kept_promised_space() const {
+        require(
+          !failed_for_space_,
+          "a write inside promised space met no space on its device");
     }
     // The store's inspection over its devices, as a broker's start runs it
     // before the engine's.
     seastar::future<> store_step() {
         seastar::abort_source abort;
         codec::cooperative_work work{codec::limits::defaults(), abort};
-        const local_store_open_options existing{
-          local_store_intent::must_exist, false};
+        const local_store_open_options existing{local_store_intent::must_exist};
         const auto made = co_await initialize_local_stores(
           files_,
           owner_,
           std::span<const local_device_spec>{devices_},
           existing,
-          budget_,
+          budgets_.metadata,
           store_contract::limits(),
-          work);
+          work,
+          storage::testing::local_walks_here{});
         take(made.failure.outcome());
         require(
           made.temporaries_beyond == 0 && made.temporaries_unremoved == 0,
@@ -512,8 +666,7 @@ private:
                 files_,
                 owner_,
                 devices_[i],
-                existing,
-                budget_,
+                budgets_.metadata,
                 store_contract::limits(),
                 work,
                 &sink));
@@ -523,21 +676,20 @@ private:
               "the start removed them");
         }
     }
-    // The sampler's part: the shard may promise this much of its pool.
-    void sample() {
-        const std::array pools{
-          device_pool_share{true, false, byte_count{1_GiB}}};
-        engine_->placement()->sampled(pools, Clock::now());
-    }
 
-    // A stop with nothing left unanswered.
+    // A stop with nothing left unanswered. The sampler stops first.
     seastar::future<bool> stop() {
+        if (passing_ && !co_await passed()) co_return false;
+        started_ = false;
+        if (const auto* wal = local_engine_test_access::wal(*engine_))
+            rotations_ += wal->statistics().rotations;
         auto stopping = engine_->stop();
         if (!co_await reach(stopping)) {
             abandon(std::move(stopping));
             co_return false;
         }
-        take(co_await std::move(stopping));
+        lifecycle::succeeded("a stop", co_await std::move(stopping));
+        kept_promised_space();
         // What was accepted drained until each group's result was decided
         // at its one durability barrier (the WAL's for a WAL-placed group,
         // its segment's for a segment-placed one).
@@ -559,7 +711,13 @@ private:
     // device cannot be crashed runs no history that asks for it.
     seastar::future<> crash() {
         if constexpr (requires(Backend& files) { files.crash(); }) {
+            kept_promised_space();
             ledger_.crash();
+            started_ = false;
+            if (passing_) {
+                abandon(std::move(*passing_));
+                passing_.reset();
+            }
             for (auto& request : outstanding_) {
                 abandon(std::move(request.accepted));
                 abandon(std::move(request.result));
@@ -681,7 +839,7 @@ private:
 
     seastar::future<bool> apply(history_operation operation) {
         auto* table = engine_->table();
-        if (settings_.sampled_each_operation) sample();
+        fits_the_device();
         switch (operation.op) {
         case history_op::append: {
             const bool stale = (operation.c & 0x80U) != 0;
@@ -708,7 +866,7 @@ private:
                   *segment->target,
                   co_await appends::request(
                     wire,
-                    budget_,
+                    budgets_.appends,
                     *work,
                     large ? appends::large_width : std::size_t{67}),
                   *work);
@@ -765,14 +923,64 @@ private:
                 segments_.pop_back();
                 throw;
             }
-            auto creating = table->create(
-              lifecycle::creation(spec(), generation), work_);
-            if (!co_await reach(creating)) {
+            // Its caller's own account and abort source, borrowed until it
+            // is joined.
+            struct caller final {
+                seastar::abort_source abort;
+                codec::cooperative_work work{codec::limits::defaults(), abort};
+            };
+            auto owned = std::make_unique<caller>();
+            auto& asker = *owned;
+            auto creating = created(
+                              *table,
+                              generation,
+                              (operation.c & 0x40U) != 0,
+                              asker.work,
+                              asker.abort)
+                              .finally([kept = std::move(owned)] noexcept {});
+            // Past the shard's writable places, or its places for unsealed or
+            // prepared segments, a creation waits for one. Once nothing runs
+            // that could free it, only a later operation would: its caller
+            // gives it up.
+            bool given_up = false;
+            const auto waits = [table] {
+                using access = segment_table_test_access;
+                return std::ranges::any_of(
+                  std::array{
+                    access::bound::writable,
+                    access::bound::adoptable,
+                    access::bound::prepared},
+                  [table](access::bound one) {
+                      return access::waiters(*table, one) != 0;
+                  });
+            };
+            while (!cut_reached()) {
+                const bool stepped = co_await step_(creating);
+                if (creating.available()) break;
+                if (stepped) continue;
+                require(
+                  !given_up && waits(),
+                  "a creation stopped without a result and without a cut");
+                given_up = true;
+                asker.abort.request_abort();
+            }
+            if (cut_reached()) {
+                // A crash frees no place: a creation waiting for one is given
+                // up before the crash joins it.
+                if (waits()) asker.abort.request_abort();
                 abandon(std::move(creating));
                 co_return false;
             }
             const auto made = co_await std::move(creating);
             auto& segment = segments_.back();
+            if (given_up) {
+                ++given_up_;
+                require(
+                  !made && made.error().code() == errc::aborted && !waits()
+                    && (!table->life(segment.context) || table->life(segment.context) == segment_life::prepared),
+                  "a creation given up while it waited for a place was not "
+                  "answered aborted, or left a waiter or an owner");
+            }
             if (made) {
                 ledger_.created(generation);
                 segment.target = *made;
@@ -783,6 +991,13 @@ private:
                     segments_, [](const held& one) { return one.writable; })));
                 if (hooks_.acknowledged) co_await hooks_.acknowledged();
             } else {
+                // Refused for space by the device table; a budget's, a
+                // bound's or the table's own refusal is the resource's.
+                if (
+                  made.error().code() == errc::resource_exhausted
+                  && made.error().operation()
+                       != runtime::operation_kind::resource)
+                    ++refused_space_;
                 // A creation that left an owner may have left files.
                 ledger_.create_refused(
                   generation, !table->life(segment.context));
@@ -879,6 +1094,25 @@ private:
         co_return true;
     }
 
+    // The next segment, placed by the device table: created at once, or its
+    // files made first and then activated.
+    seastar::future<runtime::result<local_append_target>> created(
+      segment_table<Backend, Owner, Clock>& table,
+      std::uint64_t generation,
+      bool ahead,
+      codec::cooperative_work& work,
+      seastar::abort_source& abort) {
+        const auto asked = lifecycle::unplaced_creation(spec(), generation);
+        if (!ahead) co_return co_await table.create(asked, work, &abort);
+        if (auto made = co_await table.prepare(asked, work, &abort); !made)
+            co_return runtime::failure(made.error());
+        co_return co_await table.activate(
+          asked.descriptor.segment,
+          {.logical_origin = asked.logical_origin},
+          work,
+          &abort);
+    }
+
     // Seals every recovering segment at its recovered boundary and reads it
     // back, until a pass seals none.
     seastar::future<bool> seal_recovered() {
@@ -949,7 +1183,7 @@ private:
             auto opened = co_await drive_.lifecycle(table->open_session(
               segment.context,
               lifecycle::sight(everything),
-              budget_,
+              budgets_.readers,
               work_,
               segment.expected ? &*segment.expected : nullptr));
             if (opened) {
@@ -996,8 +1230,7 @@ private:
     Backend& files_;
     Owner& owner_;
     std::array<local_device_spec, 1> devices_;
-    workload_budget& budget_;
-    workload_budget& reserve_;
+    const engine_budgets& budgets_;
     Driver drive_;
     Timer& timer_;
     Step step_;
@@ -1017,7 +1250,7 @@ private:
     std::vector<seastar::future<>> abandoned_;
     std::vector<recovery_catalog_entry> catalog_;
     std::optional<lifecycle::told> heard_;
-    std::unique_ptr<engine_type> engine_;
+    engines::leased_engine<engine_type> engine_;
     history_hooks hooks_;
     history_settings settings_;
     std::uint32_t most_writable_{0};
@@ -1026,7 +1259,19 @@ private:
     bool crashed_{false};
     std::uint64_t decided_{0};
     std::uint32_t recovered_sealed_{0};
-    std::uint32_t temporaries_{0};
+    std::uint32_t temporaries_{0}, given_up_{0}, refused_space_{0};
+    // The sampler, and its pass in flight; `held_back_` while one is waited
+    // for. `started_` from the engine's start to its stop or crash, while its
+    // passes run and its WAL's files are counted.
+    std::unique_ptr<space_sampler> sampler_{sampler()};
+    std::optional<seastar::future<>> passing_;
+    bool started_{false}, held_back_{false};
+    unsigned since_pass_{0};
+    std::uint64_t rotations_{0};
+    // The device's changes when its WAL files were last counted.
+    std::uint64_t looked_{0};
+    // This life told a failure for want of space.
+    bool failed_for_space_{false};
 };
 
 template<
@@ -1040,8 +1285,7 @@ seastar::future<history_report> run_history(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Step step,
@@ -1050,7 +1294,7 @@ seastar::future<history_report> run_history(
   history_hooks hooks = {},
   history_settings settings = {}) {
     history_run<Clock, Backend, Owner, Driver, Timer, Step> run{
-      files, owner, spec, budget, reserve, drive, timer, step};
+      files, owner, spec, budgets, drive, timer, step};
     co_return co_await run.run(
       history, cuts, std::move(hooks), std::move(settings));
 }

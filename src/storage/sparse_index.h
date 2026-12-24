@@ -161,6 +161,11 @@ public:
     // its list of chunks and its first chunk.
     [[nodiscard]] static runtime::result<byte_count>
     admission(std::uint32_t capacity, const workload_budget&) noexcept;
+    // What an index of `capacity` entries holds once admit() has taken
+    // every chunk: make()'s reservation and each later chunk adopted into
+    // it, one reservation.
+    [[nodiscard]] static runtime::result<workload_charge>
+    charge(std::uint32_t capacity, const workload_budget&);
     // Before a group of `blocks` blocks freezes: admits the chunks those blocks
     // could fill. A budget with no room refuses, and its group with it.
     [[nodiscard]] runtime::result<void> admit(std::uint32_t blocks);

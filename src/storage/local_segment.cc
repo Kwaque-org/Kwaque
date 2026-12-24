@@ -6,22 +6,23 @@
 
 namespace kwaque::storage {
 runtime::result<storage_alignment>
-device_segment_alignment(const runtime::file_geometry& geometry) noexcept {
+device_segment_alignment(const device_alignments& reported) noexcept {
     const auto needed = std::max(
-      {minimum_device_segment_alignment_bytes.value(),
-       geometry.write_alignment().value(),
-       geometry.read_alignment().value(),
-       geometry.overwrite_alignment().value()});
-    if (needed > maximum_segment_alignment_bytes.value()) {
+      {minimum_device_segment_alignment_bytes,
+       reported.read,
+       reported.write,
+       reported.overwrite,
+       reported.direct_io_offset});
+    if (needed > maximum_segment_alignment_bytes) {
         auto refused = detail::path_error(errc::unsupported_format);
         static_cast<void>(refused.add_context(
           runtime::operation_context_key::limit,
           maximum_segment_alignment_bytes.value()));
-        static_cast<void>(
-          refused.add_context(runtime::operation_context_key::actual, needed));
+        static_cast<void>(refused.add_context(
+          runtime::operation_context_key::actual, needed.value()));
         return runtime::failure(refused);
     }
-    auto made = storage_alignment::make(byte_count{needed});
+    auto made = storage_alignment::make(needed);
     if (!made)
         return runtime::failure(detail::path_error(errc::invalid_argument));
     return *made;

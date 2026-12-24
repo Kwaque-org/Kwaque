@@ -11,6 +11,7 @@ from tests.smoke.broker_test_support import (
     BrokerProcess,
     assert_clean_shutdown,
     assert_json_response,
+    assert_released_pid_file,
     http_get,
     http_request,
     lease_loopback_endpoint,
@@ -57,6 +58,31 @@ class BrokerSmokeTest(unittest.TestCase):
                     metrics,
                     rf'(?m)^kwaque_build_info\{{[^}}]*version="{re.escape(printed["version"])}"',
                 )
+                # The storage metrics: the one configured device sampled,
+                # healthy or in alert, no series for an index no device is
+                # configured at, and a finished start with nothing left to
+                # finish.
+                self.assertRegex(
+                    metrics,
+                    r'(?m)^kwaque_storage_device_state\{[^}]*device="0"[^}]*\} [01](\.0*)?$',
+                )
+                self.assertNotRegex(
+                    metrics,
+                    r'(?m)^kwaque_storage_device_(state|available_bytes|capacity_bytes)\{[^}]*device="7"',
+                )
+                self.assertRegex(
+                    metrics,
+                    r'(?m)^kwaque_storage_device_capacity_bytes\{[^}]*device="0"[^}]*\} [1-9]',
+                )
+                self.assertRegex(
+                    metrics,
+                    r"(?m)^kwaque_storage_start_remaining_entries(\{[^}]*\})? 0(\.0*)?$",
+                )
+                # Every owner the broker starts stays within a shard's family
+                # cap.
+                families = len(re.findall(r"(?m)^# TYPE ", metrics))
+                self.assertGreater(families, 0)
+                self.assertLessEqual(families, 192)
 
                 # Probes may use HEAD; it carries the GET status without a body.
                 status, _, _, body = http_request(
@@ -80,7 +106,10 @@ class BrokerSmokeTest(unittest.TestCase):
 
                 output = broker.stop(signal.SIGTERM)
                 assert_clean_shutdown(output)
-                self.assertFalse((root / "data" / "kwaque.pid").exists())
+                # It opened its store: its lock file stays for the next start.
+                assert_released_pid_file(
+                    root / "data" / "kwaque.pid", broker.process.pid
+                )
                 # Component and shard identity prefix every broker log line.
                 self.assertRegex(output, r"\[shard 0:\w+\] kwaque-broker - build ")
             finally:

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/base/error.h"
+#include "src/base/fixed_text.h"
 
 #include <array>
 #include <cstddef>
@@ -85,6 +86,8 @@ public:
 
     [[nodiscard]] bool
     add_context(operation_context_key key, std::uint64_t value) noexcept;
+    // The error on one line, without allocating: for a fatal line.
+    [[nodiscard]] fixed_text<max_rendered_size> text() const noexcept;
     [[nodiscard]] std::string render() const;
 
     bool operator==(const operation_error&) const = default;

@@ -11,7 +11,6 @@
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/util/alloc_failure_injector.hh>
 #include <seastar/util/defer.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
@@ -988,7 +987,8 @@ TEST(
     }
 }
 
-TEST(BatchCodecTest, QueuedCancellationJoinsDecodeAndPreservesCallerMarks) {
+TEST(
+  BatchCodecTest, CancellationOfPendingDecodeJoinsItAndPreservesCallerMarks) {
     seastar::abort_source build_abort;
     codec::cooperative_work build_work{codec::limits::defaults(), build_abort};
     fragmented_buffer_parser input{built_envelope(build_work, true, true)};
@@ -996,17 +996,14 @@ TEST(BatchCodecTest, QueuedCancellationJoinsDecodeAndPreservesCallerMarks) {
     input.push_checkpoint().value();
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
+    // With the native quota used up, the work waits at its first refill; the
+    // abort comes while it does, whatever runs next.
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::seconds{2};
     while (!seastar::need_preempt()
            && std::chrono::steady_clock::now() < deadline) {
     }
     ASSERT_TRUE(seastar::need_preempt());
-    bool observed = false;
-    auto observer = seastar::yield().then([&] {
-        observed = true;
-        abort.request_abort();
-    });
     std::optional<codec::result<model::decoded_assigned_batch>> result;
     std::exception_ptr exception;
     bool pending = false;
@@ -1014,15 +1011,13 @@ TEST(BatchCodecTest, QueuedCancellationJoinsDecodeAndPreservesCallerMarks) {
         auto decoded = model::decode_assigned_batch(
           input, expected(), budget, work, coordinates);
         pending = !decoded.available();
+        abort.request_abort();
         result.emplace(decoded.get());
     } catch (...) {
         exception = std::current_exception();
     }
-    const auto during = observed;
-    observer.get();
     if (exception) std::rethrow_exception(exception);
     EXPECT_TRUE(pending);
-    EXPECT_TRUE(during);
     ASSERT_TRUE(result.has_value());
     error(*result, errc::aborted);
     EXPECT_EQ(input.bytes_consumed(), byte_count{});

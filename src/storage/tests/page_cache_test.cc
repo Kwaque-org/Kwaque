@@ -1,6 +1,6 @@
 #include "src/base/error.h"
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/resource/resource_registry.h"
 #include "src/runtime/error.h"
 #include "src/runtime/waiting.h"
@@ -69,7 +69,7 @@ seastar::future<> with_budget(Func body) {
         workload_budget budget{
           manager.acquire_workload(workload),
           {.tasks = 8, .bytes = byte_count{4_MiB}, .handles = 1},
-          bytes::testing::charge};
+          bytes::charge};
         co_await body(budget);
         BOOST_CHECK_EQUAL(budget.snapshot().tasks, 0U);
         BOOST_CHECK_EQUAL(budget.snapshot().bytes, 0U);
@@ -85,10 +85,15 @@ std::unique_ptr<page_cache> make_cache(
   workload_budget& budget,
   std::uint64_t capacity,
   std::uint32_t slots = default_cache_load_slots) {
-    auto made = page_cache::make(
-      budget,
-      page_cache_config{.capacity = byte_count{capacity}, .load_slots = slots});
+    const page_cache_config config{
+      .capacity = byte_count{capacity}, .load_slots = slots};
+    const auto before = budget.snapshot().bytes;
+    auto made = page_cache::make(budget, config);
     BOOST_REQUIRE(made.has_value());
+    // It reserves exactly its static charge, as a shard's plan counts it.
+    const auto charged = page_cache::charge(budget, config);
+    BOOST_REQUIRE(charged.has_value());
+    BOOST_REQUIRE_EQUAL(budget.snapshot().bytes - before, charged->value());
     return std::move(*made);
 }
 

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -25,9 +26,15 @@ struct json_response final {
 };
 
 [[nodiscard]] json_response liveness_response(bool live);
-// Not ready names the readiness reasons held across the broker, if any.
-[[nodiscard]] json_response
-readiness_response(bool ready, readiness_reasons held = 0);
+// Not ready names the readiness reasons published across the broker, if
+// any: those still inside their restore delay as restoring, and the storage
+// devices each one is held for, by configured index (`devices`, in reason bit
+// order).
+[[nodiscard]] json_response readiness_response(
+  bool ready,
+  readiness_reasons held,
+  readiness_reasons restoring,
+  std::span<const readiness_devices> devices);
 [[nodiscard]] json_response not_found_response();
 [[nodiscard]] json_response method_not_allowed_response();
 

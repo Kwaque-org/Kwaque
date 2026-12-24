@@ -3,11 +3,15 @@
 #include "src/base/allocation.h"
 #include "src/base/error.h"
 #include "src/base/invariant.h"
+#include "src/base/units.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/limits.h"
+#include "src/model/identity.h"
 #include "src/runtime/deadlines.h"
 #include "src/runtime/error.h"
 #include "src/runtime/file.h"
+#include "src/runtime/file_error.h"
+#include "src/runtime/file_position.h"
 #include "src/runtime/first_failure.h"
 #include "src/runtime/shard_affinity.h"
 #include "src/runtime/time.h"
@@ -15,44 +19,57 @@
 #include "src/runtime/waiting.h"
 #include "src/storage/checkpoint.h"
 #include "src/storage/device_placement.h"
+#include "src/storage/footer_format.h"
 #include "src/storage/format_context.h"
 #include "src/storage/fragment_table.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_control.h"
+#include "src/storage/local_engine_fitting.h"
 #include "src/storage/local_id_allocator.h"
+#include "src/storage/local_metadata.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/local_store_config.h"
+#include "src/storage/local_types.h"
 #include "src/storage/page_cache.h"
 #include "src/storage/recovery_decision.h"
 #include "src/storage/recovery_inventory.h"
 #include "src/storage/recovery_merge.h"
 #include "src/storage/recovery_plan.h"
 #include "src/storage/recovery_publication.h"
+#include "src/storage/recovery_seal.h"
 #include "src/storage/recovery_successor.h"
-#include "src/storage/retention.h"
+#include "src/storage/recovery_tail.h"
 #include "src/storage/sealed_expectation.h"
 #include "src/storage/segment_lifecycle.h"
+#include "src/storage/segment_seal.h"
 #include "src/storage/segment_writer.h"
-#include "src/storage/segment_writer_state.h"
+#include "src/storage/shard_objects.h"
 #include "src/storage/sparse_index.h"
 #include "src/storage/sparse_index_owner.h"
+#include "src/storage/table_view.h"
 #include "src/storage/wal_group_commit.h"
 #include "src/storage/wal_reclaimer.h"
 #include "src/storage/wal_writer.h"
 #include "src/storage/workload_budget.h"
+#include "src/storage/zero_fill.h"
 
 #include <seastar/core/abort_source.hh>
+#include <seastar/core/chunked_vector.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/shared_future.hh>
+#include <seastar/core/with_scheduling_group.hh>
 
 #include <boost/intrusive/list.hpp>
+#include <boost/intrusive/options.hpp>
 
 #include <algorithm>
+#include <array>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <initializer_list>
+#include <expected>
 #include <limits>
 #include <memory>
 #include <new>
@@ -63,13 +80,6 @@
 #include <vector>
 
 namespace kwaque::storage {
-
-// The most pins a start may derive is what the most streams and the most
-// load slots give.
-static_assert(
-  maximum_reader_pins
-  == 2 * (std::uint64_t{maximum_consume_streams} + maximum_cache_load_slots)
-       + 8);
 
 enum class engine_state : std::uint8_t {
     constructed,
@@ -83,107 +93,44 @@ enum class engine_state : std::uint8_t {
     stopped,
 };
 
-// The bytes of a shard's control reserve (see
-// wal_writer_config::control_reserve_bytes): what one WAL rotation, one
-// checkpoint and one seal decision publish on the device that holds the
-// control record, each file counted at the most it can be. At the engine's
-// defaults, 1.25 MiB a shard.
-[[nodiscard]] inline runtime::result<byte_count> control_reserve_bytes(
-  const checkpoint_limits& limits,
-  storage_alignment metadata_alignment,
-  storage_alignment wal_alignment,
-  const codec::limits& policy) {
-    const auto page = checkpoint_page_entries(
-      limits.metadata, metadata_alignment, policy);
-    if (!page) return runtime::failure(page.error());
-    const std::uint64_t entries = std::uint64_t{limits.pins.segments}
-                                  + limits.pins.decisions;
-    const auto pages = (entries + *page - 1) / *page;
-    const auto files = 4U + 1U + 1U + pages + 1U;
-    const auto unit = wal_alignment.bytes().value();
-    const auto bytes = files * local_metadata_max_bytes.value();
-    return byte_count{(bytes + unit - 1) / unit * unit};
-}
-
-struct local_engine_config final {
-    // The WAL's geometry is its store's: its alignment has no default here.
-    // A changed file size is taken at a start.
-    wal_writer_config wal;
-    // A group's WAL portions are written once the writer is free, with no
-    // deliberate wait, so cohorts grow with load.
-    wal_group_commit_config commit{
-      .maximum_wait = runtime::monotonic_duration{0}};
-    local_append_config append{};
-    checkpoint_limits checkpoint{};
-    segment_table_config table{};
-    page_cache_config cache{};
-    device_placement_config placement{};
-    segment_writer_config writer{};
-    local_store_io_limits metadata{};
-    recovery_decision_limits decisions{};
-    recovery_merge_limits merge{};
-    recovered_publication_limits publications{};
-    // Index roots the shard keeps open: by default two for each sealed
-    // segment it keeps open, so that no index lookup is refused for a place.
-    std::optional<std::uint32_t> resident_index_roots;
-    std::uint32_t index_rebuilds{default_sparse_index_rebuilds};
-    // The consume streams the shard serves at once, which size the pins of
-    // every root and generation it opens. Absent, as many as the readers'
-    // budget could hold the pins of.
-    std::optional<std::uint32_t> consume_streams;
-    // Identities taken from the control record at a time.
-    std::uint32_t id_block{256};
-    // Handle credits of the appends' budget that are not a segment's: the
-    // WAL writer's and a header publication's.
-    std::uint32_t reserved_append_handles{8};
-    codec::limits policy{codec::limits::defaults()};
+// A place in the store: one segment, WAL file or checkpoint, or a checkpoint's
+// entry for a segment, and where in the segment's or the WAL's file when that
+// is known.
+struct engine_place final {
+    std::optional<segment_context> segment;
+    std::optional<model::wal_incarnation_id> wal;
+    std::optional<local_object_sequence> checkpoint;
+    std::optional<runtime::file_position> at;
+    bool operator==(const engine_place&) const noexcept = default;
 };
 
-// What a start found of one segment of its catalog, in catalog order.
-struct engine_entry_outcome final {
-    // How the inventory found it. For a segment it merged: what its plan
-    // did, and why one it stopped stopped.
-    recovery_entry_state state{recovery_entry_state::target};
-    recovery_plan_action verdict{recovery_plan_action::retain};
-    recovery_plan_reason reason{recovery_plan_reason::none};
-    // For an unsealed one it merged: why its walk's content ends after R.
-    // `torn`, `corrupt`, `malformed` or `foreign`: a write began after R and
-    // did not verify, so R is no upper bound on what was certified here.
-    segment_scan_stop stop{segment_scan_stop::end};
-    std::optional<authorization_verdict> refused;
-    // Found sealed on its device; for a sealed one, covered before the
-    // start's first cut, so a checkpoint of this process can pass its mark.
-    bool sealed{false}, covered{false};
-    // Unsealed: taken in and told as recovered, or kept to be taken in as a
-    // place frees. It holds PREPAREs above its recovered boundary.
-    bool recovered{false}, adoptable{false}, pinned{false};
-    // On a device the start set aside: nothing of it was read.
-    bool unavailable{false};
-    // Its removal went on and is not finished; its pending seal decision
-    // was carried out by this start.
-    bool owed{false}, executed{false};
+// A configured data device that failed before any engine was made, so that it
+// is none of the devices an engine is given: whoever opened the store went on
+// without it. Nothing of it is read or written, and what the catalog lists on
+// it is unavailable, never lost.
+struct engine_unread_device final {
+    // Its giver's name for it, which the start's report gives back.
+    std::uint32_t index;
+    runtime::file_path root;
+    // None when it failed before its identity was read. It is then the device
+    // a catalog row names that is none of the store's others: a row is the one
+    // place that still says which it was, and only where it alone failed so
+    // and one such device is named does the start's report pair it with its
+    // root.
+    std::optional<device_store_id> device;
+    runtime::operation_error why;
+};
+
+// A data device a start went on without: what failed it, and its rows the start
+// left unavailable.
+struct engine_device_aside final {
     device_store_id device;
-    // An unsealed one's recovered boundary R: where its footer ends in the
-    // file, what it covers of the range and its times.
-    runtime::file_position recovered_file_end;
-    model::range_logical_end recovered_end;
-    std::optional<boundary_times> times;
-    std::optional<recovery_decision_pin> pending;
-};
-static_assert(sizeof(engine_entry_outcome) < 128);
-// A segment found sealed on its device that its owner's catalog does not
-// hold sealed at that generation: what it is opened against from now on.
-struct engine_found_sealed final {
-    std::uint32_t entry{0};
-    restart_mark mark;
-    boundary_times times;
-    encoded_sealed_expectation expected;
-};
-
-// A segment on a data device a start set aside, and that device.
-struct engine_set_aside final {
-    segment_context segment;
-    device_store_id device;
+    runtime::operation_error why{runtime::make_file_error(
+      errc::io_failure, runtime::file_failure_detail::device_io)};
+    std::uint32_t rows{0};
+    // engine_unread_device::index of one the store was opened without, when
+    // the start knows which root it was (engine_unread_device::device).
+    std::optional<std::uint32_t> unread{};
 };
 
 // What a start found, for whoever owns the segments.
@@ -256,12 +203,26 @@ struct engine_start final {
     // its decision discarded them, and the start lets them go.
     std::uint64_t discarded{0};
     // The floor this process numbered its cuts above, and where its WAL
-    // head began. Why a restart's plan stopped, and the first segment it
-    // stopped for.
+    // head began.
     std::uint64_t cut_floor{0};
     std::optional<local_wal_cursor> head_start;
+    // Why a restart's plan stopped, and why the first pending seal that could
+    // not be proved was not.
     recovery_plan_reason stopped{recovery_plan_reason::none};
-    std::optional<segment_context> stopped_segment;
+    recovered_seal_gap unproved_gap{recovered_seal_gap::none};
+    // Where what decided the start lies. For one left recovering: what stopped
+    // the first stopped segment, or the WAL; else the first prepared segment
+    // something says was written; else where the proof of the first pending
+    // seal ended. For one that failed on what one of them holds: that segment,
+    // WAL file or checkpoint. A decision record it failed on is in the failure,
+    // by its sequence.
+    engine_place place;
+    // The data devices the start set aside: each, what failed it there, and
+    // its rows left unavailable. The prepared and removal places the sealed
+    // among those rows hold until a later start covers them.
+    std::array<engine_device_aside, maximum_local_devices> asides{};
+    std::uint32_t aside_count{0};
+    std::uint32_t owed_prepared{0}, owed_removals{0};
     // One row for each catalog entry and each segment found sealed, charged
     // while the report holds it (`held`, declared first: released after them).
     std::optional<workload_reservation> held;
@@ -302,14 +263,18 @@ public:
     using append_type = local_append<Backend, Owner, Clock>;
     using checkpoint_type = local_checkpoint<Backend, Owner, Clock>;
     using table_type = segment_table<Backend, Owner, Clock>;
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
 
     struct providers final {
         Backend& files;
         Owner& ownership;
-        // Every configured device, and the one that holds this shard's
-        // control record, WAL and checkpoints; borrowed until joined stop().
+        // Every configured device the store was opened on, and the one that
+        // holds this shard's control record, WAL and checkpoints; borrowed
+        // until joined stop(). And those it was opened without, borrowed until
+        // start() returns.
         std::span<const local_device_spec> devices;
         const local_device_spec& control;
+        std::span<const engine_unread_device> unread;
         std::uint32_t shard;
         // The shard's budgets, cut from its workload classes: the control
         // record and checkpoints from metadata, which shares no admission with
@@ -318,6 +283,19 @@ public:
         workload_budget& readers;
         workload_budget& metadata;
         workload_budget& maintenance;
+        // What a start reserves and releases before start() returns: its
+        // reading of the store, its plan, merge and walks, its publications
+        // and its decision tables. Nothing appends, reads or replicates
+        // before the shard is ready, so it is a lease of the class the
+        // appends and readers are cut from, beside what they hold. What
+        // outlives the start is maintenance's.
+        workload_budget& recovery;
+        // The bytes `recovery` shares with what the owners hold of `appends`
+        // and `readers` (start_share::bytes), all three cut from one class:
+        // the start is fitted to them less what the owners hold
+        // (local_engine_fitting::fit_start()), and `recovery` must hold the
+        // start it was fitted for.
+        byte_count shared;
     };
     // Told on the shard, each after the owner that reports it is
     // consistent. None may throw. `checkpoints` is told every checkpoint that
@@ -332,56 +310,36 @@ public:
         // Seals that wait for a place no checkpoint can free: see
         // segment_table::report_places.
         sealed_places_sink places{};
+        // Each change of a device's state the device table tells, after the
+        // table of segment owners took it: a data device set aside (failed,
+        // with its cause, never cleared), and full, low or stale raised and
+        // each one's clearing. A stall is not told: it is the stall judge's.
+        device_sink devices{};
     };
 
     [[nodiscard]] static runtime::result<std::unique_ptr<local_engine>>
     make(providers given, local_engine_config config) {
+        static_assert(sizeof(local_engine) <= engine_object_bytes);
         // Everything that can refuse the configuration is asked before a
         // store is opened: a start that fails later has changed it.
-        for (const auto& valid :
-             {config.table.validate(),
-              config.placement.validate(),
-              config.metadata.validate(),
-              config.commit.validate(),
-              config.append.validate(),
-              config.checkpoint.validate(),
-              config.cache.validate(),
-              config.decisions.validate(),
-              config.merge.validate(),
-              config.publications.validate()})
-            if (!valid) return runtime::failure(valid.error());
         if (
-          config.table.policy != config.policy
-          || config.writer.policy != config.policy
-          || config.append.policy != config.policy)
+          !given.recovery.shares_admission_with(given.appends)
+          || !given.readers.shares_admission_with(given.appends))
             return runtime::failure(detail::path_error(errc::invalid_argument));
-        // As many writable segments as configured, or fewer when the
-        // appends' budget holds fewer.
-        // A seal of a failed segment reads the WAL and joins its writes as
-        // a restart does.
-        config.table.wal_scan = config.merge.wal;
-        config.table.seal_write_bytes = config.merge.write_bytes;
-        const auto effective = effective_segments(given.appends, config);
-        if (!effective) return runtime::failure(effective.error());
-        config.table.maximum_writable = *effective;
-        config.table.maximum_creations = std::min(
-          config.table.maximum_creations, *effective);
-        config.table.maximum_prepared = std::min(
-          config.table.maximum_prepared, *effective);
-        // No read waits for a pin.
-        const auto pinned = reader_pins(given.readers, config);
-        if (!pinned) return runtime::failure(pinned.error());
-        config.table.readers.maximum_pins = *pinned;
-        // The checkpoint pins every writable segment, and each one detached
-        // until its own publication covers it.
-        config.checkpoint.pins.segments = std::max(
-          config.checkpoint.pins.segments,
-          std::min(maximum_checkpoint_segments, 2 * *effective));
-        // The decisions the shard may have at once, and a start reads back:
-        // twice the writable, and the discards the checkpoint holds.
-        config.decisions.decisions = std::max(
-          config.decisions.decisions,
-          2 * *effective + config.checkpoint.pins.decisions);
+        const auto lease = given.recovery.limits();
+        auto fitted = fitting::fit_start(
+          given.appends,
+          given.readers,
+          given.metadata,
+          given.maintenance,
+          start_share{given.shared, lease.tasks, lease.handles},
+          std::move(config));
+        if (!fitted) return runtime::failure(fit_refusal_error(fitted.error()));
+        // A lease cut any other way than the share less what the owners hold
+        // at the fitted W may not hold the start it was fitted for.
+        if (const auto short_of = fitting::lease_short(given.recovery, *fitted))
+            return runtime::failure(fit_refusal_error(*short_of));
+        config = std::move(*fitted);
         const auto reserve = control_reserve_bytes(
           config.checkpoint,
           given.control.identity.metadata_alignment,
@@ -389,11 +347,9 @@ public:
           config.policy);
         if (!reserve) return runtime::failure(reserve.error());
         config.wal.control_reserve_bytes = *reserve;
-        // No more segments written than the append owner attaches.
-        if (config.table.maximum_writable > config.append.maximum_segments)
-            return runtime::failure(detail::path_error(errc::invalid_argument));
         if (
-          !given.control.controls() || !given.control.shard_owner(given.shard))
+          !given.control.controls() || !given.control.shard_owner(given.shard)
+          || given.devices.size() + given.unread.size() > maximum_local_devices)
             return runtime::failure(detail::path_error(errc::invalid_argument));
         // The checkpoint owner frees the appends' WAL: it may not wait for
         // what they hold.
@@ -414,28 +370,6 @@ public:
             return runtime::failure(
               detail::path_error(errc::resource_exhausted));
         }
-    }
-    // The pins every root and generation of a shard may have; refused with
-    // invalid_argument past what a root or a generation may be given.
-    [[nodiscard]] static runtime::result<std::uint32_t> reader_pins(
-      const workload_budget& readers,
-      const local_engine_config& config) noexcept {
-        constexpr std::uint64_t stream_pins = 4;
-        constexpr std::uint64_t pin_bytes = 512;
-        const auto held = readers.limits();
-        const auto streams = config.consume_streams.has_value()
-                               ? std::uint64_t{*config.consume_streams}
-                               : std::clamp<std::uint64_t>(
-                                   std::min(
-                                     held.bytes.value()
-                                       / (stream_pins * pin_bytes),
-                                     std::uint64_t{held.tasks} / stream_pins),
-                                   1,
-                                   maximum_consume_streams);
-        const auto pins = 2 * (streams + config.cache.load_slots) + 8;
-        if (pins > maximum_reader_pins)
-            return runtime::failure(detail::path_error(errc::invalid_argument));
-        return static_cast<std::uint32_t>(pins);
     }
     local_engine(const local_engine&) = delete;
     local_engine& operator=(const local_engine&) = delete;
@@ -505,7 +439,9 @@ public:
         checkpoints_ = std::move(told.checkpoints);
         expectations_ = std::move(told.expectations);
         places_ = std::move(told.places);
+        devices_told_ = std::move(told.devices);
         report.segments = config_.table.maximum_writable;
+        start_remaining_ = static_cast<std::uint32_t>(catalog.size());
         try {
             report.failure.observe(
               co_await started(
@@ -519,6 +455,8 @@ public:
         } catch (...) {
             report.failure.observe(std::current_exception());
         }
+        note_asides(report);
+        start_remaining_ = 0;
         if (report.failure.failed() || state_ == engine_state::recovering) {
             // Nothing is served: what was opened is closed again, and what
             // that fails with is no part of why the start failed.
@@ -539,12 +477,118 @@ public:
         co_return report;
     }
 
+    // A data device another shard failed (`why` fails its device): this
+    // shard keeps `why` in its latch for the device, so no later proof there
+    // is given, and fails the device in its device table, which fails its
+    // writable segments there. Nothing is told back through the failures sink.
+    // Taken while the shard is ready, and while it stops for as long as it has
+    // owners with files there: what a stop still drains needs the proof. Closed
+    // before, when its owner applies it once start() returns, and after.
+    // Refused invalid_argument for the control device, whose failure ends what
+    // the shard can do, and wrong_context for a device that is not the store's.
+    // Allocates nothing.
+    [[nodiscard]] runtime::result<void> device_failed(
+      device_store_id device, const runtime::operation_error& why) noexcept {
+        assert_current();
+        const bool serving = state_ == engine_state::ready
+                             || state_ == engine_state::stopping;
+        if (!serving || !append_ || !placement_)
+            return runtime::failure(detail::path_error(errc::closed));
+        if (device == control_spec_.owner.device() || !fails_device(why))
+            return runtime::failure(detail::path_error(errc::invalid_argument));
+        // The segments' table made one for each of the store's data devices.
+        const auto latch = append_->held_device_latch(device);
+        if (!latch)
+            return runtime::failure(detail::path_error(errc::wrong_context));
+        latch->observe(why);
+        placement_->failed(device, why);
+        return {};
+    }
+
+    // The catalog entries the start under way has yet to finish: the
+    // catalog's size as it begins, then the segments its merge has yet to
+    // walk, never rising; 0 once it ends and while no start runs. A store
+    // read again without a device the start set aside is not counted again.
+    [[nodiscard]] std::uint32_t start_remaining() const noexcept {
+        assert_current();
+        return start_remaining_;
+    }
+
+    // What the WAL's held files and the control reserve are short of now
+    // (wal_writer::shortfall()): 0 while no WAL is open.
+    [[nodiscard]] byte_count wal_shortfall() const noexcept {
+        assert_current();
+        return writer_ ? writer_->shortfall() : byte_count{};
+    }
+    // The WAL's renames refused for space with nothing changed, each
+    // retried (wal_writer_statistics::renames_refused).
+    [[nodiscard]] std::uint64_t wal_renames_refused() const noexcept {
+        assert_current();
+        return writer_ ? writer_->statistics().renames_refused : 0;
+    }
+
     // The early notice of a stop: admission closes and what is forming
     // forms now. Nothing accepted is failed, and nothing is waited for.
     void stop_admission() noexcept {
         assert_current();
         abort_.request_abort();
         if (starting_) work_abort_.request_abort();
+        // A creation waiting for the shares is no accepted append.
+        if (placement_) placement_->release_waiters();
+    }
+
+    // What the shard owes on each filesystem `filesystems` names, in that
+    // order: its segments' promises on its device table's pool there, and on
+    // its control device's filesystem what the WAL's held files and the
+    // control reserve are short of (wal_writer::shortfall()). Asked before the
+    // filesystems are read: until the shares arrive (space_sampled()) the
+    // shard places within its window. Nothing while it is not ready.
+    [[nodiscard]] std::array<byte_count, maximum_local_devices>
+    space_owed(std::span<const std::uint64_t> filesystems) noexcept {
+        assert_current();
+        std::array<byte_count, maximum_local_devices> owed{};
+        if (state_ != engine_state::ready || !placement_ || !table_ || !writer_)
+            return owed;
+        placement_->await_shares();
+        const auto segments = table_->owed();
+        const auto pools = std::min(filesystems.size(), owed.size());
+        for (std::size_t pool = 0; pool != pools; ++pool) {
+            auto& sum = owed[pool];
+            for (std::size_t held = 0; held != placement_->pools(); ++held)
+                if (placement_->filesystem(held) == filesystems[pool])
+                    sum = sum.checked_add(segments[held]).value_or(sum);
+            if (filesystems[pool] == control_spec_.directory.device) {
+                shortfall_asked_ = writer_->shortfall();
+                sum = sum.checked_add(shortfall_asked_).value_or(sum);
+            }
+        }
+        return owed;
+    }
+    // One sample's shares, each matched to its pool by filesystem: the device
+    // table takes its pools'. On the control device's filesystem a sample with
+    // room for everything owed above the floor makes again what the WAL's held
+    // files and the control reserve are short of, and the append owner forms
+    // what waited for room. Ignored while the shard is not ready.
+    void space_sampled(std::span<const device_pool_share> shares) noexcept {
+        assert_current();
+        if (state_ != engine_state::ready || !placement_) return;
+        placement_->sampled(shares, Clock::now());
+        for (const auto& share : shares) {
+            if (share.filesystem != control_spec_.directory.device) continue;
+            if (!share.sampled || share.share.value() == 0) break;
+            if (append_) append_->room_returned();
+            if (remaking_ && remaking_->available()) remaking_.reset();
+            // No more than the sample was told is owed: what went missing
+            // since is owed in the next one.
+            if (writer_ && !remaking_ && shortfall_asked_.value() != 0) {
+                try {
+                    remaking_.emplace(remake_held(shortfall_asked_));
+                } catch (...) {
+                    // No frame for it: the next sample with room tries again.
+                }
+            }
+            break;
+        }
     }
 
     // Stops the shard: accepted appends drain until each group's result is
@@ -598,16 +642,50 @@ public:
     }
 
 private:
+    // What a sample with room makes again, as the WAL makes its successor
+    // ahead: in its budget's scheduling group. Only a failure of its device,
+    // or an exception of no operational family, is the WAL's; any other
+    // refusal (admission, descriptors, an abort) leaves the shortfall owed,
+    // and the next sample with room tries again.
+    seastar::future<> remake_held(byte_count most) {
+        runtime::first_failure why;
+        try {
+            auto remade = co_await seastar::with_scheduling_group(
+              writer_->budget().scheduling_group(),
+              [this, most] { return remake_owned(most); });
+            if (!remade && fails_device(remade.error()))
+                why.observe(remade.error());
+        } catch (...) {
+            const auto thrown = std::current_exception();
+            if (const auto code = detail::recognized(thrown)) {
+                if (fails_device(*code)) why.observe(*code);
+            } else {
+                why.observe(thrown);
+            }
+        }
+        if (why.failed())
+            failed_storage(
+              local_storage_failure{
+                local_storage_path::wal, std::nullopt, why});
+    }
+
+    seastar::future<runtime::result<void>> remake_owned(byte_count most) {
+        codec::cooperative_work work{config_.policy, abort_};
+        co_return co_await writer_->remake_held(work, most);
+    }
+
     local_engine(providers given, local_engine_config config)
       : files_(given.files)
       , ownership_(given.ownership)
       , devices_(given.devices)
       , control_spec_(given.control)
+      , unread_(given.unread)
       , shard_(given.shard)
       , appends_(given.appends)
       , readers_(given.readers)
       , metadata_(given.metadata)
       , maintenance_(given.maintenance)
+      , recovery_(given.recovery)
       , config_(std::move(config))
       , residency_(
           config_.resident_index_roots.value_or(
@@ -624,11 +702,22 @@ private:
         workload_budget* budget;
         const local_store_context* owner;
         recovery_inventory* inventory;
+        // The most pins the append owner restores (restore_pinned()): a
+        // restart that would fold more is refused before it changes
+        // anything.
+        std::size_t most;
+        // The catalog entries the start has yet to finish: a segment's report
+        // ends its walk.
+        std::uint32_t* remaining;
         seastar::future<runtime::result<bool>>
         operator()(const recovery_item& item) const {
             if (auto observed = planner->observe(item); !observed)
                 return seastar::make_ready_future<runtime::result<bool>>(
                   runtime::failure(observed.error()));
+            if (
+              std::holds_alternative<recovery_segment_report>(item)
+              && *remaining != 0)
+                --*remaining;
             if (const auto* row = std::get_if<recovery_obligation>(&item))
                 if (auto folded = fold(*row); !folded)
                     return seastar::make_ready_future<runtime::result<bool>>(
@@ -637,15 +726,28 @@ private:
             if (
               const auto* claim = std::get_if<recovery_unresolved_report>(
                 &item))
-                for (auto& entry : inventory->entries)
+                if (const auto at = inventory->find(claim->claimed))
                     if (
-                      entry.state == recovery_entry_state::prepared
-                      && entry.history.segment == claim->claimed)
+                      auto& entry = inventory->entries[*at];
+                      entry.state == recovery_entry_state::prepared)
                         entry.conflict = true;
             return seastar::make_ready_future<runtime::result<bool>>(true);
         }
         runtime::result<void> fold(const recovery_obligation& row) const {
-            if (row.pinned != 0 && pins->size() == pins->capacity()) {
+            // Only a row of a segment no pin names yet adds one, which is asked
+            // only where there is no room for another.
+            const bool full = pins->size() == most;
+            const bool adds = (full || pins->size() == pins->capacity())
+                              && row.pinned != 0
+                              && std::none_of(
+                                pins->begin(),
+                                pins->end(),
+                                [&row](const local_pinned_obligation& pin) {
+                                    return pin.segment == row.segment;
+                                });
+            if (adds && full)
+                return runtime::failure(detail::bound_error(most));
+            if (adds) {
                 const auto fragment = chunked_fragment_elements(
                   sizeof(local_pinned_obligation));
                 const auto before = chunked_allocation_charge(
@@ -674,72 +776,165 @@ private:
             return fold_pinned_obligation(*pins, row, *owner);
         }
     };
-    // The writable segments `appends` holds of what `config` asks for: see
-    // make(). Refused when it holds not one.
-    static runtime::result<std::uint32_t> effective_segments(
-      const workload_budget& appends, const local_engine_config& config) {
-        using writer_type = segment_writer<Backend, Owner, Clock>;
-        const auto writer = writer_type::idle_charge(appends, config.writer);
-        if (!writer) return runtime::failure(writer.error());
-        const auto slot = append_type::segment_charge(appends, config.append);
-        if (!slot) return runtime::failure(slot.error());
-        const auto owner = table_type::owner_charge(appends);
-        if (!owner) return runtime::failure(owner.error());
-        const auto table = active_sparse_index::admission(
-          maximum_object_entries, appends);
-        if (!table) return runtime::failure(table.error());
-        const auto index = appends.reservation_charge(*table);
-        if (!index) return runtime::failure(index.error());
-        const auto each = writer->bytes.value() + slot->value() + owner->value()
-                          + index->value();
-        const auto limits = appends.limits();
-        const std::uint64_t by_bytes = limits.bytes.value() / 4 / each;
-        // Its writer's reservations, its index's, and the one its retry
-        // summary holds once a producer stream has written to it.
-        const std::uint64_t by_tasks = limits.tasks / 2
-                                       / (writer->reservations + 2U);
-        const auto fixed = std::uint64_t{config.reserved_append_handles}
-                           + std::uint64_t{config.table.maximum_seals}
-                               * segment_seal_handles
-                           + std::uint64_t{config.table.maximum_creations}
-                               * segment_creation_handles;
-        const std::uint64_t by_handles
-          = limits.handles > fixed
-              ? (limits.handles - fixed) / segment_writer_handles(config.writer)
-              : 0;
-        const auto held = std::min(
-          {std::uint64_t{config.table.maximum_writable},
-           by_bytes,
-           by_tasks,
-           by_handles});
-        if (held == 0)
-            return runtime::failure(
-              detail::path_error(errc::resource_exhausted));
-        return static_cast<std::uint32_t>(held);
+    // The WAL's configuration, with the shard's zeros.
+    [[nodiscard]] wal_writer_config wal_configuration() const {
+        auto config = config_.wal;
+        config.zeros = zeros_;
+        return config;
     }
     [[nodiscard]] std::span<const local_device_spec> healthy() const noexcept {
         return healthy_;
     }
+    // The devices the start set aside, each with its unavailable rows.
+    void note_asides(engine_start& report) const noexcept {
+        report.aside_count = 0;
+        for (const auto& aside : aside_) {
+            if (report.aside_count == report.asides.size()) break;
+            auto& noted = report.asides[report.aside_count++];
+            noted = aside;
+            for (const auto& row : report.entries)
+                if (row.unavailable && row.device == aside.device) ++noted.rows;
+        }
+    }
+    // Whether the store was opened on `device`: one it was opened without is
+    // none of the devices the engine was given, whether or not the start
+    // knows its root.
+    [[nodiscard]] bool opened_on(device_store_id device) const noexcept {
+        return std::ranges::any_of(
+          devices_, [device](const local_device_spec& spec) {
+              return spec.owner.device() == device;
+          });
+    }
     [[nodiscard]] bool is_aside(device_store_id device) const noexcept {
         return std::any_of(
-          aside_.begin(), aside_.end(), [device](const set_aside_device& at) {
+          aside_.begin(),
+          aside_.end(),
+          [device](const engine_device_aside& at) {
               return at.device == device;
           });
+    }
+    // Sets aside, before anything is read, each device the store was opened
+    // without. The segments the catalog lists there are taken in on a spec of
+    // it, which nothing reads or writes through: the device is set aside as
+    // not there (started()), so the table opens no session or sealed read of
+    // a segment there and places nothing there, the start's and the table's
+    // searches pass it by, and the checkpoint reads only the footers its
+    // attached writers report. A removal of a segment taken in there reaches
+    // the device only through the directory owner's validate(), which refuses
+    // the spec: its directory identity is none the owner locked. So the root
+    // of one the start could not pair with its own is only a name.
+    runtime::result<void>
+    take_unread(std::span<const recovery_catalog_entry> catalog) {
+        try {
+            store_devices_.assign(devices_.begin(), devices_.end());
+            const auto known = [this](device_store_id device) {
+                return std::ranges::any_of(
+                  store_devices_, [device](const local_device_spec& spec) {
+                      return spec.owner.device() == device;
+                  });
+            };
+            const auto take =
+              [this](
+                const engine_unread_device& unread,
+                device_store_id device,
+                const runtime::operation_error& why,
+                std::optional<std::uint32_t> index) -> runtime::result<void> {
+                const auto owner = local_store_context::make(
+                  control_spec_.owner.cluster(),
+                  control_spec_.owner.broker(),
+                  device,
+                  local_store_shard);
+                if (!owner)
+                    return runtime::failure(
+                      detail::path_error(errc::invalid_argument));
+                auto spec = control_spec_;
+                spec.root = unread.root;
+                spec.owner = *owner;
+                spec.identity.role = local_device_role::data;
+                spec.directory = {};
+                spec.mount_marker.reset();
+                spec.broker_entries.clear();
+                store_devices_.push_back(std::move(spec));
+                aside_.push_back({device, why, 0, index});
+                return {};
+            };
+            for (const auto& unread : unread_) {
+                if (!unread.device) continue;
+                if (known(*unread.device))
+                    return runtime::failure(
+                      detail::path_error(errc::invalid_argument));
+                if (
+                  auto taken = take(
+                    unread, *unread.device, unread.why, unread.index);
+                  !taken)
+                    return taken;
+            }
+            // A device that failed before its identity was read is a device
+            // a catalog row names that none of the store's others is, one for
+            // each such failure. Only one such failure beside one such device
+            // says which root and which failure were that device's; otherwise
+            // each is set aside naming no root, with the failure all of them
+            // had, or none known.
+            std::uint32_t nameless = 0;
+            std::optional<runtime::operation_error> why;
+            bool shared = true;
+            for (const auto& unread : unread_) {
+                if (unread.device) continue;
+                ++nameless;
+                if (!why)
+                    why = unread.why;
+                else if (*why != unread.why)
+                    shared = false;
+            }
+            std::array<device_store_id, maximum_local_devices> named{};
+            std::size_t count = 0;
+            for (const auto& row : catalog) {
+                if (count == named.size()) break;
+                if (
+                  !row.device || known(*row.device)
+                  || std::find(
+                       named.begin(), named.begin() + count, *row.device)
+                       != named.begin() + count)
+                    continue;
+                named[count++] = *row.device;
+            }
+            const bool paired = nameless == 1 && count == 1;
+            std::size_t next = 0;
+            for (const auto& unread : unread_) {
+                if (unread.device) continue;
+                if (next == count) break;
+                const auto device = named[next++];
+                auto taken = paired
+                               ? take(unread, device, unread.why, unread.index)
+                               : take(
+                                   unread,
+                                   device,
+                                   shared ? *why : engine_device_aside{}.why,
+                                   std::nullopt);
+                if (!taken) return taken;
+            }
+        } catch (const std::bad_alloc&) {
+            return runtime::failure(
+              detail::path_error(errc::resource_exhausted));
+        }
+        return {};
     }
     // Opens the inventory over the devices the start reads. A read of a
     // segment there that fails the device it is on sets that device aside,
     // and the inventory is opened again without it; so are data devices
     // judged lost or unavailable when the first opening fails otherwise. Any
-    // other verdict leaves the failure.
+    // other verdict leaves the failure, `place` then the segment it failed on.
     seastar::future<runtime::result<recovery_inventory>> open_inventory(
       std::span<const recovery_catalog_entry> catalog,
       table_view<recovery_decision_record> decided,
-      codec::cooperative_work& work) {
+      codec::cooperative_work& work,
+      engine_place& place) {
         for (;;) {
+            place = {};
             std::array<device_store_id, maximum_local_devices> asides{};
             for (std::size_t i = 0; i != aside_.size(); ++i)
                 asides[i] = aside_[i].device;
-            std::optional<device_store_id> on;
+            std::optional<recovery_find_failure> on;
             auto found = co_await open_recovery_inventory(
               files_,
               ownership_,
@@ -747,28 +942,39 @@ private:
               shard_,
               catalog,
               decided,
-              maintenance_,
+              recovery_,
               config_.metadata,
+              config_.merge.segment,
               work,
-              maximum_recovery_jobs,
+              config_.inventory_jobs,
               std::span<const device_store_id>{asides.data(), aside_.size()},
               &on);
             if (found) co_return found;
-            if (on && may_set_aside(*on, found.error())) {
-                if (auto set = set_device_aside(*on, found.error()); !set)
+            if (on && on->device && may_set_aside(*on->device, found.error())) {
+                if (
+                  auto set = set_device_aside(*on->device, found.error()); !set)
                     co_return runtime::failure(set.error());
                 continue;
             }
-            if (!aside_.empty()) co_return found;
+            if (on) place.segment = catalog[on->entry].descriptor.segment;
+            // One failed here already, beside those the store was opened
+            // without.
+            if (
+              std::ranges::any_of(
+                aside_, [this](const engine_device_aside& at) {
+                    return opened_on(at.device);
+                }))
+                co_return found;
             auto inspected = co_await inspect_local_recovery(
               files_,
               ownership_,
               devices_,
-              maintenance_,
+              shard_,
+              recovery_,
               config_.metadata,
               work);
             if (!inspected) co_return found;
-            std::array<set_aside_device, maximum_local_devices> aside{};
+            std::array<engine_device_aside, maximum_local_devices> aside{};
             std::size_t asides_found = 0;
             bool data = false;
             for (std::size_t i = 0; i != devices_.size(); ++i) {
@@ -782,13 +988,15 @@ private:
                 if (spec.controls()) co_return found;
                 // A device that cannot be read failed for what its read
                 // failed with; one that is not there is gone.
-                set_aside_device set{spec.owner.device()};
+                engine_device_aside set{
+                  spec.owner.device(),
+                  device_failure_error(
+                    verdict == recovery_store_verdict::unavailable
+                      ? device_failure::io_error
+                      : device_failure::gone)};
                 if (verdict == recovery_store_verdict::unavailable) {
-                    set.why = device.error && fails_device(*device.error)
-                                ? *device.error
-                                : runtime::make_file_error(
-                                    errc::io_failure,
-                                    runtime::file_failure_detail::device_io);
+                    if (device.error && fails_device(*device.error))
+                        set.why = *device.error;
                 } else if (verdict != recovery_store_verdict::lost) {
                     // What a store's walk misses is incomplete; only no
                     // root at all is the device not being there.
@@ -855,8 +1063,8 @@ private:
         }
         return true;
     }
-    // Sets `device` aside for the rest of the start and of the shard's
-    // life: the table and the device table are told why.
+    // Sets `device` aside for the rest of the start and of the shard's life:
+    // the owners that serve are told why once they are made (started()).
     runtime::result<void> set_device_aside(
       device_store_id device, const runtime::operation_error& why) {
         try {
@@ -874,14 +1082,16 @@ private:
     // one out while the shard runs (execute_recovered_seal_indexed()). It
     // shares no device latch: none exists before the append owner does.
     // `sealing` is set once the seal itself runs: a failure after that is of
-    // the seal's work on the device.
+    // the seal's work on the device, or of what the WAL holds, `wal` then
+    // where.
     seastar::future<runtime::result<recovered_seal_outcome>> execute_pending(
       const recovery_entry& entry,
       const recovery_catalog_entry& listed,
       const local_shard_control& fields,
       std::optional<local_wal_cursor> cutoff,
       codec::cooperative_work& work,
-      bool& sealing) {
+      bool& sealing,
+      std::optional<recovery_wal_place>& wal) {
         using output = runtime::result<recovered_seal_outcome>;
         const auto devices = healthy();
         const auto on = std::find_if(
@@ -891,10 +1101,6 @@ private:
         if (on == devices.end() || !entry.pending_seal)
             co_return output{
               runtime::failure(detail::path_error(errc::wrong_context))};
-        auto wal = config_.merge.wal;
-        wal.metadata = config_.metadata;
-        auto limits = config_.table.scan;
-        limits.metadata = config_.metadata;
         const recovery_suffix_source source{
           devices,
           fields,
@@ -907,8 +1113,9 @@ private:
             entry.generation,
             entry.publication.boundary,
             std::nullopt},
-          wal,
-          std::nullopt};
+          config_.merge.wal,
+          std::nullopt,
+          &wal};
         auto config = config_.writer;
         const auto retry = co_await ids_->allocate_object(work);
         if (!retry) co_return output{runtime::failure(retry.error())};
@@ -923,9 +1130,9 @@ private:
           shard_,
           source,
           *entry.pending_seal,
-          maintenance_,
+          recovery_,
           config,
-          limits,
+          config_.table.scan,
           config_.table.stride,
           *ids_,
           indexed,
@@ -967,6 +1174,7 @@ private:
             for (std::size_t i = 0; i != inventory.entries.size(); ++i) {
                 if (!found(i)) continue;
                 const auto& entry = inventory.entries[i];
+                report.place.segment = entry.history.segment;
                 auto expected = expect_sealed(
                   entry.device,
                   entry.generation,
@@ -989,6 +1197,7 @@ private:
                     *entry.sealed_times,
                     *encoded});
             }
+            report.place = {};
         } catch (const std::bad_alloc&) {
             return runtime::failure(
               detail::path_error(errc::resource_exhausted));
@@ -997,12 +1206,13 @@ private:
     }
     // The segments on the devices the start set aside, kept for the life of
     // the shard in a table of exactly their number, charged to maintenance.
-    runtime::result<void> note_set_aside(const recovery_inventory& inventory) {
+    runtime::result<void>
+    note_aside_segments(const recovery_inventory& inventory) {
         std::uint32_t count = 0;
         for (const auto& entry : inventory.entries)
             if (entry.state == recovery_entry_state::unavailable) ++count;
         if (count == 0) return {};
-        const auto charge = fragment_table<engine_set_aside>::charge(
+        const auto charge = fragment_table<engine_aside_segment>::charge(
           maintenance_, count);
         if (!charge) return runtime::failure(charge.error());
         if (
@@ -1010,14 +1220,14 @@ private:
           !taken)
             return taken;
         try {
-            set_aside_ = fragment_table<engine_set_aside>::make(count);
+            aside_segments_ = fragment_table<engine_aside_segment>::make(count);
         } catch (const std::bad_alloc&) {
             return runtime::failure(
               detail::path_error(errc::resource_exhausted));
         }
         for (const auto& entry : inventory.entries)
             if (entry.state == recovery_entry_state::unavailable)
-                set_aside_.push({entry.history.segment, entry.device});
+                aside_segments_.push({entry.history.segment, entry.device});
         return {};
     }
     // Whether a decision the start keeps is a seal of a segment on a device
@@ -1031,19 +1241,18 @@ private:
           value.prepare_digest
           == empty_suffix_plan(value.segment, value.target_position))
             return false;
-        return std::any_of(
-          inventory.entries.begin(),
-          inventory.entries.end(),
-          [&value](const recovery_entry& entry) {
-              return entry.state == recovery_entry_state::unavailable
-                     && entry.history.segment == value.segment;
-          });
+        const auto at = inventory.find(value.segment);
+        return at
+               && inventory.entries[*at].state
+                    == recovery_entry_state::unavailable;
     }
 
     // What a restart read and established before the append owner exists.
     struct restarted final {
         // Declared first: released after the pins it pays for.
         std::optional<workload_reservation> held;
+        // Released after the decisions it pays for.
+        std::optional<workload_reservation> tables;
         recovery_inventory inventory;
         // One for each segment the rebuilt obligation rows pin.
         seastar::chunked_vector<local_pinned_obligation> pins;
@@ -1064,6 +1273,8 @@ private:
       local_retention_sink pressure,
       engine_start& report) {
         codec::cooperative_work work{config_.policy, work_abort_};
+        if (auto taken = take_unread(catalog); !taken) co_return taken;
+        local_control_pin reading;
         auto control = co_await control_type::open(
           files_,
           ownership_,
@@ -1072,36 +1283,46 @@ private:
           false,
           metadata_,
           config_.metadata,
-          work);
-        if (!control) co_return runtime::failure(control.error());
+          work,
+          &reading);
+        if (!control) {
+            report.place.wal = reading.wal_head;
+            report.place.checkpoint = reading.checkpoint;
+            co_return runtime::failure(control.error());
+        }
         control_ = std::move(*control);
         const auto opened = control_->snapshot();
         if (!opened) co_return runtime::failure(opened.error());
         auto ids = allocator_type::make(*control_, metadata_, config_.id_block);
         if (!ids) co_return runtime::failure(ids.error());
         ids_ = std::move(*ids);
+        // Before the WAL and the segments' table, which every file they make
+        // is zero-written from.
+        auto zeros = zero_chunk::make(appends_);
+        if (!zeros) co_return runtime::failure(zeros.error());
+        zeros_ = std::move(*zeros);
 
         std::optional<restarted> recovered;
         if (!opened->fields.wal_head) {
             if (!catalog.empty())
                 co_return runtime::failure(
                   detail::path_error(errc::wrong_context));
-            auto unallocated = co_await holds_unallocated_wal(
+            auto cleared = co_await remove_unnamed_heads(
               files_,
               ownership_,
               control_spec_,
               shard_,
               opened->fields.wal_high,
-              work);
-            if (!unallocated) co_return runtime::failure(unallocated.error());
-            if (*unallocated)
-                co_return runtime::failure(
-                  detail::path_error(errc::wrong_context));
+              metadata_,
+              config_.metadata,
+              work,
+              report.place.wal);
+            if (!cleared) co_return cleared;
             auto writer = wal_type::make(
               *control_,
               *ids_,
               appends_,
-              config_.wal,
+              wal_configuration(),
               wal_start_intent::known_unactivated);
             if (!writer) co_return runtime::failure(writer.error());
             writer_ = std::move(*writer);
@@ -1142,7 +1363,7 @@ private:
                 fields = now->fields;
             }
             state_ = engine_state::starting;
-            if (auto noted = note_set_aside(recovered->inventory); !noted)
+            if (auto noted = note_aside_segments(recovered->inventory); !noted)
                 co_return noted;
             // The WAL's files made or removed to the number it keeps. Only
             // then is the head's successor made ahead, of one of its spares.
@@ -1185,7 +1406,7 @@ private:
               // What holds the WAL is a segment on a device the start set
               // aside: that device is the cause, until it returns.
               if (held.segment)
-                  for (const auto& aside : set_aside_)
+                  for (const auto& aside : aside_segments_)
                       if (aside.segment == *held.segment) {
                           auto named = held;
                           named.device = aside.device;
@@ -1228,7 +1449,7 @@ private:
         auto checkpoint = checkpoint_type::make(
           files_,
           ownership_,
-          devices_,
+          store_devices_,
           control_spec_,
           shard_,
           *control_,
@@ -1294,6 +1515,8 @@ private:
           config_.placement,
           [this](const device_report& changed) noexcept {
               if (table_) table_->device_changed(changed);
+              if (devices_told_ && changed.state != device_state::stalled)
+                  devices_told_(changed);
           },
           deadlines);
         if (!placement) co_return runtime::failure(placement.error());
@@ -1336,13 +1559,11 @@ private:
         // Every decision the start kept is held again, so the log's bound
         // counts it.
         if (recovered && !recovered->decided.empty()) {
-            const auto ordered = detail::order_recovery_catalog(
-              catalog, maintenance_);
-            if (!ordered) co_return runtime::failure(ordered.error());
             for (const auto& value : recovered->decided) {
                 if (auto ready = co_await detail::path_checkpoint(work); !ready)
                     co_return ready;
-                const auto listed = ordered->find(catalog, value.value.segment);
+                const auto listed = recovered->inventory.find(
+                  value.value.segment);
                 if (!listed) continue;
                 auto held = co_await decisions_->adopt(
                   value.pin, catalog[*listed].descriptor, work);
@@ -1353,7 +1574,7 @@ private:
         auto table = table_type::make(
           {files_,
            ownership_,
-           devices_,
+           store_devices_,
            shard_,
            *append_,
            checkpoint_.get(),
@@ -1366,14 +1587,23 @@ private:
            maintenance_,
            placement_.get(),
            control_.get(),
-           decisions_.get()},
+           decisions_.get(),
+           zeros_},
           config_.table);
         if (!table) co_return runtime::failure(table.error());
         table_ = std::move(*table);
         // What the start set aside is placed on by nothing, failed for what
-        // failed it there, and read as the table's set_aside() says.
+        // failed it, and read as the table's set_aside() says. The placement
+        // has no device the store was opened without.
         for (const auto& aside : aside_) {
-            table_->set_aside(aside.device, aside.why);
+            // This process holds no lock on one it was opened without, so
+            // even its sealed segments are not read: it is not there, whether
+            // or not its root is known.
+            table_->set_aside(
+              aside.device,
+              opened_on(aside.device)
+                ? aside.why
+                : device_failure_error(device_failure::gone));
             placement_->failed(aside.device, aside.why);
         }
         table_->report_failures(
@@ -1420,13 +1650,15 @@ private:
             if (sealed != 0 && head_start)
                 report.unheld += table_->seed_restart_marks(
                   sealed, restart_mark{cut_floor + 1, *head_start}, listed);
-            if (uncovered != 0)
+            if (uncovered != 0) {
+                const restart_mark never{
+                  std::numeric_limits<std::uint64_t>::max(), report.head_start};
                 report.unheld += table_->seed_restart_marks(
-                  uncovered,
-                  restart_mark{
-                    std::numeric_limits<std::uint64_t>::max(),
-                    report.head_start},
-                  listed);
+                  uncovered, never, listed);
+                const auto owed = table_->owed_under(never);
+                report.owed_prepared = owed.prepared;
+                report.owed_removals = owed.removals;
+            }
             for (std::uint32_t i = 0; i != report.found_sealed.size(); ++i)
                 report.found_sealed[i].mark = restart_mark{
                   cut_floor + 1, report.head_start};
@@ -1458,6 +1690,10 @@ private:
       std::vector<std::uint32_t>& executed,
       bool& again) {
         using output = runtime::result<std::optional<restarted>>;
+        // This reading's pending seals that could not be proved, each by its
+        // entry's index, with why; and where the first one's proof ended.
+        std::vector<std::pair<std::uint32_t, recovered_seal_gap>> unproved;
+        std::optional<runtime::file_position> unproved_at;
         // What a reading reports is what it found: only the decisions retired
         // and those carried out count across readings.
         report.found_sealed = {};
@@ -1471,30 +1707,24 @@ private:
         report.discarded = 0;
         report.uncertified_tails = report.prepared = report.conflicts = 0;
         report.stopped = recovery_plan_reason::none;
-        report.stopped_segment.reset();
+        report.unproved_gap = recovered_seal_gap::none;
+        report.place = {};
         // What a restart collects is reserved before anything is read,
-        // charged to maintenance, so that none outgrows its charge. A catalog
+        // charged to the start's lease, so that none outgrows its charge; the
+        // report's rows outlive the start and are maintenance's. A catalog
         // longer than one restart reads is refused here.
         if (catalog.size() > maximum_recovery_catalog)
             co_return output{
               runtime::failure(detail::path_error(errc::out_of_range))};
         const std::size_t bound = config_.decisions.decisions;
-        const auto kept = chunked_allocation_charge(
-          maintenance_, bound, sizeof(recovery_decision_record));
-        const auto named = maintenance_.allocation_charge(
-          byte_count{bound * sizeof(local_decision_sequence)});
-        if (!kept) co_return output{runtime::failure(kept.error())};
-        if (!named) co_return output{runtime::failure(named.error())};
-        const auto both = kept->checked_add(*named);
-        if (!both)
-            co_return output{
-              runtime::failure(detail::path_error(errc::out_of_range))};
-        auto collected = maintenance_.try_reserve(*both);
+        const auto both = fitting::decision_tables_bytes(recovery_, bound);
+        if (!both) co_return output{runtime::failure(both.error())};
+        auto collected = recovery_.try_reserve(*both);
         if (!collected) co_return output{runtime::failure(collected.error())};
         auto listed = chunked_allocation_charge(
-          maintenance_, catalog.size(), sizeof(local_segment_descriptor));
+          recovery_, catalog.size(), sizeof(local_segment_descriptor));
         if (!listed) co_return output{runtime::failure(listed.error())};
-        auto described = maintenance_.try_reserve(*listed);
+        auto described = recovery_.try_reserve(*listed);
         if (!described) co_return output{runtime::failure(described.error())};
         if (!catalog.empty()) {
             const auto rows = fragment_table<engine_entry_outcome>::charge(
@@ -1509,6 +1739,20 @@ private:
         if (!owner)
             co_return output{
               runtime::failure(detail::path_error(errc::invalid_argument))};
+        // First, with nothing changed yet: a record older than its store is
+        // refused, and what the WAL's directories hold is kept to retire once
+        // the plan is ready.
+        const auto wal_names = co_await find_wal_names(
+          files_,
+          ownership_,
+          control_spec_,
+          shard_,
+          fields,
+          recovery_,
+          config_.merge.wal,
+          work,
+          report.place.wal);
+        if (!wal_names) co_return output{runtime::failure(wal_names.error())};
         seastar::chunked_vector<local_segment_descriptor> descriptors;
         // Each fragment of the decisions found stays one allocation in every
         // charge profile.
@@ -1537,7 +1781,7 @@ private:
           shard_,
           fields,
           table_view<local_segment_descriptor>{descriptors},
-          maintenance_,
+          recovery_,
           config_.decisions,
           work,
           [&decided](const recovery_decision_record& value) {
@@ -1558,8 +1802,20 @@ private:
                   unmatched.push_back(sequence);
           });
         if (!discovered) co_return output{runtime::failure(discovered.error())};
+        // In sequence order, as resume_from_checkpoint() looks them up.
+        std::sort(
+          decided.begin(),
+          decided.end(),
+          [](
+            const recovery_decision_record& a,
+            const recovery_decision_record& b) {
+              return a.pin.sequence < b.pin.sequence;
+          });
         auto found = co_await open_inventory(
-          catalog, table_view<recovery_decision_record>{decided}, work);
+          catalog,
+          table_view<recovery_decision_record>{decided},
+          work,
+          report.place);
         if (!found) co_return output{runtime::failure(found.error())};
         // The durable checkpoint: each segment resumes at the higher of its
         // own pin and the checkpoint's.
@@ -1572,7 +1828,10 @@ private:
           metadata_,
           config_.metadata,
           work);
-        if (!durable) co_return output{runtime::failure(durable.error())};
+        if (!durable) {
+            report.place.checkpoint = fields.checkpoint->sequence();
+            co_return output{runtime::failure(durable.error())};
+        }
         // Each pending seal decision on a device the start reads is carried
         // out now, from the durable cutoff; then the segments are found again.
         // One whose layout could not be proved stays sealing.
@@ -1583,6 +1842,7 @@ private:
             if (pending != 0) {
                 try {
                     executed.reserve(executed.size() + pending);
+                    unproved.reserve(pending);
                 } catch (const std::bad_alloc&) {
                     co_return output{runtime::failure(
                       detail::path_error(errc::resource_exhausted))};
@@ -1601,15 +1861,17 @@ private:
                     // waits for a later start.
                     if (is_aside(entry.device)) continue;
                     bool sealing = false;
+                    std::optional<recovery_wal_place> wal;
                     auto carried = co_await execute_pending(
-                      entry, catalog[i], fields, from, work, sealing);
+                      entry, catalog[i], fields, from, work, sealing, wal);
                     if (!carried) {
                         // A data device that cannot take the seal is set
                         // aside, its decision kept for a later start. A
                         // failure before the seal ran is the control
-                        // record's, and fails the start.
+                        // record's, and one reading the WAL that device's:
+                        // each fails the start.
                         if (
-                          sealing
+                          sealing && !wal
                           && sets_aside(
                             entry.device, carried.error(), *found, catalog)) {
                             if (
@@ -1619,21 +1881,38 @@ private:
                                 co_return output{runtime::failure(set.error())};
                             continue;
                         }
+                        if (wal)
+                            report.place = {
+                              std::nullopt, wal->wal, std::nullopt, wal->at};
+                        else if (sealing)
+                            report.place.segment = entry.history.segment;
                         co_return output{runtime::failure(carried.error())};
                     }
-                    if (carried->unresolved == recovered_seal_gap::none)
+                    if (carried->unresolved == recovered_seal_gap::none) {
                         executed.push_back(static_cast<std::uint32_t>(i));
+                        continue;
+                    }
+                    if (unproved.empty()) unproved_at = carried->at;
+                    unproved.push_back(
+                      {static_cast<std::uint32_t>(i), carried->unresolved});
                 }
                 std::sort(executed.begin(), executed.end());
                 auto refound = co_await open_inventory(
-                  catalog, table_view<recovery_decision_record>{decided}, work);
+                  catalog,
+                  table_view<recovery_decision_record>{decided},
+                  work,
+                  report.place);
                 if (!refound)
                     co_return output{runtime::failure(refound.error())};
                 found = std::move(refound);
             }
         }
         report.executed = static_cast<std::uint32_t>(executed.size());
-        restarted read{{}, std::move(*found), {}, {}, {}, {}};
+        restarted read{{}, {}, std::move(*found), {}, {}, {}, {}};
+        // The decisions found outlive this reading in `read`: so does what
+        // pays for them.
+        read.tables.emplace(std::move(*collected));
+        auto first_unproved = unproved.end();
         for (std::size_t i = 0; i != read.inventory.entries.size(); ++i) {
             const auto& entry = read.inventory.entries[i];
             if (entry.state == recovery_entry_state::sealing) ++report.sealing;
@@ -1651,21 +1930,48 @@ private:
                               == local_object_state::sealed;
             row.executed = std::binary_search(
               executed.begin(), executed.end(), static_cast<std::uint32_t>(i));
+            // Pushed in entry order, so sorted by index.
+            if (entry.state == recovery_entry_state::sealing) {
+                const auto at = std::lower_bound(
+                  unproved.begin(),
+                  unproved.end(),
+                  static_cast<std::uint32_t>(i),
+                  [](const auto& held, std::uint32_t index) {
+                      return held.first < index;
+                  });
+                if (at != unproved.end() && at->first == i) {
+                    row.gap = at->second;
+                    if (first_unproved == unproved.end()) first_unproved = at;
+                }
+            }
             report.entries.push(row);
+            if (auto ready = co_await detail::path_checkpoint(work); !ready)
+                co_return output{runtime::failure(ready.error())};
         }
         std::optional<local_wal_cursor> cutoff;
         if (*durable) {
             const auto raised = resume_from_checkpoint(
               (*durable)->entries,
               read.inventory,
-              table_view<recovery_decision_record>{decided});
-            if (!raised) co_return output{runtime::failure(raised.error())};
+              table_view<recovery_decision_record>{decided},
+              report.place.segment);
+            if (!raised) {
+                report.place.checkpoint = fields.checkpoint->sequence();
+                co_return output{runtime::failure(raised.error())};
+            }
             cutoff = (*durable)->end;
             read.durable = std::move(*durable);
         }
+        if (auto ready = co_await detail::path_checkpoint(work); !ready)
+            co_return output{runtime::failure(ready.error())};
         auto planner = recovery_planner::make(
-          read.inventory.targets, maintenance_);
+          read.inventory.targets, recovery_);
         if (!planner) co_return output{runtime::failure(planner.error())};
+        // What is left is the segments the merge walks: every other entry
+        // was finished by the inventory.
+        start_remaining_ = std::min(
+          start_remaining_,
+          static_cast<std::uint32_t>(read.inventory.targets.size()));
         // What the merge's tail walks can fill, written before publication.
         recovery_tails tails;
         const auto merged = co_await reconcile_local_recovery(
@@ -1677,25 +1983,29 @@ private:
           fields,
           cutoff,
           table_view<recovery_target>{read.inventory.targets},
-          maintenance_,
+          recovery_,
           config_.merge,
           work,
           restart_view{
             &*planner,
             &read.pins,
             &read.held,
-            &maintenance_,
+            &recovery_,
             &*owner,
-            &read.inventory},
+            &read.inventory,
+            append_type::restorable_pins(config_.append),
+            &start_remaining_},
           recovery_writes::rewrite,
           std::nullopt,
           &tails);
         if (!merged) {
             // A walk whose read failed the device it is on sets the device
             // aside, and the store is read again without it.
+            report.place.wal = tails.wal_failure;
             if (tails.walk_failure) {
                 const auto& placed
                   = read.inventory.targets[*tails.walk_failure];
+                report.place.segment = placed.descriptor.segment;
                 if (
                   placed.placement
                   && sets_aside(
@@ -1744,9 +2054,10 @@ private:
                 row.reason = plan.reason;
                 if (
                   plan.action == recovery_plan_action::stop
-                  && !report.stopped_segment) {
+                  && report.stopped == recovery_plan_reason::none) {
                     report.stopped = plan.reason;
-                    report.stopped_segment = plan.segment;
+                    report.place = {
+                      plan.segment, std::nullopt, std::nullopt, plan.at};
                 }
                 if (row.sealed) continue;
                 row.stop = plan.stop;
@@ -1764,16 +2075,36 @@ private:
                       return pin.segment == plan.segment && pin.pinned != 0;
                   });
             }
+            const auto& wal = planner->wal();
             if (
-              !report.stopped_segment
-              && planner->wal().action == recovery_plan_action::stop)
-                report.stopped = planner->wal().reason;
+              report.stopped == recovery_plan_reason::none
+              && wal.action == recovery_plan_action::stop) {
+                report.stopped = wal.reason;
+                report.place = {
+                  std::nullopt, wal.damaged_file, std::nullopt, wal.damage};
+            }
         }
         for (const auto& entry : read.inventory.entries)
             if (entry.state == recovery_entry_state::prepared) {
                 ++report.prepared;
-                if (entry.conflict) ++report.conflicts;
+                if (!entry.conflict) continue;
+                if (
+                  report.conflicts++ == 0
+                  && report.stopped == recovery_plan_reason::none)
+                    report.place.segment = entry.history.segment;
             }
+        if (first_unproved != unproved.end()) {
+            report.unproved_gap = first_unproved->second;
+            if (
+              report.stopped == recovery_plan_reason::none
+              && report.conflicts == 0)
+                report.place = {
+                  read.inventory.entries[first_unproved->first].history.segment,
+                  std::nullopt,
+                  std::nullopt,
+                  first_unproved == unproved.begin() ? unproved_at
+                                                     : std::nullopt};
+        }
         // A stopped scope, a seal decision to carry out first, or a conflict:
         // nothing is changed.
         if (!planner->ready() || report.sealing != 0 || report.conflicts != 0)
@@ -1799,9 +2130,10 @@ private:
                 if (auto ready = co_await detail::path_checkpoint(work); !ready)
                     co_return output{runtime::failure(ready.error())};
                 const auto& value = decided[i];
+                const auto listed = read.inventory.find(value.value.segment);
                 if (!recovery_decision_retired(
                       value,
-                      table_view<recovery_entry>{read.inventory.entries},
+                      listed ? &read.inventory.entries[*listed] : nullptr,
                       carried)) {
                     if (kept != i) decided[kept] = decided[i];
                     ++kept;
@@ -1840,24 +2172,28 @@ private:
           *control_,
           *ids_,
           appends_,
-          config_.wal,
+          wal_configuration(),
           wal_start_intent::recovered_head);
         if (!writer) co_return output{runtime::failure(writer.error())};
         writer_ = std::move(*writer);
-        // What a checkpoint reclaimed and a crash brought back, and the WAL's
-        // spares: taken in before the recovered head is closed with a
-        // successor, which is made of a spare.
-        {
-            auto below = co_await remove_wal_below(
+        // What a checkpoint reclaimed and a crash brought back, what a
+        // rotation a crash cut short had named, and the WAL's spares: taken in
+        // before the recovered head is closed with a successor, which is made
+        // of a spare. A chain longer than the writer can name is refused
+        // below, before anything of it is removed.
+        if (planner->wal().chain.files() == planner->wal().chain_files) {
+            auto retired = co_await retire_wal_names(
               files_,
               ownership_,
               control_spec_,
               shard_,
               *control_,
+              planner->wal().chain,
+              *wal_names,
               work,
-              &writer_->spares(),
+              writer_->spares(),
               config_.wal.capacity_bytes);
-            if (!below) co_return output{runtime::failure(below.error())};
+            if (!retired) co_return output{runtime::failure(retired.error())};
         }
         // What a recovered segment's writer is made with names an object of
         // its own, as a created segment's does.
@@ -1877,7 +2213,7 @@ private:
           tails,
           control_spec_,
           std::span<const recovery_visibility>{},
-          maintenance_,
+          recovery_,
           recovering,
           config_.publications,
           *writer_,
@@ -1889,29 +2225,34 @@ private:
             // When each failed for a data device the start may set aside,
             // those devices are set aside and the store is read again
             // without them; any other failure fails the start.
-            std::vector<set_aside_device> failing;
+            std::vector<engine_device_aside> failing;
             std::array<device_store_id, maximum_local_devices> leaving{};
             std::optional<runtime::operation_error> first;
+            // The segment `first` is of, unless it is the WAL's.
+            std::optional<segment_context> refused;
             bool aside = true;
             try {
                 for (const auto& outcome : published->segments) {
                     if (outcome.published || !outcome.failure) continue;
                     if (outcome.wal_failed) {
                         first = *outcome.failure;
+                        refused.reset();
                         aside = false;
                         break;
                     }
-                    if (!first) first = *outcome.failure;
-                    const auto& entries = read.inventory.entries;
-                    const auto on = std::find_if(
-                      entries.begin(),
-                      entries.end(),
-                      [&outcome](const recovery_entry& entry) {
-                          return entry.state == recovery_entry_state::target
-                                 && entry.history.segment == outcome.segment;
-                      });
+                    if (!first) {
+                        first = *outcome.failure;
+                        refused = outcome.segment;
+                    }
+                    const auto listed = read.inventory.find(outcome.segment);
+                    const recovery_entry* on
+                      = listed
+                            && read.inventory.entries[*listed].state
+                                 == recovery_entry_state::target
+                          ? &read.inventory.entries[*listed]
+                          : nullptr;
                     if (
-                      on == entries.end()
+                      !on
                       || !sets_aside(
                         on->device,
                         *outcome.failure,
@@ -1926,7 +2267,7 @@ private:
                       std::none_of(
                         failing.begin(),
                         failing.end(),
-                        [&on](const set_aside_device& at) {
+                        [&on](const engine_device_aside& at) {
                             return at.device == on->device;
                         })) {
                         leaving[failing.size()] = on->device;
@@ -1941,7 +2282,10 @@ private:
             if (!first)
                 co_return output{runtime::failure(
                   detail::path_error(errc::invariant_violation))};
-            if (!aside) co_return output{runtime::failure(*first)};
+            if (!aside) {
+                report.place.segment = refused;
+                co_return output{runtime::failure(*first)};
+            }
             for (const auto& device : failing)
                 if (
                   auto set = set_device_aside(device.device, device.why); !set)
@@ -2095,7 +2439,9 @@ private:
     // The first failure of the WAL, of the control record or of the append
     // owner's own work ends what the shard can make durable: it is kept. A
     // segment writer's failure fails its segment and, by its cause, its
-    // device. Each is then told to whoever composes the process.
+    // device. Each is told to whoever composes the process: a segment's before
+    // its device's verdict, which the devices sink hears, so whoever acts on
+    // the device first knows the segment that met it.
     //
     // The device that holds the control record and the WAL is one failure
     // domain with the data it holds: a segment's failure that fails that
@@ -2109,7 +2455,7 @@ private:
         case local_storage_path::internal:
             if (!failed_.failed()) failed_ = failure.failure;
             break;
-        case local_storage_path::segment:
+        case local_storage_path::segment: {
             // The segment's own failure first: its device's then fails the
             // segments beside it. One of no family an operation expects ends
             // what the shard can do.
@@ -2119,16 +2465,17 @@ private:
                     == segment_failure_kind::internal
                   && !failed_.failed())
                     failed_ = failure.failure;
+            const auto& why = failure.failure.error();
             if (
-              const auto& why = failure.failure.error();
-              why && failure.device) {
-                if (
-                  *failure.device == control_spec_.owner.device()
-                  && fails_device(*why) && !failed_.failed())
-                    failed_ = failure.failure;
-                if (placement_) placement_->failed(*failure.device, *why);
-            }
-            break;
+              why && failure.device
+              && *failure.device == control_spec_.owner.device()
+              && fails_device(*why) && !failed_.failed())
+                failed_ = failure.failure;
+            if (failures_) failures_(failure);
+            if (why && failure.device && placement_)
+                placement_->failed(*failure.device, *why);
+            return;
+        }
         case local_storage_path::damage:
             break;
         }
@@ -2140,6 +2487,12 @@ private:
     seastar::future<runtime::first_failure> closed() {
         runtime::first_failure kept;
         work_abort_.request_abort();
+        if (placement_) placement_->release_waiters();
+        if (remaking_) {
+            auto remade = std::move(*remaking_);
+            remaking_.reset();
+            co_await std::move(remade);
+        }
         if (table_) co_await joined(kept, table_->close());
         if (checkpoint_) {
             // An ordinary checkpoint at the WAL's durable end, written even
@@ -2171,12 +2524,14 @@ private:
         append_.reset();
         // What the start set aside, and its charge, go with the owners that
         // read it.
-        set_aside_ = {};
+        aside_segments_ = {};
         aside_held_.reset();
         if (commit_) co_await joined(kept, commit_->close());
         commit_.reset();
         if (writer_) co_await joined(kept, writer_->close());
         writer_.reset();
+        // The table, above, and the WAL were lent them.
+        zeros_ = {};
         if (decisions_) co_await joined(kept, decisions_->close());
         decisions_.reset();
         if (ids_) co_await joined(kept, ids_->close());
@@ -2209,13 +2564,20 @@ private:
     Owner& ownership_;
     std::span<const local_device_spec> devices_;
     const local_device_spec& control_spec_;
+    std::span<const engine_unread_device> unread_;
+    // The store's devices: those above, and each unread one whose identity is
+    // known (take_unread()).
+    std::vector<local_device_spec> store_devices_;
     std::uint32_t shard_;
     workload_budget& appends_;
     workload_budget& readers_;
     workload_budget& metadata_;
     workload_budget& maintenance_;
+    workload_budget& recovery_;
     local_engine_config config_;
     engine_state state_{engine_state::constructed};
+    // See start_remaining().
+    std::uint32_t start_remaining_{0};
     // The early notice of a stop, and what ends the start's own reads.
     seastar::abort_source abort_, work_abort_;
     runtime::first_failure failed_;
@@ -2230,10 +2592,12 @@ private:
     // Handed to the table once it is made.
     segment_expectation_sink expectations_;
     sealed_places_sink places_;
+    device_sink devices_told_;
     sparse_index_residency residency_;
     sparse_index_rebuild_limit rebuilds_;
     std::unique_ptr<control_type> control_;
     std::unique_ptr<allocator_type> ids_;
+    zero_chunk_ptr zeros_;
     std::unique_ptr<wal_type> writer_;
     std::unique_ptr<wal_group_commit> commit_;
     std::unique_ptr<append_type> append_;
@@ -2242,18 +2606,17 @@ private:
     std::unique_ptr<device_table> placement_;
     std::unique_ptr<recovery_decision_log<Backend, Owner>> decisions_;
     std::unique_ptr<table_type> table_;
+    // A remake a sample with room started (space_sampled()), joined at stop,
+    // and the shortfall the last sample was told.
+    std::optional<seastar::future<>> remaking_;
+    byte_count shortfall_asked_{};
     std::optional<seastar::shared_promise<runtime::result<void>>> stopping_;
     // The data devices a restart set aside, each with what failed it there,
     // and the segments on them.
-    struct set_aside_device final {
-        device_store_id device;
-        runtime::operation_error why{runtime::make_file_error(
-          errc::not_found, runtime::file_failure_detail::device_gone)};
-    };
     std::vector<local_device_spec> healthy_;
-    std::vector<set_aside_device> aside_;
+    std::vector<engine_device_aside> aside_;
     std::optional<workload_reservation> aside_held_;
-    fragment_table<engine_set_aside> set_aside_;
+    fragment_table<engine_aside_segment> aside_segments_;
 };
 
 } // namespace kwaque::storage

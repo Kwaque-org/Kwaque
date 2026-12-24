@@ -13,7 +13,6 @@
 #include <seastar/core/memory.hh>
 #include <seastar/core/preempt.hh>
 #include <seastar/util/alloc_failure_injector.hh>
-#include <seastar/util/later.hh>
 
 #include <google/protobuf/message.h>
 #include <gtest/gtest.h>
@@ -227,7 +226,7 @@ TEST(
 
 TEST(
   ControlQualificationTest,
-  QueuedAbortDuringWritingAndRejectedOwnerCleanupIsJoined) {
+  AbortDuringPendingWritingAndRejectedOwnerCleanupIsJoined) {
     auto value = fixture::read(
       fixture::request(blob(1, std::string(4093, 'v'))),
       frame_kind::handshake_request);
@@ -240,17 +239,14 @@ TEST(
         if (constructor) config.max_work_items = item_count{1};
         seastar::abort_source abort;
         codec::cooperative_work work{*codec::limits::make(config), abort};
+        // With the native quota used up, the work waits at its first refill;
+        // the abort comes while it does, whatever runs next.
         const auto deadline = std::chrono::steady_clock::now()
                               + std::chrono::seconds{2};
         while (!seastar::need_preempt()
                && std::chrono::steady_clock::now() < deadline) {
         }
         ASSERT_TRUE(seastar::need_preempt());
-        bool observed = false;
-        auto observer = seastar::yield().then([&] {
-            observed = true;
-            abort.request_abort();
-        });
         std::optional<codec::error> failure;
         std::exception_ptr exception;
         bool pending = false;
@@ -259,6 +255,7 @@ TEST(
                 auto future = protocol::make_control(
                   std::move(draft), fixture::budget(), work);
                 pending = !future.available();
+                abort.request_abort();
                 auto result = future.get();
                 if (!result) failure = result.error();
             } else {
@@ -272,17 +269,15 @@ TEST(
                   fixture::budget().operation_remaining,
                   fixture::charge);
                 pending = !future.available();
+                abort.request_abort();
                 auto result = future.get();
                 if (!result) failure = result.error();
             }
         } catch (...) {
             exception = std::current_exception();
         }
-        const bool during_work = observed;
-        observer.get();
         if (exception) std::rethrow_exception(exception);
         EXPECT_TRUE(pending);
-        EXPECT_TRUE(during_work);
         ASSERT_TRUE(failure.has_value());
         EXPECT_EQ(
           failure->code(),

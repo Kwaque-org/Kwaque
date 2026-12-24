@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/resource/workload_class.h"
 #include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/scheduler_driver.h"
@@ -283,7 +283,7 @@ SEASTAR_TEST_CASE(local_recovered_write_staging_held_fake) {
             env.resource_manager().acquire_workload(
               resource::workload_class::maintenance),
             {.tasks = 4, .bytes = byte_count{1_MiB}, .handles = 4},
-            bytes::testing::charge};
+            bytes::charge};
           co_await on_one_device(51, [&other](auto&&... shared) {
               return storage::testing::recovery_contract::
                 recovered_write_staging_held<simulation::monotonic_clock>(
@@ -987,4 +987,43 @@ SEASTAR_TEST_CASE(local_recovery_inventory_charge_fake) {
           return storage::testing::recovery_contract::inventory_charge(
             shared...);
       }));
+}
+
+// On a device that takes writes of the whole ceiling, and on one that takes
+// three quarters of it.
+SEASTAR_TEST_CASE(local_recovery_run_writer_within_its_charge_fake) {
+    for (const std::uint32_t longest : {131072U, 98304U})
+        co_await with_store_environment(
+          config({.native_max_length = longest}),
+          on_one_device(51, [](auto&&... shared) {
+              return storage::testing::recovery_contract::run_writer_charge(
+                shared...);
+          }));
+}
+
+// Each step of a restart holds what it is charged and no more.
+SEASTAR_TEST_CASE(local_recovery_steps_within_their_charges_fake) {
+    co_await with_store_environment(
+      config(), [](auto& env, auto& budget, auto drive) -> seastar::future<> {
+          // A budget has a handle at least.
+          const auto cut = [&env](const workload_charge& charge) {
+              return cut_budget(
+                env.resource_manager().acquire_workload(
+                  resource::workload_class::foreground_protocol),
+                {.tasks = static_cast<std::uint32_t>(charge.tasks),
+                 .bytes = charge.bytes,
+                 .handles = static_cast<std::uint32_t>(
+                   std::max<std::uint64_t>(1, charge.handles))});
+          };
+          auto& files = env.file_system();
+          const auto root = take(runtime::file_path::make("/kwaque/store"));
+          take(co_await drive.lifecycle(files.create_directories(root)));
+          stabilize(files, take(runtime::file_path::make("/kwaque")));
+          const auto spec = specification(root, {1, 1}, 51);
+          const std::array specs{spec};
+          ownership_input owner{specs};
+          co_await storage::testing::recovery_contract::step_charges<
+            simulation::monotonic_clock>(
+            files, owner, spec, budget, cut, drive);
+      });
 }

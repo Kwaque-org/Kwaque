@@ -119,28 +119,46 @@ public:
         return statistics_->snapshot();
     }
 
-    // Keeps the operations under `root` in start order, apart from every other
-    // device's. Called for each device before anything on it is opened.
+    // Keeps the write-side operations under `root` in start order, apart from
+    // every other device's. Called for each device before anything on it is
+    // opened.
     [[nodiscard]] result<void>
     watch_device(const file_path& root, file_flight_watch watching) {
         assert_current();
         return flights_.watch(root.value(), watching);
-    }
-    // When the oldest operation in flight under a watched root started;
-    // none when nothing is in flight there.
-    [[nodiscard]] std::optional<monotonic_time>
-    oldest_operation(const file_path& root) const noexcept {
-        assert_current();
-        return flights_.oldest(root.value());
     }
 
     // Whether the runtime schedules the device with this number on an I/O queue
     // of its own.
     [[nodiscard]] bool device_queue(std::uint64_t device) const noexcept;
 
+    // When an open of this shard was first refused for want of descriptors
+    // (EMFILE, ENFILE) since its last open that succeeded; none once one
+    // has. Descriptors are the process's, not a device's: whoever owns the
+    // process acts on a shortage that persists.
+    [[nodiscard]] std::optional<monotonic_time>
+    descriptor_short_since() const noexcept {
+        assert_current();
+        return descriptor_short_since_;
+    }
+
 private:
+    // Each open's outcome, for descriptor_short_since().
+    void opened() noexcept { descriptor_short_since_.reset(); }
+    void open_refused(const operation_error& error) noexcept;
+    // Opens a directory for a call that lists or syncs it, and tells the clock.
+    // `path` is the caller's, which waits for it.
+    [[nodiscard]] seastar::future<seastar::file>
+    open_clocked(const file_path& path);
+
+    // A write-side operation on `path`: in the flight of the device it is on.
     [[nodiscard]] file_operation admit(const file_path& path) noexcept {
         return file_operation{*statistics_, flights_.under(path.value()).get()};
+    }
+    // A read-side one (an existence check, a stat, a space sample, a listing,
+    // an open that neither creates nor truncates): counted, in no flight.
+    [[nodiscard]] file_operation admit_read() noexcept {
+        return file_operation{*statistics_, nullptr};
     }
 
     operation_statistics_owner statistics_owner_;
@@ -150,6 +168,7 @@ private:
     seastar::lw_shared_ptr<seastar::semaphore> cursor_slots_
       = seastar::make_lw_shared<seastar::semaphore>(64);
     verified_directories verified_;
+    std::optional<monotonic_time> descriptor_short_since_;
 };
 
 static_assert(kwaque::runtime::file_system_backend<file_system>);

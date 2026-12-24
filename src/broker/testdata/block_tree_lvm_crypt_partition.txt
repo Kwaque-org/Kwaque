@@ -1,0 +1,26 @@
+# A block tree captured from a host whose root file system is on LVM over
+# dm-crypt over an NVMe partition, with a snap's loop device: each link and
+# attribute under /sys/dev/block and the devices' directories that the walk
+# reads, with the PCI path replaced.
+#
+#   nvme0n1      259:0  disk
+#   nvme0n1p3    259:3  part
+#   dm-0         252:0  crypt  (slaves: nvme0n1p3)
+#   dm-1         252:1  lvm    (slaves: dm-0)
+#   loop0          7:0  loop   (loop/dio 0)
+link sys/dev/block/252:1 ../../devices/virtual/block/dm-1
+link sys/dev/block/252:0 ../../devices/virtual/block/dm-0
+link sys/dev/block/259:3 ../../devices/pci0000:00/0000:00:01.0/0000:01:00.0/nvme/nvme0/nvme0n1/nvme0n1p3
+link sys/dev/block/259:0 ../../devices/pci0000:00/0000:00:01.0/0000:01:00.0/nvme/nvme0/nvme0n1
+link sys/dev/block/7:0 ../../devices/virtual/block/loop0
+file sys/devices/virtual/block/dm-1/dev 252:1
+link sys/devices/virtual/block/dm-1/slaves/dm-0 ../../dm-0
+file sys/devices/virtual/block/dm-0/dev 252:0
+link sys/devices/virtual/block/dm-0/slaves/nvme0n1p3 ../../../../pci0000:00/0000:00:01.0/0000:01:00.0/nvme/nvme0/nvme0n1/nvme0n1p3
+file sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/nvme/nvme0/nvme0n1/dev 259:0
+dir sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/nvme/nvme0/nvme0n1/slaves
+file sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/nvme/nvme0/nvme0n1/nvme0n1p3/dev 259:3
+file sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/nvme/nvme0/nvme0n1/nvme0n1p3/partition 3
+file sys/devices/virtual/block/loop0/dev 7:0
+file sys/devices/virtual/block/loop0/loop/dio 0
+dir sys/devices/virtual/block/loop0/slaves

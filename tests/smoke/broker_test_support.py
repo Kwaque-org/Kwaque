@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
 import random
@@ -18,13 +20,14 @@ from typing import Any, Iterable
 from bazel.native_test_environment import normalized_environment
 
 # The test macros export the reactor backend selected for this build, and
-# bound a reactor's networking control blocks as these arguments do.
+# bound a reactor's networking control blocks as these arguments do. A shard
+# with storage devices has the memory its storage budget plan needs.
 REACTOR_BACKEND = os.environ.get("KWAQUE_REACTOR_BACKEND", "epoll")
 REACTOR_ARGUMENTS = (
     f"--reactor-backend={REACTOR_BACKEND}",
     "--max-networking-io-control-blocks=1000",
     "--smp=1",
-    "--memory=128M",
+    "--memory=512M",
     "--overprovisioned",
 )
 
@@ -35,8 +38,30 @@ EXIT_USAGE = 2
 EXIT_NOT_CONFIGURED = 6
 EXIT_DATA_DIRECTORY_IN_USE = 10
 EXIT_CRASH_LOOP = 11
+EXIT_STORE_DAMAGED = 13
 
-ADMIN_PORT = 9644
+ADMIN_PORT = 7825
+
+# The least storage.wal_file_bytes the configuration accepts.
+TEST_WAL_FILE_BYTES = 16 * 1024 * 1024
+
+# What a shard's memory holds back for the admin service
+# (src/admin/admin_limits.h).
+ADMIN_RESERVATION_BYTES = 6 * 1024 * 1024
+
+# The damage marker, and every name the broker keeps at its data directory's
+# root that is no file of the store.
+DAMAGE_MARKER = ".kwaque-store-damaged"
+BROKER_NAMES = frozenset(
+    {
+        DAMAGE_MARKER,
+        ".kwaque-crash-loop",
+        ".kwaque-direct-io-probe",
+        ".kwaque_data_dir",
+        "crash_reports",
+        "kwaque.pid",
+    }
+)
 
 # Leases live as long as this process, like the brokers that use them.
 _leases: list[socket.socket] = []
@@ -85,9 +110,10 @@ def lease_loopback_endpoint() -> Endpoint:
 def wait_for_loopback_endpoint(address: str, timeout: float = 45.0) -> Endpoint:
     """Lease the admin endpoint at an address the test cannot choose.
 
-    A committed configuration names one address, so concurrent tests that run
-    it take turns: each waits here until the test holding the lease exits.
-    The wait leaves a short test the rest of its minute to run.
+    A committed configuration names one address. Within one Bazel invocation
+    its tests take a Bazel resource and never meet here; tests that run it
+    from another invocation on the host take turns, each waiting until the
+    test holding the lease exits.
     """
     deadline = time.monotonic() + timeout
     while not _lease(address):
@@ -133,7 +159,53 @@ def write_config(
         contents, count = re.subn(pattern, replacement, contents)
         if count != 1:
             raise AssertionError(f"unable to specialize {template} with {pattern}")
+    # A template's one storage device is the data directory, as in the
+    # shipped production configuration.
+    contents, count = re.subn(
+        r"(?m)^(\s*-\s*path:)\s*.*$", rf'\g<1> "{data_directory}"', contents
+    )
+    if count > 1:
+        raise AssertionError(f"{template} configures more than one device")
+    # A store's first start zero-writes every WAL file a shard keeps and its
+    # control reserve: at the defaults, eight 128 MiB files a shard. Tests run
+    # beside one another, so they take the least file size.
+    if "wal_file_bytes:" not in contents:
+        contents, count = re.subn(
+            r"(?m)^(\s*)storage:\s*$",
+            rf"\g<0>\n\g<1>  wal_file_bytes: {TEST_WAL_FILE_BYTES}",
+            contents,
+        )
+        if count != 1:
+            raise AssertionError(f"unable to size the WAL of {template}")
     output.write_text(contents, encoding="utf-8")
+
+
+@dataclass(frozen=True)
+class StorageDevice:
+    path: Path
+    role: str = "data"
+    mount_marker: str | None = None
+
+
+def configure_devices(config: Path, devices: Iterable[StorageDevice]) -> None:
+    """Replace the storage devices write_config() gave a configuration."""
+    contents = config.read_text(encoding="utf-8")
+    listed = re.search(
+        r"(?m)^(?P<indent>\s*)devices:\s*\n(?:(?P=indent)\s+\S.*(?:\n|\Z))+", contents
+    )
+    if listed is None:
+        raise AssertionError(f"{config} lists no storage devices")
+    indent = listed["indent"]
+    lines = [f"{indent}devices:"]
+    for device in devices:
+        lines.append(f'{indent}  - path: "{device.path}"')
+        lines.append(f"{indent}    role: {device.role}")
+        if device.mount_marker is not None:
+            lines.append(f'{indent}    mount_marker: "{device.mount_marker}"')
+    config.write_text(
+        contents[: listed.start()] + "\n".join(lines) + "\n" + contents[listed.end() :],
+        encoding="utf-8",
+    )
 
 
 def http_request(
@@ -161,6 +233,45 @@ def http_request(
 def http_get(endpoint: Endpoint, path: str) -> tuple[int, str, str]:
     status, content_type, _, body = http_request(endpoint, path)
     return status, content_type, body
+
+
+def reactor_headroom(shard_memory: int, synthetic: bool) -> int:
+    """16 MiB, and the native allocator's page array: 32 bytes a 4 KiB page,
+    one past the last included, in a power-of-two span of pages."""
+    headroom = 16 * 1024 * 1024
+    if not synthetic:
+        pages = shard_memory // 4096
+        array = (32 * (pages + 1) + 4095) // 4096
+        headroom += (1 << (array - 1).bit_length()) * 4096
+    return headroom
+
+
+def store_digest(data_directory: Path) -> dict[str, str]:
+    """Every name the store holds, with the digest of each file's bytes."""
+    return {
+        str(path.relative_to(data_directory)): hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+        if path.is_file()
+        else ""
+        for path in sorted(data_directory.rglob("*"))
+        if path.relative_to(data_directory).parts[0] not in BROKER_NAMES
+    }
+
+
+def storage_failure_lines(output: str) -> list[str]:
+    """The lines the storage fatal action wrote."""
+    return [line for line in output.splitlines() if "kwaque storage failure" in line]
+
+
+def crash_reports(directory: Path) -> list[bytes]:
+    """The crash reports under a data directory; the placeholder a recorder
+    prepared and nothing filled is none."""
+    return [
+        report
+        for report in (p.read_bytes() for p in directory.glob("crash_reports/*.crash"))
+        if report
+    ]
 
 
 def version_fields(binary: Path) -> dict[str, str]:
@@ -211,13 +322,21 @@ def assert_one_error(output: str, expected: str) -> None:
         )
 
 
+# The broker's storage stall judge ends a process whose device has held one
+# operation for 20 s, looking once a second (storage_stall_judge in
+# src/broker/storage_plan.h). A test waits twice that for a broker to stop, so
+# a device that holds the stop is judged by the broker and the test sees the
+# end it chose.
+STOP_SECONDS = 2 * (20.0 + 1.0)
+
+
 def run_broker(
     binary: Path,
     config: Path | None,
     *arguments: str,
     cwd: Path | None = None,
     environment: dict[str, str] | None = None,
-    timeout: float = 30.0,
+    timeout: float = 30.0 + STOP_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
     # The broker may run in another directory, so neither its path nor the
     # sanitizer files it opens can stay relative to this one.
@@ -233,6 +352,45 @@ def run_broker(
     )
 
 
+def assert_released_pid_file(path: Path, pid: int) -> None:
+    """A broker's lock file once it stopped after opening its store: it stays,
+    no process locks it, and its text names the last process that locked it."""
+    with path.open("r+b") as held:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise AssertionError(f"{path} is still locked") from error
+        text = held.read().decode("utf-8")
+    if text != f"{pid}\n":
+        raise AssertionError(f"{path} names {text!r}, not process {pid}")
+
+
+def initialize_store(
+    binary: Path,
+    config: Path | None,
+    *arguments: str,
+    reactor_arguments: tuple[str, ...] = REACTOR_ARGUMENTS,
+    cwd: Path | None = None,
+    environment: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run --initialize-store, requiring it to succeed."""
+    completed = run_broker(
+        binary,
+        config,
+        "--initialize-store",
+        *arguments,
+        *reactor_arguments,
+        cwd=cwd,
+        environment=environment,
+    )
+    if completed.returncode != EXIT_SUCCESS:
+        raise AssertionError(
+            f"--initialize-store exited with {completed.returncode}:\n"
+            f"{completed.stdout}"
+        )
+    return completed
+
+
 class BrokerProcess:
     def __init__(
         self,
@@ -243,8 +401,18 @@ class BrokerProcess:
         cwd: Path | None = None,
         arguments: tuple[str, ...] = (),
         environment: dict[str, str] | None = None,
+        initialize: bool = True,
     ) -> None:
         selected = ["--config", str(config)] if config is not None else []
+        if initialize:
+            # A start opens only a store --initialize-store made.
+            initialize_store(
+                binary,
+                config,
+                reactor_arguments=reactor_arguments,
+                cwd=cwd,
+                environment=environment,
+            )
         output = log.open("w", encoding="utf-8")
         try:
             self.process = subprocess.Popen(
@@ -276,7 +444,10 @@ class BrokerProcess:
             time.sleep(0.05)
         raise AssertionError(f"timed out waiting for {expected!r}:\n{self.output()}")
 
-    def wait_until_ready(self, endpoint: Endpoint, timeout: float = 15.0) -> None:
+    # A start opens the store and starts every shard's engine, and a store's
+    # first start writes each shard's WAL files whole. Beside other tests'
+    # direct writes that has taken 14 s, so the wait is about three times that.
+    def wait_until_ready(self, endpoint: Endpoint, timeout: float = 40.0) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             return_code = self.process.poll()
@@ -294,12 +465,15 @@ class BrokerProcess:
             time.sleep(0.05)
         raise AssertionError(f"broker did not become ready:\n{self.output()}")
 
-    def stop(self, requested_signal: signal.Signals) -> str:
-        """Stop the broker, requiring a clean exit and a clean log."""
+    def stop(
+        self, requested_signal: signal.Signals, allowed: Iterable[str] = ()
+    ) -> str:
+        """Stop the broker, requiring a clean exit and a log clean of errors but
+        those that name one of `allowed`."""
         if self.process.poll() is None:
             self.process.send_signal(requested_signal)
         try:
-            return_code = self.process.wait(timeout=10.0)
+            return_code = self.process.wait(timeout=STOP_SECONDS)
         except subprocess.TimeoutExpired as error:
             self.kill_if_running()
             raise AssertionError(
@@ -308,7 +482,7 @@ class BrokerProcess:
         if return_code != EXIT_SUCCESS:
             raise AssertionError(f"broker exited with {return_code}:\n{self.output()}")
         output = self.output()
-        assert_clean_log(output)
+        assert_clean_log(output, allowed)
         return output
 
     def kill_if_running(self) -> None:

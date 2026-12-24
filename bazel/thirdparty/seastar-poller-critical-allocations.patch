@@ -1,0 +1,28 @@
+diff --git a/src/core/reactor.cc b/src/core/reactor.cc
+--- a/src/core/reactor.cc
++++ b/src/core/reactor.cc
+@@ -3741,6 +3741,8 @@
+ public:
+     explicit registration_task(poller* p) : _p(p) {}
+     virtual void run_and_dispose() noexcept override {
++        // register_poller() may grow reactor::_pollers.
++        memory::scoped_critical_alloc_section _;
+         if (_p) {
+             engine().register_poller(_p->_pollfn.get());
+             _p->_registration_task = nullptr;
+@@ -3806,6 +3808,7 @@
+     // may be running inside a poller ourselves, and so in the middle of
+     // iterating reactor::_pollers itself.  So we schedule a task to add
+     // the poller instead.
++    memory::scoped_critical_alloc_section _;
+     auto task = new registration_task(this);
+     engine().add_task(task);
+     _registration_task = task;
+@@ -3828,6 +3831,7 @@
+             // If _finished_running_tasks, the call to add_task() below will just
+             // leak it, since no one will call task::run_and_dispose(). Just leave
+             // the poller there, the reactor will never use it.
++            memory::scoped_critical_alloc_section _;
+             auto dummy = make_pollfn([] { return false; });
+             auto dummy_p = dummy.get();
+             auto task = new deregistration_task(std::move(dummy));

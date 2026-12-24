@@ -14,7 +14,10 @@ kwaque_cc_library(
     srcs = ["error.cc"],
     hdrs = ["error.h"],
     visibility = ["//visibility:public"],
-    deps = ["//src/base:error"],
+    deps = [
+        "//src/base:error",
+        "//src/base:fixed_text",
+    ],
 )
 
 kwaque_cc_library(
@@ -328,6 +331,7 @@ kwaque_cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":shard_identity",
+        "//src/base:fixed_text",
         "//src/base:invariant",
         "@seastar",
     ],
@@ -345,6 +349,7 @@ kwaque_cc_library(
     ],
     deps = [
         ":shard_identity",
+        "//src/base:fixed_text",
         "//src/base:invariant_test_support",
         "@seastar",
     ],

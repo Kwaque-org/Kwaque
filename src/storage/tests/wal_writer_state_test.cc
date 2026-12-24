@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/resource/resource_registry.h"
 #include "src/storage/wal_writer_state.h"
 
@@ -55,7 +55,7 @@ void encoded(
       = bytes::fragmented_buffer::copy_of(std::string(4096, value)).value();
     auto held = budget.try_reserve_buffer(bytes).value();
     const auto accepted = node.encoded(
-      std::move(bytes), std::move(held), bytes::testing::charge);
+      std::move(bytes), std::move(held), bytes::charge);
     BOOST_REQUIRE(accepted);
 }
 } // namespace
@@ -65,7 +65,7 @@ SEASTAR_TEST_CASE(wal_descriptors_keep_execution_and_retire_only_the_front) {
         workload_budget budget{
           manager.acquire_workload(workload),
           {.tasks = 16, .bytes = byte_count{1_MiB}, .handles = 1},
-          bytes::testing::charge};
+          bytes::charge};
         {
             kwaque::storage::detail::wal_descriptor_queue queue{
               2, byte_count{8_KiB}};
@@ -132,7 +132,7 @@ SEASTAR_TEST_CASE(wal_descriptors_preserve_short_write_and_exception_failures) {
         workload_budget budget{
           manager.acquire_workload(workload),
           {.tasks = 16, .bytes = byte_count{1_MiB}, .handles = 1},
-          bytes::testing::charge};
+          bytes::charge};
         for (bool exceptional : {false, true}) {
             kwaque::storage::detail::wal_descriptor_queue queue{
               1, byte_count{4_KiB}};
@@ -167,7 +167,7 @@ SEASTAR_TEST_CASE(wal_gather_selects_only_a_bounded_adjacent_ready_prefix) {
         workload_budget budget{
           manager.acquire_workload(workload),
           {.tasks = 16, .bytes = byte_count{1_MiB}, .handles = 1},
-          bytes::testing::charge};
+          bytes::charge};
         {
             kwaque::storage::detail::wal_descriptor_queue queue{
               2, byte_count{8_KiB}};
@@ -202,7 +202,7 @@ SEASTAR_TEST_CASE(wal_descriptor_construction_failure_leaves_no_admission) {
         workload_budget budget{
           manager.acquire_workload(workload),
           {.tasks = 8, .bytes = byte_count{1_MiB}, .handles = 1},
-          bytes::testing::charge};
+          bytes::charge};
         for (std::size_t at = 0; at != 8; ++at) {
             auto& injector = seastar::memory::local_failure_injector();
             bool failed = false;
@@ -230,7 +230,7 @@ SEASTAR_TEST_CASE(wal_failed_descriptor_link_has_no_queue_effect_or_observer) {
         workload_budget budget{
           manager.acquire_workload(workload),
           {.tasks = 8, .bytes = byte_count{1_MiB}, .handles = 1},
-          bytes::testing::charge};
+          bytes::charge};
         {
             kwaque::storage::detail::wal_descriptor_queue queue{
               1, byte_count{4_KiB}};

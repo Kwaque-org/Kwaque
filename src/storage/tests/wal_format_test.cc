@@ -1,4 +1,5 @@
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer_builder.h"
 #include "src/storage/tests/wal_test_support.h"
 #include "src/storage/wal_group.h"
@@ -100,7 +101,10 @@ TEST(WalFormatTest, IndependentGoldenAndCompletePayload) {
     EXPECT_EQ(decoded->value.wal_extent().begin().value(), 512U);
     EXPECT_EQ(decoded->value.wal_extent().end().value(), 1024U);
     EXPECT_EQ(decoded->value.stamps(), wal_stamps());
-    EXPECT_EQ(decoded->value.batch().info(), info);
+    // Read back by its checksums: the child's facts, its digest carried.
+    auto read_back = info;
+    read_back.verification = model::batch_fingerprint_verification::carried;
+    EXPECT_EQ(decoded->value.batch().info(), read_back);
     EXPECT_EQ(flat(decoded->value.batch().bytes()), assigned_wire());
 }
 
@@ -301,11 +305,9 @@ TEST(WalFormatTest, ContextAndPaddingErrorsAreCheckedAfterIntegrity) {
       {126, 2, 2, errc::malformed_data},
       {126, 2, 0x8001, errc::malformed_data},
       {126, 2, 0, errc::malformed_data},
-      // An append time below 1 ns; a stored maximum record time the records
-      // do not give.
+      // An append time below 1 ns.
       {128, 8, 0, errc::malformed_data},
       {128, 8, std::uint64_t{1} << 63U, errc::malformed_data},
-      {136, 8, 5, errc::malformed_data},
       // Stamps outside [data start, own position] or off the alignment.
       {144, 8, 0, errc::malformed_data},
       {144, 8, 513, errc::malformed_data},
@@ -343,6 +345,29 @@ TEST(WalFormatTest, ContextAndPaddingErrorsAreCheckedAfterIntegrity) {
             EXPECT_EQ(input.checkpoint_depth(), 1U);
         }
     }
+    // The stored maximum record time is the PREPARE's own, which its checksum
+    // covers: changed, the PREPARE is corrupt; changed with its checksum
+    // repaired, which only its writer could do, it is the time a read back
+    // gives, the records not being walked.
+    for (const bool repaired : {false, true}) {
+        auto wire = wal_wire();
+        put(wire, 32 + 136, 5, 8);
+        if (repaired) repair(wire);
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        fragmented_buffer_parser input{buffer(wire, 7)};
+        const auto result = decode_wal_prepare(
+                              input, wal_expected(), reserve(input, work), work)
+                              .get();
+        if (!repaired) {
+            ASSERT_FALSE(result.has_value());
+            EXPECT_EQ(result.error().code(), errc::corrupt_data);
+            continue;
+        }
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(
+          result->value.batch().info().max_record_time.unix_nanoseconds(), 5);
+    }
     for (const std::size_t offset : {0U, 24U, 40U, 56U, 72U}) {
         auto wire = wal_wire();
         wire.replace(32 + offset, 16, 16, '\0');
@@ -355,6 +380,29 @@ TEST(WalFormatTest, ContextAndPaddingErrorsAreCheckedAfterIntegrity) {
                               .get();
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code(), errc::malformed_data);
+    }
+}
+
+// One byte of a PREPARE's child changed: the PREPARE's body checksum says so.
+// The same byte changed under a PREPARE whose own checksums were written over
+// it, which only its writer could do: the child's own checksum knows, since the
+// reader sums the PREPARE's body from the sum the child states.
+TEST(WalFormatTest, AChildChangedUnderRewrittenSumsIsCorrupt) {
+    constexpr std::size_t child = 32 + 168;
+    const auto wire = wal_wire();
+    const auto inner = static_cast<std::size_t>(get(wire, child + 10, 2));
+    auto flipped = wire;
+    flipped[child + inner + 100] ^= 1;
+    for (const bool repaired : {false, true}) {
+        if (repaired) repair(flipped);
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        fragmented_buffer_parser input{buffer(flipped, 7)};
+        const auto result = decode_wal_prepare(
+                              input, wal_expected(), reserve(input, work), work)
+                              .get();
+        ASSERT_FALSE(result.has_value()) << repaired;
+        EXPECT_EQ(result.error().code(), errc::corrupt_data) << repaired;
     }
 }
 
@@ -1118,7 +1166,7 @@ TEST(WalFormatTest, GroupMemoryBoundCoversTheEncoderAtTheFragmentCeiling) {
             EXPECT_LE(encoded->fragment_count(), bound->fragments.value());
             if (!packed)
                 EXPECT_EQ(encoded->fragment_count(), 1024U);
-            else if (bytes::testing::native_charge_profile)
+            else if (bytes::native_charge_profile)
                 EXPECT_EQ(encoded->fragment_count(), 1U);
             EXPECT_EQ(flat(*encoded), wal_wire(wire, expected));
         }

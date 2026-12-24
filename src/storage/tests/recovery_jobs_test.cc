@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/limits.h"
 #include "src/resource/resource_config.h"
@@ -59,7 +59,7 @@ seastar::future<> with_budget(std::uint32_t slots, Func body) {
             workload_budget probe{
               manager.acquire_workload(resource::workload_class::metadata),
               {.tasks = 1, .bytes = byte_count{1_MiB}, .handles = 1},
-              bytes::testing::charge};
+              bytes::charge};
             cost = probe.reservation_charge(byte_count{slot_bytes})
                      .value()
                      .value();
@@ -67,7 +67,7 @@ seastar::future<> with_budget(std::uint32_t slots, Func body) {
         workload_budget budget{
           manager.acquire_workload(resource::workload_class::metadata),
           {.tasks = 64, .bytes = byte_count{slots * cost}, .handles = 1},
-          bytes::testing::charge};
+          bytes::charge};
         co_await seastar::futurize_invoke(body, budget);
         BOOST_CHECK_EQUAL(budget.snapshot().bytes, 0U);
         BOOST_CHECK_EQUAL(budget.snapshot().tasks, 0U);

@@ -62,6 +62,21 @@ struct envelope_extent_limits final {
     byte_count max_encoded_bytes;
 };
 
+// The CRC32C of an envelope's whole body, once it was verified over those
+// bytes.
+struct verified_body_sum final {
+    std::uint32_t value{0};
+};
+
+// What a container's verified body says of an envelope that lies in it: the
+// CRC32C of the body's bytes before the envelope, the whole body's, and how
+// many zero bytes end the body after the envelope.
+struct envelope_cover final {
+    std::uint32_t before{0};
+    verified_body_sum whole;
+    byte_count zeroes;
+};
+
 // These checksums are already computed by the owning writer.
 struct envelope_prefix_fields final {
     format_family family;

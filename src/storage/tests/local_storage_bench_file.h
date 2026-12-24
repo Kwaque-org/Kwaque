@@ -1,7 +1,9 @@
 #pragma once
 
 #include "src/runtime/file.h"
+#include "src/runtime/file_flight.h"
 #include "src/runtime/operation_statistics.h"
+#include "src/runtime/production/clocks.h"
 #include "src/runtime/production/file.h"
 #include "src/storage/tests/wal_bench_file.h"
 
@@ -333,7 +335,7 @@ public:
                               options.synchronous)}
                           : native;
             co_return runtime::file{
-              std::move(file), runtime::file_io_limits{}, statistics_};
+              std::move(file), runtime::file_io_limits{}, statistics_, flight_};
         } catch (...) {
             failure = std::current_exception();
         }
@@ -409,6 +411,11 @@ public:
 private:
     runtime::operation_statistics_owner statistics_;
     runtime::production::file_system files_;
+    // Every file is on a device the stall judge watches, as a broker's is.
+    runtime::file_flight_stamp stamp_;
+    runtime::file_flight_ptr flight_{
+      seastar::make_lw_shared<runtime::file_flight>(runtime::file_flight_watch{
+        &runtime::production::monotonic_clock::now, &stamp_})};
     std::optional<seastar::semaphore> cap_;
     bool observe_;
 };

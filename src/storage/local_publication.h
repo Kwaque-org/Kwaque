@@ -49,6 +49,66 @@ publication_admission_pressure(runtime::operation_error error) noexcept {
            || runtime::file_detail(error)
                 == runtime::file_failure_detail::admission_not_dispatched;
 }
+// The files a rename's two names lead to: no target while no file has that
+// name.
+struct rename_identities final {
+    runtime::file_status source;
+    std::optional<runtime::file_status> target;
+};
+// Nothing when no file has the source's name, or a name could not be read.
+template<runtime::file_system_backend Backend>
+seastar::future<std::optional<rename_identities>> read_rename_identities(
+  Backend& files,
+  const runtime::file_path& from,
+  const runtime::file_path& to) {
+    try {
+        const auto source = co_await files.stat(from);
+        if (!source) co_return std::nullopt;
+        const auto target = co_await files.stat(to);
+        if (target) co_return rename_identities{*source, *target};
+        if (target.error().code() == errc::not_found)
+            co_return rename_identities{*source, std::nullopt};
+    } catch (...) {
+        static_cast<void>(recognized_or_rethrown());
+    }
+    co_return std::nullopt;
+}
+// Whether a rename that replaces no file, refused with `why`, was refused for
+// space or quota with nothing visible: its source, which its caller alone
+// names, is still there, and its target is not. Read after the refusal and
+// never inferred from it, so a rename that changed a name stays a failure that
+// fences.
+template<runtime::file_system_backend Backend>
+seastar::future<bool> rename_unchanged(
+  Backend& files,
+  const runtime::operation_error& why,
+  const runtime::file_path& from,
+  const runtime::file_path& to) {
+    if (!refuses_space(why)) co_return false;
+    const auto after = co_await read_rename_identities(files, from, to);
+    co_return after && !after->target;
+}
+// The same of a rename that may replace its target, held to what both names led
+// to `before` it.
+template<runtime::file_system_backend Backend>
+seastar::future<bool> replacement_unchanged(
+  Backend& files,
+  const runtime::operation_error& why,
+  const runtime::file_path& from,
+  const runtime::file_path& to,
+  const std::optional<rename_identities>& before) {
+    if (!before || !refuses_space(why)) co_return false;
+    const auto same = [](
+                        const runtime::file_status& a,
+                        const runtime::file_status& b) noexcept {
+        return a.kind == b.kind && a.device == b.device && a.inode == b.inode;
+    };
+    const auto after = co_await read_rename_identities(files, from, to);
+    if (!after || !same(after->source, before->source)) co_return false;
+    if (!before->target || !after->target)
+        co_return !before->target && !after->target;
+    co_return same(*after->target, *before->target);
+}
 } // namespace detail
 struct local_publication_outcome final {
     local_publication_outcome() = default;
@@ -62,8 +122,9 @@ struct local_publication_outcome final {
     // Explicit pressure at the producer entrance, before starting operations.
     bool admission_rejected{false};
     // Refused for want of space or quota before its temporary was written
-    // whole, with the temporary unlinked: nothing is visible, so the publisher
-    // is not fenced and the same publication may be asked again.
+    // whole, or at a rename that changed neither name, with the temporary
+    // unlinked: nothing is visible, so the publisher is not fenced and the same
+    // publication may be asked again.
     bool space_refused{false};
     // Publication may have created a temp that survives a crash, even when
     // exclusive open returned an error; only externally reconciled ownership
@@ -102,36 +163,50 @@ struct local_publication_request final {
 // directory's.
 inline constexpr std::uint32_t publication_handles = 2;
 
-struct local_publication_limits final {
-    byte_count maximum_bytes{64_KiB};
-    // Caller-qualified frame/control allowance in addition to payload,
-    // native write backing and the bounded path allocations charged below.
-    byte_count execution_bytes{64_KiB};
-};
+// The largest payload one publication writes whole.
+inline constexpr byte_count publication_payload_bytes{64_KiB};
+// Its frames and control, beside the payload, native write backing and the
+// bounded path allocations charged below.
+inline constexpr byte_count publication_execution_bytes{64_KiB};
 
-// What a publisher's prepare() reserves for `working_bytes` under `limits`.
+// What a publisher's prepare() reserves for `working_bytes`.
 [[nodiscard]] inline runtime::result<byte_count> local_publication_charge(
-  const workload_budget& budget,
-  byte_count working_bytes,
-  local_publication_limits limits = {}) {
-    if (
-      limits.maximum_bytes.value() == 0
-      || limits.maximum_bytes > byte_count{64_KiB}
-      || limits.execution_bytes.value() == 0
-      || limits.execution_bytes
-           > byte_count{maximum_contiguous_allocation_bytes}
-      || working_bytes < byte_count{64_KiB}
-      || working_bytes > byte_count{4_MiB})
+  const workload_budget& budget, byte_count working_bytes) {
+    if (working_bytes < byte_count{64_KiB} || working_bytes > byte_count{4_MiB})
         return runtime::failure(detail::path_error(errc::invalid_argument));
     auto path = budget.allocation_charge(
       byte_count{runtime::maximum_file_path_bytes + 1});
     if (!path) return runtime::failure(path.error());
-    // One physical write slot: staging plus short-write recovery each use at
-    // most one maximum served allocation.
+    // One physical write slot, on any device: its staging and, where what a
+    // short write left is copied, that copy each use at most one maximum served
+    // allocation.
     const byte_count write_credit{2 * maximum_contiguous_allocation_bytes};
     return byte_count{
-      working_bytes.value() + limits.execution_bytes.value()
+      working_bytes.value() + publication_execution_bytes.value()
       + write_credit.value() + 8U * path->value()};
+}
+// What the outcome of one publication no prepare() funded keeps of `budget`,
+// for a payload or a stream's working set charged at most `working_bytes`:
+// the publication's reservation (its payload or working set, its execution
+// allowance, its write backing and paths) with the publication's handles.
+// Bounded as prepare() funds one, its write backing at most two of the
+// largest allocations, and never below the 64 KiB it is funded with.
+[[nodiscard]] inline runtime::result<workload_charge> local_publication_held(
+  const workload_budget& budget, byte_count working_bytes) {
+    const auto charge = local_publication_charge(
+      budget, std::max(working_bytes, byte_count{64_KiB}));
+    if (!charge) return runtime::failure(charge.error());
+    return reservation_units(budget, *charge, publication_handles);
+}
+// What that publication holds of `budget` at once while it runs: its
+// reservation, and a second one for the write backing past its credit.
+[[nodiscard]] inline runtime::result<workload_charge>
+local_publish_charge(const workload_budget& budget, byte_count working_bytes) {
+    const auto held = local_publication_held(budget, working_bytes);
+    if (!held) return runtime::failure(held.error());
+    const auto staging = reservation_units(budget, byte_count{});
+    if (!staging) return runtime::failure(staging.error());
+    return *held + *staging;
 }
 
 // One externally owned namespace target. The caller holds its serialization
@@ -142,14 +217,10 @@ template<runtime::file_system_backend Backend>
 class local_file_publisher final : public runtime::shard_affine {
 public:
     local_file_publisher(
-      Backend& files,
-      workload_budget& budget,
-      local_publication_target target,
-      local_publication_limits limits = {})
+      Backend& files, workload_budget& budget, local_publication_target target)
       : files_(files)
       , budget_(budget)
-      , target_(std::move(target))
-      , limits_(limits) {}
+      , target_(std::move(target)) {}
     local_file_publisher(const local_file_publisher&) = delete;
     local_file_publisher& operator=(const local_file_publisher&) = delete;
     ~local_file_publisher() {
@@ -160,13 +231,6 @@ public:
           "publisher destroyed before joined close");
     }
 
-    // What prepare() reserves for `working_bytes` under `limits`.
-    [[nodiscard]] static runtime::result<byte_count> prepared_charge(
-      const workload_budget& budget,
-      byte_count working_bytes,
-      local_publication_limits limits = {}) {
-        return local_publication_charge(budget, working_bytes, limits);
-    }
     // The device's shared latch (device_latch): each write-side step of a
     // publication that fails the device is kept there; reads are not.
     void share_device_latch(device_latch_ptr latch) noexcept {
@@ -184,7 +248,7 @@ public:
             co_return runtime::failure(detail::path_error(errc::closed));
         if (busy_ || prepared_)
             co_return runtime::failure(detail::path_error(errc::queue_full));
-        auto charge = prepared_charge(budget_, working_bytes, limits_);
+        auto charge = local_publication_charge(budget_, working_bytes);
         if (!charge) co_return runtime::failure(charge.error());
         auto held = budget_.try_reserve(*charge);
         if (!held) co_return runtime::failure(held.error());
@@ -196,8 +260,8 @@ public:
           std::move(*held), working_bytes, admission, false);
     }
     // The same, funded by `held`, an exclusive grant of at least
-    // prepared_charge(); release_prepared() gives it back unchanged after
-    // close.
+    // local_publication_charge(); release_prepared() gives it back unchanged
+    // after close.
     [[nodiscard]] seastar::future<runtime::result<void>> prepare(
       workload_reservation held,
       byte_count working_bytes,
@@ -207,7 +271,7 @@ public:
             co_return runtime::failure(detail::path_error(errc::closed));
         if (busy_ || prepared_)
             co_return runtime::failure(detail::path_error(errc::queue_full));
-        auto charge = prepared_charge(budget_, working_bytes, limits_);
+        auto charge = local_publication_charge(budget_, working_bytes);
         if (!charge) co_return runtime::failure(charge.error());
         if (
           !budget_.owns(held) || !held.exclusive()
@@ -252,7 +316,7 @@ public:
         auto final = validate_request(request);
         if (!final) return reject(final.error());
         if (
-          payload.empty() || payload.size() > limits_.maximum_bytes
+          payload.empty() || payload.size() > publication_payload_bytes
           || payload.fragment_count() > 1024)
             return reject(detail::path_error(errc::invalid_argument));
         auto write_backing = budget_.allocation_charge(payload.size());
@@ -264,7 +328,7 @@ public:
                              : budget_.try_reserve_buffer(
                                  payload,
                                  byte_count{
-                                   limits_.execution_bytes.value()
+                                   publication_execution_bytes.value()
                                    + write_backing->value() + paths->value()});
         if (!reservation) return reject(reservation.error());
         if (!prepared_) {
@@ -319,7 +383,7 @@ public:
                              : budget_.try_reserve(
                                  byte_count{
                                    working_bytes.value()
-                                   + limits_.execution_bytes.value()
+                                   + publication_execution_bytes.value()
                                    + backing->value() + paths->value()});
         if (!reservation) return reject(reservation.error());
         if (!prepared_) {
@@ -463,12 +527,7 @@ private:
           || (target_.current && !target_.current->is_valid())
           || (target_.current && request.generation <= *target_.current)
           || (!target_.current && target_.policy != runtime::file_rename_policy::no_replace)
-          || (target_.policy != runtime::file_rename_policy::replace && target_.policy != runtime::file_rename_policy::no_replace)
-          || limits_.maximum_bytes.value() == 0
-          || limits_.maximum_bytes.value() > 64_KiB
-          || limits_.execution_bytes.value() == 0
-          || limits_.execution_bytes.value()
-               > maximum_contiguous_allocation_bytes)
+          || (target_.policy != runtime::file_rename_policy::replace && target_.policy != runtime::file_rename_policy::no_replace))
             return runtime::failure(detail::path_error(errc::invalid_argument));
         if (auto valid = validate_local_path(target_.parent); !valid)
             return runtime::failure(valid.error());
@@ -547,6 +606,7 @@ private:
         std::optional<runtime::file::metadata_reservation> barrier;
         std::optional<runtime::file_path> temp_path;
         bool started = false, owned_temp = false, rename_attempted = false;
+        bool rename_unchanged = false;
         try {
             do {
                 auto inspected = co_await inspect_local_path(
@@ -730,6 +790,14 @@ private:
                     output.failure.observe(dependency);
                     break;
                 }
+                // What a rename that may replace its target is held to when
+                // it is refused for space.
+                const bool replaces = target_.policy
+                                      == runtime::file_rename_policy::replace;
+                std::optional<detail::rename_identities> before;
+                if (replaces)
+                    before = co_await detail::read_rename_identities(
+                      files_, *temp_path, final);
                 rename_attempted = true;
                 output.disposition = local_publication_disposition::uncertain;
                 auto renamed = latched(
@@ -741,6 +809,24 @@ private:
                         || (target_.policy == runtime::file_rename_policy::no_replace && renamed.error().code() == errc::already_exists))
                         output.disposition
                           = local_publication_disposition::untouched;
+                    else if (
+                      co_await (
+                        replaces
+                          ? detail::replacement_unchanged(
+                              files_,
+                              renamed.error(),
+                              *temp_path,
+                              final,
+                              before)
+                          : detail::rename_unchanged(
+                              files_, renamed.error(), *temp_path, final))) {
+                        // No room for the new entry, and neither name
+                        // changed: nothing is visible once the temporary
+                        // is unlinked.
+                        output.disposition
+                          = local_publication_disposition::untouched;
+                        rename_unchanged = true;
+                    }
                     output.failure.observe(renamed);
                     break;
                 }
@@ -771,7 +857,7 @@ private:
             }
         }
         bool removed_temp = !owned_temp;
-        if (owned_temp && !rename_attempted) {
+        if (owned_temp && (!rename_attempted || rename_unchanged)) {
             try {
                 auto removed = latched(
                   latch_, co_await files_.remove_file(*temp_path));
@@ -789,14 +875,15 @@ private:
             }
         }
         // A refusal for want of space before the temporary was written whole,
-        // with no rename attempted, left nothing visible once it is unlinked;
-        // any other failure once a temporary may exist fences.
-        output.space_refused = started && !rename_attempted && removed_temp
-                               && output.stage
-                                    < local_publication_stage::written
-                               && !output.failure.exception()
-                               && output.failure.error()
-                               && refuses_space(*output.failure.error());
+        // with no rename attempted, or at a rename that changed neither name,
+        // left nothing visible once the temporary is unlinked; any other
+        // failure once a temporary may exist fences.
+        output.space_refused
+          = started && removed_temp
+            && ((!rename_attempted && output.stage < local_publication_stage::written) || rename_unchanged)
+            && !output.failure.exception() && output.failure.error()
+            && refuses_space(*output.failure.error());
+        if (output.space_refused) output.temporary_may_exist = false;
         if (started && output.failure.failed() && !output.space_refused)
             fenced_ = true;
         co_await admission.drain_inline(
@@ -806,7 +893,6 @@ private:
     Backend& files_;
     workload_budget& budget_;
     local_publication_target target_;
-    local_publication_limits limits_;
     // See share_device_latch().
     device_latch_ptr latch_;
     std::optional<workload_reservation> prepared_;

@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/limits.h"
 #include "src/model/batch_context.h"
@@ -43,7 +43,7 @@ seastar::future<> with_budget(Func body) {
           manager.acquire_workload(
             resource::workload_class::foreground_protocol),
           {.tasks = 8, .bytes = byte_count{64_MiB}, .handles = 2},
-          bytes::testing::charge};
+          bytes::charge};
         co_await seastar::futurize_invoke(body, budget);
         BOOST_CHECK_EQUAL(budget.snapshot().bytes, 0U);
     } catch (...) {

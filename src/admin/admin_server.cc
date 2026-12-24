@@ -3,12 +3,15 @@
 #include "src/admin/admin_responses.h"
 #include "src/admin/admin_state.h"
 #include "src/base/invariant.h"
+#include "src/base/metric_schema.h"
 
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/do_with.hh>
 #include <seastar/core/gate.hh>
 #include <seastar/core/iostream.hh>
+#include <seastar/core/metrics_api.hh>
 #include <seastar/core/prometheus.hh>
+#include <seastar/core/relabel_config.hh>
 #include <seastar/core/scheduling.hh>
 #include <seastar/core/shard_id.hh>
 #include <seastar/core/sharded.hh>
@@ -27,6 +30,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -133,7 +137,11 @@ void register_routes(
         return liveness_response(local_state->live());
     });
     put_json_route(routes, "/v1/health/ready", [local_state] {
-        return readiness_response(local_state->ready(), local_state->reasons());
+        return readiness_response(
+          local_state->ready(),
+          local_state->reasons(),
+          local_state->restoring(),
+          local_state->devices());
     });
     put_json_route(routes, "/v1/version", [version_json] {
         return json_response{
@@ -164,6 +172,28 @@ struct admin_shards final {
 
 namespace {
 
+// The I/O queue's families an operator reads are kept and every other one is
+// dropped by name, on the calling shard, for what is registered now and
+// later: a shard's I/O-queue series are then bounded by the configuration
+// (metric_io_queue_series).
+seastar::future<> keep_io_queue_families() {
+    namespace metrics = seastar::metrics;
+    std::string kept;
+    for (const auto name : metric_io_queue_kept) {
+        if (!kept.empty()) kept += '|';
+        kept += name;
+    }
+    metrics::relabel_config dropped;
+    dropped.source_labels = {"__name__"};
+    dropped.expr = "io_queue_.*";
+    dropped.action = metrics::relabel_config::relabel_action::drop;
+    metrics::relabel_config read;
+    read.source_labels = {"__name__"};
+    read.expr = kept;
+    read.action = metrics::relabel_config::relabel_action::keep;
+    return metrics::set_relabel_configs({dropped, read}).discard_result();
+}
+
 // Every shard's latest statement reaches the owner before any shard starts,
 // so a reason held before the start finishes keeps the broker unready.
 seastar::future<>
@@ -173,7 +203,8 @@ start_every_shard(detail::admin_shards& shards, double seconds) {
       [](admin_state& state) { return state.latest_statement(); });
     const auto settled = states.local().settle(statements);
     co_await states.invoke_on_all([seconds, settled](admin_state& state) {
-        state.apply_reasons(settled.reasons, settled.version);
+        // The whole publication: its restoring reasons and devices too.
+        state.apply_reasons(settled);
         state.mark_started(seconds);
     });
 }
@@ -221,6 +252,7 @@ seastar::future<> admin_server::start(
   std::string address,
   std::uint16_t port,
   unsigned shard_count,
+  readiness_restores restores,
   const seastar::abort_source* startup_abort,
   std::uint64_t reservation_bytes) {
     assert_current();
@@ -250,11 +282,14 @@ seastar::future<> admin_server::start(
         impl_->scheduling_group_ = co_await seastar::create_scheduling_group(
           "admin", scheduling_shares);
         check_abort();
-        co_await impl_->shards_.states.start();
+        co_await impl_->shards_.states.start(restores);
         impl_->states_started_ = true;
         check_abort();
         co_await impl_->shards_.states.invoke_on_all(
           [](admin_state& state) { state.register_metrics(); });
+        check_abort();
+        co_await impl_->shards_.states.invoke_on_all(
+          [](admin_state&) { return keep_io_queue_families(); });
         check_abort();
 
         co_await seastar::with_scheduling_group(
@@ -298,6 +333,8 @@ seastar::future<> admin_server::start(
         prometheus_config.snapshot_bounds.emplace();
         prometheus_config.snapshot_bounds->families = metrics_snapshot_families;
         prometheus_config.snapshot_bounds->series = metrics_snapshot_series;
+        prometheus_config.snapshot_bounds->metadata_bytes
+          = metrics_snapshot_metadata_bytes;
         prometheus_config.snapshot_bounds->value_bytes = metrics_snapshot_bytes;
         prometheus_config.max_response_bytes = metrics_response_bytes(
           shard_count);
@@ -357,8 +394,10 @@ seastar::future<> admin_server::start(
 }
 
 void readiness_reporter::operator()(
-  readiness_reason reason, bool held) const noexcept {
-    shards_->states.local().report(reason, held);
+  readiness_reason reason,
+  bool held,
+  readiness_devices devices) const noexcept {
+    shards_->states.local().report(reason, held, devices);
 }
 
 readiness_reporter admin_server::reporter() {

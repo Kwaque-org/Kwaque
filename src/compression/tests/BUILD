@@ -11,7 +11,7 @@ kwaque_cc_seastar_gtest(
     deps = [
         "//src/base",
         "//src/base:error",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/bytes:fragmented_buffer",
         "//src/bytes:fragmented_buffer_parser",
         "//src/codec:cooperative",
@@ -100,6 +100,7 @@ kwaque_cc_seastar_gtest(
         "//src/codec:integer",
         "//src/codec:limits",
         "//src/compression",
+        "//src/runtime/testing:control_progress",
     ],
 )
 
@@ -143,7 +144,7 @@ kwaque_cc_library(
     deps = [
         "//src/base",
         "//src/base:error",
-        "//src/bytes:allocation_test_profile",
+        "//src/bytes:allocation_profile",
         "//src/bytes:fragmented_buffer",
         "//src/bytes:fragmented_buffer_builder",
         "//src/codec:cooperative",

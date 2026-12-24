@@ -91,7 +91,7 @@ seastar::future<> active_feed(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -443,7 +443,7 @@ seastar::future<> sealed_index(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -716,7 +716,7 @@ seastar::future<> empty_extent(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(writer->create_new(work)));
@@ -877,7 +877,7 @@ seal_segment(
         described,
         segments::logical_origin(),
         resources,
-        config));
+        store_contract::zeros_lent(config, resources)));
     runtime::first_failure failed;
     try {
         take(co_await drive.lifecycle(output.writer->create_new(work)));

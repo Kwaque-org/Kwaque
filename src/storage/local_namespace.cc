@@ -6,6 +6,8 @@ struct spelling final {
     local_entry_kind kind{local_entry_kind::unknown};
     local_walk_position child;
     bool directory{false};
+    // Admitted whatever it is (local_root_entry::broker_entry).
+    bool any_kind{false};
     std::optional<model::wal_incarnation_id> wal;
     std::uint64_t sequence{0};
 };
@@ -24,14 +26,24 @@ spelling classify_spelling(
     };
     switch (parent.node) {
     case local_namespace_node::root:
-        if (name == "store.meta")
+        switch (local_root_entry_of(spec, name)) {
+        case local_root_entry::identity:
             result.kind = local_entry_kind::store;
-        else if (name == "shards")
+            break;
+        case local_root_entry::shards:
             directory(local_namespace_node::shards);
-        else if (
-          (spec.allow_pid_file && name == "kwaque.pid")
-          || (spec.mount_marker && name == spec.mount_marker->value()))
+            break;
+        case local_root_entry::broker_entry:
+            result.any_kind = true;
+            [[fallthrough]];
+        case local_root_entry::broker_file:
             result.kind = local_entry_kind::broker_file;
+            break;
+        // A temporary is known by its target's name (classify_local_entry()).
+        case local_root_entry::identity_temporary:
+        case local_root_entry::none:
+            break;
+        }
         break;
     case local_namespace_node::shards:
         if (
@@ -180,7 +192,7 @@ runtime::result<local_classified_entry> classify_local_entry(
         result.kind = local_entry_kind::temporary;
     }
     std::optional<local_walk_position> descend;
-    if (spelling.kind != local_entry_kind::unknown) {
+    if (spelling.kind != local_entry_kind::unknown && !spelling.any_kind) {
         result.unexpected_kind
           = entry.kind
             != (spelling.directory ? runtime::file_kind::directory : runtime::file_kind::regular);

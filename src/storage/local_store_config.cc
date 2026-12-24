@@ -1,8 +1,83 @@
 #include "src/storage/local_store_config.h"
 
+#include "src/base/error.h"
 #include "src/base/units.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <optional>
+#include <string_view>
+
 namespace kwaque::storage {
+local_root_entry local_root_entry_of(std::string_view name) noexcept {
+    if (name == "store.meta") return local_root_entry::identity;
+    if (name.starts_with("store.meta.tmp-"))
+        return local_root_entry::identity_temporary;
+    if (name == "shards") return local_root_entry::shards;
+    if (name == local_pid_file_name || name == local_deployment_probe_name)
+        return local_root_entry::broker_file;
+    if (name == local_lost_and_found_name)
+        return local_root_entry::broker_entry;
+    return local_root_entry::none;
+}
+local_root_entry local_root_entry_of(
+  const local_device_spec& spec, std::string_view name) noexcept {
+    if (
+      const auto known = local_root_entry_of(name);
+      known != local_root_entry::none)
+        return known;
+    if (spec.mount_marker && name == spec.mount_marker->value())
+        return local_root_entry::broker_file;
+    const bool named = std::any_of(
+      spec.broker_entries.begin(),
+      spec.broker_entries.end(),
+      [name](const runtime::file_name& entry) {
+          return entry.value() == name;
+      });
+    return named ? local_root_entry::broker_entry : local_root_entry::none;
+}
+std::optional<recovery_store_verdict>
+recovery_failure_verdict(errc code) noexcept {
+    switch (code) {
+    case errc::unsupported_format:
+        return recovery_store_verdict::unsupported;
+    case errc::malformed_data:
+    case errc::corrupt_data:
+    case errc::wrong_context:
+    case errc::truncated_data:
+    case errc::is_a_directory:
+    case errc::not_a_directory:
+        return recovery_store_verdict::corrupt;
+    case errc::not_found:
+        return recovery_store_verdict::lost;
+    case errc::io_failure:
+    case errc::unavailable:
+    case errc::permission_denied:
+    case errc::timed_out:
+    case errc::fault_injected:
+        return recovery_store_verdict::unavailable;
+    default:
+        return std::nullopt;
+    }
+}
+
+recovery_store_verdict
+recovery_state_verdict(local_store_state state) noexcept {
+    switch (state) {
+    case local_store_state::existing:
+        return recovery_store_verdict::ready;
+    case local_store_state::pristine:
+        return recovery_store_verdict::lost;
+    case local_store_state::incomplete:
+        return recovery_store_verdict::incomplete;
+    case local_store_state::unsupported:
+        return recovery_store_verdict::unsupported;
+    case local_store_state::corrupt:
+        return recovery_store_verdict::corrupt;
+    }
+    return recovery_store_verdict::corrupt;
+}
+
 runtime::result<void>
 validate_local_device_spec(const local_device_spec& spec) {
     if (auto path = validate_local_path(spec.root); !path) return path;
@@ -13,9 +88,26 @@ validate_local_device_spec(const local_device_spec& spec) {
     if (spec.identity.layout_version!=1
         || (spec.identity.role!=local_device_role::data && spec.identity.role!=local_device_role::wal_control && spec.identity.role!=local_device_role::all))
         return runtime::failure(detail::path_error(errc::unsupported_format));
-    if (spec.mount_marker && (spec.mount_marker->value()=="store.meta" || spec.mount_marker->value()=="shards"
-        || spec.mount_marker->value()=="kwaque.pid" || spec.mount_marker->value().starts_with("store.meta.tmp-")))
+    // A name the root gives the store or the broker cannot also be the
+    // marker or another broker entry.
+    const auto reserved = [](std::string_view name) {
+        return local_root_entry_of(name) != local_root_entry::none;
+    };
+    if (spec.mount_marker && reserved(spec.mount_marker->value()))
         return runtime::failure(detail::path_error(errc::invalid_argument));
+    if (spec.broker_entries.size() > maximum_broker_entries)
+        return runtime::failure(detail::path_error(errc::invalid_argument));
+    for (std::size_t i = 0; i < spec.broker_entries.size(); ++i) {
+        const auto& name = spec.broker_entries[i].value();
+        if (
+          reserved(name)
+          || (spec.mount_marker && name == spec.mount_marker->value()))
+            return runtime::failure(detail::path_error(errc::invalid_argument));
+        for (std::size_t j = 0; j < i; ++j)
+            if (spec.broker_entries[j].value() == name)
+                return runtime::failure(
+                  detail::path_error(errc::invalid_argument));
+    }
     const auto paths = local_paths::make(spec.root).value();
     for (const auto& selected :
          {paths.store(), paths.control(spec.identity.shard_count - 1)}) {
@@ -50,15 +142,11 @@ validate_local_device_set(std::span<const local_device_spec> specs) {
             return runtime::failure(detail::path_error(errc::wrong_context));
         controls += spec.controls() ? 1U : 0U;
         for (std::size_t j = 0; j < i; ++j) {
-            const auto nested = [](const std::string& a, const std::string& b) {
-                return a == "/"
-                       || (b.starts_with(a) && (b.size() == a.size() || b[a.size()] == '/'));
-            };
             if (
               spec.owner.device() == specs[j].owner.device()
               || spec.directory == specs[j].directory
-              || nested(spec.root.value(), specs[j].root.value())
-              || nested(specs[j].root.value(), spec.root.value()))
+              || runtime::path_covers(spec.root.value(), specs[j].root.value())
+              || runtime::path_covers(specs[j].root.value(), spec.root.value()))
                 return runtime::failure(
                   detail::path_error(errc::wrong_context));
         }

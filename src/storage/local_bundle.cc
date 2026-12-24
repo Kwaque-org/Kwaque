@@ -44,8 +44,7 @@ seastar::future<runtime::result<local_bundle>> local_bundle::make(
         co_return runtime::failure(valid.error());
     if (bytes.size() != reference.bytes() || bytes.fragment_count() > 1024)
         co_return runtime::failure(detail::path_error(errc::wrong_context));
-    const auto additional = byte_count{
-      limits.operation_bytes.value() + limits.execution_bytes.value() + 32_KiB};
+    const auto additional = local_owner_open_bytes(limits);
     auto held = [&]() -> runtime::result<workload_reservation> {
         if (!prepared) return budget.try_reserve_buffer(bytes, additional);
         if (!budget.owns(*prepared) || !prepared->exclusive())

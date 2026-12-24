@@ -1,6 +1,6 @@
 #pragma once
 
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/tests/envelope_decode_test_support.h"
 #include "src/protocol/control_codec.h"
@@ -17,7 +17,7 @@
 #include <utility>
 
 namespace kwaque::protocol::testing::control_fixture {
-using bytes::testing::charge;
+using bytes::charge;
 using codec::testing::envelope_fixture::fragmented;
 using codec::testing::envelope_fixture::split_at;
 inline constexpr codec::field_context context{

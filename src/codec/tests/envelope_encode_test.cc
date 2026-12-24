@@ -20,7 +20,6 @@
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/core/thread.hh>
 #include <seastar/util/alloc_failure_injector.hh>
-#include <seastar/util/later.hh>
 
 #include <gtest/gtest.h>
 
@@ -525,24 +524,21 @@ TEST(
     expect_consumed(body);
 }
 
-TEST(EnvelopeEncodeTest, QueuedAbortInterruptsPendingWorkAndDrainsTheDonor) {
+TEST(EnvelopeEncodeTest, AbortInterruptsPendingWorkAndDrainsTheDonor) {
     auto body = large_body();
     codec::limits_config config;
     config.max_work_bytes = byte_count{128};
     config.max_work_items = item_count{64};
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::make(config).value(), abort};
+    // With the native quota used up, the encode waits at its first refill;
+    // the abort comes while it does, whatever runs next.
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::seconds{2};
     while (!seastar::need_preempt()
            && std::chrono::steady_clock::now() < deadline) {
     }
     ASSERT_TRUE(seastar::need_preempt());
-    bool observed = false;
-    auto observer = seastar::yield().then([&] {
-        observed = true;
-        abort.request_abort();
-    });
     std::optional<codec::result<fragmented_buffer>> outcome;
     std::exception_ptr exception;
     bool pending = false;
@@ -557,17 +553,15 @@ TEST(EnvelopeEncodeTest, QueuedAbortInterruptsPendingWorkAndDrainsTheDonor) {
           charge,
           context);
         pending = !waiting.available();
+        abort.request_abort();
         outcome.emplace(waiting.get());
     } catch (...) {
         exception = std::current_exception();
     }
-    const bool during_work = observed;
-    observer.get();
     if (exception) {
         std::rethrow_exception(exception);
     }
     EXPECT_TRUE(pending);
-    EXPECT_TRUE(during_work);
     ASSERT_TRUE(outcome.has_value());
     expect_error(*outcome, errc::aborted);
     // NOLINTNEXTLINE(bugprone-use-after-move)

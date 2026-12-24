@@ -9,6 +9,7 @@ kwaque_cc_library(
     name = "identity_mint",
     hdrs = ["identity_mint.h"],
     visibility = [
+        "//src/broker:__pkg__",
         "//src/metadata:__pkg__",
         "//src/metadata/tests:__pkg__",
         "//src/model/tests:__pkg__",
@@ -51,6 +52,7 @@ kwaque_cc_library(
     name = "identity",
     hdrs = ["identity.h"],
     visibility = [
+        "//src/broker:__pkg__",
         "//src/metadata:__pkg__",
         "//src/metadata/tests:__pkg__",
         "//src/model/tests:__pkg__",

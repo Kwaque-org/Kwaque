@@ -1,5 +1,6 @@
 #pragma once
 
+#include "src/base/error.h"
 #include "src/base/units.h"
 #include "src/storage/local_metadata.h"
 #include "src/storage/local_paths.h"
@@ -8,6 +9,8 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
+#include <vector>
 
 namespace kwaque::storage {
 // As many as the runtime has I/O queues: a device beyond them would share an
@@ -15,6 +18,10 @@ namespace kwaque::storage {
 inline constexpr std::size_t maximum_local_devices = 8;
 // Configuration admission, not a change to the u32 wire representation.
 inline constexpr std::uint32_t maximum_local_shards = 65536;
+inline constexpr std::size_t maximum_broker_entries = 8;
+// Made by mkfs at a file system's root, so at a device mounted at its root:
+// admitted at every root, whatever it is, and never entered.
+inline constexpr std::string_view local_lost_and_found_name{"lost+found"};
 struct local_directory_identity final {
     std::uint64_t device, inode;
     bool operator==(const local_directory_identity&) const = default;
@@ -25,8 +32,15 @@ struct local_device_spec final {
     local_store_identity identity;
     // Supplied by the host owner, never read from store.meta or generic stat.
     local_directory_identity directory;
-    bool allow_pid_file{true};
+    // The least a new segment there may align to, as the device reported when
+    // it was probed (device_segment_alignment()).
+    storage_alignment segment_alignment;
     std::optional<runtime::file_name> mount_marker;
+    // The broker's own files and directories at the root, beside the PID
+    // file and the marker: never storage entries and never descended, so a
+    // root holding only them is pristine. Named by the broker, at most
+    // maximum_broker_entries.
+    std::vector<runtime::file_name> broker_entries;
     [[nodiscard]] bool controls() const noexcept {
         return identity.role != local_device_role::data;
     }
@@ -42,6 +56,28 @@ struct local_device_spec final {
     }
     bool operator==(const local_device_spec&) const = default;
 };
+// What a name at a device's root is to the store: the one rule of what a root
+// may hold, for whoever reads a root and for whoever names something there.
+enum class local_root_entry : std::uint8_t {
+    // Nothing the store or the broker knows.
+    none,
+    // The store's own: its identity, a temporary of it and the shards.
+    identity,
+    identity_temporary,
+    shards,
+    // The broker's, beside the store: a regular file.
+    broker_file,
+    // The same, whatever it is, and never entered.
+    broker_entry,
+};
+// What `name` is at every root.
+[[nodiscard]] local_root_entry
+local_root_entry_of(std::string_view name) noexcept;
+// And at the root of `spec`, whose marker and broker entries are its own to
+// name.
+[[nodiscard]] local_root_entry local_root_entry_of(
+  const local_device_spec& spec, std::string_view name) noexcept;
+
 [[nodiscard]] runtime::result<void>
 validate_local_device_spec(const local_device_spec&);
 [[nodiscard]] runtime::result<void>
@@ -70,11 +106,13 @@ enum class local_store_intent : std::uint8_t {
 };
 struct local_store_open_options final {
     local_store_intent intent{local_store_intent::must_exist};
-    // Explicitly false only for a store known not to have activated its WAL.
-    bool require_wal_head{true};
     // With add_devices: the data devices this start adds, by identity,
     // borrowed for the call.
     std::span<const device_store_id> added{};
+    // Whether the temporaries of interrupted publications on existing
+    // devices are removed once the intent is accepted. False for a check
+    // that must write nothing.
+    bool remove_temporaries{true};
 };
 struct local_store_io_limits final {
     bytes::allocation_charge_fn charge{nullptr};
@@ -82,6 +120,7 @@ struct local_store_io_limits final {
     byte_count metadata_bytes{64_KiB};
     // Excluded from codec budgets; caller-qualified native/control/frame cost.
     byte_count execution_bytes{64_KiB};
+    bool operator==(const local_store_io_limits&) const noexcept = default;
     [[nodiscard]] runtime::result<void> validate() const noexcept;
 };
 enum class local_store_state : std::uint8_t {
@@ -91,19 +130,49 @@ enum class local_store_state : std::uint8_t {
     unsupported,
     corrupt
 };
+// What restart concludes about one device, or the configured set, before any
+// mutation. Ordered by severity; the set takes its most severe device.
+enum class recovery_store_verdict : std::uint8_t {
+    // An existing store this configuration owns.
+    ready,
+    // A read or ownership check failed: never absent, empty or torn.
+    unavailable,
+    incomplete,
+    // Nothing where a store must exist: a lost disk never looks empty.
+    lost,
+    // A newer or unknown format: its bytes stay as they are.
+    unsupported,
+    // Metadata fails integrity or names another store or device.
+    corrupt,
+};
+// The verdict a failed read of authoritative metadata establishes, or nothing
+// for a failure of the operation itself (budget, abort, a bad argument).
+[[nodiscard]] std::optional<recovery_store_verdict>
+  recovery_failure_verdict(errc) noexcept;
+[[nodiscard]] recovery_store_verdict
+  recovery_state_verdict(local_store_state) noexcept;
+
 struct local_store_report final {
     local_store_state state{local_store_state::pristine};
     bool identity_present{false};
     bool bootstrap_compatible{false};
     bool has_payload{false};
-    bool all_heads_present{true};
     std::uint32_t controls{0};
+    // Shards whose control record names no WAL head: a start fills their
+    // WAL whole. And what the WAL files, spares and control reserves found
+    // for them already hold, which that fill does not need again.
+    std::uint32_t headless_controls{0};
+    byte_count headless_held{};
     // Segment directories holding a creation prefix but no publication: no
     // append can have reached them. Retained; never a store-wide gap.
     std::uint32_t interrupted_creations{0};
     // Segment directories under their deleting name: removals a crash or a
     // stop left; never a store-wide gap.
     std::uint32_t deleting_segments{0};
+    // Why it is unsupported or corrupt; and the file or directory that was
+    // being read, or, for an incomplete one, the first found missing or whose
+    // own entries are.
     std::optional<runtime::operation_error> reason;
+    std::optional<runtime::file_path> place;
 };
 } // namespace kwaque::storage

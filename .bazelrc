@@ -10,6 +10,12 @@ common:ci --lockfile_mode=error
 build --features=external_include_paths
 build --host_features=external_include_paths
 
+# The committed development configuration names one admin endpoint,
+# 127.0.0.1:7825. A test that runs it as committed takes this resource, so
+# Bazel starts its runs one at a time, repeated runs included, rather than each
+# run spending its own timeout waiting for the address.
+build --local_resources=committed_admin_endpoint=1
+
 # Protobuf's own sources call APIs that protobuf and the resolved abseil
 # deprecate (absl::disjunction, pointer-taking mutex locks, the weak field
 # option). Those warnings are not ours to fix and bury the rest of the build

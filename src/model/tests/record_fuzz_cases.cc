@@ -1,7 +1,8 @@
 #include "src/model/tests/record_fuzz_cases.h"
 
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
+#include "src/codec/crc32c.h"
 #include "src/codec/xxh3.h"
 #include "src/model/batch_codec.h"
 #include "src/model/batch_rewrite.h"
@@ -19,7 +20,9 @@
 #include <exception>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -33,7 +36,7 @@ constexpr codec::field_context coordinates{.origin = 1024};
 void require(bool condition) {
     if (!condition) __builtin_trap();
 }
-using kwaque::bytes::testing::charge;
+using kwaque::bytes::charge;
 codec::decode_budget memory() {
     return {byte_count{32_MiB}, byte_count{1_MiB}, charge};
 }
@@ -455,6 +458,51 @@ void exercise_batch(
             require(
               actual->fingerprint_verification
               == (oracle.original == oracle.retained ? batch_fingerprint_verification::recomputed : batch_fingerprint_verification::carried));
+            // The read-back check gives the full decode's fixed facts, and
+            // any one bit flipped in the envelope is refused, though the
+            // container around it was summed over the flipped bytes; one in its
+            // body is refused as corrupt data by the body CRC, wherever it
+            // lies.
+            const auto read_back = [&](std::string_view wire) {
+                auto bytes = parser(wire, layout, 0);
+                seastar::abort_source quiet;
+                codec::cooperative_work checking{
+                  codec::limits::defaults(), quiet};
+                auto reserved = codec::reserve_decode_input(
+                  bytes, checking.policy(), memory(), coordinates);
+                require(reserved.has_value());
+                codec::crc32c whole;
+                whole.extend(std::span{wire.data(), wire.size()});
+                auto checked = check_assigned_batch(
+                                 bytes,
+                                 byte_count{wire.size()},
+                                 expected(wrong),
+                                 {0, {whole.value()}, {}},
+                                 *reserved,
+                                 checking,
+                                 coordinates)
+                                 .get();
+                checking.drain(checking.byte_quantum(), checking.item_quantum())
+                  .get();
+                return checked;
+            };
+            const auto envelope = raw.substr(0, oracle.used);
+            const auto checked = read_back(envelope);
+            require(
+              checked.has_value() && checked->context == actual->value.context()
+              && checked->fingerprint == actual->value.fingerprint()
+              && checked->header_count == actual->value.header_count());
+            std::string flipped{envelope};
+            const auto bit = (std::size_t{flags} * 2654435761U
+                              + std::size_t{layout} * 40503U + oracle.used)
+                             % (flipped.size() * 8U);
+            flipped[bit / 8U] = static_cast<char>(
+              static_cast<unsigned char>(flipped[bit / 8U])
+              ^ (1U << (bit % 8U)));
+            const auto refused = read_back(flipped);
+            require(!refused.has_value());
+            if (bit / 8U >= little(envelope, 10, 2))
+                require(refused.error().code() == errc::corrupt_data);
         }
         seastar::abort_source fresh;
         codec::cooperative_work next{codec::limits::defaults(), fresh};

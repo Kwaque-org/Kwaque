@@ -1,7 +1,9 @@
 #include "src/admin/admin_limits.h"
+#include "src/admin/admin_server_test_support.h"
 #include "src/base/units.h"
 #include "src/broker/application_internal.h"
 #include "src/broker/application_test_support.h"
+#include "src/broker/reactor_headroom.h"
 #include "src/config/bootstrap_config.h"
 #include "src/resource/resource_config.h"
 #include "src/resource/resource_manager.h"
@@ -49,22 +51,25 @@
 
 namespace kwaque::broker::test_types {
 
-struct headroom_test_port final {
-    std::uint16_t value;
+// The admin listener's leased IPv4 loopback address, in network order, and
+// its port.
+struct headroom_test_endpoint final {
+    std::uint32_t address;
+    std::uint16_t port;
 };
 
 } // namespace kwaque::broker::test_types
 
 template<>
 struct kwaque::runtime::enable_cross_shard_value<
-  kwaque::broker::test_types::headroom_test_port> : std::true_type {};
+  kwaque::broker::test_types::headroom_test_endpoint> : std::true_type {};
 
 namespace {
 using kwaque::literals::operator""_KiB;
 using kwaque::literals::operator""_MiB;
 
-using kwaque::broker::test_types::headroom_test_port;
-static_assert(kwaque::runtime::cross_shard_value<headroom_test_port>);
+using kwaque::broker::test_types::headroom_test_endpoint;
+static_assert(kwaque::runtime::cross_shard_value<headroom_test_endpoint>);
 
 #ifndef SEASTAR_DEFAULT_ALLOCATOR
 constexpr auto progress_timeout = std::chrono::seconds{3};
@@ -84,7 +89,7 @@ public:
         }
     }
 
-    seastar::future<> connect(std::uint16_t port) {
+    seastar::future<> connect(headroom_test_endpoint endpoint) {
         descriptor_ = ::socket(
           AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (descriptor_ == -1) {
@@ -92,8 +97,8 @@ public:
         }
         const sockaddr_in address{
           .sin_family = AF_INET,
-          .sin_port = htons(port),
-          .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)},
+          .sin_port = htons(endpoint.port),
+          .sin_addr = {.s_addr = endpoint.address},
           .sin_zero = {}};
         if (
           ::connect(
@@ -209,32 +214,6 @@ private:
     int descriptor_{-1};
 };
 
-std::uint16_t reserve_loopback_port() {
-    const int descriptor = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (descriptor == -1) {
-        throw std::system_error(errno, std::generic_category());
-    }
-    sockaddr_in address{
-      .sin_family = AF_INET,
-      .sin_port = 0,
-      .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)},
-      .sin_zero = {}};
-    socklen_t length = sizeof(address);
-    const auto bound = ::bind(
-      descriptor, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
-    const auto inspected = bound == 0 ? ::getsockname(
-                                          descriptor,
-                                          reinterpret_cast<sockaddr*>(&address),
-                                          &length)
-                                      : -1;
-    const auto error = errno;
-    static_cast<void>(::close(descriptor));
-    if (inspected == -1) {
-        throw std::system_error(error, std::generic_category());
-    }
-    return ntohs(address.sin_port);
-}
-
 std::uint64_t connection_count() {
     const auto& metrics = seastar::metrics::impl::get_value_map();
     const auto family = metrics.find("httpd_connections_current");
@@ -261,8 +240,7 @@ struct resident_payload final {
 
 seastar::future<> saturate_broker(
   kwaque::runtime::production::environment& environment,
-  headroom_test_port endpoint) {
-    const auto port = endpoint.value;
+  headroom_test_endpoint endpoint) {
     auto& manager = environment.resource_manager();
     const auto before = seastar::memory::stats();
     std::uint64_t peak_allocated = before.allocated_memory();
@@ -276,13 +254,17 @@ seastar::future<> saturate_broker(
       kwaque::resource::workload_class_count>
       handles;
     std::deque<resident_payload> payloads;
-    std::uint64_t charged = 0;
+    // What the classes' budgets are, and what this fills of them: all that the
+    // broker's storage has not reserved.
+    std::uint64_t budgets = 0, charged = 0;
     for (const auto classification : kwaque::resource::all_workload_classes) {
         auto& workload
           = handles[kwaque::resource::workload_index(classification)];
         workload.emplace(manager.acquire_workload(classification));
-        auto remaining = workload->hard_budget().value();
-        while (remaining != 0) {
+        budgets += workload->hard_budget().value();
+        // Storage returns and reserves some of it meanwhile.
+        while (const auto remaining
+               = manager.memory_available(classification).value()) {
             const auto amount = std::min<std::uint64_t>(remaining, 64_KiB);
             auto units = co_await seastar::get_units(
               workload->memory_admission(), amount);
@@ -290,16 +272,16 @@ seastar::future<> saturate_broker(
             std::memset(bytes.get_write(), 0x5a, bytes.size());
             payloads.push_back(
               resident_payload{std::move(units), std::move(bytes)});
-            remaining -= amount;
             charged += amount;
             co_await seastar::maybe_yield();
         }
-        BOOST_CHECK_EQUAL(manager.memory_available(classification).value(), 0U);
     }
-    const auto reserve
-      = kwaque::resource::resource_config::default_reactor_headroom().value()
-        + kwaque::admin::admin_reservation_bytes;
-    BOOST_CHECK_EQUAL(charged + reserve, before.total_memory());
+    const auto reserve = kwaque::broker::reactor_headroom(
+                           kwaque::byte_count{before.total_memory()})
+                           .value()
+                         + kwaque::admin::admin_reservation_bytes;
+    BOOST_CHECK_EQUAL(budgets + reserve, before.total_memory());
+    BOOST_CHECK_LT(charged, budgets);
 
     std::exception_ptr failure;
     seastar::shared_promise<> release_task;
@@ -333,11 +315,11 @@ seastar::future<> saturate_broker(
               "GET /v1/health/live HTTP/1.1\r\nHost: localhost\r\nX-Padding: "};
             std::copy(prefix.begin(), prefix.end(), header.begin());
             for (std::size_t index = 0; index + 1 < clients.size(); ++index) {
-                co_await clients[index].connect(port);
+                co_await clients[index].connect(endpoint);
                 co_await clients[index].send(
                   std::string_view{header.data(), header.size()});
             }
-            co_await clients.back().connect(port);
+            co_await clients.back().connect(endpoint);
             co_await wait_for_connections(clients.size());
             sample();
             co_await clients.back().send(
@@ -369,6 +351,8 @@ seastar::future<> saturate_broker(
         co_await wait_for_connections(0);
     }
     BOOST_CHECK_GE(peak_allocated, charged);
+    // What storage allocated of its own reservations is counted as uncharged
+    // too, and still fits.
     BOOST_CHECK_LE(peak_allocated - charged, reserve);
     BOOST_CHECK_EQUAL(
       seastar::memory::stats().failed_allocations(),
@@ -380,8 +364,8 @@ seastar::future<> saturate_broker(
       "native broker headroom: before="
       << before.allocated_memory() << " peak=" << peak_allocated
       << " charged=" << charged << " uncharged=" << peak_allocated - charged
-      << " combined_reserve=" << reserve
-      << " scrape_collections=" << collections);
+      << " storage_reserved=" << budgets - charged << " combined_reserve="
+      << reserve << " scrape_collections=" << collections);
     if (failure) {
         std::rethrow_exception(failure);
     }
@@ -390,7 +374,11 @@ seastar::future<> saturate_broker(
 
 } // namespace
 
-SEASTAR_TEST_CASE(broker_headroom_covers_live_foundation_payload_and_admin) {
+// A broker with a storage device, every byte its classes have left filled, runs
+// its tasks and serves a full scrape beside its storage's owners, its sampler
+// and its probes, and allocates no more than its classes, its headroom and its
+// admin reservation.
+SEASTAR_TEST_CASE(broker_headroom_covers_live_storage_payload_and_admin) {
 #if defined(SEASTAR_DEFAULT_ALLOCATOR)
     BOOST_TEST_MESSAGE(
       "native broker headroom measurement unavailable with system allocator");
@@ -402,12 +390,40 @@ SEASTAR_TEST_CASE(broker_headroom_covers_live_foundation_payload_and_admin) {
       std::filesystem::temp_directory_path() / "kwaque-broker-headroom-XXXXXX");
     kwaque::config::bootstrap_config configuration;
     configuration.data_directory = temporary.get_path() / "data";
-    configuration.admin_port = reserve_loopback_port();
+    // A start opens a data directory an initialization or the operator made.
+    std::filesystem::create_directories(configuration.data_directory);
+    const auto leased = kwaque::admin::detail::lease_loopback_endpoint();
+    configuration.admin_address = leased.address;
+    configuration.admin_port = leased.port;
+    in_addr address{};
+    BOOST_REQUIRE_EQUAL(
+      ::inet_pton(AF_INET, leased.address.c_str(), &address), 1);
     configuration.developer_mode = true;
-    configuration.diagnostic_memory_per_shard_bytes = 192_MiB;
+    configuration.diagnostic_memory_per_shard_bytes = 256_MiB;
+    configuration.storage.devices = {
+      {.path = configuration.data_directory,
+       .role = kwaque::config::device_role::all}};
+    using kwaque::broker::detail::application_test_access;
+    {
+        kwaque::broker::detail::application_state initialize;
+        application_test_access::configure(initialize, configuration);
+        application_test_access::select_mode(
+          initialize, kwaque::broker::detail::operator_mode{});
+        initialize.construct_services(false);
+        std::exception_ptr refused;
+        try {
+            co_await initialize.start_services();
+        } catch (...) {
+            refused = std::current_exception();
+        }
+        co_await initialize.shutdown();
+        if (refused) {
+            co_await temporary.remove();
+            std::rethrow_exception(refused);
+        }
+    }
     kwaque::broker::detail::application_state application;
-    kwaque::broker::detail::application_test_access::configure(
-      application, configuration);
+    application_test_access::configure(application, configuration);
     application.construct_services(false);
     std::exception_ptr failure;
     try {
@@ -416,7 +432,8 @@ SEASTAR_TEST_CASE(broker_headroom_covers_live_foundation_payload_and_admin) {
           on_environments(
             application,
             &saturate_broker,
-            headroom_test_port{configuration.admin_port});
+            headroom_test_endpoint{
+              .address = address.s_addr, .port = configuration.admin_port});
     } catch (...) {
         failure = std::current_exception();
     }
@@ -424,8 +441,10 @@ SEASTAR_TEST_CASE(broker_headroom_covers_live_foundation_payload_and_admin) {
     BOOST_CHECK(
       kwaque::broker::detail::application_test_access::services_released(
         application));
+    // The store was opened: its lock file stays for the next start, released.
     BOOST_CHECK(
-      !std::filesystem::exists(configuration.data_directory / "kwaque.pid"));
+      kwaque::broker::detail::released_lock_file(
+        configuration.data_directory / "kwaque.pid"));
     const auto& metrics = seastar::metrics::impl::get_value_map();
     for (const auto name : {
            "broker_process_readiness",

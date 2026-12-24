@@ -6,13 +6,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 // Allocation failure swept through the owners a shard's engine runs, one step
 // of a history at a time, one failure a round. A life in which an allocation
@@ -81,14 +83,7 @@ void sweep(
           round(history, step, window);
           EXPECT_LE(window.failures(), 1U);
       });
-    std::printf(
-      "%.*s: %llu allocation points, %llu rounds, %llu with a failure\n",
-      static_cast<int>(name.size()),
-      name.data(),
-      static_cast<unsigned long long>(swept.points),
-      static_cast<unsigned long long>(swept.rounds),
-      static_cast<unsigned long long>(swept.failed));
-    std::fflush(stdout);
+    runtime::testing::print_sweep(name, swept);
     EXPECT_GT(swept.points, 0U);
     EXPECT_GT(swept.failed, 0U);
     EXPECT_EQ(swept.leaks, 0U);
@@ -216,4 +211,71 @@ TEST(EngineAllocationTest, AStartAfterACrash) {
       "a start after a crash",
       history,
       {history_step::kind::start, 1, first(history, history_op::crash) + 1});
+}
+
+// A sampled sweep fails one point in each stride of its window, at a
+// position its offset spreads across the stride: two offsets fail different
+// points of one window, offset 0 the stride's first, successive offsets
+// positions far apart, one offset the same points again, and a sweep of every
+// point is the same at any offset.
+TEST(EngineAllocationTest, SampledPointsMoveWithTheOffset) {
+    using runtime::testing::sampled_allocation_points;
+    constexpr std::uint64_t points = 453'592;
+    constexpr std::uint64_t sample = 128;
+    const auto first = sampled_allocation_points(points, sample, 0);
+    ASSERT_EQ(first.size(), sample);
+    for (std::uint64_t i = 0; i != sample; ++i)
+        EXPECT_EQ(first[i], i * points / sample);
+    for (const auto offset : {std::uint64_t{1}, points / sample - 1}) {
+        const auto moved = sampled_allocation_points(points, sample, offset);
+        ASSERT_EQ(moved.size(), sample);
+        for (std::uint64_t i = 0; i != sample; ++i) {
+            EXPECT_NE(moved[i], first[i]);
+            // Each stays within its own stride.
+            EXPECT_GE(moved[i], i * points / sample);
+            EXPECT_LT(moved[i], (i + 1) * points / sample);
+        }
+    }
+    const auto a = sampled_allocation_points(points, sample, 17);
+    const auto b = sampled_allocation_points(points, sample, 18);
+    for (std::uint64_t i = 0; i != sample; ++i)
+        for (std::uint64_t j = 0; j != sample; ++j)
+            EXPECT_NE(a[i], b[j]);
+    // Successive offsets, one a night, spread across the stride rather than
+    // step through it: the first 16 fail positions at least a 64th of the
+    // stride apart.
+    constexpr auto stride = points / sample;
+    std::vector<std::uint64_t> positions;
+    for (std::uint64_t offset = 0; offset != 16; ++offset)
+        positions.push_back(
+          sampled_allocation_points(points, sample, offset).front());
+    for (std::size_t i = 0; i != positions.size(); ++i)
+        for (std::size_t j = i + 1; j != positions.size(); ++j)
+            EXPECT_GE(
+              std::max(positions[i], positions[j])
+                - std::min(positions[i], positions[j]),
+              stride / 64)
+              << "offsets " << i << " and " << j << " fail positions "
+              << positions[i] << " and " << positions[j];
+    // A run replays by setting its offset: the same offset, the same points.
+    EXPECT_EQ(
+      sampled_allocation_points(
+        points, sample, runtime::testing::parse_sweep_offset("4242")),
+      sampled_allocation_points(points, sample, 4242));
+    // Every point, whatever the offset.
+    EXPECT_EQ(
+      sampled_allocation_points(1000, 0, 7),
+      sampled_allocation_points(1000, 0, 0));
+    EXPECT_EQ(sampled_allocation_points(1000, 0, 7).size(), 1000U);
+    EXPECT_EQ(sampled_allocation_points(10, 64, 3).size(), 10U);
+    // A run with the offset set takes it; an unset one is 0; one that is not
+    // a count is refused. The case never writes the environment, whose value
+    // the sweeps after it in this binary take.
+    EXPECT_EQ(runtime::testing::parse_sweep_offset("4242"), 4242U);
+    EXPECT_EQ(runtime::testing::parse_sweep_offset(nullptr), 0U);
+    for (const char* refused : {"42x", "", "-1", "18446744073709551616"})
+        EXPECT_THROW(
+          static_cast<void>(runtime::testing::parse_sweep_offset(refused)),
+          std::invalid_argument)
+          << refused;
 }

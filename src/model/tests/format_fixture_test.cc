@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/tests/envelope_decode_test_support.h"
 #include "src/codec/tests/format_fixture.h"
 #include "src/codec/tests/format_test_support.h"
@@ -43,7 +43,7 @@ auto reserve(
     return codec::reserve_decode_input(
              input,
              work.policy(),
-             {byte_count{32_MiB}, byte_count{1_MiB}, bytes::testing::charge})
+             {byte_count{32_MiB}, byte_count{1_MiB}, bytes::charge})
       .value();
 }
 
@@ -83,7 +83,7 @@ TEST(ModelFormatFixtureTest, RawRecordsPreserveNullableAndOrderedHeaderFields) {
                              decoded->value,
                              work,
                              decoded->remaining.operation_remaining,
-                             bytes::testing::charge)
+                             bytes::charge)
                              .get();
             ASSERT_TRUE(encoded.has_value());
             EXPECT_TRUE(encoded->content_equals(wire));
@@ -206,7 +206,7 @@ TEST(
                              decoded->value,
                              work,
                              decoded->remaining.operation_remaining,
-                             bytes::testing::charge)
+                             bytes::charge)
                              .get();
             ASSERT_TRUE(encoded.has_value());
             EXPECT_TRUE(

@@ -72,6 +72,19 @@ int application::run(int argc, char** argv) {
       boost::program_options::value<std::string>()->default_value(
         "conf/kwaque.yaml"),
       "Path to the Kwaque bootstrap configuration file");
+    // Operator commands, each run instead of a broker under its locks.
+    app.add_options()(
+      "initialize-store",
+      boost::program_options::bool_switch(),
+      "Initialize the configured store, or finish an interrupted "
+      "initialization, then exit")(
+      "cluster-id",
+      boost::program_options::value<std::string>(),
+      "With --initialize-store: the cluster the new store joins (a UUID)")(
+      "add-device",
+      boost::program_options::value<std::string>(),
+      "With --initialize-store: the configured data device to add to a "
+      "complete store");
 
     return app.run(argc, argv, [this, &app] {
         return seastar::async([this, &app] {

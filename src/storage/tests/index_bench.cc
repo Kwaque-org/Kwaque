@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/tests/allocation_observer.h"
 #include "src/resource/resource_manager.h"
 #include "src/resource/resource_registry.h"
@@ -58,7 +58,7 @@
 
 namespace kwaque::storage::testing::index_bench_support {
 namespace {
-using bytes::testing::charge;
+using bytes::charge;
 using local_storage_bench_support::file_kind;
 using local_storage_bench_support::file_system;
 using local_storage_bench_support::io_sample;
@@ -138,19 +138,10 @@ settings read_settings() {
     return out;
 }
 
-// The largest aligned read window this allocator profile serves within one
-// contiguous allocation.
-byte_count admissible_window() {
-    auto window = maximum_contiguous_allocation_bytes;
-    while (charge(byte_count{window}).value()
-           > maximum_contiguous_allocation_bytes)
-        window -= 4_KiB;
-    return byte_count{window};
-}
 segment_scan_limits scan_limits() {
     segment_scan_limits limits;
     limits.metadata = store_contract::limits();
-    limits.reader.window_bytes = admissible_window();
+    limits.reader.window_bytes = store_contract::chargeable_window();
     return limits;
 }
 
@@ -248,7 +239,7 @@ private:
            .bytes = byte_count{share},
            .handles = static_cast<std::uint32_t>(
              32 + segment_creation_handles
-             + segment_writer_handles(segments::configuration()))},
+             + segment_writer_handles(segments::whole_bound()))},
           charge};
         // Each index held in memory takes one admission.
         auto deriving = manager.acquire_workload(
@@ -359,7 +350,7 @@ seastar::future<sealed> write_segment(
       .descriptor = describe(plan.ordinal, plan.maximum_data_bytes),
       .stride = plan.stride};
     out.ordinal = plan.ordinal;
-    auto config = segments::configuration();
+    auto config = segments::whole_bound();
     config.retry_object = local_object_sequence::make(
                             1000 + 2 * std::uint64_t{plan.ordinal})
                             .value();
@@ -385,7 +376,7 @@ seastar::future<sealed> write_segment(
         out.descriptor,
         segment_origin,
         env.writing,
-        config));
+        store_contract::zeros_lent(config, env.writing)));
     constexpr std::uint32_t window = 8;
     std::array<std::optional<segment_submission>, window> pending;
     runtime::first_failure failed;
@@ -1069,7 +1060,7 @@ open_resident(const environment& env, const runtime::file_path& path) {
     std::optional<resident_index> out;
     try {
         resident_index_decoder decoder{env.indexing};
-        const auto window = admissible_window().value();
+        const auto window = store_contract::chargeable_window().value();
         const auto size = take(co_await file.size());
         for (std::uint64_t at = 0; at < size;) {
             const auto read = take(
@@ -2945,7 +2936,7 @@ tail_case(environment env, feeding how, bool scanned, bool copied = false) {
     std::optional<seastar::future<>> scanned_by;
     const auto descriptor = describe(0, byte_count{1_GiB});
     const sparse_index_stride stride{};
-    auto config = segments::configuration();
+    auto config = segments::whole_bound();
     config.retry_object = local_object_sequence::make(1000).value();
     config.policy = work.policy();
     config.admission.working_bytes = byte_count{1_MiB};
@@ -2982,7 +2973,7 @@ tail_case(environment env, feeding how, bool scanned, bool copied = false) {
             descriptor,
             segment_origin,
             env.writing,
-            config));
+            store_contract::zeros_lent(config, env.writing)));
         take(
           co_await seastar::with_scheduling_group(
             env.writing.scheduling_group(),

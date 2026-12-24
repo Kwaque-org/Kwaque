@@ -146,7 +146,10 @@ calibrate(std::uint32_t segments, layout where = layout::shared) {
           budget,
           drive,
           timer,
-          {.outstanding = 1, .segments = segments, .on = on},
+          {.outstanding = 1,
+           .segments = segments,
+           .on = on,
+           .zeros_ahead = false},
           [&](auto&, auto& writer, auto&, auto&, auto&) -> seastar::future<> {
               const auto target = [&](const runtime::file_path& file) {
                   return flushed(files, file);

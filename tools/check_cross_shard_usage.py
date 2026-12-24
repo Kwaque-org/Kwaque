@@ -70,6 +70,19 @@ ALLOWED_RULE_COUNTS = {
     "src/broker/application_start.cc": {"direct cross-shard submission": 1},
     "src/broker/crash_recorder.cc": {"direct cross-shard fan-out": 2},
     "src/broker/crash_recorder_probe.cc": {"direct cross-shard fan-out": 1},
+    # The probe makes each shard's allocation window and installs its
+    # injector's callback there before a round, opens and closes shard 1's at
+    # the step's checkpoints, and reads each shard's after the round.
+    "src/broker/application_allocation_probe.cc": {
+        "direct cross-shard fan-out": 1,
+        "direct cross-shard submission": 3,
+    },
+    # Two shards end the process at once through the storage fatal action.
+    "src/broker/fatal_action_probe.cc": {"direct cross-shard fan-out": 1},
+    # The probe hands shard 1's engine a report through its entry for its
+    # owners' failures, fails a device in a shard's device table, and reads
+    # each shard's device table and shard 1's descriptor clock on that shard.
+    "src/broker/storage_stage_probe.cc": {"direct cross-shard submission": 4},
 }
 
 

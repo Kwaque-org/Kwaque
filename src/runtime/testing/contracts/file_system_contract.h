@@ -312,6 +312,83 @@ run_write_zeroes_contract(Backend& files, file_path root, Driver drive) {
     co_return *outcome;
 }
 
+// The descriptor clock, over the four calls that open something: the first
+// refused for want of descriptors sets it, a later refusal keeps it, and what
+// opens next clears it, whatever it then fails with, since a descriptor was
+// there. An open refused for its name opened nothing. `refused(call)` makes
+// `call` with no descriptor to be had.
+template<file_system_backend Backend, typename Driver, typename Refused>
+seastar::future<> run_descriptor_clock_contract(
+  Backend& files, file_path root, Driver drive, Refused refused) {
+    using namespace file_system_contract_detail;
+    const auto under = [&root](std::string_view name) {
+        return take(file_path::make(root.value() + "/" + std::string{name}));
+    };
+    constexpr file_open_options create{
+      .access = file_access::read_write, .create = true};
+    const auto short_of = [](const auto& answer) {
+        return !answer
+               && file_detail(answer.error())
+                    == file_failure_detail::descriptor_limit;
+    };
+    take(co_await drive(files.create_directories(root)));
+
+    require(!files.descriptor_short_since(), "the clock was set at first");
+    const auto opening = co_await drive(
+      refused([&] { return files.open(under("a"), create); }));
+    const auto since = files.descriptor_short_since();
+    require(short_of(opening) && since, "a refused open did not set the clock");
+    const auto again = co_await drive(
+      refused([&] { return files.open(under("a"), create); }));
+    require(
+      short_of(again) && files.descriptor_short_since() == since,
+      "a later refusal moved the clock");
+    for (const auto* name : {"a", "b"}) {
+        auto opened = take(co_await drive(files.open(under(name), create)));
+        take(co_await drive(opened.close()));
+        require(!files.descriptor_short_since(), "an open kept the clock");
+    }
+
+    const auto listing = co_await drive(
+      refused([&] { return files.list(root, {}); }));
+    require(
+      short_of(listing) && files.descriptor_short_since(),
+      "a refused listing did not set the clock");
+    const auto absent = co_await drive(files.list(under("absent"), {}));
+    require(
+      !absent && absent.error().code() == errc::not_found
+        && files.descriptor_short_since(),
+      "a directory that is not there cleared the clock");
+    const auto bounded = co_await drive(
+      files.list(root, {.maximum_entries = item_count{1}}));
+    require(
+      !bounded && bounded.error().code() == errc::resource_exhausted
+        && !files.descriptor_short_since(),
+      "a listing that opened its directory kept the clock");
+
+    const auto syncing = co_await drive(
+      refused([&] { return files.sync_directory(root); }));
+    require(
+      short_of(syncing) && files.descriptor_short_since(),
+      "a refused directory sync did not set the clock");
+    take(co_await drive(files.sync_directory(root)));
+    require(!files.descriptor_short_since(), "a directory sync kept the clock");
+
+    const auto walking = co_await drive(
+      refused([&] { return files.open_directory(root); }));
+    require(
+      short_of(walking) && files.descriptor_short_since(),
+      "a refused cursor did not set the clock");
+    auto cursor = take(co_await drive(files.open_directory(root)));
+    const bool kept = files.descriptor_short_since().has_value();
+    take(co_await drive(cursor.close()));
+    require(!kept, "a cursor kept the clock");
+
+    for (const auto* name : {"a", "b"})
+        take(co_await drive(files.remove_file(under(name))));
+    take(co_await drive(files.remove_directory(root)));
+}
+
 } // namespace kwaque::runtime::testing
 
 #endif // KWAQUE_SRC_RUNTIME_TESTING_CONTRACTS_FILE_SYSTEM_CONTRACT_H_

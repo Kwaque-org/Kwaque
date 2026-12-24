@@ -1,5 +1,7 @@
 #include "src/storage/recovery_plan.h"
 
+#include "src/storage/wal_scan.h"
+
 #include <algorithm>
 #include <type_traits>
 
@@ -8,23 +10,29 @@ namespace {
 using detail::path_error;
 } // namespace
 
+runtime::result<byte_count>
+recovery_planner::tables(const workload_budget& budget, std::size_t targets) {
+    return chunked_tables_charge(
+      budget,
+      {{targets, sizeof(recovery_segment_plan)},
+       {targets, sizeof(observed)},
+       {targets, sizeof(std::uint32_t)}});
+}
+
+runtime::result<workload_charge>
+recovery_planner::charge(const workload_budget& budget, std::size_t targets) {
+    const auto total = tables(budget, targets);
+    if (!total) return runtime::failure(total.error());
+    return reservation_units(budget, *total);
+}
+
 runtime::result<recovery_planner> recovery_planner::make(
   table_view<recovery_target> targets, workload_budget& budget) {
     if (auto valid = detail::validate_recovery_targets(targets); !valid)
         return runtime::failure(valid.error());
-    byte_count total;
-    for (const auto element :
-         {sizeof(recovery_segment_plan),
-          sizeof(observed),
-          sizeof(std::uint32_t)}) {
-        auto charged = chunked_allocation_charge(
-          budget, targets.size(), element);
-        if (!charged) return runtime::failure(charged.error());
-        auto next = total.checked_add(*charged);
-        if (!next) return runtime::failure(path_error(errc::out_of_range));
-        total = *next;
-    }
-    auto held = budget.try_reserve(total);
+    const auto total = tables(budget, targets.size());
+    if (!total) return runtime::failure(total.error());
+    auto held = budget.try_reserve(*total);
     if (!held) return runtime::failure(held.error());
     seastar::chunked_vector<recovery_segment_plan> segments;
     seastar::chunked_vector<observed> reports;
@@ -81,8 +89,12 @@ runtime::result<void> recovery_planner::observe(const recovery_item& item) {
           } else if constexpr (std::is_same_v<T, recovery_region_report>) {
               if (!value.wal) return {};
               const auto classification = value.matched->classification;
-              if (classification == recovery_classification::corruption)
-                  wal_corrupt_ = true;
+              if (
+                classification == recovery_classification::corruption
+                && !wal_.damaged_file) {
+                  wal_.damaged_file = value.wal;
+                  wal_.damage = value.begin;
+              }
               if (
                 classification == recovery_classification::slack
                 && value.evidence[static_cast<std::size_t>(
@@ -107,19 +119,23 @@ plan_recovery_segment(const recovery_segment_report& report) {
     plan.suffix = report.suffix;
     plan.discarded = report.discarded;
     plan.stop = report.stop;
-    plan.first_damage = report.first_damage;
     plan.uncertified_tail = report.scanned
                             && report.stop != segment_scan_stop::end
                             && report.verdict != segment_scan_verdict::corrupt;
-    const auto stop = [&plan](recovery_plan_reason reason) {
+    const auto stop = [&plan](
+                        recovery_plan_reason reason,
+                        std::optional<runtime::file_position> at) {
         plan.action = recovery_plan_action::stop;
         plan.reason = reason;
+        plan.at = at;
         return plan;
     };
     if (report.verdict == segment_scan_verdict::corrupt)
-        return stop(recovery_plan_reason::corruption);
-    if (report.conflicts != 0) return stop(recovery_plan_reason::conflict);
-    if (report.misplaced != 0) return stop(recovery_plan_reason::misplaced);
+        return stop(recovery_plan_reason::corruption, report.content_end);
+    if (report.conflicts != 0)
+        return stop(recovery_plan_reason::conflict, report.first_conflict);
+    if (report.misplaced != 0)
+        return stop(recovery_plan_reason::misplaced, report.first_misplaced);
     if (report.state == local_object_state::sealed) {
         plan.action = recovery_plan_action::retain;
         return plan;
@@ -168,9 +184,13 @@ recovery_planner::finish(const recovery_merge_result& merged) {
     for (const auto& seen : reports_)
         if (!seen.report)
             return runtime::failure(path_error(errc::invalid_argument));
-    auto wal = detail::plan_recovery_wal(merged.wal, wal_corrupt_);
+    // A file the scan found corrupt was delivered as a region of it first.
+    auto wal = detail::plan_recovery_wal(
+      merged.wal, wal_.damaged_file.has_value());
     wal.unresolved = wal_.unresolved;
     wal.nonzero_slack = wal_.nonzero_slack;
+    wal.damaged_file = wal_.damaged_file;
+    wal.damage = wal_.damage;
     bool ready = wal.action != recovery_plan_action::stop;
     for (std::size_t i = 0; i < segments_.size(); ++i) {
         auto plan = detail::plan_recovery_segment(*reports_[i].report);

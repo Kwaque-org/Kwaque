@@ -127,6 +127,16 @@ void exercise_storage_case(std::span<const std::uint8_t> script) {
                        | (std::size_t{control[5]} << 8U);
     const bool raw = (flags & 1U) != 0;
     std::string wire = fixture.wire;
+    // Where a WAL PREPARE's or a block's child lies in the object, past the
+    // container's header and fixed fields, and where its body begins.
+    const std::size_t child_offset = kind == storage_case::wal ? outer + 168U
+                                     : kind == storage_case::block
+                                       ? outer + 144U
+                                       : 0U;
+    const std::size_t child_body = child_offset + inner;
+    const std::size_t child_end = child_offset + fixture.child.size();
+    const bool has_child = kind == storage_case::wal
+                           || kind == storage_case::block;
     if (raw) {
         wire.clear();
         if (!script.empty())
@@ -217,6 +227,14 @@ void exercise_storage_case(std::span<const std::uint8_t> script) {
             require(observed.error.has_value());
             if (mutation == 4 || mutation == 5)
                 require(observed.error->code() == errc::wrong_context);
+        } else if (
+          has_child && index % wire.size() >= child_body
+          && index % wire.size() < child_end) {
+            // A byte of the child's body changed under the container's
+            // rewritten checksums: the child's own checksum refuses it.
+            require(
+              observed.error.has_value()
+              && observed.error->code() == errc::corrupt_data);
         }
     }
 }

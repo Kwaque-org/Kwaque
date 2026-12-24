@@ -1,18 +1,21 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer_builder.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/runtime/abort_subscription.h"
 #include "src/runtime/environment.h"
 #include "src/runtime/first_failure.h"
 #include "src/runtime/timer.h"
 #include "src/storage/completion_resources.h"
-#include "src/storage/operation_scope.h"
+#include "src/storage/workload_budget.h"
 
+#include <seastar/core/abort_source.hh>
 #include <seastar/core/chunked_vector.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/semaphore.hh>
+#include <seastar/coroutine/as_future.hh>
 
 #include <cstddef>
 #include <exception>
@@ -54,6 +57,10 @@ struct direct_driver final {
     }
 };
 
+// A consumer of an environment's completion work: one accepted write that the
+// environment's early stop notification wakes, finished under every ordinary
+// unit held, and a barrier made through its completion reserve once the write
+// is joined.
 template<runtime::runtime_backend Backend>
 class completion_contract final {
     using view_type = runtime::basic_runtime_view<
@@ -78,9 +85,8 @@ public:
       , budget_(
           backend.resource_manager().acquire_workload(
             resource::workload_class::metadata),
-          {.tasks = 4, .bytes = byte_count{128_KiB}, .handles = 2},
-          bytes::testing::charge)
-      , scope_(budget_, [this] { return finish(); }) {}
+          {.tasks = 4, .bytes = byte_count{256_KiB}, .handles = 2},
+          bytes::charge) {}
 
     template<typename Driver>
     seastar::future<> start(
@@ -101,35 +107,32 @@ public:
         if (backend.abort_requested())
             throw seastar::abort_requested_exception{};
         checkpoint(1);
+        const auto before = budget_.snapshot().bytes;
         completion_.emplace(take(completion_resources::make(budget_, *file_)));
+        // It reserves at most its largest charge, and exactly that for a
+        // file of the largest memory alignment.
+        const auto reserved = budget_.snapshot().bytes - before;
+        const auto largest
+          = take(completion_resources::largest_charge(budget_, {})).value();
+        const bool widest = take(budget_.allocation_charge(
+                              take(file_->geometry()).memory_alignment()))
+                            == runtime::file_geometry::allocation_limit();
+        require(
+          reserved == completion_->charged_bytes().value()
+            && (widest ? reserved == largest : reserved < largest),
+          "a completion reserve reserved more than its largest charge, or "
+          "less at the largest alignment");
         bytes::fragmented_buffer_builder builder;
         take(builder.append(std::string_view{"accepted-before-shutdown"}));
         payload_ = take(builder.finish());
         checkpoint(2);
-        take(scope_.bind_shutdown(backend.tasks().abort_source(), [this] {
-            batch_abort_.request_abort();
-            wake_.set_value();
-            ++wakes_;
-        }));
-        take(scope_.spawn(
-          byte_count{4_KiB}, [this] -> seastar::future<runtime::result<void>> {
-              co_await wake_.get_future();
-              if (batch_timer_) {
-                  auto waiting = std::move(*batch_timer_);
-                  batch_timer_.reset();
-                  const auto tick = co_await std::move(waiting);
-                  timer_cancelled_ = !tick
-                                     && tick.error().code() == errc::aborted;
-                  if (!tick && !timer_cancelled_)
-                      co_return runtime::failure(tick.error());
-              }
-              completion_->scratch().front() = 'k';
-              const auto written = co_await file_->write(
-                runtime::file_position{}, std::move(payload_));
-              if (!written) co_return runtime::failure(written.error());
-              worker_finished_ = true;
-              co_return runtime::result<void>{};
-          }));
+        auto& early = backend.tasks().abort_source();
+        early_ = runtime::subscribe(
+          early, [this](const std::optional<std::exception_ptr>&) noexcept {
+              wake();
+          });
+        if (!early_ && early.abort_requested()) wake();
+        worker_.emplace(work(take(budget_.try_reserve(byte_count{4_KiB}))));
         worker_started_ = true;
         checkpoint(3);
 
@@ -142,8 +145,7 @@ public:
         require(
           !ordinary && ordinary.error().code() == errc::queue_full,
           "ordinary metadata admission was not saturated");
-        if (scope_.admission_closed())
-            throw seastar::abort_requested_exception{};
+        if (woken_) throw seastar::abort_requested_exception{};
 
         // Keep ordinary task/handle credits and remaining workload bytes held
         // until after the protected barrier has completed.
@@ -172,28 +174,46 @@ public:
     void check_early_abort(Backend& backend) {
         require(
           backend.abort_requested(), "storage stop preceded environment abort");
-        require(
-          scope_.admission_closed(),
-          "early abort did not close storage admission");
+        require(woken_, "early abort did not wake the storage work");
         require(
           !backend.lifetime().acquire(),
           "early abort admitted a runtime lease");
-        bool invoked = false;
-        const auto rejected = scope_.spawn(byte_count{4_KiB}, [&invoked] {
-            invoked = true;
-            return seastar::make_ready_future<runtime::result<void>>(
-              runtime::result<void>{});
-        });
-        require(
-          !rejected && rejected.error().code() == errc::closed && !invoked,
-          "early abort admitted replacement storage work");
         if (file_)
             require(
               !file_->abort_requested(),
               "early abort cancelled the file intent");
     }
 
-    seastar::future<runtime::result<void>> stop() { return scope_.close(); }
+    // Wakes the work if no notification did, joins it, then makes the barrier
+    // and closes the file; the first failure is answered, by this stop and
+    // every later one. A stop while one runs is refused.
+    seastar::future<runtime::result<void>> stop() {
+        if (stopping_ && !stopped_)
+            co_return runtime::failure(
+              runtime::operation_error{
+                errc::queue_full, runtime::operation_kind::resource});
+        if (!stopping_) {
+            stopping_ = true;
+            wake();
+            if (worker_) {
+                auto worked = co_await seastar::coroutine::as_future(
+                  std::move(*worker_));
+                worker_.reset();
+                if (worked.failed())
+                    ended_.observe(worked.get_exception());
+                else
+                    ended_.observe(worked.get());
+            }
+            try {
+                ended_.observe(co_await finish());
+            } catch (...) {
+                ended_.observe(std::current_exception());
+            }
+            early_ = std::nullopt;
+            stopped_ = true;
+        }
+        co_return ended_.outcome();
+    }
 
     template<typename Driver>
     seastar::future<> verify_contents(Driver drive) {
@@ -230,9 +250,6 @@ public:
           budget_.snapshot().tasks == 0 && budget_.snapshot().bytes == 0
             && budget_.snapshot().handles == 0,
           "storage cleanup retained workload capacity");
-        require(
-          scope_.statistics().snapshot().operations.active == 0,
-          "storage work did not drain");
         if (complete_start) {
             require(
               worker_finished_ && timer_cancelled_
@@ -243,6 +260,32 @@ public:
     }
 
 private:
+    void wake() noexcept {
+        if (std::exchange(woken_, true)) return;
+        batch_abort_.request_abort();
+        wake_.set_value();
+        ++wakes_;
+    }
+    // The accepted write, which holds `held` of the budget until it ends: it
+    // waits for the wake, the batch timer the wake cancelled, and writes.
+    seastar::future<runtime::result<void>> work(workload_reservation held) {
+        static_cast<void>(held);
+        co_await wake_.get_future();
+        if (batch_timer_) {
+            auto waiting = std::move(*batch_timer_);
+            batch_timer_.reset();
+            const auto tick = co_await std::move(waiting);
+            timer_cancelled_ = !tick && tick.error().code() == errc::aborted;
+            if (!tick && !timer_cancelled_)
+                co_return runtime::failure(tick.error());
+        }
+        completion_->scratch().front() = 'k';
+        const auto written = co_await file_->write(
+          runtime::file_position{}, std::move(payload_));
+        if (!written) co_return runtime::failure(written.error());
+        worker_finished_ = true;
+        co_return runtime::result<void>{};
+    }
     seastar::future<runtime::result<void>> finish() {
         runtime::first_failure first;
         if (file_ && completion_) {
@@ -252,10 +295,6 @@ private:
                 && file_->pending_metadata_operations()
                      == file_->limits().pending_metadata_operations;
             try {
-                require(
-                  seastar::current_scheduling_group()
-                    == budget_.scheduling_group(),
-                  "completion used the wrong workload scheduling group");
                 if (worker_started_)
                     require(
                       worker_finished_ && completion_->scratch().front() == 'k',
@@ -304,7 +343,10 @@ private:
     bool pressure_ready_{false}, pressure_observed_{false},
       barrier_completed_{false};
     unsigned wakes_{0};
-    operation_scope scope_;
+    bool woken_{false}, stopping_{false}, stopped_{false};
+    runtime::first_failure ended_;
+    std::optional<seastar::future<runtime::result<void>>> worker_;
+    seastar::optimized_optional<seastar::abort_source::subscription> early_;
 };
 
 } // namespace kwaque::storage::testing

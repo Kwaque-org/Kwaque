@@ -649,202 +649,97 @@ struct wal_reader final {
       codec::field_context context,
       codec::input_boundary,
       codec::decode_budget memory,
-      codec::cooperative_work& work) {
-        fragmented_buffer child_bytes_owner;
-        std::optional<codec::result<encoded_assigned_batch>> child;
-        std::optional<model::file_byte_span> extent;
-        std::optional<wal_prepare_stamps> stamps;
-        std::optional<codec::error> failed;
-        std::exception_ptr exception;
+      codec::cooperative_work& work,
+      codec::verified_body_sum sum) {
         const auto anchor = at(errc::success, context);
-        try {
-            do {
-                prepare_fixed fixed{};
-                if (
-                  auto read = co_await detail::read_fixed(
-                    input, fixed, work, context);
-                  !read) {
-                    failed = read.error();
-                    break;
-                }
-                if (
-                  auto ready = co_await work.admit(
-                    byte_count{512}, item_count{32}, anchor);
-                  !ready) {
-                    failed = ready.error();
-                    break;
-                }
-                if (auto ready = work.poll(anchor); !ready) {
-                    failed = ready.error();
-                    break;
-                }
-                if (resolve) {
-                    const auto claims = read_claims(fixed, context);
-                    if (!claims) {
-                        failed = claims.error();
-                        break;
-                    }
-                    // Routing claims are used only once the PREPARE's size
-                    // and layout hold where it lies.
-                    if (
-                      auto shape = occupied(
-                        fixed,
-                        input,
-                        context,
-                        claims->alignment,
-                        claims->wal_position,
-                        work.policy());
-                      !shape) {
-                        failed = shape.error();
-                        break;
-                    }
-                    auto resolved = co_await (*resolve)(*claims);
-                    if (!resolved) {
-                        failed = resolved.error();
-                        break;
-                    }
-                    if (
-                      auto valid = check_expectation(*resolved, context);
-                      !valid) {
-                        failed = valid.error();
-                        break;
-                    }
-                    selected.emplace(std::move(*resolved));
-                    if (auto ready = work.poll(anchor); !ready) {
-                        failed = ready.error();
-                        break;
-                    }
-                }
-                const wal_prepare_expectation& expected = *selected;
-                if (
-                  auto valid = check_fixed(fixed, expected, context); !valid) {
-                    failed = valid.error();
-                    break;
-                }
-                auto stamped = read_stamps(fixed, expected, context);
-                if (!stamped) {
-                    failed = stamped.error();
-                    break;
-                }
-                stamps = *stamped;
-                const byte_count child_bytes{load<160, std::uint32_t>(fixed)};
-                const auto position = occupied(
-                  fixed,
-                  input,
-                  context,
-                  expected.wal.alignment(),
-                  expected.wal.position(),
-                  work.policy());
-                if (!position) {
-                    failed = position.error();
-                    break;
-                }
-                extent = *position;
-                if (auto ready = co_await work.checkpoint(anchor); !ready) {
-                    failed = ready.error();
-                    break;
-                }
-                if (auto ready = work.poll(anchor); !ready) {
-                    failed = ready.error();
-                    break;
-                }
-                auto alias_context = context;
-                alias_context.field = static_cast<std::uint16_t>(
-                  wal_field::assigned_batch);
-                const auto remaining = codec::detail::admit_envelope_child(
-                  input,
-                  child_bytes,
-                  child_bytes,
-                  memory,
-                  work.policy(),
-                  alias_context);
-                if (!remaining) {
-                    failed = remaining.error();
-                    break;
-                }
-                auto shared = input.read_buffer(child_bytes);
-                if (!shared) {
-                    failed = codec::detail::allocation_cost_error(
-                      shared.error(),
-                      context,
-                      context.origin + wal_prepare_fixed_bytes.value());
-                    break;
-                }
-                child_bytes_owner = std::move(*shared);
-                const codec::field_context child_context{
-                  context.origin + wal_prepare_fixed_bytes.value(),
-                  static_cast<std::uint16_t>(
-                    codec::format_family::assigned_batch),
-                  static_cast<std::uint16_t>(wal_field::assigned_batch)};
-                child.emplace(
-                  co_await validate_encoded_assigned_batch(
-                    std::move(child_bytes_owner),
-                    expected.batch,
-                    *remaining,
-                    work,
-                    child_context));
-                if (!child->has_value()) {
-                    failed = child->error();
-                    break;
-                }
-                if (auto ready = work.poll(anchor); !ready) {
-                    failed = ready.error();
-                    break;
-                }
-                if (
-                  auto valid = check_child(
-                    (*child)->info(), expected, context, false);
-                  !valid) {
-                    failed = valid.error();
-                    break;
-                }
-                if (
-                  load<136, std::int64_t>(fixed)
-                  != (*child)->info().max_record_time.unix_nanoseconds()) {
-                    failed = at(
-                      errc::malformed_data,
-                      context,
-                      wal_field::max_record_time,
-                      136);
-                    break;
-                }
-                auto padding_context = context;
-                padding_context.field = static_cast<std::uint16_t>(
-                  wal_field::padding);
-                // occupied() checked the field against the layout.
-                if (
-                  auto padding = co_await detail::read_padding(
-                    input,
-                    byte_count{load<164, std::uint32_t>(fixed)},
-                    work,
-                    padding_context);
-                  !padding) {
-                    failed = padding.error();
-                    break;
-                }
-            } while (false);
-        } catch (...) {
-            exception = std::current_exception();
+        prepare_fixed fixed{};
+        if (
+          auto read = co_await detail::read_fixed(input, fixed, work, context);
+          !read)
+            co_return codec::failure(read.error());
+        if (
+          auto ready = co_await work.admit(
+            byte_count{1_KiB}, item_count{64}, anchor);
+          !ready)
+            co_return codec::failure(ready.error());
+        if (auto ready = work.poll(anchor); !ready)
+            co_return codec::failure(ready.error());
+        if (resolve) {
+            const auto claims = read_claims(fixed, context);
+            if (!claims) co_return codec::failure(claims.error());
+            // Routing claims are used only once the PREPARE's size and layout
+            // hold where it lies.
+            if (
+              auto shape = occupied(
+                fixed,
+                input,
+                context,
+                claims->alignment,
+                claims->wal_position,
+                work.policy());
+              !shape)
+                co_return codec::failure(shape.error());
+            auto resolved = co_await (*resolve)(*claims);
+            if (!resolved) co_return codec::failure(resolved.error());
+            if (auto valid = check_expectation(*resolved, context); !valid)
+                co_return codec::failure(valid.error());
+            selected.emplace(std::move(*resolved));
+            if (auto ready = work.poll(anchor); !ready)
+                co_return codec::failure(ready.error());
         }
-        co_await work.drain_inline(work.byte_quantum(), work.item_quantum());
-        child_bytes_owner = fragmented_buffer{};
-        if (!failed && !exception) {
-            if (auto ready = work.poll(anchor); !ready) failed = ready.error();
-        }
-        if (failed || exception) {
+        const wal_prepare_expectation& expected = *selected;
+        if (auto valid = check_fixed(fixed, expected, context); !valid)
+            co_return codec::failure(valid.error());
+        const auto stamps = read_stamps(fixed, expected, context);
+        if (!stamps) co_return codec::failure(stamps.error());
+        const auto extent = occupied(
+          fixed,
+          input,
+          context,
+          expected.wal.alignment(),
+          expected.wal.position(),
+          work.policy());
+        if (!extent) co_return codec::failure(extent.error());
+        // occupied() checked both against the envelope and the layout. The
+        // padding comes first: the batch's check rests on its being zeros.
+        const byte_count child_bytes{load<160, std::uint32_t>(fixed)};
+        const byte_count padding{load<164, std::uint32_t>(fixed)};
+        auto padding_context = context;
+        padding_context.field = static_cast<std::uint16_t>(wal_field::padding);
+        if (
+          auto zeros = co_await detail::check_padding_after(
+            input, child_bytes, padding, work, padding_context);
+          !zeros)
+            co_return codec::failure(zeros.error());
+        codec::crc32c before;
+        before.extend(fixed);
+        auto child = co_await check_read_back_batch(
+          input,
+          child_bytes,
+          expected.batch,
+          runtime::wall_time{load<136, std::int64_t>(fixed)},
+          {before.value(), sum, padding},
+          memory,
+          work,
+          {context.origin,
+           static_cast<std::uint16_t>(codec::format_family::assigned_batch),
+           static_cast<std::uint16_t>(wal_field::assigned_batch)});
+        if (!child) co_return codec::failure(child.error());
+        auto checked = check_child(child->info(), expected, context, false);
+        if (checked) checked = work.poll(anchor);
+        if (!checked) {
             co_await work.drain_inline(
               work.byte_quantum(), work.item_quantum());
-            child.reset();
-            if (exception) std::rethrow_exception(exception);
-            co_return codec::failure(*failed);
+            co_return codec::failure(checked.error());
         }
+        const auto passed = input.skip(padding);
         KWAQUE_INVARIANT(
-          invariant_id{"KQ-WAL-DECODE-OUTCOME"},
-          child && child->has_value() && extent && stamps,
-          "WAL decoding completed without its child or extent");
+          invariant_id{"KQ-WAL-DECODE-PADDING"},
+          passed.has_value(),
+          "checked WAL padding could not be skipped");
         // Prospective until the envelope decoder releases its body alias and
         // commits. Only the returned child's descriptors remain additional.
-        const auto cost = (*child)->bytes().allocation_cost(original.charge);
+        const auto cost = child->bytes().allocation_cost(original.charge);
         KWAQUE_INVARIANT(
           invariant_id{"KQ-WAL-RETAINED"},
           cost.has_value(),
@@ -860,15 +755,9 @@ struct wal_reader final {
           invariant_id{"KQ-WAL-RETAINED"},
           remaining.has_value(),
           "WAL child exceeds admitted metadata");
-        if (auto ready = work.poll(anchor); !ready) {
-            co_await work.drain_inline(
-              work.byte_quantum(), work.item_quantum());
-            child.reset();
-            co_return codec::failure(ready.error());
-        }
         co_return decoded_wal_prepare{
           detail::wal_codec::make(
-            *selected, *extent, *stamps, std::move(**child)),
+            expected, *extent, *stamps, std::move(*child)),
           *remaining};
     }
 };

@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/envelope.h"
 #include "src/codec/limits.h"
 #include "src/resource/resource_registry.h"
@@ -38,7 +38,7 @@ seastar::future<> with_budget(Func body) {
         workload_budget budget{
           manager.acquire_workload(resource::workload_class::metadata),
           {.tasks = 8, .bytes = byte_count{4_MiB}, .handles = 2},
-          bytes::testing::charge};
+          bytes::charge};
         co_await seastar::futurize_invoke(body, budget);
         BOOST_CHECK_EQUAL(budget.snapshot().bytes, 0U);
     } catch (...) {

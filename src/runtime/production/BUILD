@@ -95,9 +95,11 @@ kwaque_cc_library(
         "//src/storage/tests:__pkg__",
     ],
     deps = [
+        ":clocks",
         "//src/base:invariant",
         "//src/runtime:error",
         "//src/runtime:file",
+        "//src/runtime:file_error",
         "//src/runtime:file_error_internal",
         "//src/runtime:file_flight",
         "//src/runtime:operation_statistics",

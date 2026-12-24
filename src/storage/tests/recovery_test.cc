@@ -1,5 +1,5 @@
 #include "src/base/units.h"
-#include "src/bytes/test_allocation_profile.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/storage/recovery_cases.h"
 #include "src/storage/recovery_decision.h"
 #include "src/storage/recovery_inventory.h"
@@ -484,17 +484,31 @@ TEST(RecoveryPlanTest, DamageStopsAndTailsArePublishedNeverTruncated) {
     const auto planned = [](const recovery_segment_report& report) {
         return detail::plan_recovery_segment(report).value();
     };
+    // Each stop names the place of what it stops for, not another's.
+    const runtime::file_position damaged{20480}, differing{16384},
+      claimed{12288};
     auto corrupt = report_of(active, pin, std::nullopt);
     corrupt.verdict = segment_scan_verdict::corrupt;
     corrupt.stop = segment_scan_stop::corrupt;
+    corrupt.content_end = damaged;
+    corrupt.conflicts = corrupt.misplaced = 1;
+    corrupt.first_conflict = differing;
+    corrupt.first_misplaced = claimed;
     EXPECT_EQ(planned(corrupt).action, stop);
     EXPECT_EQ(planned(corrupt).reason, recovery_plan_reason::corruption);
+    EXPECT_EQ(planned(corrupt).at, damaged);
     auto conflict = report_of(active, pin, 16384);
-    conflict.conflicts = 1;
+    conflict.conflicts = conflict.misplaced = 1;
+    conflict.first_conflict = differing;
+    conflict.first_misplaced = claimed;
     EXPECT_EQ(planned(conflict).reason, recovery_plan_reason::conflict);
+    EXPECT_EQ(planned(conflict).at, differing);
     auto misplaced = report_of(recovering, pin, 12288);
     misplaced.misplaced = 1;
+    misplaced.first_misplaced = claimed;
     EXPECT_EQ(planned(misplaced).reason, recovery_plan_reason::misplaced);
+    EXPECT_EQ(planned(misplaced).at, claimed);
+    EXPECT_FALSE(planned(report_of(active, pin, 16384)).at);
 
     auto tail = report_of(active, pin, 16384);
     tail.verdict = segment_scan_verdict::uncertified_tail;
@@ -798,17 +812,14 @@ TEST(RecoveryInventoryTest, StartRetiresWhatNoLaterStartReads) {
     const std::array durable{carrying(kept_discard)};
     const auto retired =
       [&](const recovery_decision_record& record, const recovery_entry& found) {
-          const std::array entries{found};
           return recovery_decision_retired(
-            record,
-            table_view<recovery_entry>{entries},
-            table_view<local_checkpoint_entry>{durable});
+            record, &found, table_view<local_checkpoint_entry>{durable});
       };
     using state = recovery_entry_state;
     using published = local_object_state;
-    EXPECT_TRUE(retired(
-      decision(5, action::seal_at, sc(0x31)),
-      entry(state::target, published::active)));
+    // Of a segment the catalog does not list.
+    EXPECT_TRUE(recovery_decision_retired(
+      decision(5, action::seal_at, sc(0x31)), nullptr, {}));
     for (const auto& gone : {state::deleting, state::gone}) {
         EXPECT_TRUE(retired(seal, entry(gone, published::deleting)));
         EXPECT_TRUE(retired(reconstruct, entry(gone, published::deleting)));
@@ -869,8 +880,8 @@ TEST(RecoveryPublicationTest, ReadsHonourTheSuppliedVisibleEnd) {
 TEST(RecoveryMergeTest, LimitsBoundWalksAndHeldState) {
     const auto bounded = [] {
         recovery_merge_limits limits;
-        limits.wal.metadata.charge = &bytes::testing::charge;
-        limits.segment.metadata.charge = &bytes::testing::charge;
+        limits.wal.metadata.charge = &bytes::charge;
+        limits.segment.metadata.charge = &bytes::charge;
         return limits;
     };
     EXPECT_TRUE(bounded().validate());

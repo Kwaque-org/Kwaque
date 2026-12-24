@@ -217,7 +217,9 @@ TEST(
           << " field=" << built.error().field()
           << " offset=" << built.error().byte_offset();
         auto child = std::move(*built);
-        const auto facts = child.info();
+        // What a read back gives: the child's facts, its digest carried.
+        auto facts = child.info();
+        facts.verification = model::batch_fingerprint_verification::carried;
         ASSERT_EQ(facts.context.retained_count().value(), 8U);
         for (const bool wal : {false, true}) {
             SCOPED_TRACE(wal ? "WAL" : "segment");

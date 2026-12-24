@@ -2,8 +2,8 @@
 
 #include "src/base/allocation.h"
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer.h"
-#include "src/bytes/test_allocation_profile.h"
 #include "src/codec/tests/allocation_observer.h"
 #include "src/codec/tests/qualification_profile.h"
 
@@ -18,8 +18,8 @@
 #include <utility>
 
 namespace kwaque::codec::testing {
+using bytes::charge;
 using bytes::fragmented_buffer;
-using bytes::testing::charge;
 
 // Leave room for the system profile's 32-byte slack, or each 64-KiB input
 // fragment is charged as 128 KiB.

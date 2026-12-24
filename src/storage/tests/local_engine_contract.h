@@ -1,18 +1,25 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/digest.h"
 #include "src/codec/envelope.h"
 #include "src/codec/limits.h"
+#include "src/resource/resource_config.h"
+#include "src/resource/resource_manager.h"
+#include "src/resource/workload_class.h"
+#include "src/runtime/error.h"
 #include "src/runtime/file_error.h"
 #include "src/runtime/first_failure.h"
 #include "src/runtime/time.h"
+#include "src/runtime/timer.h"
 #include "src/storage/checkpoint.h"
 #include "src/storage/device_placement.h"
 #include "src/storage/fragment_table.h"
 #include "src/storage/local_control.h"
 #include "src/storage/local_engine.h"
+#include "src/storage/local_engine_fitting.h"
 #include "src/storage/local_id_allocator.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/local_publication.h"
@@ -29,22 +36,28 @@
 #include "src/storage/segment_format.h"
 #include "src/storage/segment_lifecycle.h"
 #include "src/storage/segment_scan.h"
+#include "src/storage/tests/engine_budgets.h"
 #include "src/storage/tests/local_append_contract.h"
 #include "src/storage/tests/local_append_test_access.h"
+#include "src/storage/tests/local_engine_configuration.h"
+#include "src/storage/tests/local_engine_test_access.h"
 #include "src/storage/tests/local_installation_contract.h"
 #include "src/storage/tests/local_store_contract.h"
+#include "src/storage/tests/local_store_walks.h"
 #include "src/storage/tests/recovery_contract.h"
 #include "src/storage/tests/recovery_successor_contract.h"
 #include "src/storage/tests/segment_lifecycle_contract.h"
 #include "src/storage/tests/segment_table_test_access.h"
 #include "src/storage/tests/segment_test_support.h"
 #include "src/storage/tests/segment_writer_contract.h"
+#include "src/storage/tests/uniform_shares.h"
 #include "src/storage/tests/wal_writer_contract.h"
 #include "src/storage/workload_budget.h"
 
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/memory.hh>
+#include <seastar/core/semaphore.hh>
 #include <seastar/util/alloc_failure_injector.hh>
 #include <seastar/util/later.hh>
 
@@ -57,37 +70,20 @@
 #include <cstdio>
 #include <deque>
 #include <exception>
+#include <expected>
+#include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
-
-namespace kwaque::storage {
-// What an engine is told when a checkpoint becomes durable, for the cases
-// that measure it.
-class local_engine_test_access final {
-public:
-    template<typename Engine>
-    static void
-    checkpointed(Engine& engine, const checkpoint_mark& told) noexcept {
-        engine.checkpointed(told);
-    }
-    template<typename Engine>
-    static auto* decisions(const Engine& engine) noexcept {
-        return engine.decisions_.get();
-    }
-    template<typename Engine>
-    static auto* wal(const Engine& engine) noexcept {
-        return engine.writer_.get();
-    }
-};
-} // namespace kwaque::storage
 
 namespace kwaque::storage::testing::local_engine_contract {
 using store_contract::require;
@@ -96,44 +92,241 @@ namespace appends = local_append_contract;
 namespace lifecycle = segment_lifecycle_contract;
 namespace segments = segment_writer_contract;
 
-// An engine's limits under the tests' allocation profile, for two writable
-// segments.
-inline local_engine_config configuration() {
-    local_engine_config config{.wal = wal_writer_contract::configuration()};
-    config.commit.outstanding_groups = 2;
-    config.commit.maximum_wait = runtime::monotonic_duration{0};
-    config.checkpoint = {.pins = {}, .metadata = store_contract::limits()};
-    config.table = lifecycle::configuration();
-    config.table.maximum_writable = 2;
-    // The bounds these contracts were written for, every portion placed in
-    // its segment among them.
-    config.append.maximum_segments = 64;
-    config.append.maximum_requests = 64;
-    config.append.segment_placement_bytes = byte_count{0};
-    config.table.maximum_creations = 1;
-    config.cache = {.capacity = byte_count{2_MiB}};
-    config.writer = segments::configuration();
-    config.writer.admission.working_bytes = byte_count{1_MiB};
-    config.metadata = store_contract::limits();
-    config.decisions = {store_contract::limits(), 16};
-    config.merge = recovery_successor_contract::merge_limits();
-    config.id_block = 4;
-    config.reserved_append_handles = 4;
-    return config;
+// An engine and the lease its start holds, as a broker's shard keeps them: the
+// lease is closed to every later reservation once the start returns, so an
+// owner that charged it after the start would be refused. No start may hold
+// more of it than `charge`, what one over the largest catalog holds. `writable`
+// is the writable segments the engine was fitted for.
+template<typename Engine>
+class leased_engine final {
+public:
+    leased_engine() = default;
+    leased_engine(
+      std::unique_ptr<workload_budget> lease,
+      byte_count charge,
+      std::uint32_t writable,
+      std::unique_ptr<Engine> engine)
+      : lease_(std::move(lease))
+      , charge_(charge)
+      , writable_(writable)
+      , engine_(std::move(engine)) {}
+
+    [[nodiscard]] Engine* operator->() const noexcept { return engine_.get(); }
+    [[nodiscard]] Engine& operator*() const noexcept { return *engine_; }
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return engine_ != nullptr;
+    }
+    [[nodiscard]] const workload_budget& lease() const noexcept {
+        return *lease_;
+    }
+    [[nodiscard]] std::uint32_t writable() const noexcept { return writable_; }
+    void reset() noexcept {
+        engine_.reset();
+        lease_.reset();
+    }
+    // The engine's start. One that returns with its lease still charged fails
+    // the case.
+    template<runtime::timer_service Timer, typename Deadlines>
+    [[nodiscard]] seastar::future<engine_start> start(
+      Timer& timer,
+      Deadlines& deadlines,
+      std::span<const recovery_catalog_entry> catalog,
+      typename Engine::sinks told,
+      std::uint64_t cut_floor) {
+        auto began = co_await engine_->start(
+          timer, deadlines, catalog, std::move(told), cut_floor);
+        lease_->close_admission();
+        const auto held = lease_->snapshot();
+        require(
+          held.tasks == 0 && held.bytes == 0 && held.handles == 0,
+          "a start left its lease charged once it returned");
+        require(
+          held.peak_bytes <= charge_.value(),
+          "a start held more of its lease than one over the largest catalog");
+        require(
+          began.state != engine_state::ready || began.place == engine_place{},
+          "a start that ended ready named a place");
+        co_return began;
+    }
+
+private:
+    // Declared first: the engine is destroyed before its lease.
+    std::unique_ptr<workload_budget> lease_;
+    byte_count charge_;
+    std::uint32_t writable_{0};
+    std::unique_ptr<Engine> engine_;
+};
+
+// As many tasks and handles as any budget of these cases asks for.
+inline constexpr std::uint32_t most_units = 65536;
+// `config` as local_engine::make() fits it to `budgets`, with the start's lease
+// sharing `shared` foreground bytes with the owners: the whole class's unless
+// a case gives another.
+template<typename Fitting>
+engine_fitted<local_engine_config> fit_on(
+  const engine_budgets& budgets,
+  const local_engine_config& config,
+  std::optional<byte_count> shared = std::nullopt) {
+    // The lease's tasks and handles are what the start the bytes fit holds.
+    return Fitting::fit_start(
+      budgets.appends,
+      budgets.readers,
+      budgets.metadata,
+      budgets.maintenance,
+      {shared.value_or(budgets.shared), most_units, most_units},
+      config);
 }
-// An engine's limits for the cases that need the WAL to grow: small groups
-// are placed in the WAL, as by default, and reach their segment later.
-inline local_engine_config wal_placed() {
-    auto config = configuration();
-    config.append.segment_placement_bytes = byte_count{256_KiB};
-    return config;
+template<typename Fitting>
+local_engine_config fitted_on(
+  const engine_budgets& budgets,
+  const local_engine_config& config,
+  std::optional<byte_count> shared = std::nullopt) {
+    auto fitted = fit_on<Fitting>(budgets, config, shared);
+    if (!fitted)
+        take(
+          runtime::result<void>{
+            runtime::failure(fit_refusal_error(fitted.error()))});
+    return std::move(*fitted);
 }
+// What the owners hold at the writable segments the first stage of the fitting
+// keeps of `config`: the most any start of it holds of the two budgets.
+template<typename Fitting>
+engine_fitted<typename Fitting::owners_charge> first_stage_charge(
+  const workload_budget& appends,
+  const workload_budget& readers,
+  const local_engine_config& config) {
+    const auto running = Fitting::fit_running(appends, readers, config);
+    if (!running) return std::unexpected(running.error());
+    const auto owners = Fitting::fitted_charge(appends, readers, *running);
+    if (!owners) return std::unexpected(owners.error());
+    return *owners;
+}
+// The lease a broker cuts for `fitted`, fit_on()'s result on the same budgets
+// and bytes, and what a start over its catalog holds of it: those bytes less
+// what the owners hold at its W, and that start's tasks and handles.
+struct planned_lease final {
+    workload_budget_limits limits;
+    workload_charge start;
+};
+template<typename Fitting>
+planned_lease plan_lease(
+  const engine_budgets& budgets,
+  const local_engine_config& fitted,
+  std::optional<byte_count> shared = std::nullopt) {
+    const auto lease = take(
+      Fitting::lease_for(
+        budgets.appends,
+        budgets.readers,
+        budgets.appends,
+        fitted,
+        shared.value_or(budgets.shared)));
+    return {
+      {.tasks = static_cast<std::uint32_t>(lease.start.tasks),
+       .bytes = lease.bytes,
+       .handles = static_cast<std::uint32_t>(lease.start.handles)},
+      lease.start};
+}
+// An engine on `budgets`, and the lease a broker cuts its start: see
+// fit_on().
+template<runtime::monotonic_clock Clock, typename Backend, typename Owner>
+runtime::result<leased_engine<local_engine<Backend, Owner, Clock>>> engine_on(
+  Backend& files,
+  Owner& owner,
+  std::span<const local_device_spec> devices,
+  const local_device_spec& control,
+  const engine_budgets& budgets,
+  local_engine_config config,
+  std::optional<byte_count> shared = std::nullopt,
+  std::span<const engine_unread_device> unread = {}) {
+    using engine_type = local_engine<Backend, Owner, Clock>;
+    using fitting = typename engine_type::fitting;
+    const auto fitted = fit_on<fitting>(budgets, config, shared);
+    if (!fitted) return runtime::failure(fit_refusal_error(fitted.error()));
+    const auto planned = plan_lease<fitting>(budgets, *fitted, shared);
+    auto lease = budgets.cut_lease(planned.limits);
+    auto engine = engine_type::make(
+      {.files = files,
+       .ownership = owner,
+       .devices = devices,
+       .control = control,
+       .unread = unread,
+       .shard = 0,
+       .appends = budgets.appends,
+       .readers = budgets.readers,
+       .metadata = budgets.metadata,
+       .maintenance = budgets.maintenance,
+       .recovery = *lease,
+       .shared = shared.value_or(budgets.shared)},
+      std::move(config));
+    if (!engine) return runtime::failure(engine.error());
+    return leased_engine<engine_type>{
+      std::move(lease),
+      planned.start.bytes,
+      fitted->table.maximum_writable,
+      std::move(*engine)};
+}
+// The same for a case that runs every writable segment it configures: budgets
+// that hold fewer are the case's fault.
+template<runtime::monotonic_clock Clock, typename Backend, typename Owner>
+leased_engine<local_engine<Backend, Owner, Clock>> made_engine(
+  Backend& files,
+  Owner& owner,
+  std::span<const local_device_spec> devices,
+  const local_device_spec& control,
+  const engine_budgets& budgets,
+  local_engine_config config,
+  std::optional<byte_count> shared = std::nullopt,
+  std::span<const engine_unread_device> unread = {}) {
+    const auto configured = config.table.maximum_writable;
+    auto engine = take(
+      engine_on<Clock>(
+        files,
+        owner,
+        devices,
+        control,
+        budgets,
+        std::move(config),
+        shared,
+        unread));
+    require(
+      engine.writable() == configured,
+      "a case's budgets hold fewer writable segments than it configures");
+    return engine;
+}
+// The most a case's last start may hold of its lease at once; and the bytes its
+// lease is cut with, when they are fewer than a broker's, so that the fitting
+// lowers its working sets to them.
+struct start_bound final {
+    byte_count held;
+    std::optional<byte_count> lease{};
+    // The foreground bytes that leave a start of `config` that lease beside
+    // its owners; the whole class's without one.
+    template<typename Fitting>
+    [[nodiscard]] std::optional<byte_count> shared(
+      const engine_budgets& budgets, const local_engine_config& config) const {
+        if (!lease) return std::nullopt;
+        const auto owners = first_stage_charge<Fitting>(
+          budgets.appends, budgets.readers, config);
+        require(owners.has_value(), "a start's owners do not fit its budgets");
+        return byte_count{
+          lease->value() + owners->appends.value() + owners->readers.value()};
+    }
+    void require_kept(const workload_budget& lease) const {
+        const auto most = lease.snapshot().peak_bytes;
+        if (most > held.value())
+            std::printf(
+              "start's lease: held %" PRIu64 " of %" PRIu64 "\n",
+              most,
+              held.value());
+        require(
+          most <= held.value(), "a start held more than its bound at once");
+    }
+};
 // The sampler's part: every pool's share for the shard, `bytes` each, as of
 // now.
 template<runtime::monotonic_clock Clock, typename Engine>
 void shared_out(Engine& engine, byte_count bytes = byte_count{1_GiB}) {
-    std::vector<device_pool_share> shares(
-      engine.placement()->pools(), device_pool_share{true, false, bytes});
+    const auto shares = uniform_shares(*engine.placement(), bytes);
     engine.placement()->sampled(shares, Clock::now());
 }
 // The storage failures an engine told, in the order it told them.
@@ -172,6 +365,101 @@ inline recovery_catalog_entry listed(
 static_assert(sizeof(engine_entry_outcome) == 120);
 static_assert(sizeof(engine_found_sealed) == 488);
 
+// The stop's early notice closes admission and fails nothing accepted: every
+// request accepted before it becomes durable, though the stop that follows
+// begins while it is in flight. A request offered after it is refused, closed.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> stop_admission_keeps_accepted(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer) {
+    constexpr std::size_t requests = 16;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    // Told and borrowed until the engine has stopped.
+    lifecycle::told heard;
+    // One account per request in flight.
+    std::deque<codec::cooperative_work> accounts;
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, configuration());
+    runtime::first_failure failed;
+    try {
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+        take(began.failure.outcome());
+        shared_out<Clock>(*engine);
+        const auto target = take(
+          co_await drive.lifecycle(
+            engine->table()->create(lifecycle::creation(spec, 1), work)));
+        auto& append = *engine->append();
+        // No group forms until the stop has begun, however fast the device.
+        auto formation = co_await local_append_test_access::hold_formation(
+          append);
+        std::vector<local_append_stages> offered;
+        offered.reserve(requests);
+        for (std::size_t i = 0; i != requests; ++i) {
+            auto& account = accounts.emplace_back(
+              codec::limits::defaults(), abort);
+            auto request = co_await appends::request(
+              appends::child_wire(100 + i, 1), budgets.appends, account);
+            offered.push_back(
+              append.append(target, std::move(request), account));
+        }
+        for (auto& stages : offered)
+            co_await appends::require_accepted(stages, drive);
+        engine->stop_admission();
+        engine->stop_admission();
+        auto& late_account = accounts.emplace_back(
+          codec::limits::defaults(), abort);
+        auto late = co_await appends::request(
+          appends::child_wire(100 + requests, 1),
+          budgets.appends,
+          late_account);
+        auto refused = append.append(target, std::move(late), late_account);
+        // The stop begins with what was accepted still in flight.
+        require(
+          std::ranges::none_of(
+            offered,
+            [](const local_append_stages& stages) {
+                return stages.result.available();
+            }),
+          "an accepted request was decided before the stop began");
+        auto stopping = engine->stop();
+        formation.return_all();
+        runtime::first_failure unkept;
+        for (auto& stages : offered) {
+            try {
+                static_cast<void>(
+                  co_await appends::durable_result(stages, drive));
+            } catch (...) {
+                unkept.observe(std::current_exception());
+            }
+        }
+        const bool closed = co_await appends::refused_with(
+          std::move(refused), drive, errc::closed);
+        failed.observe(co_await drive.lifecycle(std::move(stopping)));
+        take(unkept.outcome());
+        require(
+          closed,
+          "a request offered after the stop's early notice was not refused");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+}
+
 // One shard's storage through three lives of its process: a start does not fail
 // on a segment that was sealed before a clean stop.
 template<
@@ -184,26 +472,22 @@ seastar::future<> started_and_restarted(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto a = appends::context(1);
     const auto b = appends::context(2);
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configuration()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, configuration());
     };
     const auto begin = [&](
-                         engine_type& engine,
+                         auto& engine,
                          lifecycle::told& heard,
                          std::span<const recovery_catalog_entry> catalog) {
         return drive.lifecycle(engine.start(
@@ -215,7 +499,7 @@ seastar::future<> started_and_restarted(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await begin(*engine, heard, {});
+            const auto began = co_await begin(engine, heard, {});
             take(began.failure.outcome());
             require(
               began.state == engine_state::ready && !began.restarted
@@ -228,7 +512,14 @@ seastar::future<> started_and_restarted(
               co_await drive.lifecycle(
                 engine->table()->create(lifecycle::creation(spec, 1), work)));
             co_await lifecycle::append_one<Clock>(
-              *engine->append(), target, 100, 1, budget, work, drive, timer);
+              *engine->append(),
+              target,
+              100,
+              1,
+              budgets.appends,
+              work,
+              drive,
+              timer);
         } catch (...) {
             failed.observe(std::current_exception());
         }
@@ -244,7 +535,7 @@ seastar::future<> started_and_restarted(
         runtime::first_failure failed;
         try {
             const std::array catalog{listed(1)};
-            const auto began = co_await begin(*engine, heard, catalog);
+            const auto began = co_await begin(engine, heard, catalog);
             take(began.failure.outcome());
             require(
               began.state == engine_state::ready && began.restarted
@@ -268,7 +559,14 @@ seastar::future<> started_and_restarted(
               co_await drive.lifecycle(
                 engine->table()->create(lifecycle::creation(spec, 2), work)));
             co_await lifecycle::append_one<Clock>(
-              *engine->append(), next, 100, 2, budget, work, drive, timer);
+              *engine->append(),
+              next,
+              100,
+              2,
+              budgets.appends,
+              work,
+              drive,
+              timer);
             // The durable checkpoint pins its last footer: the removal has it
             // let go first.
             const auto gone = co_await drive.lifecycle(
@@ -287,7 +585,14 @@ seastar::future<> started_and_restarted(
               co_await drive.lifecycle(
                 engine->table()->create(lifecycle::creation(spec, 3), work)));
             co_await lifecycle::append_one<Clock>(
-              *engine->append(), third, 100, 3, budget, work, drive, timer);
+              *engine->append(),
+              third,
+              100,
+              3,
+              budgets.appends,
+              work,
+              drive,
+              timer);
             const auto sealed = co_await drive.lifecycle(
               engine->table()->seal(c));
             take(sealed.failure.outcome());
@@ -310,7 +615,7 @@ seastar::future<> started_and_restarted(
         try {
             const std::array catalog{
               listed(1, deletion_authorization{a, std::nullopt}), listed(2)};
-            const auto began = co_await begin(*engine, heard, catalog);
+            const auto began = co_await begin(engine, heard, catalog);
             take(began.failure.outcome());
             require(
               began.state == engine_state::ready && began.restarted
@@ -340,22 +645,18 @@ seastar::future<> stopped_while_starting(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Step step) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configuration()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, configuration());
     };
     const std::array catalog{listed(1)};
     {
@@ -363,7 +664,7 @@ seastar::future<> stopped_while_starting(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -371,7 +672,14 @@ seastar::future<> stopped_while_starting(
               co_await drive.lifecycle(
                 engine->table()->create(lifecycle::creation(spec, 1), work)));
             co_await lifecycle::append_one<Clock>(
-              *engine->append(), target, 100, 1, budget, work, drive, timer);
+              *engine->append(),
+              target,
+              100,
+              1,
+              budgets.appends,
+              work,
+              drive,
+              timer);
         } catch (...) {
             failed.observe(std::current_exception());
         }
@@ -383,7 +691,7 @@ seastar::future<> stopped_while_starting(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            auto starting = engine->start(
+            auto starting = engine.start(
               timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0);
             while (engine->state() != engine_state::recovering
                    && co_await step(starting)) {
@@ -409,15 +717,13 @@ seastar::future<> stopped_while_starting(
         }
         failed.observe(co_await drive.lifecycle(engine->stop()));
         take(failed.outcome());
-        require(
-          budget.snapshot().tasks == 0 && budget.snapshot().bytes == 0,
-          "a start a stop ended still held a charge");
+        budgets.require_released();
     }
     lifecycle::told heard;
     auto engine = make();
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         require(
@@ -431,8 +737,10 @@ seastar::future<> stopped_while_starting(
     take(failed.outcome());
 }
 
-// A control record older than its store is refused before anything is written;
-// the newer record put back again restarts the store as it was.
+// A control record older than its store is refused before anything is written:
+// one that never handed out the WAL's incarnations, and one that did but names
+// no head while there is one with more than its header. The newer record put
+// back again restarts the store as it was.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -443,32 +751,56 @@ seastar::future<> stale_control_record_refused(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
+    auto config = configuration();
+    config.wal = wal_writer_contract::with_defaults();
+    config.wal.capacity_bytes = byte_count{64_KiB};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configuration()));
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
     };
     const auto control = take(take(local_paths::make(spec.root)).control(0));
     const auto made = co_await store_contract::read_all_bytes(
       files, control, drive);
+    // The record as it stands once incarnations are handed out, more of them
+    // than a start takes, and before one of them is the head.
+    {
+        using control_type = local_control_owner<Backend, Owner>;
+        auto record = take(
+          co_await drive.lifecycle(
+            control_type::open(
+              files,
+              owner,
+              spec,
+              0,
+              false,
+              budgets.metadata,
+              store_contract::limits(),
+              work)));
+        auto ids = take(
+          local_id_allocator<Backend, Owner>::make(
+            *record, budgets.metadata, 1024));
+        take(co_await drive.lifecycle(ids->allocate_wal(work)));
+        take(co_await drive.lifecycle(ids->close()));
+        ids.reset();
+        take(co_await drive.lifecycle(record->close()));
+    }
+    const auto handed = co_await store_contract::read_all_bytes(
+      files, control, drive);
+    co_await store_contract::write_bytes(files, control, made, drive);
     const auto life = [&]() -> seastar::future<engine_start> {
         lifecycle::told heard;
         auto engine = make();
         runtime::first_failure failed;
         engine_start began;
         try {
-            began = co_await drive.lifecycle(engine->start(
+            began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         } catch (...) {
             failed.observe(std::current_exception());
@@ -487,19 +819,31 @@ seastar::future<> stale_control_record_refused(
       files, control, drive);
     require(used != made, "a start left the record it was made with");
 
-    co_await store_contract::write_bytes(files, control, made, drive);
-    const auto refused = co_await life();
-    require(
-      refused.failure.failed() && refused.state == engine_state::stopped
-        && !refused.restarted,
-      "a store with a WAL its record never handed out was taken as unused");
-    const auto kept = refused.failure.outcome();
-    require(
-      !kept && kept.error().code() == errc::wrong_context,
-      "a record older than its store was refused for another reason");
-    require(
-      co_await store_contract::read_all_bytes(files, control, drive) == made,
-      "a refused start wrote over the record");
+    const auto there = co_await wal_writer_contract::wal_files_held(
+      files, spec, drive);
+    for (const auto& older : {made, handed}) {
+        co_await store_contract::write_bytes(files, control, older, drive);
+        const auto refused = co_await life();
+        require(
+          refused.failure.failed() && refused.state == engine_state::stopped
+            && !refused.restarted,
+          "a store with a WAL its record does not name was taken as unused");
+        const auto kept = refused.failure.outcome();
+        require(
+          !kept && kept.error().code() == errc::wrong_context
+            && refused.place.wal && !refused.place.segment,
+          "a record older than its store was refused for another reason, or "
+          "with no WAL file named");
+        require(
+          co_await store_contract::read_all_bytes(files, control, drive)
+            == older,
+          "a refused start wrote over the record");
+        const auto left = co_await wal_writer_contract::wal_files_held(
+          files, spec, drive);
+        require(
+          left.files == there.files && left.bytes == there.bytes,
+          "a refused start removed a file of the WAL");
+    }
 
     co_await store_contract::write_bytes(files, control, used, drive);
     const auto again = co_await life();
@@ -521,16 +865,14 @@ seastar::future<> stale_control_check_passes_spares(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     using control_type = local_control_owner<Backend, Owner>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto paths = take(local_paths::make(spec.root));
     const auto control = take(paths.control(0));
@@ -538,14 +880,12 @@ seastar::future<> stale_control_check_passes_spares(
       files, control, drive);
     const auto life = [&]() -> seastar::future<engine_start> {
         lifecycle::told heard;
-        auto engine = take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configuration()));
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, configuration());
         runtime::first_failure failed;
         engine_start began;
         try {
-            began = co_await drive.lifecycle(engine->start(
+            began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         } catch (...) {
             failed.observe(std::current_exception());
@@ -566,7 +906,7 @@ seastar::future<> stale_control_check_passes_spares(
               spec,
               0,
               false,
-              budget,
+              budgets.metadata,
               store_contract::limits(),
               work)));
         const auto fields = take(opened->snapshot()).fields;
@@ -597,7 +937,13 @@ seastar::future<> stale_control_check_passes_spares(
       "a start changed a spare");
     const auto inspected = take(
       co_await drive.lifecycle(inspect_local_recovery(
-        files, owner, devices, budget, store_contract::limits(), work)));
+        files,
+        owner,
+        devices,
+        0,
+        budgets.metadata,
+        store_contract::limits(),
+        work)));
     require(
       inspected.inspected == 1
         && inspected.verdict == recovery_store_verdict::ready,
@@ -638,15 +984,16 @@ seastar::future<local_bootstrap_outcome> store_step(
       files,
       owner,
       devices,
-      {intent, false},
+      {intent},
       budget,
       store_contract::limits(),
-      work));
+      work,
+      storage::testing::local_walks_here{}));
 }
 
 // What interrupted publications left is removed by the store step, before
-// anything a start publishes; a WAL file's is left until a restart's WAL takes
-// it in.
+// anything a start publishes; a WAL file's is left to the WAL: a first start's
+// unlinks it, a restart's takes it in.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -657,27 +1004,23 @@ seastar::future<> temporaries_removed_at_start(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto paths = take(local_paths::make(spec.root));
     const auto life = [&]() -> seastar::future<engine_start> {
         lifecycle::told heard;
-        auto engine = take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configuration()));
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, configuration());
         runtime::first_failure failed;
         engine_start began;
         try {
-            began = co_await drive.lifecycle(engine->start(
+            began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         } catch (...) {
             failed.observe(std::current_exception());
@@ -742,7 +1085,7 @@ seastar::future<> temporaries_removed_at_start(
     }
 
     const auto made = co_await store_step(
-      files, owner, devices, budget, work, drive);
+      files, owner, devices, budgets.metadata, work, drive);
     take(made.failure.outcome());
     std::size_t left = 0;
     for (const auto& path : planted)
@@ -762,8 +1105,12 @@ seastar::future<> temporaries_removed_at_start(
       "the store step did not remove every temporary it found, or wrote");
     require(left == 0, "a temporary was still there when the store step ended");
     require(wal_left, "the store step removed a WAL file's temporary");
-    // The WAL takes in what its directory holds only at a restart.
-    take((co_await store_step(files, owner, devices, budget, work, drive))
+    require(
+      !co_await there(files, wal, drive),
+      "a first start's WAL left a WAL file's temporary");
+    co_await plant(files, wal, drive);
+    take((co_await store_step(
+            files, owner, devices, budgets.metadata, work, drive))
            .failure.outcome());
     require(
       co_await there(files, wal, drive),
@@ -774,6 +1121,263 @@ seastar::future<> temporaries_removed_at_start(
       second.state == engine_state::ready && second.restarted
         && !co_await there(files, wal, drive),
       "a restart's WAL did not take in a WAL file's temporary");
+}
+
+// Every file of a store and its bytes, by path.
+template<typename Backend, typename Driver>
+seastar::future<std::map<std::string, std::string>>
+store_bytes(Backend& files, const local_device_spec& spec, Driver drive) {
+    std::map<std::string, std::string> found;
+    std::vector<runtime::file_path> directories{spec.root};
+    while (!directories.empty()) {
+        const auto directory = std::move(directories.back());
+        directories.pop_back();
+        const auto listed = take(
+          co_await drive.lifecycle(files.list(directory, {})));
+        for (const auto& entry : listed.entries()) {
+            auto path = take(local_child_path(directory, entry.name));
+            const auto status = take(
+              co_await drive.lifecycle(files.stat(path)));
+            if (status.kind == runtime::file_kind::directory)
+                directories.push_back(std::move(path));
+            else
+                found.emplace(
+                  path.value(),
+                  co_await store_contract::read_all_bytes(files, path, drive));
+        }
+    }
+    co_return found;
+}
+
+// A control record put back to the one that named the WAL's head before a
+// rotation: the files after that head hold groups, which only a newer record
+// can have named, so the start is refused before anything is changed, and the
+// newest record put back restarts the store with every group. A file after the
+// head that holds no group of its own is what a cut rotation left, whatever an
+// earlier life of its blocks wrote there, and is retired. `writes()` is the
+// native writes so far, where the backend counts them.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Writes = std::uint64_t (*)()>
+seastar::future<> record_before_rotation_refused(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  Writes writes = [] { return std::uint64_t{0}; }) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    const auto a = appends::context(1);
+    const auto paths = take(local_paths::make(spec.root));
+    const auto control = take(paths.control(0));
+    auto config = wal_placed();
+    config.wal = wal_writer_contract::with_defaults();
+    config.wal.capacity_bytes = byte_count{64_KiB};
+    config.wal.retained_files = 8;
+    // The record hands out more incarnations at once than the case takes.
+    config.id_block = 64;
+    const std::array catalog{listed(1)};
+    const auto record = [&] {
+        return store_contract::read_all_bytes(files, control, drive);
+    };
+    std::uint64_t logical = 100;
+    std::string older;
+    std::optional<local_wal_cursor> newest_end;
+    {
+        lifecycle::told heard;
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
+        runtime::first_failure failed;
+        try {
+            take((co_await drive.lifecycle(engine.start(
+                    timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0)))
+                   .failure.outcome());
+            shared_out<Clock>(*engine);
+            engine->checkpoint()->keep_cutoff();
+            const auto target = take(
+              co_await drive.lifecycle(
+                engine->table()->create(lifecycle::creation(spec, 1), work)));
+            auto& append = *engine->append();
+            const auto appended = [&] {
+                return lifecycle::append_one<Clock>(
+                  append,
+                  target,
+                  logical++,
+                  1,
+                  budgets.appends,
+                  work,
+                  drive,
+                  timer);
+            };
+            const auto file_of = [&append] {
+                return take(append.wal_end()).incarnation();
+            };
+            co_await appended();
+            older = co_await record();
+            const auto head = file_of();
+            while (file_of() == head && logical != 4100)
+                co_await appended();
+            require(file_of() != head, "the WAL did not rotate");
+            for (int i = 0; i != 4; ++i)
+                co_await appended();
+            newest_end = take(append.wal_end());
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    }
+    const auto started = [&]() -> seastar::future<engine_start> {
+        lifecycle::told heard;
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
+        runtime::first_failure failed;
+        engine_start began;
+        try {
+            began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+            if (began.state == engine_state::ready) {
+                const auto boundary = engine->table()->recovered_boundary(a);
+                require(
+                  began.recovered == 1 && boundary
+                    && boundary->logical_end.value() == logical,
+                  "a start did not recover every group");
+            }
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+        co_return began;
+    };
+
+    const auto newest = co_await record();
+    co_await store_contract::write_bytes(files, control, older, drive);
+    const auto there = co_await store_bytes(files, spec, drive);
+    // No name is above what the older record handed out: the inspection of a
+    // start has nothing to refuse.
+    take((co_await store_step(
+            files, owner, devices, budgets.metadata, work, drive))
+           .failure.outcome());
+    const auto written = writes();
+    runtime::first_failure unkept;
+    engine_start refused;
+    try {
+        refused = co_await started();
+    } catch (...) {
+        unkept.observe(std::current_exception());
+    }
+    require(
+      writes() == written && co_await store_bytes(files, spec, drive) == there,
+      "a start under a record older than its store wrote to it or changed a "
+      "file of it");
+    take(unkept.outcome());
+    const auto why = refused.failure.outcome();
+    require(
+      !why && why.error().code() == errc::wrong_context
+        && refused.state == engine_state::stopped
+        && refused.place == engine_place{.wal = newest_end->incarnation()},
+      "a start under a record older than its store was not refused for it, or "
+      "did not name the file that is newer");
+
+    co_await store_contract::write_bytes(files, control, newest, drive);
+    take((co_await started()).failure.outcome());
+
+    // A successor a crash left named and its record not yet written, its body
+    // an earlier file of the WAL's: that file's groups, under the successor's
+    // header.
+    const auto fields = [&]() -> seastar::future<local_shard_control> {
+        auto opened = take(
+          co_await drive.lifecycle(
+            local_control_owner<Backend, Owner>::open(
+              files,
+              owner,
+              spec,
+              0,
+              false,
+              budgets.metadata,
+              store_contract::limits(),
+              work)));
+        const auto snapshot = opened->snapshot();
+        take(co_await drive.lifecycle(opened->close()));
+        co_return take(snapshot).fields;
+    };
+    const auto now = co_await fields();
+    const auto named = take(now.wal_high.incarnation());
+    const auto path = take(paths.wal(0, named));
+    const auto old = there.find(
+      take(paths.wal(0, newest_end->incarnation())).value());
+    require(
+      old != there.end() && now.wal_head->incarnation.canonical_less(named)
+        && !take(co_await drive.lifecycle(files.exists(path))),
+      "the case found no name for a successor");
+    const local_wal_descriptor descriptor{
+      named,
+      local_wal_cursor::make(
+        now.wal_head->incarnation, runtime::file_position{8192})
+        .value(),
+      config.wal.alignment,
+      config.wal.profile,
+      runtime::file_position{8192},
+      config.wal.capacity_bytes};
+    const auto header = local_metadata_header::make(
+                          local_metadata_kind::wal_descriptor,
+                          spec.shard_owner(0).value(),
+                          local_publication_generation::make(1).value())
+                          .value();
+    auto encoded = co_await drive.lifecycle(encode_local_metadata(
+      {header, config.wal.alignment},
+      local_metadata_payload{descriptor},
+      work,
+      store_contract::limits().operation_bytes,
+      store_contract::limits().charge));
+    require(encoded.has_value(), "the successor's header was not encoded");
+    auto leftover = kwaque::storage::testing::flat(encoded->bytes);
+    require(
+      leftover.size() == descriptor.data_start.value()
+        && old->second.size() == config.wal.capacity_bytes.value()
+        && old->second[leftover.size()] != 0,
+      "the case's earlier file holds no group at its data start");
+    leftover += old->second.substr(leftover.size());
+    take(
+      co_await drive.lifecycle(
+        files.create_directories(recovery_contract::parent_of(path))));
+    // With a header that does not decode, it says nothing of itself: the start
+    // answers what the inspection before it does, and leaves it.
+    auto damaged = leftover;
+    damaged[0] = static_cast<char>(damaged[0] ^ 1);
+    co_await store_contract::write_bytes(files, path, damaged, drive);
+    const auto inspected
+      = (co_await store_step(
+           files, owner, devices, budgets.metadata, work, drive))
+          .failure.outcome();
+    const auto unread = co_await started();
+    const auto undecoded = unread.failure.outcome();
+    require(
+      !inspected && !undecoded
+        && undecoded.error().code() == inspected.error().code()
+        && unread.place == engine_place{.wal = named}
+        && take(co_await drive.lifecycle(files.exists(path))),
+      "a start did not answer a damaged header as the inspection does");
+    co_await store_contract::write_bytes(files, path, leftover, drive);
+    const auto after = co_await started();
+    take(after.failure.outcome());
+    require(
+      after.state == engine_state::ready
+        && !take(co_await drive.lifecycle(files.exists(path)))
+        && (co_await wal_writer_contract::wal_files_held(files, spec, drive))
+               .files
+             == config.wal.retained_files,
+      "a successor with another file's groups in it was not retired");
 }
 
 // One start keeps at most maximum_start_temporaries: those beyond are
@@ -788,14 +1392,13 @@ seastar::future<> temporaries_beyond_one_start(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget&,
+  const engine_budgets& budgets,
   Driver drive,
   Timer&) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto paths = take(local_paths::make(spec.root));
     constexpr std::uint32_t left = 300;
@@ -815,7 +1418,7 @@ seastar::future<> temporaries_beyond_one_start(
         co_return found;
     };
     const auto first = co_await store_step(
-      files, owner, devices, budget, work, drive);
+      files, owner, devices, budgets.metadata, work, drive);
     take(first.failure.outcome());
     require(
       first.temporaries_removed == maximum_start_temporaries
@@ -827,7 +1430,7 @@ seastar::future<> temporaries_beyond_one_start(
       co_await count() == left - maximum_start_temporaries,
       "the temporaries one start left are not those beyond what it keeps");
     const auto second = co_await store_step(
-      files, owner, devices, budget, work, drive);
+      files, owner, devices, budgets.metadata, work, drive);
     take(second.failure.outcome());
     require(
       second.temporaries_removed == left - maximum_start_temporaries
@@ -835,8 +1438,10 @@ seastar::future<> temporaries_beyond_one_start(
       "the next start did not remove what the first left");
 }
 
-// A store not yet made keeps the temporary of its identity, its bootstrap's
-// witness; once the store exists it is a temporary like any other.
+// An identity is authoritative only once published. A store whose store.meta
+// is gone while its shards remain is not resumed from a temporary of it, by a
+// start or by an initialization, and nothing is removed; once the identity is
+// published, a temporary of it is removed like any other.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -847,48 +1452,42 @@ seastar::future<> temporaries_kept_before_bootstrap(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget&,
+  const engine_budgets& budgets,
   Driver drive,
   Timer&) {
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto paths = take(local_paths::make(spec.root));
     const auto identity = take(paths.store());
-    const auto witness = recovery_contract::temporary_of(identity, 1, 0);
+    const auto unpublished = recovery_contract::temporary_of(identity, 1, 0);
     take(
       co_await drive.lifecycle(files.rename(
-        identity, witness, runtime::file_rename_policy::no_replace)));
-    const auto refused = co_await store_step(
-      files, owner, devices, budget, work, drive);
-    require(
-      refused.failure.failed() && refused.temporaries_removed == 0
-        && co_await there(files, witness, drive),
-      "a store whose identity is not published lost its witness, or "
-      "started");
-    const auto resumed = co_await store_step(
-      files,
-      owner,
-      devices,
-      budget,
-      work,
-      drive,
-      local_store_intent::create_or_resume);
-    take(resumed.failure.outcome());
-    require(
-      resumed.temporaries_removed == 0 && co_await there(files, witness, drive)
-        && co_await there(files, identity, drive),
-      "the bootstrap that resumed from a witness removed it, or did not "
-      "publish the identity");
+        identity, unpublished, runtime::file_rename_policy::no_replace)));
+    for (const auto intent :
+         {local_store_intent::must_exist,
+          local_store_intent::create_or_resume}) {
+        const auto refused = co_await store_step(
+          files, owner, devices, budgets.metadata, work, drive, intent);
+        require(
+          refused.failure.failed() && refused.temporaries_removed == 0
+            && co_await there(files, unpublished, drive)
+            && !co_await there(files, identity, drive),
+          "a store whose identity is not published started, was resumed from "
+          "a temporary, or lost it");
+    }
+    take(
+      co_await drive.lifecycle(files.rename(
+        unpublished, identity, runtime::file_rename_policy::no_replace)));
+    const auto later = recovery_contract::temporary_of(identity, 1, 1);
+    co_await plant(files, later, drive);
     const auto existing = co_await store_step(
-      files, owner, devices, budget, work, drive);
+      files, owner, devices, budgets.metadata, work, drive);
     take(existing.failure.outcome());
     require(
-      existing.temporaries_removed == 1
-        && !co_await there(files, witness, drive),
+      existing.temporaries_removed == 1 && !co_await there(files, later, drive),
       "an existing store kept its identity's temporary");
 
     const auto control = take(paths.control(0));
@@ -900,7 +1499,7 @@ seastar::future<> temporaries_kept_before_bootstrap(
     co_await plant(files, stray, drive);
     co_await plant(files, decision, drive);
     const auto unknown = co_await store_step(
-      files, owner, devices, budget, work, drive);
+      files, owner, devices, budgets.metadata, work, drive);
     const auto why = unknown.failure.outcome();
     require(
       !why && why.error().code() == errc::unsupported_format
@@ -937,16 +1536,14 @@ seastar::future<> wal_files_held_across_starts(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Fill fill = {}) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto paths = take(local_paths::make(spec.root));
     auto config = configuration();
@@ -957,14 +1554,12 @@ seastar::future<> wal_files_held_across_starts(
         lifecycle::told heard;
         auto configured = config;
         configured.wal.retained_files = kept;
-        auto engine = take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configured));
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, configured);
         runtime::first_failure failed;
         engine_start began;
         try {
-            began = co_await drive.lifecycle(engine->start(
+            began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         } catch (...) {
             failed.observe(std::current_exception());
@@ -1090,6 +1685,471 @@ seastar::future<> wal_files_held_across_starts(
       "a restart with room again did not make the control reserve whole");
 }
 
+// What a start could not make of the WAL's held files and its control
+// reserve is owed on the control device's filesystem, so no share promises it,
+// and the first sample with room makes it again while the shard runs; a
+// sample with no room makes nothing.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Fill>
+seastar::future<> shortfall_owed_until_remade(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  Fill fill) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    const auto paths = take(local_paths::make(spec.root));
+    auto config = configuration();
+    config.wal = wal_writer_contract::with_defaults();
+    config.wal.capacity_bytes = byte_count{64_KiB};
+    config.wal.prepare_ahead = false;
+    config.wal.retained_files = 4;
+    const auto make = [&] {
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
+    };
+    const auto reserve_path = take(paths.reserve(0));
+    std::uint64_t reserve_bytes = 0;
+    {
+        lifecycle::told heard;
+        auto engine = make();
+        runtime::first_failure failed;
+        try {
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            const std::array filesystems{spec.directory.device};
+            const auto owed = engine->space_owed(filesystems);
+            engine->space_sampled(uniform_shares(*engine->placement(), {}));
+            reserve_bytes
+              = take(co_await drive.lifecycle(files.stat(reserve_path)))
+                  .size.value();
+            require(
+              reserve_bytes != 0 && owed[0].value() == 0,
+              "a start that held every file and the reserve owes them");
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    }
+    // A spare and the reserve lost, and no room to make them again.
+    const auto directory = take(paths.spares(0, local_spare_kind::wal));
+    const auto listed = take(
+      co_await drive.lifecycle(files.list(directory, {})));
+    require(!listed.entries().empty(), "the WAL kept no spare to lose");
+    take(
+      co_await drive.lifecycle(files.remove_file(
+        take(local_child_path(directory, listed.entries()[0].name)))));
+    take(co_await drive.lifecycle(files.sync_directory(directory)));
+    take(co_await drive.lifecycle(files.remove_file(reserve_path)));
+    take(
+      co_await drive.lifecycle(
+        files.sync_directory(recovery_contract::parent_of(reserve_path))));
+    require(
+      co_await fill(
+        files,
+        drive,
+        std::optional{config.wal.capacity_bytes.value() - 16_KiB}),
+      "the device was not filled");
+    lifecycle::told heard;
+    auto engine = make();
+    runtime::first_failure failed;
+    try {
+        const auto short_one = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+        take(short_one.failure.outcome());
+        require(
+          short_one.wal_spares_unmade == 1 && !short_one.control_reserve,
+          "a start with no room made a spare or the reserve");
+        const std::array filesystems{spec.directory.device};
+        const auto owed = engine->space_owed(filesystems)[0].value();
+        require(
+          owed == config.wal.capacity_bytes.value() + reserve_bytes
+            && engine->wal_shortfall().value() == owed,
+          "the WAL's missing file and reserve are not owed on the control "
+          "device's filesystem, or not shown as its shortfall");
+        // A filesystem the shard holds nothing on owes nothing.
+        const std::array elsewhere{spec.directory.device + 1};
+        require(
+          engine->space_owed(elsewhere)[0].value() == 0,
+          "a shortfall was owed on another filesystem");
+        // No room: nothing is made.
+        engine->space_sampled(uniform_shares(*engine->placement(), {}));
+        co_await lifecycle::pass<Clock>(drive, timer, 8);
+        require(
+          !take(co_await drive.lifecycle(files.exists(reserve_path))),
+          "a sample with no room made the reserve");
+        require(
+          co_await fill(files, drive, std::nullopt),
+          "the device's filler was not given back");
+        // One sample, then only time.
+        static_cast<void>(engine->space_owed(filesystems));
+        engine->space_sampled(
+          uniform_shares(*engine->placement(), byte_count{1_GiB}));
+        const bool remade = co_await lifecycle::eventually<Clock>(
+          drive, timer, [&] { return engine->wal_shortfall().value() == 0; });
+        require(
+          remade
+            && take(co_await drive.lifecycle(files.stat(reserve_path)))
+                   .size.value()
+                 == reserve_bytes
+            && (co_await wal_writer_contract::wal_files_held(
+                  files, spec, drive))
+                   .files
+                 == 4,
+          "the first sample with room did not make the spare and the "
+          "reserve again");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+}
+
+// The size of each of a running engine's WAL files, found while the WAL moves
+// none of them: the successor it makes ahead takes one of its spares, and the
+// spares take the files it gives up, each move inside the spares' turn.
+template<typename Engine, typename Backend, typename Driver>
+seastar::future<wal_writer_contract::wal_file_sizes> wal_sizes_at_rest(
+  Engine& engine, Backend& files, const local_device_spec& spec, Driver drive) {
+    auto* wal = local_engine_test_access::wal(engine);
+    static_cast<void>(co_await drive.lifecycle(wal->successor_made()));
+    const auto turn = co_await drive.lifecycle(wal->spares().turn());
+    co_return co_await wal_writer_contract::wal_sizes_found(files, spec, drive);
+}
+
+// A WAL file size changed between two starts is taken at the second: every
+// file the WAL makes from then on, its spares among them, has the new size;
+// every chain file keeps the size its descriptor records for as long as it
+// is kept; and every acknowledged append survives, here through a store
+// whose WAL never checkpointed past any of them, so that the start reads
+// them back from files of the old size.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> wal_file_size_taken_at_start(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  byte_count made,
+  byte_count started) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    const auto a = appends::context(1);
+    const auto make = [&](byte_count capacity) {
+        auto config = wal_placed();
+        config.wal = wal_writer_contract::with_defaults();
+        config.wal.capacity_bytes = capacity;
+        config.wal.prepare_ahead = true;
+        config.wal.retained_files = 8;
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
+    };
+    // Appends to `target`, a segment of `generation` whose next batch is at
+    // `logical`, until the WAL has rotated `times` times, and a few more
+    // after; each is acknowledged durable.
+    const auto rotating = [&](
+                            auto& engine,
+                            const local_append_target& target,
+                            std::uint64_t generation,
+                            std::uint64_t& logical,
+                            int times) -> seastar::future<> {
+        auto& append = *engine.append();
+        const auto file_of = [&append] {
+            return take(append.wal_end()).incarnation();
+        };
+        const auto first = logical;
+        for (int rotation = 0; rotation != times; ++rotation) {
+            const auto head = file_of();
+            while (file_of() == head && logical != first + 4000)
+                co_await lifecycle::append_one<Clock>(
+                  append,
+                  target,
+                  logical++,
+                  generation,
+                  budgets.appends,
+                  work,
+                  drive,
+                  timer);
+            require(file_of() != head, "the WAL did not rotate");
+        }
+        for (int i = 0; i != 4; ++i)
+            co_await lifecycle::append_one<Clock>(
+              append,
+              target,
+              logical++,
+              generation,
+              budgets.appends,
+              work,
+              drive,
+              timer);
+    };
+    std::uint64_t logical = 100;
+
+    {
+        lifecycle::told heard;
+        auto engine = make(made);
+        runtime::first_failure failed;
+        try {
+            take((co_await drive.lifecycle(engine.start(
+                    timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0)))
+                   .failure.outcome());
+            shared_out<Clock>(*engine);
+            // No checkpoint passes what is appended: the WAL keeps it all.
+            engine->checkpoint()->keep_cutoff();
+            const auto target = take(
+              co_await drive.lifecycle(
+                engine->table()->create(lifecycle::creation(spec, 1), work)));
+            co_await rotating(*engine, target, 1, logical, 2);
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    }
+    const auto first = co_await wal_writer_contract::wal_sizes_found(
+      files, spec, drive);
+    require(
+      first.chain.size() >= 3 && !first.spares.empty(),
+      "the first life kept no chain of WAL files and no spare");
+    for (const auto* found : {&first.chain, &first.spares})
+        for (const auto& [name, size] : *found)
+            require(
+              size == made.value(),
+              "a WAL file was not of the size the store was made with");
+
+    // A start whose catalog names no segment pins what the WAL holds of the
+    // segment it does not know: every chain file stays, at the size its
+    // descriptor records, beside spares of the new size.
+    {
+        lifecycle::told heard;
+        auto engine = make(started);
+        runtime::first_failure failed;
+        try {
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            require(
+              began.state == engine_state::ready,
+              "a start that changed the WAL's size was not ready");
+            const auto pinned = co_await wal_sizes_at_rest(
+              *engine, files, spec, drive);
+            std::size_t kept = 0;
+            for (const auto& [name, size] : first.chain) {
+                if (!name.ends_with(".wal")) continue;
+                const auto found = pinned.chain.find(name);
+                require(
+                  found != pinned.chain.end() && found->second == made.value(),
+                  "a chain file the WAL still holds was not kept at the size "
+                  "its descriptor records");
+                ++kept;
+            }
+            require(
+              kept >= 3 && !pinned.spares.empty(),
+              "the start kept no chain beside its spares");
+            for (const auto& [name, size] : pinned.spares)
+                require(
+                  size == started.value(),
+                  "a spare was not of the size the start was configured with");
+            for (const auto& [name, size] : pinned.chain)
+                require(
+                  first.chain.contains(name) || size == started.value(),
+                  "a file made at the start did not take the new size");
+            std::printf(
+              "WAL files made at %" PRIu64 " B, started at %" PRIu64
+              " B over no catalog: %zu chain files kept at their size, %zu "
+              "spares and %zu chain files at the new size\n",
+              made.value(),
+              started.value(),
+              kept,
+              pinned.spares.size(),
+              pinned.chain.size() - kept);
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    }
+
+    {
+        lifecycle::told heard;
+        auto engine = make(started);
+        runtime::first_failure failed;
+        try {
+            const std::array catalog{listed(1)};
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            const auto boundary = engine->table()->recovered_boundary(a);
+            require(
+              began.state == engine_state::ready && began.recovered == 1
+                && boundary && boundary->logical_end.value() == logical,
+              "an append acknowledged in a WAL file of the old size did not "
+              "survive the start that changed the size");
+            const auto restarted = co_await wal_sizes_at_rest(
+              *engine, files, spec, drive);
+            require(
+              !restarted.spares.empty(),
+              "the start that changed the size kept no spare");
+            for (const auto& [name, size] : restarted.spares)
+                require(
+                  size == started.value(),
+                  "a spare was not of the size the start was configured with");
+            for (const auto& [name, size] : restarted.chain) {
+                const auto kept = first.chain.find(name);
+                require(
+                  kept != first.chain.end() ? size == made.value()
+                                            : size == started.value(),
+                  "a chain file did not keep the size its descriptor records, "
+                  "or a file made at the start did not take the new size");
+            }
+            shared_out<Clock>(*engine);
+            engine->checkpoint()->keep_cutoff();
+            const auto target = take(
+              co_await drive.lifecycle(
+                engine->table()->create(lifecycle::creation(spec, 2), work)));
+            std::uint64_t next = 100;
+            co_await rotating(*engine, target, 2, next, 2);
+            const auto later = co_await wal_sizes_at_rest(
+              *engine, files, spec, drive);
+            std::size_t resized = 0;
+            for (const auto* found : {&later.chain, &later.spares})
+                for (const auto& [name, size] : *found) {
+                    const auto kept = first.chain.find(name);
+                    const bool old = kept != first.chain.end();
+                    require(
+                      size == (old ? made : started).value(),
+                      "a WAL file made after the size changed was not of the "
+                      "new size");
+                    resized += old ? 0 : 1;
+                }
+            require(
+              resized >= 2,
+              "the WAL made no file at the new size after it rotated");
+            std::printf(
+              "WAL files made at %" PRIu64 " B, started at %" PRIu64
+              " B: %zu chain files and %zu spares before; %zu chain files "
+              "and %zu spares at the start, %zu of the chain kept at their "
+              "size; %zu files at the new size after it rotated\n",
+              made.value(),
+              started.value(),
+              first.chain.size(),
+              first.spares.size(),
+              restarted.chain.size(),
+              restarted.spares.size(),
+              static_cast<std::size_t>(std::ranges::count_if(
+                restarted.chain,
+                [&first](const auto& file) {
+                    return first.chain.contains(file.first);
+                })),
+              resized);
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    }
+}
+
+// A shard's share of the broker's unsealed bytes below the 128 MiB restart
+// roll floor starts, and its table tells no segment below the floor to roll,
+// however far past the share what its segments hold goes.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> small_unsealed_share(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    constexpr std::uint64_t share = 256_KiB;
+    constexpr std::size_t block = 32_KiB;
+    static_assert(share < minimum_restart_roll_bytes.value());
+    auto config = configuration();
+    config.table.unsealed_target = byte_count{share};
+    lifecycle::told heard;
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config);
+    runtime::first_failure failed;
+    try {
+        take((co_await drive.lifecycle(engine.start(
+                timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0)))
+               .failure.outcome());
+        shared_out<Clock>(*engine);
+        auto& table = *engine->table();
+        auto& append = *engine->append();
+        std::vector<local_append_target> targets;
+        for (std::uint64_t segment : {1U, 2U})
+            targets.push_back(take(
+              co_await drive.lifecycle(
+                table.create(lifecycle::creation(spec, segment), work))));
+        // Each segment's batches continue its own logical offsets.
+        std::array<std::uint64_t, 2> next{100, 100};
+        std::uint64_t written = 0;
+        for (std::size_t turn = 0; written <= 4 * share; ++turn) {
+            const auto at = turn % 2;
+            static_cast<void>(appends::durable(
+              co_await appends::settle(
+                append.append(
+                  targets[at],
+                  co_await appends::request(
+                    lifecycle::sized_wire(next[at]++, block, at + 1),
+                    budgets.appends,
+                    work,
+                    appends::large_width),
+                  work),
+                drive)));
+            co_await appends::covered<Clock>(append, drive, timer);
+            written += block;
+        }
+        co_await lifecycle::pass<Clock>(drive, timer, 8);
+        for (std::uint64_t segment : {1U, 2U})
+            require(
+              heard.count(
+                appends::context(segment), segment_roll_reason::restart_bound)
+                == 0,
+              "a segment below the restart roll floor was told to roll");
+        std::printf(
+          "a share of %" PRIu64 " B: %" PRIu64 " B written, %zu rolls told\n",
+          share,
+          written,
+          heard.reports.size());
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+}
+
 // With not a byte free on the device, a rotation publishes the control record
 // in what the control reserve held; the next is refused for want of space with
 // nothing failed and nothing changed, and is not asked again for one sample
@@ -1109,17 +2169,15 @@ seastar::future<> rotation_refused_for_space(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   space_refusal_end end,
   Fill fill) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto paths = take(local_paths::make(spec.root));
     const auto reserved = take(paths.reserve(0));
@@ -1129,13 +2187,11 @@ seastar::future<> rotation_refused_for_space(
     config.wal.prepare_ahead = false;
     config.wal.retained_files = 4;
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        config));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config);
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         const bool made = take(
@@ -1144,21 +2200,20 @@ seastar::future<> rotation_refused_for_space(
           began.control_reserve && made,
           "a start whose WAL holds its files did not make the control "
           "reserve");
+        const auto reserve
+          = local_engine_test_access::control(*engine)->reserve()->value();
         shared_out<Clock>(*engine);
         auto& append = *engine->append();
         // Its segment's writes land in a window zero-written before the device
         // fills, so that only the control device's publications meet the full
         // device.
         auto creation = lifecycle::creation(spec, 1);
-        creation.writer.preallocation_bytes = byte_count{1_MiB};
         creation.writer.preallocation_extension_bytes = {};
         const auto target = take(
           co_await drive.lifecycle(engine->table()->create(creation, work)));
-        if (!co_await fill(files, drive, std::optional<std::uint64_t>{0})) {
-            failed.observe(co_await drive.lifecycle(engine->stop()));
-            take(failed.outcome());
-            co_return;
-        }
+        const bool filled = co_await fill(
+          files, drive, std::optional<std::uint64_t>{0});
+        require(filled, "the device was not filled");
         const auto file_of = [&] {
             return take(append.wal_end()).incarnation();
         };
@@ -1169,7 +2224,7 @@ seastar::future<> rotation_refused_for_space(
             auto stages = append.append(
               target,
               co_await appends::request(
-                appends::child_wire(logical, 1), budget, work),
+                appends::child_wire(logical, 1), budgets.appends, work),
               work);
             static_cast<void>(
               co_await drive.lifecycle(std::move(stages.accepted)));
@@ -1205,6 +2260,16 @@ seastar::future<> rotation_refused_for_space(
             && !engine->checkpoint()->failure().failed(),
           "a rotation refused for want of space with nothing visible failed "
           "the shard, or moved the WAL");
+        // Its successor, named and waiting for the control record, is one of
+        // the files the WAL holds: only the reserve is missing.
+        require(
+          engine->wal_shortfall().value() == reserve
+            && (co_await wal_writer_contract::wal_files_held(
+                  files, spec, drive))
+                   .files
+                 == 4,
+          "a successor that waits for its rotation is not counted among the "
+          "WAL's files");
         if (end == space_refusal_end::stopped_while_full) {
             const auto stopped = co_await drive.lifecycle(engine->stop());
             std::printf(
@@ -1219,29 +2284,19 @@ seastar::future<> rotation_refused_for_space(
               co_await fill(files, drive, std::nullopt),
               "the device's filler was not given back");
             const auto made = co_await store_step(
-              files, owner, devices, budget, work, drive);
+              files, owner, devices, budgets.metadata, work, drive);
             take(made.failure.outcome());
             require(
               made.temporaries_removed == 0 && made.temporaries_unremoved == 0
                 && made.temporaries_beyond == 0,
               "a stop on a full device left a publication's temporary");
             lifecycle::told after;
-            auto next = take(
-              engine_type::make(
-                {files,
-                 owner,
-                 devices,
-                 spec,
-                 0,
-                 budget,
-                 budget,
-                 reserve,
-                 budget},
-                config));
+            auto next = made_engine<Clock>(
+              files, owner, devices, spec, budgets, config);
             const std::array catalog{listed(1)};
             runtime::first_failure again;
             try {
-                const auto restarted = co_await drive.lifecycle(next->start(
+                const auto restarted = co_await drive.lifecycle(next.start(
                   timer,
                   timer.deadlines(),
                   catalog,
@@ -1289,6 +2344,642 @@ seastar::future<> rotation_refused_for_space(
     take(failed.outcome());
 }
 
+// What a sample with room makes of a shortfall, and what it leaves.
+enum class remake_end : std::uint8_t {
+    made,
+    // The spare's first write is refused for want of descriptors.
+    refused,
+    // Its one flush fails for the device.
+    device_failed,
+};
+// A sample makes no more than it was told the shard owes: what goes missing
+// after the question is in no share's deduction, and is the next sample's. A
+// refusal that is not the device's leaves the shortfall owed and the shard
+// serving, and the next sample makes it; a failure of the device is the WAL's.
+// `found(path)` is told the spare a sample made; true runs the case with the
+// fault that `end` names set there.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Fill,
+  typename Found>
+seastar::future<> remake_makes_what_was_asked(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  Fill fill,
+  remake_end end,
+  Found found) {
+    using access = local_engine_test_access;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    const auto directory = take(
+      take(local_paths::make(spec.root)).spares(0, local_spare_kind::wal));
+    auto config = configuration();
+    config.wal = wal_writer_contract::with_defaults();
+    config.wal.capacity_bytes = byte_count{64_KiB};
+    config.wal.prepare_ahead = false;
+    const auto file = config.wal.capacity_bytes.value();
+    const auto spares = [&] {
+        return wal_writer_contract::wal_sizes_found(files, spec, drive);
+    };
+    {
+        lifecycle::told heard;
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+        take(co_await drive.lifecycle(engine->stop()));
+        take(began.failure.outcome());
+    }
+    // A spare lost, the reserve kept, and no room to make the spare again.
+    const auto before = (co_await spares()).spares;
+    require(before.size() == 3, "the first start did not keep its spares");
+    take(
+      co_await drive.lifecycle(files.remove_file(take(local_child_path(
+        directory, take(runtime::file_name::make(before.begin()->first)))))));
+    take(co_await drive.lifecycle(files.sync_directory(directory)));
+    require(
+      co_await fill(files, drive, std::optional{file - 16_KiB}),
+      "the device was not filled");
+    lifecycle::told heard;
+    failures_heard failures;
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config);
+    runtime::first_failure failed;
+    bool device_failed = false;
+    try {
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer,
+          timer.deadlines(),
+          {},
+          {heard.sink(), failures.sink(), {}},
+          0));
+        take(began.failure.outcome());
+        require(
+          began.wal_spares_unmade == 1 && began.control_reserve
+            && co_await fill(files, drive, std::nullopt),
+          "a start with no room made the spare, or lost the reserve");
+        const std::array filesystems{spec.directory.device};
+        const auto reserve = access::control(*engine)->reserve()->value();
+        const auto sampled = [&] {
+            engine->space_sampled(
+              uniform_shares(*engine->placement(), byte_count{1_GiB}));
+        };
+        const auto settled = [&](std::uint64_t left) {
+            return lifecycle::eventually<Clock>(drive, timer, [&engine, left] {
+                return engine->wal_shortfall().value() == left;
+            });
+        };
+        const auto kept = (co_await spares()).spares;
+        require(
+          engine->space_owed(filesystems)[0].value() == file,
+          "a missing spare is not what the shard owes");
+        // The reserve is given up after the question.
+        require(
+          co_await drive.lifecycle(access::control(*engine)->release_reserve()),
+          "the control reserve was not given up");
+        sampled();
+        co_await lifecycle::pass<Clock>(drive, timer, 20);
+        const bool faulty = end != remake_end::made && found(std::nullopt);
+        if (!faulty) {
+            require(
+              engine->wal_shortfall().value() == reserve
+                && (co_await wal_writer_contract::wal_files_held(
+                      files, spec, drive))
+                       .files
+                     == 4,
+              "a sample did not make the spare it was told of, or made the "
+              "reserve it was not");
+            for (const auto& [name, bytes] : (co_await spares()).spares)
+                if (!kept.contains(name))
+                    static_cast<void>(found(
+                      std::optional{take(local_child_path(
+                        directory, take(runtime::file_name::make(name))))}));
+            require(
+              engine->space_owed(filesystems)[0].value() == reserve,
+              "the reserve given up is not what the shard owes");
+            sampled();
+            require(
+              co_await settled(0), "the next sample did not make the reserve");
+        } else if (end == remake_end::refused) {
+            require(
+              engine->wal_shortfall().value() == file + reserve
+                && failures.reports.empty() && !engine->failure().failed(),
+              "a remake refused for want of descriptors failed the shard, or "
+              "is owed no more");
+            static_cast<void>(engine->space_owed(filesystems));
+            sampled();
+            require(
+              co_await settled(0),
+              "the sample after a refused remake did not make what it left");
+        } else {
+            device_failed = engine->failure().failed()
+                            && failures.count(local_storage_path::wal) == 1;
+            require(
+              device_failed,
+              "a remake that met its device's failure did not fail the WAL");
+        }
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    auto stopped = co_await drive.lifecycle(engine->stop());
+    if (!device_failed) failed.observe(std::move(stopped));
+    take(failed.outcome());
+}
+
+// The names the WAL asks its device for as it rotates.
+enum class wal_name : std::uint8_t {
+    // A spare taken under the successor's temporary name.
+    spare_taken,
+    // The directory the successor lies in.
+    directory_made,
+    // The successor's own name, at the rotation that takes it.
+    successor_named,
+};
+enum class name_refusal : std::uint8_t {
+    // Refused for space with nothing changed: once, or again once the control
+    // reserve was given up.
+    once,
+    twice,
+    // Refused for space after the name changed.
+    changed,
+};
+// A name refused for space at a rotation is asked for once more with the
+// control reserve given up, and then waits for a sample with room, with nothing
+// failed and no file lost or made beside those the WAL keeps. One whose answer
+// came after the name changed is no refusal: the successor's own name fails the
+// WAL; a spare under its temporary name, which nothing names, is taken back.
+// `found(path)` is told the file whose name the rotation changes next, or
+// nothing for a directory not there yet, and answers whether that is refused.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Found>
+seastar::future<> wal_name_refused_for_space(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  wal_name which,
+  name_refusal how,
+  Found found) {
+    using access = local_engine_test_access;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    const auto paths = take(local_paths::make(spec.root));
+    auto config = wal_placed();
+    config.wal = wal_writer_contract::with_defaults();
+    config.wal.capacity_bytes = byte_count{64_KiB};
+    config.wal.prepare_ahead = which == wal_name::successor_named;
+    lifecycle::told heard;
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config);
+    runtime::first_failure failed;
+    bool fenced = false;
+    try {
+        take((co_await drive.lifecycle(engine.start(
+                timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0)))
+               .failure.outcome());
+        shared_out<Clock>(*engine);
+        auto& append = *engine->append();
+        auto* wal = access::wal(*engine);
+        const auto target = take(
+          co_await drive.lifecycle(
+            engine->table()->create(lifecycle::creation(spec, 1), work)));
+        const auto held = [&] {
+            return wal_writer_contract::wal_sizes_found(files, spec, drive);
+        };
+        std::optional<runtime::file_path> next;
+        if (which == wal_name::successor_named) {
+            require(
+              co_await drive.lifecycle(wal->successor_made()),
+              "no successor was made ahead");
+            for (const auto& [name, bytes] : (co_await held()).chain)
+                if (name.contains(".tmp-")) {
+                    const auto buckets = take(
+                      paths.buckets(0, local_bucket_kind::wal));
+                    const auto file = take(runtime::file_name::make(name));
+                    for (const auto& bucket :
+                         take(co_await drive.lifecycle(files.list(buckets, {})))
+                           .entries()) {
+                        const auto at = take(local_child_path(
+                          take(local_child_path(buckets, bucket.name)), file));
+                        if (take(co_await drive.lifecycle(files.exists(at))))
+                            next = at;
+                    }
+                }
+            require(next.has_value(), "a successor made ahead has no body");
+        } else if (which == wal_name::spare_taken) {
+            next = take(paths.spare(
+              0,
+              take(parse_local_wal_spare(
+                (co_await held()).spares.begin()->first))));
+        }
+        const bool refused = found(next);
+        const auto file_of = [&] {
+            return take(append.wal_end()).incarnation();
+        };
+        std::uint64_t logical = 100;
+        const auto head = file_of();
+        // Until the WAL moves on, or a request is not made durable.
+        bool durable = true;
+        while (durable && file_of() == head && logical != 400) {
+            auto stages = append.append(
+              target,
+              co_await appends::request(
+                appends::child_wire(logical, 1), budgets.appends, work),
+              work);
+            static_cast<void>(
+              co_await drive.lifecycle(std::move(stages.accepted)));
+            durable
+              = (co_await drive.lifecycle(std::move(stages.result))).status
+                == local_append_status::durable;
+            if (durable) ++logical;
+        }
+        // Once no successor is being made, which moves one between two names.
+        const auto counted = [&]() -> seastar::future<bool> {
+            static_cast<void>(co_await drive.lifecycle(wal->successor_made()));
+            const auto now = co_await held();
+            co_return now.chain.size() + now.spares.size() == 4;
+        };
+        if (
+          refused && how == name_refusal::changed
+          && which == wal_name::successor_named) {
+            fenced = true;
+            require(
+              !durable && wal->failure().failed() && engine->failure().failed(),
+              "a successor whose name changed as it was refused did not fail "
+              "the WAL");
+        } else {
+            const auto refusals = wal->statistics().renames_refused;
+            require(
+              !engine->failure().failed() && co_await counted()
+                && refusals
+                     == (!refused || how == name_refusal::changed ? 0U
+                         : how == name_refusal::once              ? 1U
+                                                                  : 2U),
+              "a name refused for space failed the shard, was not counted, or "
+              "lost a file of the WAL's");
+            require(
+              engine->wal_shortfall().value() == 0
+                || !access::control(*engine)->reserve(),
+              "the WAL owes a file it has");
+            require(
+              !refused || how != name_refusal::once
+                || (durable && file_of() != head),
+              "a name refused once was not asked for again with the control "
+              "reserve given up");
+            if (!durable) {
+                require(
+                  file_of() == head,
+                  "a rotation refused a name moved the WAL on");
+                // A sample with room asks for it again, sooner than the
+                // rotation would by itself.
+                const auto asked = Clock::now();
+                const std::array filesystems{spec.directory.device};
+                static_cast<void>(engine->space_owed(filesystems));
+                engine->space_sampled(
+                  uniform_shares(*engine->placement(), byte_count{1_GiB}));
+                co_await lifecycle::append_one<Clock>(
+                  append,
+                  target,
+                  logical,
+                  1,
+                  budgets.appends,
+                  work,
+                  drive,
+                  timer);
+                require(
+                  Clock::now().checked_elapsed_since(asked)->nanoseconds()
+                    < space_sample_period_nanoseconds / 2,
+                  "a sample with room did not wake the rotation it refused");
+            }
+            require(
+              file_of() != head && !engine->failure().failed()
+                && co_await counted(),
+              "a rotation refused a name did not end after a sample with "
+              "room, or left other than the files the WAL keeps");
+        }
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    auto stopped = co_await drive.lifecycle(engine->stop());
+    if (!fenced) failed.observe(std::move(stopped));
+    take(failed.outcome());
+}
+
+// A rotation that finds no spare, on a device with no room for a file, waits
+// for room with nothing failed and nothing of a file left; a sample with room
+// makes the WAL's missing files and the rotation's successor once each,
+// whichever of the two comes to the spares first: with `rotation_first`, the
+// rotation makes one of the missing itself.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Fill>
+seastar::future<> fresh_successor_refused_for_space(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  bool rotation_first,
+  Fill fill) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    const auto directory = take(
+      take(local_paths::make(spec.root)).spares(0, local_spare_kind::wal));
+    auto config = wal_placed();
+    config.wal = wal_writer_contract::with_defaults();
+    config.wal.capacity_bytes = byte_count{64_KiB};
+    config.wal.prepare_ahead = false;
+    // The recovered head, the successor that closes it, and one missing file,
+    // which is the rotation's.
+    config.wal.retained_files = 3;
+    const auto file = config.wal.capacity_bytes.value();
+    const auto held = [&] {
+        return wal_writer_contract::wal_files_held(files, spec, drive);
+    };
+    {
+        lifecycle::told heard;
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+        take(co_await drive.lifecycle(engine->stop()));
+        take(began.failure.outcome());
+    }
+    // Every spare lost, and room for the one file a restart closes the head
+    // with.
+    for (const auto& entry :
+         take(co_await drive.lifecycle(files.list(directory, {}))).entries())
+        take(
+          co_await drive.lifecycle(
+            files.remove_file(take(local_child_path(directory, entry.name)))));
+    take(co_await drive.lifecycle(files.sync_directory(directory)));
+    require(
+      co_await fill(files, drive, std::optional{file + 48_KiB}),
+      "the device was not filled");
+    lifecycle::told heard;
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config);
+    runtime::first_failure failed;
+    try {
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+        take(began.failure.outcome());
+        require(
+          began.wal_spares == 0 && began.wal_spares_unmade != 0,
+          "a start with room for one file made a spare");
+        // Its segment's window, zero-written while there is room for it.
+        require(
+          co_await fill(files, drive, std::nullopt),
+          "the device's filler was not given back");
+        shared_out<Clock>(*engine);
+        auto creation = lifecycle::creation(spec, 1);
+        creation.writer.preallocation_extension_bytes = {};
+        const auto target = take(
+          co_await drive.lifecycle(engine->table()->create(creation, work)));
+        const auto files_then = (co_await held()).files;
+        require(
+          co_await fill(files, drive, std::optional<std::uint64_t>{16_KiB}),
+          "the device was not filled again");
+        auto& append = *engine->append();
+        const auto file_of = [&] {
+            return take(append.wal_end()).incarnation();
+        };
+        // Rotations take what spares a reclaim gives back, and then none is
+        // left.
+        engine->checkpoint()->keep_cutoff();
+        std::uint64_t logical = 100;
+        bool durable = true;
+        while (durable && logical != 400) {
+            auto stages = append.append(
+              target,
+              co_await appends::request(
+                appends::child_wire(logical, 1), budgets.appends, work),
+              work);
+            static_cast<void>(
+              co_await drive.lifecycle(std::move(stages.accepted)));
+            durable
+              = (co_await drive.lifecycle(std::move(stages.result))).status
+                == local_append_status::durable;
+            if (durable) ++logical;
+        }
+        const auto head = file_of();
+        require(
+          !durable && !engine->failure().failed(),
+          "a rotation with no spare and no room for a file did not wait, or "
+          "failed the shard");
+        require(
+          (co_await held()).files == files_then
+            && local_engine_test_access::control(*engine)
+                 ->reserve()
+                 .has_value(),
+          "a rotation refused for space left part of a file, or gave the "
+          "reserve up for a file it cannot hold");
+        std::optional<seastar::semaphore_units<>> turn;
+        if (rotation_first)
+            turn.emplace(
+              co_await local_engine_test_access::wal(*engine)->spares().turn());
+        require(
+          co_await fill(files, drive, std::nullopt),
+          "the device's filler was not given back");
+        const std::array filesystems{spec.directory.device};
+        const auto sampled = [&] {
+            static_cast<void>(engine->space_owed(filesystems));
+            engine->space_sampled(
+              uniform_shares(*engine->placement(), byte_count{1_GiB}));
+        };
+        // Past the rotation's wait for room, so that the request starts it.
+        if (rotation_first)
+            co_await lifecycle::pass<Clock>(drive, timer, 110);
+        else
+            sampled();
+        auto next = append.append(
+          target,
+          co_await appends::request(
+            appends::child_wire(logical, 1), budgets.appends, work),
+          work);
+        if (rotation_first) {
+            co_await lifecycle::pass<Clock>(drive, timer, 5);
+            sampled();
+        }
+        turn.reset();
+        static_cast<void>(co_await appends::durable_result(next, drive));
+        require(
+          co_await lifecycle::eventually<Clock>(
+            drive, timer, [&] { return engine->wal_shortfall().value() == 0; })
+            && file_of() != head
+            && (co_await held()).files == config.wal.retained_files,
+          "a sample with room did not end the rotation and make the WAL's "
+          "files once each");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+}
+
+// A WAL file nothing reads any more is unlinked when its move in among the
+// spares is refused for space, by a running shard's reclaim and by a restart
+// that finds a successor's body no rotation took: an unlink needs no room, and
+// gives a whole file back. `found(path)` is told the file that is moved next
+// and answers whether its move is refused.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Found>
+seastar::future<> reclaimed_unlinked_for_space(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  bool restart,
+  Found found) {
+    using access = local_engine_test_access;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    const auto paths = take(local_paths::make(spec.root));
+    auto config = wal_placed();
+    config.wal = wal_writer_contract::with_defaults();
+    config.wal.capacity_bytes = byte_count{64_KiB};
+    config.wal.prepare_ahead = restart;
+    const auto held = [&] {
+        return wal_writer_contract::wal_files_held(files, spec, drive);
+    };
+    const auto make = [&] {
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
+    };
+    std::vector<recovery_catalog_entry> catalog;
+    bool refused = false;
+    {
+        lifecycle::told heard;
+        auto engine = make();
+        runtime::first_failure failed;
+        try {
+            take((co_await drive.lifecycle(engine.start(
+                    timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0)))
+                   .failure.outcome());
+            shared_out<Clock>(*engine);
+            auto& append = *engine->append();
+            auto* wal = access::wal(*engine);
+            if (restart) {
+                require(
+                  co_await drive.lifecycle(wal->successor_made()),
+                  "no successor was made ahead");
+                refused = found(std::nullopt);
+            } else {
+                const auto target = take(
+                  co_await drive.lifecycle(engine->table()->create(
+                    lifecycle::creation(spec, 1), work)));
+                const auto head = take(append.wal_end()).incarnation();
+                refused = found(std::optional{take(paths.wal(0, head))});
+                // Each request is a write of its own, which ends on the WAL's
+                // alignment: the head holds no more of them than units.
+                const auto units = config.wal.capacity_bytes.value()
+                                   / config.wal.alignment.bytes().value();
+                for (std::uint64_t logical = 100;
+                     take(append.wal_end()).incarnation() == head;
+                     ++logical) {
+                    require(
+                      logical - 100 < units,
+                      "the WAL's head did not rotate within its capacity");
+                    co_await lifecycle::append_one<Clock>(
+                      append,
+                      target,
+                      logical,
+                      1,
+                      budgets.appends,
+                      work,
+                      drive,
+                      timer);
+                }
+                auto& checkpoint = *engine->checkpoint();
+                checkpoint.release_marks();
+                static_cast<void>(
+                  co_await drive.lifecycle(checkpoint.request()));
+                require(
+                  co_await lifecycle::eventually<Clock>(
+                    drive,
+                    timer,
+                    [&] { return append.retained_wal().files() == 1; })
+                    && !take(
+                      co_await drive.lifecycle(
+                        files.exists(take(paths.wal(0, head))))),
+                  "a file below a durable cutoff whose move was refused for "
+                  "space was not removed");
+                const auto missing = refused ? 1U : 0U;
+                require(
+                  (co_await held()).files == 4 - missing
+                    && engine->wal_shortfall().value()
+                         == missing * config.wal.capacity_bytes.value()
+                    && !engine->failure().failed(),
+                  "an unlinked file of the WAL's is not what it is short of");
+            }
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    }
+    if (!restart) co_return;
+    lifecycle::told heard;
+    auto engine = make();
+    runtime::first_failure failed;
+    try {
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+        lifecycle::succeeded(
+          "a start over a body no rotation took", began.failure.outcome());
+        const auto sizes = co_await wal_sizes_at_rest(
+          *engine, files, spec, drive);
+        require(
+          began.state == engine_state::ready
+            && sizes.chain.size() + sizes.spares.size() == 4
+            && began.wal_spares_unmade == 0,
+          "a start whose move of a body among the spares was refused for "
+          "space did not make the WAL's files whole");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+}
+
 // A checkpoint whose bundle is refused for want of space with nothing of it
 // visible gives up the control reserve and publishes the same bundle once more
 // at once.
@@ -1303,16 +2994,14 @@ seastar::future<> bundle_published_in_reserve(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Fill fill) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto paths = take(local_paths::make(spec.root));
     const auto reserved = take(paths.reserve(0));
@@ -1320,13 +3009,11 @@ seastar::future<> bundle_published_in_reserve(
     config.wal = wal_writer_contract::with_defaults();
     config.wal.retained_files = 4;
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        config));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config);
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         require(
@@ -1340,12 +3027,10 @@ seastar::future<> bundle_published_in_reserve(
           co_await drive.lifecycle(
             engine->table()->create(lifecycle::creation(spec, 1), work)));
         co_await lifecycle::append_one<Clock>(
-          append, target, 100, 1, budget, work, drive, timer);
-        if (!co_await fill(files, drive, std::optional<std::uint64_t>{0})) {
-            failed.observe(co_await drive.lifecycle(engine->stop()));
-            take(failed.outcome());
-            co_return;
-        }
+          append, target, 100, 1, budgets.appends, work, drive, timer);
+        const bool filled = co_await fill(
+          files, drive, std::optional<std::uint64_t>{0});
+        require(filled, "the device was not filled");
         const auto ran = co_await drive.lifecycle(
           engine->checkpoint()->request());
         const bool left = take(
@@ -1374,33 +3059,29 @@ template<
   typename Owner,
   typename Driver,
   typename Timer,
-  typename Fill = no_fill>
+  typename Fill>
 seastar::future<> failure_seal_wants_room_for_decision(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
-  Fill fill = {}) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
+  Fill fill) {
     using access = local_engine_test_access;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto a = appends::context(1);
     lifecycle::told heard;
     failures_heard failures;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        configuration()));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, configuration());
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer,
           timer.deadlines(),
           {},
@@ -1421,7 +3102,7 @@ seastar::future<> failure_seal_wants_room_for_decision(
               target,
               logical,
               1,
-              budget,
+              budgets.appends,
               work,
               drive,
               timer);
@@ -1433,11 +3114,9 @@ seastar::future<> failure_seal_wants_room_for_decision(
           "a segment that met no space did not fail for its space");
         co_await lifecycle::left_append_owner<Clock>(table, a, drive, timer);
         const auto end = *table.failed_boundary(a)->sealable;
-        if (!co_await fill(files, drive, std::optional<std::uint64_t>{0})) {
-            failed.observe(co_await drive.lifecycle(engine->stop()));
-            take(failed.outcome());
-            co_return;
-        }
+        const bool filled = co_await fill(
+          files, drive, std::optional<std::uint64_t>{0});
+        require(filled, "the device was not filled");
         const auto refused = co_await drive.lifecycle(
           table.seal_failed(a, end, 1));
         const auto& why = refused.failure.error();
@@ -1484,20 +3163,18 @@ seastar::future<> abandoned_body_reused(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Fill fill,
   Found found,
   Same same,
   Crash crash) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     using access = local_engine_test_access;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto paths = take(local_paths::make(spec.root));
     const auto a = appends::context(1);
@@ -1507,17 +3184,14 @@ seastar::future<> abandoned_body_reused(
     config.wal.prepare_ahead = true;
     config.wal.retained_files = 4;
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
     };
     {
         lifecycle::told heard;
         auto engine = make();
         runtime::first_failure failed;
         try {
-            take((co_await drive.lifecycle(engine->start(
+            take((co_await drive.lifecycle(engine.start(
                     timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0)))
                    .failure.outcome());
         } catch (...) {
@@ -1550,7 +3224,7 @@ seastar::future<> abandoned_body_reused(
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             require(
@@ -1559,12 +3233,9 @@ seastar::future<> abandoned_body_reused(
             const bool emptied = co_await fill(files, drive, std::nullopt);
             require(emptied, "the device's filler was not given back");
             shared_out<Clock>(*engine);
-            auto creation = lifecycle::creation(spec, 1);
-            creation.writer.preallocation_bytes = byte_count{1_MiB};
-            creation.writer.preallocation_extension_bytes = {};
             const auto target = take(
               co_await drive.lifecycle(
-                engine->table()->create(creation, work)));
+                engine->table()->create(lifecycle::creation(spec, 1), work)));
             auto& append = *engine->append();
             auto* wal = access::wal(*engine);
             const auto file_of = [&] {
@@ -1574,7 +3245,14 @@ seastar::future<> abandoned_body_reused(
                 const auto head = file_of();
                 while (file_of() == head && logical != 4100)
                     co_await lifecycle::append_one<Clock>(
-                      append, target, logical++, 1, budget, work, drive, timer);
+                      append,
+                      target,
+                      logical++,
+                      1,
+                      budgets.appends,
+                      work,
+                      drive,
+                      timer);
                 require(file_of() != head, "the WAL did not rotate");
             };
             co_await rotated();
@@ -1615,7 +3293,14 @@ seastar::future<> abandoned_body_reused(
             }
             for (int i = 0; i != 4; ++i)
                 co_await lifecycle::append_one<Clock>(
-                  append, target, logical++, 1, budget, work, drive, timer);
+                  append,
+                  target,
+                  logical++,
+                  1,
+                  budgets.appends,
+                  work,
+                  drive,
+                  timer);
             crashed = true;
             co_await crash(*engine);
         } catch (...) {
@@ -1629,7 +3314,7 @@ seastar::future<> abandoned_body_reused(
     runtime::first_failure failed;
     try {
         const std::array catalog{listed(1)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         const auto boundary = engine->table()->recovered_boundary(a);
@@ -1659,17 +3344,15 @@ seastar::future<> spare_refused_keeps_count(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     using access = local_engine_test_access;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto paths = take(local_paths::make(spec.root));
     auto config = wal_placed();
@@ -1678,18 +3361,15 @@ seastar::future<> spare_refused_keeps_count(
     config.wal.prepare_ahead = false;
     config.wal.retained_files = 4;
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        config));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config);
     runtime::first_failure failed;
     try {
-        take((co_await drive.lifecycle(engine->start(
+        take((co_await drive.lifecycle(engine.start(
                 timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0)))
                .failure.outcome());
         shared_out<Clock>(*engine);
         auto creation = lifecycle::creation(spec, 1);
-        creation.writer.preallocation_bytes = byte_count{1_MiB};
         creation.writer.preallocation_extension_bytes = {};
         const auto target = take(
           co_await drive.lifecycle(engine->table()->create(creation, work)));
@@ -1733,7 +3413,7 @@ seastar::future<> spare_refused_keeps_count(
               append.append(
                 target,
                 co_await appends::request(
-                  appends::child_wire(logical, 1), budget, work),
+                  appends::child_wire(logical, 1), budgets.appends, work),
                 work),
               drive);
             if (outcome.status == local_append_status::durable) {
@@ -1779,15 +3459,14 @@ seastar::future<> prepared_restarted(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
     using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto a = appends::context(1);
     auto prepared = listed(1);
@@ -1797,13 +3476,11 @@ seastar::future<> prepared_restarted(
                         std::span<const recovery_catalog_entry> catalogued,
                         auto body) -> seastar::future<> {
         lifecycle::told heard;
-        auto engine = take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configuration()));
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, configuration());
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalogued, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             co_await body(*engine, began);
@@ -1838,16 +3515,24 @@ seastar::future<> prepared_restarted(
             co_await drive.lifecycle(engine.table()->activate(
               a, {.logical_origin = appends::segment_origin()}, work)));
           co_await lifecycle::append_one<Clock>(
-            *engine.append(), target, 100, 1, budget, work, drive, timer);
+            *engine.append(),
+            target,
+            100,
+            1,
+            budgets.appends,
+            work,
+            drive,
+            timer);
       });
     co_await life(
       catalog,
       [&](engine_type&, const engine_start& began) -> seastar::future<> {
           require(
             began.state == engine_state::recovering && began.prepared == 1
-              && began.conflicts == 1,
+              && began.conflicts == 1
+              && began.place == engine_place{.segment = a},
             "a segment listed as never activated that was written was taken "
-            "in as prepared");
+            "in as prepared, or not named");
           co_return;
       });
 }
@@ -1864,61 +3549,71 @@ seastar::future<> derived_segments(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = configuration();
     {
-        // A shard that would pass the most a root may be given is refused
-        // before anything is opened.
+        // The streams a shard serves are those asked for, as far as their
+        // pins fit an eighth of the readers' budget; every root and
+        // generation may have what they and the loads pin. More streams than
+        // any shard may serve are refused before anything is opened.
         auto streams = config;
-        streams.cache.load_slots = maximum_cache_load_slots;
-        streams.consume_streams = 1'000;
-        const auto derived = take(engine_type::reader_pins(budget, streams));
-        const auto held = budget.limits();
-        const auto unset = take(engine_type::reader_pins(budget, config));
-        const auto budgeted = std::min<std::uint64_t>(
-          held.bytes.value() / 2'048, held.tasks / 4);
-        streams.consume_streams = maximum_consume_streams;
-        const auto most = take(engine_type::reader_pins(budget, streams));
-        streams.consume_streams = maximum_consume_streams + 1;
-        const auto over = engine_type::reader_pins(budget, streams);
-        const std::array devices{spec};
-        auto refused = engine_type::make(
-          {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-          streams);
+        const auto served = [&](std::optional<std::uint32_t> asked) {
+            streams.consume_streams = asked;
+            return take(fitting::served_streams(budgets.readers, streams));
+        };
+        const auto held = budgets.readers.limits();
+        const auto pin
+          = take(reservation_cost(budgets.readers, local_pin_bytes)).value();
+        const auto most = std::min<std::uint64_t>(
+          held.bytes.value() / fitting::stream_share
+            / (fitting::table_type::stream_pins * pin),
+          held.tasks / fitting::stream_share
+            / fitting::table_type::stream_pins);
         require(
-          derived == 2 * (1'000 + maximum_cache_load_slots) + 8
-            && unset == 2 * (budgeted + config.cache.load_slots) + 8
-            && most == maximum_reader_pins && !over
-            && over.error().code() == errc::invalid_argument && !refused
-            && refused.error().code() == errc::invalid_argument,
-          "a shard's pin bound was not derived from its streams and its "
-          "cache, or one past the most was not refused");
+          most > 1 && served(1) == 1 && served(std::nullopt) == most
+            && served(maximum_consume_streams) == most,
+          "a shard's streams are not those its readers' budget holds the "
+          "pins of");
+        const auto fitted = fitted_on<fitting>(budgets, config);
+        require(
+          fitted.consume_streams == std::optional<std::uint32_t>(most)
+            && fitted.table.readers.maximum_pins
+                 >= 2 * (most + fitted.cache.load_slots) + 8
+            && fitting::reader_pins(
+                 maximum_consume_streams, maximum_cache_load_slots)
+                 == maximum_reader_pins,
+          "a shard's pin bound does not hold its streams' and its loads' "
+          "pins");
+        streams.consume_streams = maximum_consume_streams + 1;
+        const std::array devices{spec};
+        auto refused = engine_on<Clock>(
+          files, owner, devices, spec, budgets, streams);
+        require(
+          !refused && refused.error().code() == errc::invalid_argument,
+          "more streams than any shard may serve were not refused");
     }
     config.table.maximum_writable = 64;
     // The handle credits left after the WAL's, every seal slot's and each
     // creation's, at an idle segment's for each.
     const auto credits
-      = (budget.limits().handles - config.reserved_append_handles
+      = (budgets.appends.limits().handles - config.reserved_append_handles
          - config.table.maximum_seals * segment_seal_handles
          - config.table.maximum_creations * segment_creation_handles)
         / segment_writer_handles(config.writer);
     lifecycle::told heard;
     auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        config));
+      engine_on<Clock>(files, owner, devices, spec, budgets, config));
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         require(
@@ -1958,7 +3653,8 @@ seastar::future<> derived_segments(
 
 // A shard at its default width takes its 1,024 writable segments and 1,024 more
 // prepared, and restarts with each; a catalog one longer than a restart reads
-// is refused before anything is read.
+// is refused before anything is read. They take their whole bounds: so many
+// windows are gigabytes of zeros, and no step is what it is about.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -1969,8 +3665,7 @@ seastar::future<> wide_shard(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
     using engine_type = local_engine<Backend, Owner, Clock>;
@@ -1978,7 +3673,7 @@ seastar::future<> wide_shard(
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = configuration();
     config.table.maximum_writable = width;
@@ -1988,13 +3683,11 @@ seastar::future<> wide_shard(
                         std::span<const recovery_catalog_entry> catalogued,
                         auto body) -> seastar::future<> {
         lifecycle::told heard;
-        auto engine = take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalogued, {heard.sink(), {}, {}}, 0));
             co_await body(*engine, began);
         } catch (...) {
@@ -2017,13 +3710,13 @@ seastar::future<> wide_shard(
               shared_out<Clock>(engine, byte_count{std::uint64_t{1} << 50U});
               const auto target = take(
                 co_await drive.lifecycle(engine.table()->create(
-                  lifecycle::creation(spec, generation), work)));
+                  lifecycle::whole_bound_creation(spec, generation), work)));
               co_await lifecycle::append_one<Clock>(
                 *engine.append(),
                 target,
                 100,
                 generation,
-                budget,
+                budgets.appends,
                 work,
                 drive,
                 timer);
@@ -2033,8 +3726,26 @@ seastar::future<> wide_shard(
               shared_out<Clock>(engine, byte_count{std::uint64_t{1} << 50U});
               take(
                 co_await drive.lifecycle(engine.table()->prepare(
-                  lifecycle::creation(spec, generation), work)));
+                  lifecycle::whole_bound_creation(spec, generation), work)));
           }
+          // Every writable owner writes its open run's footer as it
+          // closes: the table closes them 128 at a time, not one by one. An
+          // owner is gone, and counted no more, before its close has
+          // returned: seen between two tasks, they are near the bound, and
+          // never past it.
+          auto& table = *engine.table();
+          constexpr auto at_once = engine_type::table_type::parallel_closes;
+          static_assert(at_once == 128);
+          auto closing = table.close();
+          std::size_t most = 0;
+          for (std::uint32_t i = 0; i != 10'000 && !closing.available(); ++i) {
+              most = std::max(most, segment_table_test_access::closing(table));
+              co_await seastar::yield();
+          }
+          take(co_await drive.lifecycle(std::move(closing)));
+          require(
+            table.size() == 0 && most > at_once / 2 && most <= at_once,
+            "a table's close did not close its owners 128 at a time");
       });
 
     std::vector<recovery_catalog_entry> catalog;
@@ -2073,6 +3784,269 @@ seastar::future<> wide_shard(
       });
 }
 
+// A shard on its plan's budgets reads its sealed segments back: as many open
+// at once as the engine was fitted to keep, one of them through its seal, and
+// then a read in every one of the cache's load slots, beside the pins of every
+// other consume stream the shard serves. Nothing is refused for want of the
+// readers' budget, whose cache keeps what it was given throughout. `streams`
+// funds the sessions' own buffers.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> reads_on_the_plan(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  workload_budget& streams,
+  const local_engine_config& config,
+  Driver drive,
+  Timer& timer) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    seastar::abort_source abort;
+    codec::cooperative_work work{config.policy, abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    const auto fitted = fitted_on<fitting>(budgets, config);
+    const std::uint64_t open = fitted.table.maximum_open_sealed;
+    const std::uint64_t slots = fitted.cache.load_slots;
+    std::printf(
+      "reads on the plan: readers %" PRIu64 ", cache %" PRIu64 ", %" PRIu64
+      " sealed segments open, %" PRIu64 " load slots\n",
+      budgets.readers.limits().bytes.value(),
+      fitted.cache.capacity.value(),
+      open,
+      slots);
+    lifecycle::told heard;
+    auto engine = take(
+      engine_on<Clock>(files, owner, devices, spec, budgets, config));
+    runtime::first_failure failed;
+    std::vector<segment_reader> sessions;
+    sessions.reserve(open);
+    std::optional<workload_reservation> others;
+    try {
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+        take(began.failure.outcome());
+        auto& table = *engine->table();
+        others.emplace(take(budgets.readers.try_reserve(
+          byte_count{
+            (*fitted.consume_streams - open)
+            * std::uint64_t{fitting::table_type::stream_pins}
+            * take(reservation_cost(budgets.readers, local_pin_bytes))
+                .value()})));
+        std::vector<seastar::lw_shared_ptr<const sealed_segment_expectation>>
+          sealed;
+        sealed.reserve(open);
+        for (std::uint64_t generation = 1; generation <= open; ++generation) {
+            shared_out<Clock>(*engine);
+            const auto target = take(
+              co_await drive.lifecycle(
+                table.create(lifecycle::creation(spec, generation), work)));
+            co_await lifecycle::append_one<Clock>(
+              *engine->append(),
+              target,
+              100,
+              generation,
+              budgets.appends,
+              work,
+              drive,
+              timer);
+            const auto context = appends::context(generation);
+            if (generation == 1)
+                sessions.push_back(take(
+                  co_await drive.lifecycle(table.open_session(
+                    context, lifecycle::sight(200), streams, work))));
+            const auto outcome = co_await drive.lifecycle(table.seal(context));
+            take(outcome.failure.outcome());
+            require(
+              static_cast<bool>(outcome.expected),
+              "a seal gave nothing to open its segment against");
+            sealed.push_back(outcome.expected);
+        }
+        require(
+          !sessions.front().revoked(),
+          "a seal ended its segment's session for want of the readers' "
+          "budget");
+        for (std::uint64_t generation = 2; generation <= open; ++generation)
+            sessions.push_back(take(
+              co_await drive.lifecycle(table.open_session(
+                appends::context(generation),
+                lifecycle::sight(200),
+                streams,
+                work,
+                sealed[generation - 1].get()))));
+        // With none loading, what the open segments and every stream pin is
+        // within what the plan counts for it beside the owners.
+        auto open_only = fitted.table;
+        open_only.maximum_seals = 0;
+        const auto counted = take(
+          fitting::table_type::reads_charge(
+            budgets.readers, open_only, 0, *fitted.consume_streams));
+        const auto owned = take(
+          fitting::fitted_charge(budgets.appends, budgets.readers, fitted));
+        const auto idle = budgets.readers.snapshot();
+        std::printf(
+          "reads on the plan: %" PRIu64 " of %" PRIu64
+          " bytes with none loading\n",
+          idle.bytes - owned.readers.value(),
+          counted.bytes.value());
+        require(
+          idle.bytes <= owned.readers.value() + counted.bytes.value(),
+          "open sealed segments held more than their plan counts");
+        // Asked together and driven only then: each slot holds a load while
+        // the other reads wait for one.
+        seastar::abort_source asking;
+        std::vector<seastar::future<segment_read>> reads;
+        reads.reserve(open);
+        for (auto& session : sessions)
+            reads.push_back(session.read(
+              {{model::range_logical_end{100}, std::nullopt},
+               byte_count{1_MiB},
+               true},
+              asking));
+        const auto loading = budgets.readers.snapshot();
+        // Every read ends before any is judged.
+        std::vector<segment_read> read;
+        read.reserve(open);
+        for (auto& asked : reads)
+            read.push_back(co_await drive.lifecycle(std::move(asked)));
+        for (const auto& given : read) {
+            if (given.error)
+                take(runtime::result<void>{runtime::failure(*given.error)});
+            require(
+              lifecycle::begins(given, {100}),
+              "a sealed segment did not read back");
+        }
+        const auto held = budgets.readers.snapshot();
+        std::printf(
+          "reads on the plan: peak %" PRIu64 " of %" PRIu64 " bytes, %" PRIu64
+          " of %" PRIu32 " tasks, %" PRIu64 " of %" PRIu32 " handles, %" PRIu64
+          " refused; %" PRIu64 " tasks with the loads asked\n",
+          held.peak_bytes,
+          budgets.readers.limits().bytes.value(),
+          held.peak_tasks,
+          budgets.readers.limits().tasks,
+          held.peak_handles,
+          budgets.readers.limits().handles,
+          held.rejected,
+          loading.tasks);
+        require(
+          held.rejected == 0,
+          "the readers' budget refused something its plan holds");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    sessions.clear();
+    others.reset();
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+    budgets.require_released();
+}
+
+// What a restart over `width` segments has yet to finish, read after each
+// `step` of it: the catalog's size as it begins, never rising from one step to
+// the next, and 0 once it has ended. step(pending) lets the start run on, false
+// once it has ended.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Step>
+seastar::future<> start_remaining_falls(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  std::uint32_t width,
+  Step step) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    auto config = configuration();
+    config.table.maximum_writable = width;
+    config.append.maximum_segments = width;
+    const auto make = [&] {
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
+    };
+    {
+        lifecycle::told heard;
+        auto engine = make();
+        runtime::first_failure failed;
+        try {
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            require(
+              engine->start_remaining() == 0,
+              "a shard with nothing to restart has work left");
+            for (std::uint32_t generation = 1; generation <= width;
+                 ++generation) {
+                shared_out<Clock>(*engine, byte_count{std::uint64_t{1} << 50U});
+                const auto target = take(
+                  co_await drive.lifecycle(engine->table()->create(
+                    lifecycle::whole_bound_creation(spec, generation), work)));
+                co_await lifecycle::append_one<Clock>(
+                  *engine->append(),
+                  target,
+                  100,
+                  generation,
+                  budgets.appends,
+                  work,
+                  drive,
+                  timer);
+            }
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    }
+    std::vector<recovery_catalog_entry> catalog;
+    catalog.reserve(width);
+    for (std::uint32_t generation = 1; generation <= width; ++generation)
+        catalog.push_back(listed(generation));
+    lifecycle::told heard;
+    auto engine = make();
+    runtime::first_failure failed;
+    try {
+        auto starting = engine.start(
+          timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0);
+        const auto whole = engine->start_remaining();
+        // Whether the count rose at all, and fell while the start still ran.
+        bool rose = false, fell = false;
+        for (auto last = whole; co_await step(starting);) {
+            const auto left = engine->start_remaining();
+            rose = rose || left > last;
+            fell = fell || (!starting.available() && left < width);
+            last = left;
+        }
+        const auto began = co_await drive.lifecycle(std::move(starting));
+        take(began.failure.outcome());
+        require(
+          began.state == engine_state::ready && began.recovered == width,
+          "a restart did not take in every segment its catalog lists");
+        require(
+          whole == width && !rose && engine->start_remaining() == 0,
+          "what a restart had left did not fall from its catalog's size to 0");
+        require(fell, "what a restart had left fell only once it ended");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+}
+
 // A data device failing under a shard at its default width: every segment's
 // seal decides, none refused for the log's room, and the next start carries out
 // and retires each decision.
@@ -2086,8 +4060,7 @@ seastar::future<> wide_device_failure(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
     using engine_type = local_engine<Backend, Owner, Clock>;
@@ -2098,7 +4071,7 @@ seastar::future<> wide_device_failure(
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = configuration();
     config.table.maximum_writable = width;
@@ -2109,13 +4082,11 @@ seastar::future<> wide_device_failure(
                         std::span<const recovery_catalog_entry> catalogued,
                         auto body) -> seastar::future<> {
         lifecycle::told heard;
-        auto engine = take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalogued, {heard.sink(), {}, {}}, 0));
             co_await body(*engine, began);
         } catch (...) {
@@ -2138,13 +4109,13 @@ seastar::future<> wide_device_failure(
               shared_out<Clock>(engine, byte_count{std::uint64_t{1} << 50U});
               const auto target = take(
                 co_await drive.lifecycle(engine.table()->create(
-                  lifecycle::creation(spec, generation), work)));
+                  lifecycle::whole_bound_creation(spec, generation), work)));
               co_await lifecycle::append_one<Clock>(
                 *engine.append(),
                 target,
                 100,
                 generation,
-                budget,
+                budgets.appends,
                 work,
                 drive,
                 timer);
@@ -2203,7 +4174,9 @@ seastar::future<> wide_device_failure(
 
 // At the appends budget's floor every idle writable segment takes a request
 // holding admission units, none refused for a budget, since no preparation,
-// segment group or WAL group takes a decode allowance.
+// segment group or WAL group takes a decode allowance. Each segment's first
+// group extends the zeros ahead of it, and an extension takes nothing of the
+// budget.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -2214,16 +4187,14 @@ seastar::future<> floor_shard(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     constexpr std::uint32_t wave = 64;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = configuration();
     config.table.maximum_writable = 1024;
@@ -2233,13 +4204,12 @@ seastar::future<> floor_shard(
     config.writer.admission.working_bytes = byte_count{8_MiB};
     config.append.writers = config.writer.admission;
     auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        config));
+      engine_on<Clock>(files, owner, devices, spec, budgets, config));
+    lifecycle::told heard;
     runtime::first_failure failed;
+    std::uint32_t written = 0;
     try {
-        lifecycle::told heard;
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         require(
@@ -2257,9 +4227,12 @@ seastar::future<> floor_shard(
               co_await drive.lifecycle(
                 engine->table()->create(std::move(creation), work))));
         }
+        written = began.segments;
         auto& append = *engine->append();
         for (std::size_t first = 0; first < targets.size(); first += wave) {
             const auto last = std::min(targets.size(), first + wave);
+            // As a shard's sampler does: an extension is promised its space.
+            shared_out<Clock>(*engine, byte_count{std::uint64_t{1} << 50U});
             // One account per request in flight.
             std::deque<codec::cooperative_work> accounts;
             std::vector<local_append_stages> offered;
@@ -2268,7 +4241,7 @@ seastar::future<> floor_shard(
                 auto& account = accounts.emplace_back(
                   codec::limits::defaults(), abort);
                 auto request = co_await appends::request(
-                  appends::child_wire(100, i + 1), budget, account);
+                  appends::child_wire(100, i + 1), budgets.appends, account);
                 const auto charge = take(
                   append.request_charge(targets[i], request));
                 request.units = take(
@@ -2291,6 +4264,19 @@ seastar::future<> floor_shard(
     }
     failed.observe(co_await drive.lifecycle(engine->stop()));
     take(failed.outcome());
+    // The stop joined every extension: none was left out.
+    const auto paths = take(local_paths::make(spec.root));
+    for (std::uint32_t generation = 1; generation <= written; ++generation) {
+        const auto context = appends::context(generation);
+        const auto data = take(
+          co_await drive.lifecycle(files.stat(take(paths.segment_file(
+            0,
+            {context.segment(), context.generation()},
+            local_segment_file::data)))));
+        require(
+          data.size.value() > 2 * segments::fixture_step.value(),
+          "a segment at the floor wrote no zeros ahead of its first group");
+    }
 }
 
 // A small request's portion placed in the WAL and held in its segment's run is
@@ -2306,15 +4292,13 @@ seastar::future<> placed_by_default(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto a = appends::context(1);
     auto config = configuration();
@@ -2322,10 +4306,7 @@ seastar::future<> placed_by_default(
     config.append.segment_placement_bytes = product.segment_placement_bytes;
     config.append.held_run_bytes = product.held_run_bytes;
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
     };
     std::vector<std::string> wires;
     std::vector<local_append_receipt> receipts;
@@ -2334,7 +4315,7 @@ seastar::future<> placed_by_default(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -2348,7 +4329,8 @@ seastar::future<> placed_by_default(
                 const auto outcome = co_await appends::settle(
                   append.append(
                     target,
-                    co_await appends::request(wires.back(), budget, work),
+                    co_await appends::request(
+                      wires.back(), budgets.appends, work),
                     work),
                   drive);
                 const auto& receipt = appends::durable(outcome);
@@ -2367,7 +4349,7 @@ seastar::future<> placed_by_default(
               "the requests' run was not held unwritten");
             auto session = take(
               co_await drive.lifecycle(table.open_session(
-                a, lifecycle::sight(1U << 20U), budget, work)));
+                a, lifecycle::sight(1U << 20U), budgets.readers, work)));
             const auto read = co_await lifecycle::read_from(
               session,
               {model::range_logical_end{100}, std::nullopt},
@@ -2392,7 +4374,7 @@ seastar::future<> placed_by_default(
     runtime::first_failure failed;
     try {
         const std::array catalog{listed(1)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         require(
@@ -2450,8 +4432,7 @@ seastar::future<> damaged_head(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   head_damage damage,
@@ -2461,7 +4442,7 @@ seastar::future<> damaged_head(
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = configuration();
     config.wal.alignment = wal_alignment;
@@ -2469,13 +4450,11 @@ seastar::future<> damaged_head(
       std::numeric_limits<std::uint64_t>::max()};
     config.append.held_run_bytes = byte_count{128_KiB};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
     };
     std::vector<std::string> wires;
     std::vector<local_append_receipt> receipts;
+    std::optional<model::wal_incarnation_id> head_file;
     std::optional<runtime::file_path> head;
     {
         lifecycle::told heard;
@@ -2483,7 +4462,7 @@ seastar::future<> damaged_head(
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -2495,7 +4474,8 @@ seastar::future<> damaged_head(
                 const auto outcome = co_await appends::settle(
                   engine->append()->append(
                     target,
-                    co_await appends::request(wires.back(), budget, work),
+                    co_await appends::request(
+                      wires.back(), budgets.appends, work),
                     work),
                   drive);
                 receipts.push_back(appends::durable(outcome));
@@ -2503,9 +4483,8 @@ seastar::future<> damaged_head(
                   receipts.back().wal && !receipts.back().segment,
                   "a request was not reported by its WAL barrier alone");
             }
-            head = take(
-              take(local_paths::make(spec.root))
-                .wal(0, take(engine->append()->wal_end()).incarnation()));
+            head_file = take(engine->append()->wal_end()).incarnation();
+            head = appends::wal_path(spec, *head_file);
             crashed = true;
             co_await crash(*engine);
         } catch (...) {
@@ -2554,7 +4533,7 @@ seastar::future<> damaged_head(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
             co_await body(*engine, began);
         } catch (...) {
@@ -2568,6 +4547,12 @@ seastar::future<> damaged_head(
       first,
       [&](engine_type& engine, const engine_start& began) -> seastar::future<> {
           if (certified) {
+              require(
+                began.stopped == recovery_plan_reason::corruption
+                  && began.place
+                       == engine_place{.wal = head_file, .at = runtime::file_position{wal_unit}},
+                "a start stopped by damage in the WAL's head did not name "
+                "where the damaged PREPARE begins");
               require(
                 began.state == engine_state::recovering
                   && (co_await store_contract::read_all_bytes(
@@ -2607,7 +4592,14 @@ seastar::future<> damaged_head(
             co_await drive.lifecycle(
               engine.table()->create(lifecycle::creation(spec, 2), work)));
           co_await lifecycle::append_one<Clock>(
-            *engine.append(), target, 100, 2, budget, work, drive, timer);
+            *engine.append(),
+            target,
+            100,
+            2,
+            budgets.appends,
+            work,
+            drive,
+            timer);
       });
     if (certified) co_return;
     const std::array both{listed(1), listed(2)};
@@ -2622,6 +4614,259 @@ seastar::future<> damaged_head(
       });
 }
 
+// What a start refuses to go past, planted in a store a process left.
+enum class start_damage : std::uint8_t {
+    // One bit of the oldest request's PREPARE, and one of the header, of a file
+    // the WAL had rotated out of; and one of the header of its head.
+    rotated_prepare,
+    rotated_header,
+    head_header,
+    // One bit of the segment's descriptor, of its published record and of its
+    // data file's header.
+    descriptor,
+    published,
+    data_header,
+    // The second request's block, whole, but of other records than its PREPARE.
+    conflict,
+    // The oldest request's PREPARE, whole, but claiming a position no block of
+    // its segment can lie at.
+    misplaced,
+    // One bit of the durable checkpoint's root, and one of its first page.
+    checkpoint,
+    checkpoint_page,
+    // None: the catalog leaves out a segment the checkpoint names.
+    unlisted,
+};
+
+// A start that damage stops names the one file it lies in, and where in it when
+// that is known, and changes nothing.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> refused_start_named(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  start_damage damage) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    const auto a = appends::context(1);
+    const auto paths = take(local_paths::make(spec.root));
+    auto config = wal_placed();
+    config.wal = wal_writer_contract::with_defaults();
+    config.wal.capacity_bytes = byte_count{64_KiB};
+    const auto unit = config.wal.alignment.bytes();
+    const auto make = [&] {
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
+    };
+    std::vector<std::string> wires;
+    std::vector<local_append_receipt> receipts;
+    std::optional<model::wal_incarnation_id> first, head;
+    const bool checkpointed = damage == start_damage::checkpoint
+                              || damage == start_damage::checkpoint_page
+                              || damage == start_damage::unlisted;
+    {
+        lifecycle::told heard;
+        auto engine = make();
+        runtime::first_failure failed;
+        try {
+            take((co_await drive.lifecycle(engine.start(
+                    timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0)))
+                   .failure.outcome());
+            shared_out<Clock>(*engine);
+            // No checkpoint passes what is appended, unless one is wanted.
+            if (!checkpointed) engine->checkpoint()->keep_cutoff();
+            const auto target = take(
+              co_await drive.lifecycle(
+                engine->table()->create(lifecycle::creation(spec, 1), work)));
+            auto& append = *engine->append();
+            const auto file_of = [&append] {
+                return take(append.wal_end()).incarnation();
+            };
+            first = file_of();
+            while (file_of() == *first && wires.size() != 4000) {
+                wires.push_back(appends::child_wire(100 + wires.size(), 1));
+                const auto outcome = co_await appends::settle(
+                  append.append(
+                    target,
+                    co_await appends::request(
+                      wires.back(), budgets.appends, work),
+                    work),
+                  drive);
+                receipts.push_back(appends::durable(outcome));
+            }
+            head = file_of();
+            require(*head != *first, "the WAL did not rotate");
+            if (checkpointed)
+                take(co_await drive.lifecycle(engine->checkpoint()->request()));
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    }
+    const auto flip =
+      [&](const runtime::file_path& file, std::size_t at) -> seastar::future<> {
+        auto stored = co_await store_contract::read_all_bytes(
+          files, file, drive);
+        require(at < stored.size(), "what is damaged was never written");
+        stored[at] = static_cast<char>(stored[at] ^ 1);
+        co_await store_contract::write_bytes(files, file, stored, drive);
+    };
+    const local_segment_name name{a.segment(), a.generation()};
+    const auto wal_file = [&](model::wal_incarnation_id incarnation) {
+        return appends::wal_path(spec, incarnation);
+    };
+    // Past an envelope's own header, in its body.
+    constexpr std::size_t body = codec::envelope_prefix_bytes + 8;
+    engine_place expected;
+    auto why = recovery_plan_reason::none;
+    switch (damage) {
+    case start_damage::rotated_prepare:
+        // The oldest PREPARE lies one unit in, behind the file's header.
+        co_await flip(wal_file(*first), unit.value() + body);
+        expected = {.wal = first, .at = runtime::file_position{unit.value()}};
+        why = recovery_plan_reason::corruption;
+        break;
+    case start_damage::rotated_header:
+        co_await flip(wal_file(*first), body);
+        expected.wal = first;
+        break;
+    case start_damage::head_header:
+        co_await flip(wal_file(*head), body);
+        expected.wal = head;
+        break;
+    case start_damage::descriptor:
+    case start_damage::published:
+    case start_damage::data_header:
+        co_await flip(
+          take(paths.segment_file(
+            0,
+            name,
+            damage == start_damage::descriptor  ? local_segment_file::descriptor
+            : damage == start_damage::published ? local_segment_file::published
+                                                : local_segment_file::data)),
+          body);
+        expected.segment = a;
+        break;
+    case start_damage::conflict: {
+        auto child = wires[1];
+        child.back() = static_cast<char>(child.back() ^ 1);
+        repair(child);
+        const auto& receipt = receipts[1];
+        const auto at = receipt.block.records.bytes().begin();
+        const auto data = appends::segment_path(spec, 1);
+        auto stored = co_await store_contract::read_all_bytes(
+          files, data, drive);
+        const auto placed = appends::block_at(
+          child, 1, receipt.block, 8192, receipt.stamps);
+        require(
+          stored.size() >= at.value() + placed.size(),
+          "the replaced block was never written");
+        stored.replace(at.value(), placed.size(), placed);
+        co_await store_contract::write_bytes(files, data, stored, drive);
+        expected = {.segment = a, .at = at};
+        why = recovery_plan_reason::conflict;
+        break;
+    }
+    case start_damage::misplaced: {
+        const auto file = wal_file(*first);
+        auto stored = co_await store_contract::read_all_bytes(
+          files, file, drive);
+        const auto begin = static_cast<std::size_t>(unit.value());
+        const auto length = get(stored.substr(begin), 10, 2)
+                            + get(stored.substr(begin), 12, 4);
+        auto prepare = stored.substr(begin, length);
+        // Its target's position, and the certified end it is stamped with.
+        for (const std::size_t field : {112U, 144U})
+            put(prepare, codec::envelope_prefix_bytes + field, 512, 8);
+        repair(prepare);
+        stored.replace(begin, length, prepare);
+        co_await store_contract::write_bytes(files, file, stored, drive);
+        expected = {.segment = a, .at = runtime::file_position{512}};
+        why = recovery_plan_reason::misplaced;
+        break;
+    }
+    case start_damage::checkpoint:
+    case start_damage::checkpoint_page: {
+        // The root is the bundle's first metadata unit.
+        const auto at = damage == start_damage::checkpoint
+                          ? body
+                          : static_cast<std::size_t>(
+                              spec.identity.metadata_alignment.bytes().value())
+                              + body;
+        const auto directory = recovery_contract::parent_of(
+          take(paths.sequence_file(0, local_sequence_file::checkpoint, 1)));
+        const auto listed = take(
+          co_await drive.lifecycle(files.list(directory, {})));
+        require(!listed.entries().empty(), "no checkpoint was published");
+        for (const auto& entry : listed.entries())
+            if (entry.kind == runtime::file_kind::regular)
+                co_await flip(
+                  take(local_child_path(directory, entry.name)), at);
+        break;
+    }
+    case start_damage::unlisted:
+        expected.segment = a;
+        break;
+    }
+    const auto before = co_await store_bytes(files, spec, drive);
+    lifecycle::told heard;
+    auto engine = make();
+    runtime::first_failure failed;
+    try {
+        const std::array listing{listed(1)};
+        std::span<const recovery_catalog_entry> catalog{listing};
+        if (damage == start_damage::unlisted) catalog = {};
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+        if (checkpointed) {
+            require(
+              began.place.checkpoint.has_value()
+                && take(
+                  co_await drive.lifecycle(
+                    files.exists(take(paths.sequence_file(
+                      0,
+                      local_sequence_file::checkpoint,
+                      began.place.checkpoint->value()))))),
+              "a start refused over its checkpoint did not name it");
+            expected.checkpoint = began.place.checkpoint;
+        }
+        require(
+          began.place == expected,
+          "a start refused over damage did not name the file and the place it "
+          "lies at");
+        const auto refused = began.failure.outcome();
+        require(
+          began.stopped == why
+            && (why == recovery_plan_reason::none
+                  ? !refused
+                      && refused.error().code()
+                           == (damage == start_damage::unlisted
+                                 ? errc::not_found
+                                 : errc::corrupt_data)
+                      && began.state != engine_state::ready
+                  : refused && began.state == engine_state::recovering),
+          "a start did not stop, or refuse, over damage nothing repairs");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+    require(
+      (co_await store_bytes(files, spec, drive)) == before,
+      "a start refused over damage changed the store");
+}
+
 // Which block of a segment is damaged before the start after a crash.
 enum class block_damage : std::uint8_t {
     // None: the start writes what only the WAL held.
@@ -2630,6 +4875,8 @@ enum class block_damage : std::uint8_t {
     wal_placed,
     // The second, placed in its segment alone: nothing else holds it.
     segment_placed,
+    // Both: the first is repaired, and the second is what the start stops for.
+    both,
 };
 
 // S1 placed in the WAL and held, L2 in the segment alone, S3 in the WAL: after
@@ -2647,26 +4894,21 @@ seastar::future<> damaged_certified_block(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   block_damage damage,
   Crash crash) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = configuration();
     config.append.segment_placement_bytes = appends::middle_placement;
     config.append.held_run_bytes = byte_count{128_KiB};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
     };
     const std::array wires{
       appends::child_wire(100, 1),
@@ -2679,7 +4921,7 @@ seastar::future<> damaged_certified_block(
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -2691,7 +4933,7 @@ seastar::future<> damaged_certified_block(
                   engine->append()->append(
                     target,
                     co_await appends::request(
-                      wire, budget, work, appends::large_width),
+                      wire, budgets.appends, work, appends::large_width),
                     work),
                   drive);
                 receipts.push_back(appends::durable(outcome));
@@ -2714,25 +4956,30 @@ seastar::future<> damaged_certified_block(
     }
     const auto data = appends::segment_path(spec, 1);
     auto stored = co_await store_contract::read_all_bytes(files, data, drive);
-    if (damage != block_damage::none) {
-        const auto& block
-          = receipts[damage == block_damage::wal_placed ? 0 : 1].block;
+    const bool repaired = damage == block_damage::wal_placed
+                          || damage == block_damage::both;
+    const bool stops = damage == block_damage::segment_placed
+                       || damage == block_damage::both;
+    const auto flip = [&](const segment_block_layout& block) {
         // A byte of the child, inside the block's checksummed body.
         const auto at = block.records.bytes().begin().value()
                         + codec::envelope_prefix_bytes
                         + segment_block_fixed_bytes.value() + 8;
         require(at < stored.size(), "the damaged block was never written");
         stored[at] = static_cast<char>(stored[at] ^ 1);
+    };
+    if (repaired) flip(receipts[0].block);
+    if (stops) flip(receipts[1].block);
+    if (damage != block_damage::none)
         co_await store_contract::write_bytes(files, data, stored, drive);
-    }
     lifecycle::told heard;
     auto engine = make();
     runtime::first_failure failed;
     try {
         const std::array catalog{listed(1)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
-        if (damage == block_damage::segment_placed) {
+        if (stops) {
             require(
               began.state == engine_state::recovering
                 && (co_await store_contract::read_all_bytes(files, data, drive))
@@ -2741,7 +4988,10 @@ seastar::future<> damaged_certified_block(
               "changed the segment");
             require(
               began.stopped == recovery_plan_reason::corruption
-                && began.stopped_segment == appends::context(1)
+                && began.place
+                     == engine_place{
+                       .segment = appends::context(1),
+                       .at = receipts[1].block.records.bytes().begin()}
                 && began.entries.size() == 1
                 && began.entries[0].verdict == recovery_plan_action::stop
                 && began.entries[0].reason == recovery_plan_reason::corruption,
@@ -2751,8 +5001,7 @@ seastar::future<> damaged_certified_block(
             require(
               began.state == engine_state::ready && began.recovered == 1
                 && began.materialized != 0
-                && began.repaired
-                     == (damage == block_damage::wal_placed ? 1U : 0U)
+                && began.repaired == (repaired ? 1U : 0U)
                 && began.rewritten == (damage == block_damage::none ? 1U : 0U),
               "a start did not write what the WAL held, or repaired what "
               "was intact, or wrote again what the WAL does not hold");
@@ -2790,26 +5039,21 @@ seastar::future<> last_block_damage_told(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   bool damaged,
   Crash crash) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = configuration();
     config.append.segment_placement_bytes = appends::middle_placement;
     config.append.held_run_bytes = byte_count{128_KiB};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
     };
     const std::array wires{
       appends::child_wire(100, 1),
@@ -2821,21 +5065,19 @@ seastar::future<> last_block_damage_told(
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
-            auto created = lifecycle::creation(spec, 1);
-            created.writer.preallocation_bytes = byte_count{256_KiB};
-            created.writer.preallocation_extension_bytes = {};
             const auto target = take(
-              co_await drive.lifecycle(engine->table()->create(created, work)));
+              co_await drive.lifecycle(
+                engine->table()->create(lifecycle::creation(spec, 1), work)));
             for (const auto& wire : wires) {
                 const auto outcome = co_await appends::settle(
                   engine->append()->append(
                     target,
                     co_await appends::request(
-                      wire, budget, work, appends::large_width),
+                      wire, budgets.appends, work, appends::large_width),
                     work),
                   drive);
                 receipts.push_back(appends::durable(outcome));
@@ -2872,7 +5114,7 @@ seastar::future<> last_block_damage_told(
     runtime::first_failure failed;
     try {
         const std::array catalog{listed(1)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         require(
@@ -2979,19 +5221,17 @@ seastar::future<bool> removal_crash(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   std::uint32_t cut,
   Step step,
   Changes changes,
   std::uint32_t* named = nullptr) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto a = appends::context(1);
     const auto paths = take(local_paths::make(spec.root));
@@ -3002,13 +5242,16 @@ seastar::future<bool> removal_crash(
         return drive.lifecycle(files.exists(path));
     };
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            named ? wal_placed() : configuration()));
+        return made_engine<Clock>(
+          files,
+          owner,
+          devices,
+          spec,
+          budgets,
+          named ? wal_placed() : configuration());
     };
     const auto begin = [&](
-                         engine_type& engine,
+                         auto& engine,
                          lifecycle::told& heard,
                          std::span<const recovery_catalog_entry> catalog) {
         return drive.lifecycle(engine.start(
@@ -3026,7 +5269,7 @@ seastar::future<bool> removal_crash(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await begin(*engine, heard, {});
+            const auto began = co_await begin(engine, heard, {});
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
             const auto target = take(
@@ -3038,7 +5281,7 @@ seastar::future<bool> removal_crash(
                   target,
                   logical,
                   1,
-                  budget,
+                  budgets.appends,
                   work,
                   drive,
                   timer);
@@ -3141,7 +5384,7 @@ seastar::future<bool> removal_crash(
             bool sent = false;
             if (!own && !mark)
                 sent = co_await durably_named(
-                  files, owner, spec, budget, a, drive);
+                  files, owner, spec, budgets.metadata, a, drive);
             require(
               !sent,
               "a start would meet a durable checkpoint that names a segment "
@@ -3160,7 +5403,7 @@ seastar::future<bool> removal_crash(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await begin(*engine, heard, catalog);
+            const auto began = co_await begin(engine, heard, catalog);
             take(began.failure.outcome());
             require(
               began.state == engine_state::ready && began.restarted
@@ -3238,7 +5481,7 @@ seastar::future<> life_to_crash(
     runtime::first_failure failed;
     bool crashed = false;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalogued, {heard.sink(), {}, {}}, 0));
         crashed = co_await body(*engine, began);
     } catch (...) {
@@ -3264,24 +5507,21 @@ seastar::future<> decisions_retired_at_start(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
     using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto there = [&](const runtime::file_path& path) {
         return drive.lifecycle(files.exists(path));
     };
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configuration()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, configuration());
     };
     const auto paths = take(local_paths::make(spec.root));
     const auto record = [&](const recovery_decision_pin& pin) {
@@ -3309,7 +5549,7 @@ seastar::future<> decisions_retired_at_start(
                 *engine.table(),
                 *engine.append(),
                 spec,
-                budget,
+                budgets.appends,
                 work,
                 drive,
                 timer,
@@ -3399,8 +5639,7 @@ seastar::future<> decision_unlink_failed_at_start(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found) {
@@ -3408,16 +5647,14 @@ seastar::future<> decision_unlink_failed_at_start(
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto there = [&](const runtime::file_path& path) {
         return drive.lifecycle(files.exists(path));
     };
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configuration()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, configuration());
     };
     const auto paths = take(local_paths::make(spec.root));
     const auto life =
@@ -3440,7 +5677,7 @@ seastar::future<> decision_unlink_failed_at_start(
                 *engine.table(),
                 *engine.append(),
                 spec,
-                budget,
+                budgets.appends,
                 work,
                 drive,
                 timer,
@@ -3538,17 +5775,15 @@ seastar::future<> wal_spare_failed(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   spare_failure how,
   Found found) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto paths = take(local_paths::make(spec.root));
     auto config = configuration();
@@ -3559,14 +5794,12 @@ seastar::future<> wal_spare_failed(
     // A start that failed may leave its failure to the stop as well.
     const auto life = [&](bool checked) -> seastar::future<engine_start> {
         lifecycle::told heard;
-        auto engine = take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
         runtime::first_failure failed;
         engine_start began;
         try {
-            began = co_await drive.lifecycle(engine->start(
+            began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         } catch (...) {
             failed.observe(std::current_exception());
@@ -3649,17 +5882,15 @@ seastar::future<> wal_body_failed(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     using access = local_engine_test_access;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto paths = take(local_paths::make(spec.root));
     auto config = wal_placed();
@@ -3670,14 +5901,12 @@ seastar::future<> wal_body_failed(
     config.wal.preallocation_bytes = byte_count{32_KiB};
     lifecycle::told heard;
     failures_heard failures;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        config));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config);
     runtime::first_failure failed;
     bool armed = false;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer,
           timer.deadlines(),
           {},
@@ -3742,21 +5971,17 @@ seastar::future<> recovered_sealed_while_running(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            wal_placed()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, wal_placed());
     };
     const auto a = appends::context(1);
     constexpr std::uint64_t floor = 40;
@@ -3770,7 +5995,7 @@ seastar::future<> recovered_sealed_while_running(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -3780,7 +6005,7 @@ seastar::future<> recovered_sealed_while_running(
               co_await drive.lifecycle(engine->table()->create(fed, work)));
             for (std::uint64_t logical = 100; logical != 103; ++logical) {
                 auto request = co_await appends::request(
-                  appends::child_wire(logical, 1), budget, work);
+                  appends::child_wire(logical, 1), budgets.appends, work);
                 request.append_time = stamp(logical);
                 static_cast<void>(appends::durable(
                   co_await appends::settle(
@@ -3791,7 +6016,7 @@ seastar::future<> recovered_sealed_while_running(
             }
             auto session = take(
               co_await drive.lifecycle(engine->table()->open_session(
-                a, lifecycle::sight(200), budget, work)));
+                a, lifecycle::sight(200), budgets.readers, work)));
             const auto whole = co_await lifecycle::read_all(
               session, 100, drive);
             require(
@@ -3814,7 +6039,7 @@ seastar::future<> recovered_sealed_while_running(
     runtime::first_failure failed;
     try {
         const std::array catalog{listed(1)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, floor));
         take(began.failure.outcome());
         auto& table = *engine->table();
@@ -3848,7 +6073,7 @@ seastar::future<> recovered_sealed_while_running(
           co_await drive.lifecycle(
             table.create(lifecycle::creation(spec, 2), work)));
         co_await lifecycle::append_one<Clock>(
-          *engine->append(), next, 100, 2, budget, work, drive, timer);
+          *engine->append(), next, 100, 2, budgets.appends, work, drive, timer);
         require(
           segment_table_test_access::unsealed_total(table)
             == recovered_bytes
@@ -3909,7 +6134,7 @@ seastar::future<> recovered_sealed_while_running(
         {
             auto session = take(
               co_await drive.lifecycle(table.open_session(
-                a, lifecycle::sight(200), budget, work, &decoded)));
+                a, lifecycle::sight(200), budgets.readers, work, &decoded)));
             const auto whole = co_await lifecycle::read_all(
               session, 100, drive);
             require(
@@ -3947,22 +6172,18 @@ seastar::future<> decision_log_fence_told(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            wal_placed()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, wal_placed());
     };
     const auto a = appends::context(1);
     {
@@ -3970,7 +6191,7 @@ seastar::future<> decision_log_fence_told(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -3983,7 +6204,7 @@ seastar::future<> decision_log_fence_told(
                   target,
                   logical,
                   1,
-                  budget,
+                  budgets.appends,
                   work,
                   drive,
                   timer);
@@ -4004,7 +6225,7 @@ seastar::future<> decision_log_fence_told(
     bool armed = false;
     try {
         const std::array catalog{listed(1)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer,
           timer.deadlines(),
           catalog,
@@ -4067,28 +6288,24 @@ seastar::future<> combined_device_segment_failure(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found,
   runtime::file_failure_detail detail) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     lifecycle::told heard;
     failures_heard failures;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        configuration()));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, configuration());
     runtime::first_failure failed;
     bool armed = false;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer,
           timer.deadlines(),
           {},
@@ -4096,17 +6313,25 @@ seastar::future<> combined_device_segment_failure(
           0));
         take(began.failure.outcome());
         shared_out<Clock>(*engine);
+        // Written with ordinary writes, whose barrier is a flush.
         const auto target = take(
-          co_await drive.lifecycle(
-            engine->table()->create(lifecycle::creation(spec, 1), work)));
+          co_await drive.lifecycle(engine->table()->create(
+            lifecycle::whole_bound_creation(spec, 1), work)));
         co_await lifecycle::append_one<Clock>(
-          *engine->append(), target, 100, 1, budget, work, drive, timer);
+          *engine->append(),
+          target,
+          100,
+          1,
+          budgets.appends,
+          work,
+          drive,
+          timer);
         armed = found(appends::segment_path(spec, 1));
         if (armed) {
             auto stages = engine->append()->append(
               target,
               co_await appends::request(
-                appends::child_wire(101, 1), budget, work),
+                appends::child_wire(101, 1), budgets.appends, work),
               work);
             static_cast<void>(
               co_await drive.lifecycle(std::move(stages.accepted)));
@@ -4152,26 +6377,21 @@ seastar::future<> combined_device_wal_failure(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found,
   Crash crash) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     using access = local_engine_test_access;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = wal_placed();
     config.append.held_run_bytes = byte_count{};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
     };
     const auto a = appends::context(1);
     // The newest logical offset acknowledged, plus one.
@@ -4183,7 +6403,7 @@ seastar::future<> combined_device_wal_failure(
         runtime::first_failure failed;
         bool crashed = false, finding = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer,
               timer.deadlines(),
               {},
@@ -4195,7 +6415,14 @@ seastar::future<> combined_device_wal_failure(
               co_await drive.lifecycle(
                 engine->table()->create(lifecycle::creation(spec, 1), work)));
             co_await lifecycle::append_one<Clock>(
-              *engine->append(), target, 100, 1, budget, work, drive, timer);
+              *engine->append(),
+              target,
+              100,
+              1,
+              budgets.appends,
+              work,
+              drive,
+              timer);
             acknowledged = 101;
             const auto head = access::wal(*engine)->prepared_head();
             require(head.has_value(), "the WAL has no head");
@@ -4204,7 +6431,7 @@ seastar::future<> combined_device_wal_failure(
                 auto stages = engine->append()->append(
                   target,
                   co_await appends::request(
-                    appends::child_wire(101, 1), budget, work),
+                    appends::child_wire(101, 1), budgets.appends, work),
                   work);
                 static_cast<void>(
                   co_await drive.lifecycle(std::move(stages.accepted)));
@@ -4214,9 +6441,16 @@ seastar::future<> combined_device_wal_failure(
                   *engine->append(), drive, timer);
                 if (outcome.status == local_append_status::durable)
                     acknowledged = 102;
+                const auto told = std::ranges::find_if(
+                  failures.reports, [](const local_storage_failure& failure) {
+                      return failure.path == local_storage_path::wal;
+                  });
+                // The WAL's is its control device's, which names it: the
+                // report itself names no segment and no device.
                 require(
-                  failures.count(local_storage_path::wal) == 1,
-                  "the WAL's failure was not told once");
+                  failures.count(local_storage_path::wal) == 1 && !told->segment
+                    && !told->device && told->failure.failed(),
+                  "the WAL's failure was not told once, as the WAL's");
                 crashed = true;
                 co_await crash(*engine);
             }
@@ -4232,7 +6466,7 @@ seastar::future<> combined_device_wal_failure(
     runtime::first_failure failed;
     try {
         const std::array catalog{listed(1)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         const auto boundary = engine->table()->recovered_boundary(a);
@@ -4250,7 +6484,8 @@ seastar::future<> combined_device_wal_failure(
 
 // A creation whose zero-written window's flush fails for the device fails, and
 // its writer's latch keeps that failure, so that no receipt follows on the
-// device.
+// device. The segment table tells the engine once, as its segment's failure on
+// that device.
 template<
   runtime::monotonic_clock Clock,
   typename Backend,
@@ -4262,33 +6497,32 @@ seastar::future<> creation_failure_latches_device(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        configuration()));
+    failures_heard failures;
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, configuration());
     runtime::first_failure failed;
     bool armed = false;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
-          timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer,
+          timer.deadlines(),
+          {},
+          {heard.sink(), failures.sink(), {}},
+          0));
         take(began.failure.outcome());
         shared_out<Clock>(*engine);
-        auto request = lifecycle::creation(spec, 1);
-        request.writer.preallocation_bytes = byte_count{64_KiB};
         const auto created = co_await drive.lifecycle(
-          engine->table()->create(std::move(request), work));
+          engine->table()->create(lifecycle::creation(spec, 1), work));
         armed = found(appends::segment_path(spec, 1));
         if (armed) {
             require(
@@ -4297,6 +6531,18 @@ seastar::future<> creation_failure_latches_device(
                      == runtime::file_failure_detail::device_io,
               "a creation whose window flush failed for its device "
               "succeeded");
+            const auto& told = failures.reports;
+            require(
+              failures.count(local_storage_path::segment) == 1
+                && told.front().path == local_storage_path::segment
+                && told.front().segment == appends::context(1)
+                && told.front().device == spec.owner.device()
+                && told.front().failure.error()
+                && runtime::file_detail(*told.front().failure.error())
+                     == runtime::file_failure_detail::device_io
+                && engine->failure().failed(),
+              "a creation's failure for its device was not told once as its "
+              "segment's, on that device, or the engine did not keep it");
             const auto latch = take(
               engine->append()->device_latch_of(spec.owner.device()));
             require(
@@ -4336,7 +6582,7 @@ seastar::future<> withheld_decision_carried(
     runtime::first_failure failed;
     try {
         const std::array catalog{listed(generation)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         require(
@@ -4391,7 +6637,7 @@ seastar::future<> withheld_live_seal_derived(
     runtime::first_failure failed;
     try {
         const std::array catalog{listed(generation)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         auto& table = *engine->table();
@@ -4403,8 +6649,8 @@ seastar::future<> withheld_live_seal_derived(
             && boundary,
           "a start did not take in, unsealed, a segment whose live seal was "
           "withheld");
-        const std::array pools{
-          device_pool_share{true, false, byte_count{1_GiB}}};
+        const auto pools = uniform_shares(
+          *engine->placement(), byte_count{1_GiB});
         engine->placement()->sampled(pools, Clock::now());
         auto sealed = co_await drive.lifecycle(
           table.seal_recovered(a, boundary->file_end, 7));
@@ -4445,21 +6691,17 @@ seastar::future<> live_seal_withheld_on_control_device(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            wal_placed()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, wal_placed());
     };
     const auto a = appends::context(1);
     {
@@ -4468,7 +6710,7 @@ seastar::future<> live_seal_withheld_on_control_device(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer,
               timer.deadlines(),
               {},
@@ -4486,7 +6728,7 @@ seastar::future<> live_seal_withheld_on_control_device(
                   target,
                   logical,
                   1,
-                  budget,
+                  budgets.appends,
                   work,
                   drive,
                   timer);
@@ -4533,7 +6775,8 @@ seastar::future<> live_seal_withheld_on_control_device(
         files.power_on();
         take(failed.outcome());
     }
-    co_await withheld_live_seal_derived<Clock>(budget, drive, timer, 1, make);
+    co_await withheld_live_seal_derived<Clock>(
+      budgets.appends, drive, timer, 1, make);
 }
 
 inline runtime::file_path checkpoint_bundles(const local_device_spec& spec) {
@@ -4557,12 +6800,10 @@ seastar::future<> failure_seal_withheld_on_latched_device(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   const local_device_spec* data = nullptr) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     const auto& on = data ? *data : spec;
@@ -4573,28 +6814,24 @@ seastar::future<> failure_seal_withheld_on_latched_device(
           files,
           owner,
           std::span<const local_device_spec>{devices},
-          {local_store_intent::create_or_resume, false},
-          budget,
+          {local_store_intent::create_or_resume},
+          budgets.metadata,
           store_contract::limits(),
-          work));
+          work,
+          storage::testing::local_walks_here{}));
         take(initialized.failure.outcome());
     } else {
         co_await installation_contract::bootstrap(
-          files, owner, spec, budget, work, drive);
+          files, owner, spec, budgets.metadata, work, drive);
     }
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files,
-             owner,
-             std::span<const local_device_spec>{devices},
-             spec,
-             0,
-             budget,
-             budget,
-             reserve,
-             budget},
-            wal_placed()));
+        return made_engine<Clock>(
+          files,
+          owner,
+          std::span<const local_device_spec>{devices},
+          spec,
+          budgets,
+          wal_placed());
     };
     const auto a = appends::context(1);
     const auto paths = take(local_paths::make(on.root));
@@ -4606,7 +6843,7 @@ seastar::future<> failure_seal_withheld_on_latched_device(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -4620,7 +6857,7 @@ seastar::future<> failure_seal_withheld_on_latched_device(
                   target,
                   logical,
                   1,
-                  budget,
+                  budgets.appends,
                   work,
                   drive,
                   timer);
@@ -4661,10 +6898,116 @@ seastar::future<> failure_seal_withheld_on_latched_device(
     }
     if (data)
         co_await withheld_decision_carried<Clock>(
-          budget, drive, timer, 1, make);
+          budgets.appends, drive, timer, 1, make);
     else
         co_await withheld_live_seal_derived<Clock>(
-          budget, drive, timer, 1, make);
+          budgets.appends, drive, timer, 1, make);
+}
+
+// An index a failure seal could not name is built again from the data and named
+// while the shard runs, long after the start gave its lease back: the rebuild
+// is the maintenance budget's. `ready(objects)` is called before the seal with
+// the directory its bundles are in, and answers whether the seal's publication
+// of the index and the one after it meet no space there.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Ready>
+seastar::future<> owed_index_built_while_running(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  Ready ready) {
+    using access = segment_table_test_access;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    const auto a = appends::context(1);
+    const auto paths = take(local_paths::make(spec.root));
+    const auto objects = take(local_child_path(
+      take(paths.segment(0, {a.segment(), a.generation()})),
+      take(runtime::file_name::make("objects"))));
+    lifecycle::told heard;
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, configuration());
+    runtime::first_failure failed;
+    try {
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+        take(began.failure.outcome());
+        shared_out<Clock>(*engine);
+        auto& table = *engine->table();
+        const auto target = take(
+          co_await drive.lifecycle(
+            table.create(lifecycle::creation(spec, 1), work)));
+        for (const std::uint64_t logical : {100U, 101U})
+            co_await lifecycle::append_one<Clock>(
+              *engine->append(),
+              target,
+              logical,
+              1,
+              budgets.appends,
+              work,
+              drive,
+              timer);
+        runtime::first_failure own;
+        own.observe(detail::path_error(errc::resource_exhausted));
+        static_cast<void>(table.fail(a, own));
+        const auto end = co_await lifecycle::released_end<Clock>(
+          table, a, drive, timer);
+        const bool owed = ready(objects);
+        const auto sealed = co_await drive.lifecycle(
+          table.seal_failed(a, end, 1));
+        take(sealed.failure.outcome());
+        require(
+          sealed.sealed && sealed.expected
+            && sealed.expected->publication.roots.size() == (owed ? 1U : 2U),
+          "a failure seal named an index it could not publish, or left out one "
+          "it could");
+        if (owed) {
+            const auto quiet = [&] { return !access::publishing(table); };
+            require(
+              co_await lifecycle::eventually<Clock>(drive, timer, quiet)
+                && access::index_publications(table) == 0,
+              "an index publication that meets no space did not end unnamed");
+            // Closed, the owner lets the index go; opened again, it owes one
+            // that only its data gives.
+            take(co_await drive.lifecycle(table.close_segment(a)));
+            auto session = take(
+              co_await drive.lifecycle(table.open_session(
+                a,
+                lifecycle::sight(200),
+                budgets.readers,
+                work,
+                &*sealed.expected)));
+            const auto read = co_await lifecycle::read_all(session, 100, drive);
+            require(
+              lifecycle::begins(read, {100, 101}),
+              "a segment whose index is owed did not read back");
+            require(
+              co_await lifecycle::eventually<Clock>(
+                drive,
+                timer,
+                [&] {
+                    return quiet() && access::index_publications(table) == 1;
+                })
+                && access::extent_walks(table) == 2,
+              "an owed index was not built again and named once the start's "
+              "lease was given back");
+        }
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
 }
 
 // A checkpoint on a device whose latch holds a failure publishes no bundle and
@@ -4680,25 +7023,21 @@ seastar::future<> checkpoint_withheld_on_latched_device(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        wal_placed()));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, wal_placed());
     const auto bundles = checkpoint_bundles(spec);
     lifecycle::told heard;
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         shared_out<Clock>(*engine);
@@ -4713,7 +7052,7 @@ seastar::future<> checkpoint_withheld_on_latched_device(
               target,
               logical,
               1,
-              budget,
+              budgets.appends,
               work,
               drive,
               timer);
@@ -4755,26 +7094,22 @@ seastar::future<> checkpoint_failure_latches_device(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        wal_placed()));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, wal_placed());
     lifecycle::told heard;
     runtime::first_failure failed;
     bool failing = false;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         shared_out<Clock>(*engine);
@@ -4783,7 +7118,14 @@ seastar::future<> checkpoint_failure_latches_device(
           co_await drive.lifecycle(
             engine->table()->create(lifecycle::creation(spec, 1), work)));
         co_await lifecycle::append_one<Clock>(
-          *engine->append(), target, 100, 1, budget, work, drive, timer);
+          *engine->append(),
+          target,
+          100,
+          1,
+          budgets.appends,
+          work,
+          drive,
+          timer);
         failing = found(checkpoint_bundles(spec));
         const auto before = checkpoint.end();
         checkpoint.release_marks();
@@ -4791,7 +7133,14 @@ seastar::future<> checkpoint_failure_latches_device(
         if (!failing) {
             take(run);
             co_await lifecycle::append_one<Clock>(
-              *engine->append(), target, 101, 1, budget, work, drive, timer);
+              *engine->append(),
+              target,
+              101,
+              1,
+              budgets.appends,
+              work,
+              drive,
+              timer);
         } else {
             require(
               !run
@@ -4804,7 +7153,7 @@ seastar::future<> checkpoint_failure_latches_device(
               engine->append()->append(
                 target,
                 co_await appends::request(
-                  appends::child_wire(101, 1), budget, work),
+                  appends::child_wire(101, 1), budgets.appends, work),
                 work),
               drive);
             const auto& why = later.failure.error();
@@ -4815,6 +7164,102 @@ seastar::future<> checkpoint_failure_latches_device(
                      == runtime::file_failure_detail::device_io,
               "a request placed in the WAL after a checkpoint failed for its "
               "device got a receipt there");
+        }
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    const auto stopped = co_await drive.lifecycle(engine->stop());
+    if (!failing) failed.observe(stopped);
+    take(failed.outcome());
+}
+
+// A checkpoint run whose control record update fails for its device once the
+// record may have changed fences the head: the checkpoint owner ends, and
+// tells the engine once, as a failure of the control record, which names no
+// segment and no device and carries the device's error; the engine keeps it.
+// `found` is told the shard's directory, whose next sync is the record's,
+// before the run.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Found>
+seastar::future<> checkpoint_control_failure_told(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  Found found) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, wal_placed());
+    lifecycle::told heard;
+    failures_heard failures;
+    runtime::first_failure failed;
+    bool failing = false;
+    try {
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer,
+          timer.deadlines(),
+          {},
+          {heard.sink(), failures.sink(), {}},
+          0));
+        take(began.failure.outcome());
+        shared_out<Clock>(*engine);
+        auto& checkpoint = *engine->checkpoint();
+        const auto target = take(
+          co_await drive.lifecycle(
+            engine->table()->create(lifecycle::creation(spec, 1), work)));
+        const auto append = [&](std::uint64_t logical) {
+            return lifecycle::append_one<Clock>(
+              *engine->append(),
+              target,
+              logical,
+              1,
+              budgets.appends,
+              work,
+              drive,
+              timer);
+        };
+        // A first run makes the bundles' directory, so that the next sync of
+        // the shard's directory is the record's.
+        co_await append(100);
+        checkpoint.release_marks();
+        take(co_await drive.lifecycle(checkpoint.request()));
+        co_await append(101);
+        failing = found(
+          recovery_contract::parent_of(
+            take(take(local_paths::make(spec.root)).control(0))));
+        checkpoint.release_marks();
+        const auto run = co_await drive.lifecycle(checkpoint.request());
+        if (!failing) {
+            take(run);
+            require(
+              failures.reports.empty(), "a checkpoint run that held told one");
+        } else {
+            const auto told = std::ranges::find_if(
+              failures.reports, [](const local_storage_failure& failure) {
+                  return failure.path == local_storage_path::control;
+              });
+            require(
+              !run && failures.count(local_storage_path::control) == 1
+                && !told->segment && !told->device
+                && appends::told_detail(*told)
+                     == runtime::file_failure_detail::device_io,
+              "a checkpoint whose control record update failed for its "
+              "device was not told once as the control record's failure, "
+              "with the device's error");
+            require(
+              engine->failure().failed(),
+              "the engine did not keep its checkpoint's end");
         }
     } catch (...) {
         failed.observe(std::current_exception());
@@ -4844,13 +7289,11 @@ seastar::future<> live_seal_withheld_on_data_device(
   Owner& owner,
   const local_device_spec& spec,
   const local_device_spec& data,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found,
   removal_failure which) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     const std::array devices{spec, data};
@@ -4859,39 +7302,45 @@ seastar::future<> live_seal_withheld_on_data_device(
           files,
           owner,
           devices,
-          {local_store_intent::create_or_resume, false},
-          budget,
+          {local_store_intent::create_or_resume},
+          budgets.metadata,
           store_contract::limits(),
-          work));
+          work,
+          storage::testing::local_walks_here{}));
         take(initialized.failure.outcome());
     }
     lifecycle::told heard;
     failures_heard failures;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        wal_placed()));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, wal_placed());
     const auto c = appends::context(1);
     const auto a = appends::context(2);
     runtime::first_failure failed;
     bool failing = false;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer,
           timer.deadlines(),
           {},
           {heard.sink(), failures.sink(), {}},
           0));
         take(began.failure.outcome());
-        const std::array pools{
-          device_pool_share{true, false, byte_count{1_GiB}}};
+        const auto pools = uniform_shares(
+          *engine->placement(), byte_count{1_GiB});
         engine->placement()->sampled(pools, Clock::now());
         auto& table = *engine->table();
         const auto removed = take(
           co_await drive.lifecycle(
             table.create(lifecycle::creation(data, 1), work)));
         co_await lifecycle::append_one<Clock>(
-          *engine->append(), removed, 100, 1, budget, work, drive, timer);
+          *engine->append(),
+          removed,
+          100,
+          1,
+          budgets.appends,
+          work,
+          drive,
+          timer);
         const auto first = co_await drive.lifecycle(table.seal(c));
         take(first.failure.outcome());
         const auto kept = table.expectation(c);
@@ -4903,7 +7352,14 @@ seastar::future<> live_seal_withheld_on_data_device(
           co_await drive.lifecycle(
             table.create(lifecycle::creation(data, 2), work)));
         co_await lifecycle::append_one<Clock>(
-          *engine->append(), target, 100, 2, budget, work, drive, timer);
+          *engine->append(),
+          target,
+          100,
+          2,
+          budgets.appends,
+          work,
+          drive,
+          timer);
         const auto paths = take(local_paths::make(data.root));
         failing = found(take(paths.segment(0, {c.segment(), c.generation()})));
         const auto gone = co_await drive.lifecycle(
@@ -4964,6 +7420,339 @@ seastar::future<> live_seal_withheld_on_data_device(
     take(failed.outcome());
 }
 
+// What one shard's devices sink heard, reserved so that nothing in it throws.
+struct devices_heard final {
+    devices_heard() { reports.reserve(32); }
+    [[nodiscard]] device_sink sink() {
+        return [this](const device_report& report) noexcept {
+            if (reports.size() != reports.capacity()) reports.push_back(report);
+        };
+    }
+    [[nodiscard]] bool heard(
+      device_store_id device, device_state state, bool cleared) const noexcept {
+        return std::ranges::any_of(reports, [&](const device_report& report) {
+            return report.device == device && report.state == state
+                   && report.cleared == cleared;
+        });
+    }
+    std::vector<device_report> reports;
+};
+
+// A data device another shard set aside (device_failed), on a ready shard:
+// the latch of the device this shard writes on keeps the failure, so a later
+// seal there gives no proof; its writable segment fails; the device table
+// holds it failed with its cause, so choose() never answers it; and nothing
+// reaches the failures sink. Every data device's latch, made with the table,
+// keeps it, whether or not the shard writes there. Refused before the shard is
+// ready, for the control device and for a failure that fails no device. The
+// devices sink hears each device set aside with its cause, and a full and a low
+// device raised and cleared, and never a stall.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> device_failed_from_another_shard(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const local_device_spec& data,
+  const local_device_spec& spare,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer) {
+    using engine_type = local_engine<Backend, Owner, Clock>;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    const std::array devices{spec, data, spare};
+    {
+        auto initialized = co_await drive.lifecycle(initialize_local_stores(
+          files,
+          owner,
+          devices,
+          {local_store_intent::create_or_resume},
+          budgets.metadata,
+          store_contract::limits(),
+          work,
+          storage::testing::local_walks_here{}));
+        take(initialized.failure.outcome());
+    }
+    lifecycle::told heard;
+    failures_heard failures;
+    devices_heard told;
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, wal_placed());
+    const auto why = device_failure_error(device_failure::io_error);
+    const auto c = appends::context(1);
+    runtime::first_failure failed;
+    try {
+        require(
+          !engine->device_failed(data.owner.device(), why)
+            && engine->device_failed(data.owner.device(), why).error().code()
+                 == errc::closed,
+          "a shard not started took a device another shard failed");
+        typename engine_type::sinks sinks{heard.sink(), failures.sink(), {}};
+        sinks.devices = told.sink();
+        const auto began = co_await drive.lifecycle(
+          engine.start(timer, timer.deadlines(), {}, std::move(sinks), 0));
+        take(began.failure.outcome());
+        auto& placement = *engine->placement();
+        // Each device may be a pool of its own: every pool is sampled.
+        const auto pools = uniform_shares(placement, byte_count{1_GiB});
+        const auto empty = uniform_shares(placement, byte_count{});
+        placement.sampled(pools, Clock::now());
+        // Full and low, raised and cleared, are told.
+        placement.failed(
+          spare.owner.device(),
+          runtime::make_file_error(
+            errc::resource_exhausted, runtime::file_failure_detail::no_space));
+        placement.await_shares();
+        placement.sampled(pools, Clock::now());
+        placement.sampled(empty, Clock::now());
+        placement.sampled(pools, Clock::now());
+        require(
+          told.heard(spare.owner.device(), device_state::full, false)
+            && told.heard(spare.owner.device(), device_state::full, true)
+            && told.heard(data.owner.device(), device_state::low, false)
+            && told.heard(data.owner.device(), device_state::low, true),
+          "the devices sink did not hear full and low raised and cleared");
+        // A stall is the stall judge's, not the sink's.
+        placement.aged(data.owner.device(), 3'600'000'000'000ULL);
+        placement.aged(data.owner.device(), 0);
+        require(
+          std::ranges::none_of(
+            told.reports,
+            [](const device_report& report) {
+                return report.state == device_state::stalled;
+            }),
+          "the devices sink heard a stall");
+        auto& table = *engine->table();
+        const auto target = take(
+          co_await drive.lifecycle(
+            table.create(lifecycle::creation(data, 1), work)));
+        co_await lifecycle::append_one<Clock>(
+          *engine->append(),
+          target,
+          100,
+          1,
+          budgets.appends,
+          work,
+          drive,
+          timer);
+        require(
+          engine->device_failed(spec.owner.device(), why).error().code()
+              == errc::invalid_argument
+            && engine
+                   ->device_failed(
+                     data.owner.device(),
+                     runtime::make_file_error(
+                       errc::resource_exhausted,
+                       runtime::file_failure_detail::no_space))
+                   .error()
+                   .code()
+                 == errc::invalid_argument,
+          "device_failed took the control device or a failure that fails no "
+          "device");
+        const auto foreign = engine->device_failed(
+          id<device_store_id>(0x77), why);
+        require(
+          !foreign && foreign.error().code() == errc::wrong_context,
+          "device_failed answered for a device that is not the store's");
+        // device_failed allocates nothing: with every allocation failing, an
+        // allocation in it would end the process, since it is noexcept.
+#ifdef SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION
+        seastar::memory::local_failure_injector().fail_after(0);
+#endif
+        const auto on_data = engine->device_failed(data.owner.device(), why);
+        const auto on_spare = engine->device_failed(spare.owner.device(), why);
+#ifdef SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION
+        seastar::memory::local_failure_injector().cancel();
+#endif
+        take(on_data);
+        take(on_spare);
+        // The table makes every data device's latch, so each holds it.
+        for (const auto* failed_device : {&data, &spare}) {
+            const auto latch = engine->append()->held_device_latch(
+              failed_device->owner.device());
+            require(
+              latch && latch->failure() && *latch->failure() == why,
+              "a device another shard failed was not kept in this shard's "
+              "latch for it");
+        }
+        require(
+          table.life(c) == segment_life::failed
+            && placement.cause(data.owner.device()) == device_failure::io_error
+            && placement.cause(spare.owner.device()) == device_failure::io_error
+            && placement.state(data.owner.device(), Clock::now())
+                 == device_state::failed
+            && failures.reports.empty() && !engine->failure().failed(),
+          "a device another shard failed did not fail its writable segment and "
+          "its table entry here, or was told back through the failures sink");
+        require(
+          told.heard(data.owner.device(), device_state::failed, false)
+            && told.heard(spare.owner.device(), device_state::failed, false)
+            && std::ranges::all_of(
+              told.reports,
+              [&](const device_report& report) {
+                  return report.state != device_state::failed
+                         || report.cause == device_failure::io_error;
+              }),
+          "the devices sink did not hear each device set aside with its cause");
+        const auto sealed = co_await drive.lifecycle(table.seal(c));
+        require(
+          !sealed.extent && sealed.failure.failed(),
+          "a seal on a device another shard failed gave a sealed outcome");
+        const auto chosen = placement.choose(byte_count{1}, Clock::now());
+        require(
+          !placement.choose(byte_count{1}, Clock::now(), data.owner.device())
+            && (!chosen
+                || (*chosen != data.owner.device()
+                    && *chosen != spare.owner.device())),
+          "the device table chose a device another shard failed");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+}
+
+// A data device another shard set aside `steps` steps into this one's stop,
+// whose own barrier there still ends well, as where the failure was told once
+// and to the other shard. A request placed in its segment alone that had no
+// answer yet is not answered durable. Told as the stop begins, its checkpoint
+// does not pass a request the WAL alone holds, so a start finds it though the
+// device kept none of it. Returns whether the stop was still running when it
+// was told.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Step>
+seastar::future<bool> device_failed_while_stopping(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const local_device_spec& data,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  std::uint32_t steps,
+  Step step) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort},
+      second{codec::limits::defaults(), abort};
+    const std::array devices{spec, data};
+    {
+        auto initialized = co_await drive.lifecycle(initialize_local_stores(
+          files,
+          owner,
+          devices,
+          {local_store_intent::create_or_resume},
+          budgets.metadata,
+          store_contract::limits(),
+          work,
+          storage::testing::local_walks_here{}));
+        take(initialized.failure.outcome());
+    }
+    auto config = configuration();
+    config.append.segment_placement_bytes = appends::middle_placement;
+    config.append.held_run_bytes = byte_count{128_KiB};
+    const auto a = appends::context(1);
+    const auto why = device_failure_error(device_failure::io_error);
+    std::uint64_t begin = 0;
+    bool running = false;
+    const auto life = [&](
+                        std::span<const recovery_catalog_entry> catalog,
+                        auto body) -> seastar::future<> {
+        lifecycle::told heard;
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
+        runtime::first_failure failed;
+        try {
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            co_await body(*engine, began);
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    };
+    co_await life({}, [&](auto& engine, const auto&) -> seastar::future<> {
+        shared_out<Clock>(engine);
+        const auto target = take(
+          co_await drive.lifecycle(
+            engine.table()->create(lifecycle::creation(data, 1), work)));
+        auto& append = *engine.append();
+        const auto held = appends::durable(
+          co_await appends::settle(
+            append.append(
+              target,
+              co_await appends::request(
+                appends::child_wire(100, 1), budgets.appends, work),
+              work),
+            drive));
+        begin = held.block.records.bytes().begin().value();
+        auto placed = append.append(
+          target,
+          co_await appends::request(
+            appends::valued_wire(101, appends::large_value, 1),
+            budgets.appends,
+            second,
+            appends::large_width),
+          second);
+        co_await appends::require_accepted(placed, drive);
+        auto stopping = engine.stop();
+        for (std::uint32_t i = 0; i != steps && co_await step(stopping); ++i) {
+        }
+        // What was decided by now has been answered.
+        co_await drive.lifecycle(seastar::make_ready_future<>());
+        running = !stopping.available();
+        const bool answered = placed.result.available();
+        const auto taken = engine.device_failed(data.owner.device(), why);
+        const auto outcome = co_await drive.lifecycle(std::move(placed.result));
+        const auto stopped = co_await drive.lifecycle(std::move(stopping));
+        require(
+          held.placement == local_append_placement::wal
+            && (answered || outcome.status != local_append_status::durable),
+          "a request whose device failed while its shard stopped was answered "
+          "durable");
+        // Refused only once nothing is left that writes there.
+        require(
+          taken || (answered && taken.error().code() == errc::closed),
+          "a stopping shard that still drained did not take a device another "
+          "shard failed");
+        take(stopped);
+    });
+    if (steps != 0) co_return running;
+    // The device kept nothing of what was written there but the header.
+    const auto path = appends::segment_path(data, 1);
+    auto stored = co_await store_contract::read_all_bytes(files, path, drive);
+    require(begin != 0 && begin < stored.size(), "nothing was written there");
+    std::fill(
+      stored.begin() + static_cast<std::ptrdiff_t>(begin), stored.end(), '\0');
+    co_await store_contract::write_bytes(files, path, stored, drive);
+    auto entry = listed(1);
+    const std::array catalog{entry};
+    co_await life(
+      catalog, [&](auto& engine, const auto& began) -> seastar::future<> {
+          // One that found a request gone stops, with no table.
+          const auto* table = engine.table();
+          const auto boundary = table ? table->recovered_boundary(a)
+                                      : std::nullopt;
+          require(
+            began.recovered == 1 && boundary
+              && boundary->logical_end.value() == 101,
+            "a stop's checkpoint passed a request only the WAL held");
+          co_return;
+      });
+    co_return running;
+}
+
 // A write on a data device refused with a device failure fails both segments
 // there and sets the device aside; the engine goes on, since the device holds
 // no control record.
@@ -4979,13 +7768,11 @@ seastar::future<> data_device_failure_sets_aside(
   Owner& owner,
   const local_device_spec& spec,
   const local_device_spec& data,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found,
   runtime::file_failure_detail detail) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     const std::array devices{spec, data};
@@ -4994,24 +7781,23 @@ seastar::future<> data_device_failure_sets_aside(
           files,
           owner,
           devices,
-          {local_store_intent::create_or_resume, false},
-          budget,
+          {local_store_intent::create_or_resume},
+          budgets.metadata,
           store_contract::limits(),
-          work));
+          work,
+          storage::testing::local_walks_here{}));
         take(initialized.failure.outcome());
     }
     lifecycle::told heard;
     failures_heard failures;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        configuration()));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, configuration());
     const auto a = appends::context(1);
     const auto b = appends::context(2);
     runtime::first_failure failed;
     bool armed = false;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer,
           timer.deadlines(),
           {},
@@ -5027,9 +7813,9 @@ seastar::future<> data_device_failure_sets_aside(
           co_await drive.lifecycle(
             table.create(lifecycle::creation(data, 2), work)));
         co_await lifecycle::append_one<Clock>(
-          *engine->append(), on_a, 100, 1, budget, work, drive, timer);
+          *engine->append(), on_a, 100, 1, budgets.appends, work, drive, timer);
         co_await lifecycle::append_one<Clock>(
-          *engine->append(), on_b, 100, 2, budget, work, drive, timer);
+          *engine->append(), on_b, 100, 2, budgets.appends, work, drive, timer);
         const auto paths = take(local_paths::make(data.root));
         armed = found(take(paths.segment_file(
           0, {a.segment(), a.generation()}, local_segment_file::data)));
@@ -5040,7 +7826,7 @@ seastar::future<> data_device_failure_sets_aside(
             auto stages = engine->append()->append(
               target,
               co_await appends::request(
-                appends::child_wire(101, generation), budget, work),
+                appends::child_wire(101, generation), budgets.appends, work),
               work);
             static_cast<void>(
               co_await drive.lifecycle(std::move(stages.accepted)));
@@ -5100,25 +7886,21 @@ seastar::future<> removal_withheld_on_latched_device(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        configuration()));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, configuration());
     const auto c = appends::context(1);
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         shared_out<Clock>(*engine);
@@ -5127,7 +7909,14 @@ seastar::future<> removal_withheld_on_latched_device(
           co_await drive.lifecycle(
             table.create(lifecycle::creation(spec, 1), work)));
         co_await lifecycle::append_one<Clock>(
-          *engine->append(), target, 100, 1, budget, work, drive, timer);
+          *engine->append(),
+          target,
+          100,
+          1,
+          budgets.appends,
+          work,
+          drive,
+          timer);
         const auto sealed = co_await drive.lifecycle(table.seal(c));
         take(sealed.failure.outcome());
         const auto kept = table.expectation(c);
@@ -5279,27 +8068,23 @@ seastar::future<> failure_seal_holds_cutoff(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        wal_placed()));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, wal_placed());
     const auto a = appends::context(1);
     std::optional<local_wal_cursor> before;
     bool moved = false;
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer,
           timer.deadlines(),
           {},
@@ -5329,7 +8114,7 @@ seastar::future<> failure_seal_holds_cutoff(
               target,
               logical,
               1,
-              budget,
+              budgets.appends,
               work,
               drive,
               timer);
@@ -5388,21 +8173,17 @@ seastar::future<> pending_decision_executed_at_start(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            wal_placed()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, wal_placed());
     };
     const auto a = appends::context(1);
     std::optional<recovery_decision_record> decision;
@@ -5413,7 +8194,7 @@ seastar::future<> pending_decision_executed_at_start(
         runtime::first_failure failed;
         std::uint64_t told = 0;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer,
               timer.deadlines(),
               {},
@@ -5438,7 +8219,7 @@ seastar::future<> pending_decision_executed_at_start(
                   target,
                   logical,
                   1,
-                  budget,
+                  budgets.appends,
                   work,
                   drive,
                   timer);
@@ -5492,7 +8273,7 @@ seastar::future<> pending_decision_executed_at_start(
     runtime::first_failure failed;
     try {
         const std::array catalog{listed(1)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         require(
@@ -5523,7 +8304,7 @@ seastar::future<> pending_decision_executed_at_start(
         auto& table = *engine->table();
         auto session = take(
           co_await drive.lifecycle(table.open_session(
-            a, lifecycle::sight(200), budget, work, &*found)));
+            a, lifecycle::sight(200), budgets.readers, work, &*found)));
         const auto whole = co_await lifecycle::read_all(session, 100, drive);
         require(
           lifecycle::begins(whole, {100, 101}),
@@ -5533,6 +8314,256 @@ seastar::future<> pending_decision_executed_at_start(
     }
     failed.observe(co_await drive.lifecycle(engine->stop()));
     take(failed.outcome());
+}
+
+// A pending seal over a block that only the segment held, and that a crash left
+// damaged: the start cannot prove the layout below the decided end, leaves the
+// segment as it is, and names it and the block.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> unproved_seal_named(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    auto config = configuration();
+    config.append.segment_placement_bytes = appends::middle_placement;
+    const auto make = [&] {
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
+    };
+    const auto a = appends::context(1);
+    std::uint64_t begin = 0;
+    {
+        lifecycle::told heard;
+        auto engine = make();
+        runtime::first_failure failed;
+        try {
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            shared_out<Clock>(*engine);
+            auto& table = *engine->table();
+            const auto target = take(
+              co_await drive.lifecycle(
+                table.create(lifecycle::creation(spec, 1), work)));
+            co_await lifecycle::append_one<Clock>(
+              *engine->append(),
+              target,
+              100,
+              1,
+              budgets.appends,
+              work,
+              drive,
+              timer);
+            const auto placed = appends::durable(
+              co_await appends::settle(
+                engine->append()->append(
+                  target,
+                  co_await appends::request(
+                    appends::valued_wire(101, appends::large_value, 1),
+                    budgets.appends,
+                    work,
+                    appends::large_width),
+                  work),
+                drive));
+            begin = placed.block.records.bytes().begin().value();
+            require(
+              placed.placement == local_append_placement::segment,
+              "the second request was not placed in its segment alone");
+            co_await appends::covered<Clock>(*engine->append(), drive, timer);
+            static_cast<void>(table.fail(
+              a,
+              lifecycle::file_failure_of(
+                runtime::file_failure_detail::device_io)));
+            co_await lifecycle::left_append_owner<Clock>(
+              table, a, drive, timer);
+            const auto decided = co_await drive.lifecycle(
+              table.seal_failed(a, *table.failed_boundary(a)->sealable, 1));
+            lifecycle::succeeded(
+              "a device's decision", decided.failure.outcome());
+            require(
+              decided.decided && !decided.sealed,
+              "a device failure's seal did not stop at its decision");
+            take(co_await drive.lifecycle(files.crash()));
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        static_cast<void>(co_await drive.lifecycle(engine->stop()));
+        files.power_on();
+        take(failed.outcome());
+    }
+    const auto data = appends::segment_path(spec, 1);
+    auto stored = co_await store_contract::read_all_bytes(files, data, drive);
+    const auto at = begin + codec::envelope_prefix_bytes
+                    + segment_block_fixed_bytes.value() + 8;
+    require(at < stored.size(), "the damaged block was never written");
+    stored[at] = static_cast<char>(stored[at] ^ 1);
+    co_await store_contract::write_bytes(files, data, stored, drive);
+    lifecycle::told heard;
+    auto engine = make();
+    runtime::first_failure failed;
+    try {
+        const std::array catalog{listed(1)};
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+        take(began.failure.outcome());
+        require(
+          began.state == engine_state::recovering && began.sealing == 1
+            && began.unproved_gap == recovered_seal_gap::unproved
+            && began.entries.size() == 1
+            && began.entries[0].gap == began.unproved_gap,
+          "a pending seal over a damaged block was carried out");
+        require(
+          began.place
+            == engine_place{.segment = a, .at = runtime::file_position{begin}},
+          "a pending seal that could not be proved did not name its segment "
+          "and "
+          "where the proof ended");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+    require(
+      (co_await store_contract::read_all_bytes(files, data, drive)) == stored,
+      "a start that could not prove a pending seal changed the segment");
+}
+
+// A start that carries out a pending seal of a segment on a data device, from
+// what the WAL holds of it, and whose `found(path)` read of the WAL file fails
+// for the device: the failure is the WAL's device's, so it fails the start, and
+// the segment's device is not set aside for it. Returns whether the start named
+// that file, or nothing once no read failed.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Found>
+seastar::future<std::optional<bool>> pending_seal_over_unreadable_wal(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const local_device_spec& data,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  Found found) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    const std::array devices{spec, data};
+    {
+        auto initialized = co_await drive.lifecycle(initialize_local_stores(
+          files,
+          owner,
+          devices,
+          {local_store_intent::create_or_resume},
+          budgets.metadata,
+          store_contract::limits(),
+          work,
+          storage::testing::local_walks_here{}));
+        take(initialized.failure.outcome());
+    }
+    const auto make = [&] {
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, wal_placed());
+    };
+    const auto a = appends::context(1);
+    std::optional<model::wal_incarnation_id> head;
+    {
+        lifecycle::told heard;
+        auto engine = make();
+        runtime::first_failure failed;
+        try {
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            shared_out<Clock>(*engine);
+            auto& table = *engine->table();
+            engine->checkpoint()->keep_cutoff();
+            const auto target = take(
+              co_await drive.lifecycle(
+                table.create(lifecycle::creation(data, 1), work)));
+            for (std::uint64_t logical = 100; logical != 102; ++logical)
+                co_await lifecycle::append_one<Clock>(
+                  *engine->append(),
+                  target,
+                  logical,
+                  1,
+                  budgets.appends,
+                  work,
+                  drive,
+                  timer);
+            head = take(engine->append()->wal_end()).incarnation();
+            static_cast<void>(table.fail(
+              a,
+              lifecycle::file_failure_of(
+                runtime::file_failure_detail::device_io)));
+            co_await lifecycle::left_append_owner<Clock>(
+              table, a, drive, timer);
+            const auto decided = co_await drive.lifecycle(
+              table.seal_failed(a, *table.failed_boundary(a)->sealable, 1));
+            lifecycle::succeeded(
+              "a device's decision", decided.failure.outcome());
+            require(
+              decided.decided && !decided.sealed,
+              "a device failure's seal did not stop at its decision");
+            take(co_await drive.lifecycle(files.crash()));
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        static_cast<void>(co_await drive.lifecycle(engine->stop()));
+        files.power_on();
+        take(failed.outcome());
+    }
+    const bool armed = found(appends::wal_path(spec, *head));
+    bool refused = false, named = false;
+    lifecycle::told heard;
+    auto engine = make();
+    runtime::first_failure failed;
+    try {
+        // Its catalog entry names its device, so the device may be set aside.
+        auto entry = listed(1);
+        entry.device = data.owner.device();
+        const std::array catalog{entry};
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+        refused = began.state != engine_state::ready;
+        if (refused) {
+            const auto& error = began.failure.error();
+            require(
+              armed && error
+                && runtime::file_detail(*error)
+                     == runtime::file_failure_detail::device_io
+                && began.aside_count == 0 && !began.place.segment,
+              "a read of the WAL that failed was taken for a segment's, or set "
+              "a data device aside");
+            named = began.place.wal == head;
+        } else {
+            take(began.failure.outcome());
+            require(
+              began.executed == 1 && began.aside_count == 0,
+              "a start did not carry out the pending seal");
+        }
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    auto stopped = co_await drive.lifecycle(engine->stop());
+    if (!refused) failed.observe(std::move(stopped));
+    take(failed.outcome());
+    co_return refused ? std::optional{named} : std::nullopt;
 }
 
 // A device that holds the control record is never set aside: a flush failing
@@ -5550,24 +8581,20 @@ seastar::future<> control_device_failure_fails_start(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   bool deciding,
   Found found,
   Crash crash = nullptr) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            wal_placed()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, wal_placed());
     };
     const auto a = appends::context(1);
     const std::array catalog{listed(1)};
@@ -5579,7 +8606,7 @@ seastar::future<> control_device_failure_fails_start(
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -5598,7 +8625,7 @@ seastar::future<> control_device_failure_fails_start(
                   target,
                   logical,
                   1,
-                  budget,
+                  budgets.appends,
                   work,
                   drive,
                   timer);
@@ -5650,7 +8677,7 @@ seastar::future<> control_device_failure_fails_start(
               spec,
               0,
               true,
-              budget,
+              budgets.metadata,
               store_contract::limits(),
               work)));
         const auto cutoff = control->checkpoint_end();
@@ -5665,7 +8692,7 @@ seastar::future<> control_device_failure_fails_start(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
             const auto& error = began.failure.error();
             require(
@@ -5696,7 +8723,7 @@ seastar::future<> control_device_failure_fails_start(
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             require(
@@ -5721,7 +8748,7 @@ seastar::future<> control_device_failure_fails_start(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             require(
@@ -5738,7 +8765,11 @@ seastar::future<> control_device_failure_fails_start(
                   "a sealed segment's expectation did not decode");
                 auto session = take(
                   co_await drive.lifecycle(engine->table()->open_session(
-                    a, lifecycle::sight(200), budget, work, &*found_sealed)));
+                    a,
+                    lifecycle::sight(200),
+                    budgets.readers,
+                    work,
+                    &*found_sealed)));
                 const auto whole = co_await lifecycle::read_all(
                   session, 100, drive);
                 require(
@@ -5777,23 +8808,19 @@ seastar::future<> recovered_flush_failed(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found,
   Crash crash) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            wal_placed()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, wal_placed());
     };
     const auto a = appends::context(1);
     const std::array catalog{listed(1)};
@@ -5804,7 +8831,7 @@ seastar::future<> recovered_flush_failed(
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -5817,7 +8844,7 @@ seastar::future<> recovered_flush_failed(
                   target,
                   logical,
                   1,
-                  budget,
+                  budgets.appends,
                   work,
                   drive,
                   timer);
@@ -5826,7 +8853,7 @@ seastar::future<> recovered_flush_failed(
               engine->append()->append(
                 target,
                 co_await appends::request(
-                  appends::child_wire(102, 1), budget, work),
+                  appends::child_wire(102, 1), budgets.appends, work),
                 work),
               drive);
             const auto& receipt = appends::durable(last);
@@ -5851,7 +8878,7 @@ seastar::future<> recovered_flush_failed(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
             const auto& error = began.failure.error();
             require(
@@ -5874,7 +8901,7 @@ seastar::future<> recovered_flush_failed(
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             require(
@@ -5901,7 +8928,7 @@ seastar::future<> recovered_flush_failed(
     auto engine = make();
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         const auto boundary = engine->table()->recovered_boundary(a);
@@ -5932,24 +8959,20 @@ seastar::future<> segment_barrier_failed(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found,
   bool crashes,
   Crash crash) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            wal_placed()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, wal_placed());
     };
     const auto a = appends::context(1);
     const std::array catalog{listed(1)};
@@ -5963,22 +8986,23 @@ seastar::future<> segment_barrier_failed(
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
             auto& table = *engine->table();
             auto& append = *engine->append();
+            // Written with ordinary writes, whose barrier is a flush.
             const auto target = take(
               co_await drive.lifecycle(
-                table.create(lifecycle::creation(spec, 1), work)));
+                table.create(lifecycle::whole_bound_creation(spec, 1), work)));
             co_await lifecycle::append_one<Clock>(
-              append, target, 100, 1, budget, work, drive, timer);
+              append, target, 100, 1, budgets.appends, work, drive, timer);
             const auto held = co_await appends::settle(
               append.append(
                 target,
                 co_await appends::request(
-                  appends::child_wire(101, 1), budget, work),
+                  appends::child_wire(101, 1), budgets.appends, work),
                 work),
               drive);
             const auto& receipt = appends::durable(held);
@@ -6000,7 +9024,7 @@ seastar::future<> segment_barrier_failed(
                   "a segment whose barrier failed did not fail and leave "
                   "the append owner");
                 static_cast<void>(co_await lifecycle::refused_one(
-                  append, target, 102, 1, budget, work, drive));
+                  append, target, 102, 1, budgets.appends, work, drive));
                 auto& checkpoint = *engine->checkpoint();
                 checkpoint.release_marks();
                 static_cast<void>(
@@ -6029,7 +9053,7 @@ seastar::future<> segment_barrier_failed(
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             require(
@@ -6049,7 +9073,7 @@ seastar::future<> segment_barrier_failed(
     auto engine = make();
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         auto& table = *engine->table();
@@ -6068,7 +9092,11 @@ seastar::future<> segment_barrier_failed(
           "a segment taken in after a failed barrier did not seal at R");
         auto session = take(
           co_await drive.lifecycle(table.open_session(
-            a, lifecycle::sight(200), budget, work, &*sealed.expected)));
+            a,
+            lifecycle::sight(200),
+            budgets.readers,
+            work,
+            &*sealed.expected)));
         const auto whole = co_await lifecycle::read_all(session, 100, drive);
         require(
           lifecycle::begins(whole, {100, 101}),
@@ -6094,24 +9122,20 @@ seastar::future<> segment_placed_barrier_failed(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found,
   bool keeps,
   Crash crash) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configuration()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, configuration());
     };
     const auto a = appends::context(1);
     const std::array catalog{listed(1)};
@@ -6126,20 +9150,23 @@ seastar::future<> segment_placed_barrier_failed(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
             auto& table = *engine->table();
             auto& append = *engine->append();
+            // Written with ordinary writes, whose barrier is a flush.
             const auto target = take(
               co_await drive.lifecycle(
-                table.create(lifecycle::creation(spec, 1), work)));
+                table.create(lifecycle::whole_bound_creation(spec, 1), work)));
             co_await lifecycle::append_one<Clock>(
-              append, target, 100, 1, budget, work, drive, timer);
+              append, target, 100, 1, budgets.appends, work, drive, timer);
             armed = found(data);
             auto stages = append.append(
-              target, co_await appends::request(wires[1], budget, work), work);
+              target,
+              co_await appends::request(wires[1], budgets.appends, work),
+              work);
             static_cast<void>(
               co_await drive.lifecycle(std::move(stages.accepted)));
             const auto outcome = co_await drive.lifecycle(
@@ -6178,7 +9205,7 @@ seastar::future<> segment_placed_barrier_failed(
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             require(
@@ -6197,7 +9224,7 @@ seastar::future<> segment_placed_barrier_failed(
     auto engine = make();
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         if (began.state != engine_state::ready) {
             const auto& error = began.failure.error();
@@ -6224,7 +9251,11 @@ seastar::future<> segment_placed_barrier_failed(
               "a segment taken in after a failed barrier did not seal at R");
             auto session = take(
               co_await drive.lifecycle(table.open_session(
-                a, lifecycle::sight(200), budget, work, &*sealed.expected)));
+                a,
+                lifecycle::sight(200),
+                budgets.readers,
+                work,
+                &*sealed.expected)));
             const auto whole = co_await lifecycle::read_all(
               session, 100, drive);
             require(
@@ -6271,27 +9302,23 @@ seastar::future<> failure_seal_after_failed_barrier(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found,
   Crash crash,
   Watch watch,
   failed_barrier_block held) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     const bool unit_end = held != failed_barrier_block::inside_its_unit;
     const bool third_batch = held == failed_barrier_block::filling_its_unit;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            wal_placed()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, wal_placed());
     };
     const auto a = appends::context(1);
     const auto paths = take(local_paths::make(spec.root));
@@ -6329,23 +9356,25 @@ seastar::future<> failure_seal_after_failed_barrier(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
             auto& table = *engine->table();
             auto& append = *engine->append();
+            // Written with ordinary writes, whose barrier is a flush.
             const auto target = take(
               co_await drive.lifecycle(
-                table.create(lifecycle::creation(spec, 1), work)));
+                table.create(lifecycle::whole_bound_creation(spec, 1), work)));
             co_await lifecycle::append_one<Clock>(
-              append, target, 100, 1, budget, work, drive, timer);
+              append, target, 100, 1, budgets.appends, work, drive, timer);
             const auto held = co_await appends::settle(
               append.append(
                 target,
                 co_await (
-                  unit_end ? appends::request(second, budget, work, 4096)
-                           : appends::request(second, budget, work)),
+                  unit_end
+                    ? appends::request(second, budgets.appends, work, 4096)
+                    : appends::request(second, budgets.appends, work)),
                 work),
               drive);
             const auto& receipt = appends::durable(held);
@@ -6357,7 +9386,7 @@ seastar::future<> failure_seal_after_failed_barrier(
                   append.append(
                     target,
                     co_await appends::request(
-                      appends::child_wire(102, 1), budget, work),
+                      appends::child_wire(102, 1), budgets.appends, work),
                     work),
                   drive);
                 const auto& also = appends::durable(third);
@@ -6425,7 +9454,7 @@ seastar::future<> failure_seal_after_failed_barrier(
     runtime::first_failure failed;
     try {
         const std::array catalog{listed(1)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         require(
@@ -6438,7 +9467,7 @@ seastar::future<> failure_seal_after_failed_barrier(
           "the segment was not sealed at the end its writer reported");
         auto session = take(
           co_await drive.lifecycle(engine->table()->open_session(
-            a, lifecycle::sight(200), budget, work, &*found_sealed)));
+            a, lifecycle::sight(200), budgets.readers, work, &*found_sealed)));
         const auto whole = co_await lifecycle::read_all(session, 100, drive);
         require(
           (third_batch ? lifecycle::begins(whole, {100, 101, 102})
@@ -6466,26 +9495,38 @@ struct unstepped final {
     }
 };
 // Starts `engine` over `catalog` until it is done; `most`, where given, is set
-// to the start's need of `budget`.
+// to the most the start held of its lease.
 template<typename Engine, typename Timer, typename Step, typename Driver>
 seastar::future<engine_start> stepped_start(
   Engine& engine,
   Timer& timer,
   std::span<const recovery_catalog_entry> catalog,
   lifecycle::told& heard,
-  const workload_budget& budget,
   Step& step,
   std::uint64_t* most,
   Driver drive) {
     auto starting = engine.start(
       timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0);
-    std::uint64_t peak = 0;
-    while (co_await step(starting))
-        peak = std::max(peak, budget.snapshot().bytes);
+    while (co_await step(starting)) {
+    }
     auto began = co_await drive.lifecycle(std::move(starting));
-    const auto after = budget.snapshot().bytes;
-    if (most) *most = peak > after ? peak - after : 0;
+    if (most) *most = engine.lease().snapshot().peak_bytes;
     co_return began;
+}
+
+// What a case makes a restart's owners with by hand: the limits the engine's
+// fitting shares between them, and windows no larger than one allocation
+// `budget` may be charged for.
+template<typename Backend, typename Owner, runtime::monotonic_clock Clock>
+local_engine_config
+owners_configuration(const workload_budget& budget, local_engine_config asked) {
+    auto config = local_engine_fitting<Backend, Owner, Clock>::shared_limits(
+      std::move(asked));
+    const auto window = take(largest_chargeable(budget, byte_count{4_KiB}));
+    for (auto* reader :
+         {&config.merge.wal.reader, &config.merge.segment.reader})
+        reader->window_bytes = std::min(reader->window_bytes, window);
+    return config;
 }
 
 // Groups WAL-placed and held in one run as long as a segment may hold, each
@@ -6557,9 +9598,8 @@ seastar::future<> held_run_tail_written_within_budget(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
-  workload_budget& restart,
+  const engine_budgets& budgets,
+  start_bound restart,
   Driver drive,
   Timer& timer,
   std::uint32_t blocks,
@@ -6568,11 +9608,10 @@ seastar::future<> held_run_tail_written_within_budget(
   byte_count write_bytes = maximum_segment_alignment_bytes,
   Step step = {},
   std::uint64_t* most = nullptr) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = held_run_configuration();
     config.merge.write_bytes = write_bytes;
@@ -6580,14 +9619,12 @@ seastar::future<> held_run_tail_written_within_budget(
     const std::array catalog{listed(1)};
     {
         lifecycle::told heard;
-        auto engine = take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -6599,7 +9636,7 @@ seastar::future<> held_run_tail_written_within_budget(
               target,
               blocks,
               block_bytes,
-              budget,
+              budgets.appends,
               work,
               drive);
             crashed = true;
@@ -6611,14 +9648,19 @@ seastar::future<> held_run_tail_written_within_budget(
         take(failed.outcome());
     }
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, restart},
-        config));
+    auto engine = made_engine<Clock>(
+      files,
+      owner,
+      devices,
+      spec,
+      budgets,
+      config,
+      restart.shared<local_engine_fitting<Backend, Owner, Clock>>(
+        budgets, config));
     runtime::first_failure failed;
     try {
         const auto began = co_await stepped_start(
-          *engine, timer, catalog, heard, restart, step, most, drive);
+          engine, timer, catalog, heard, step, most, drive);
         take(began.failure.outcome());
         const auto boundary = engine->table()->recovered_boundary(a);
         require(
@@ -6631,9 +9673,7 @@ seastar::future<> held_run_tail_written_within_budget(
     }
     failed.observe(co_await drive.lifecycle(engine->stop()));
     take(failed.outcome());
-    require(
-      restart.snapshot().tasks == 0 && restart.snapshot().bytes == 0,
-      "a start left its restart budget charged");
+    restart.require_kept(engine.lease());
 }
 
 // What a restart's establishment of its recovered state did, and the order its
@@ -6658,8 +9698,7 @@ seastar::future<successor_order_outcome> successor_order(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   workload_budget& writing,
   workload_budget& publishing,
   Driver drive,
@@ -6675,21 +9714,20 @@ seastar::future<successor_order_outcome> successor_order(
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
-    auto config = held_run_configuration();
+    auto config = owners_configuration<Backend, Owner, Clock>(
+      budgets.appends, held_run_configuration());
     config.append.held_run_bytes = byte_count{256_KiB};
     const std::array catalog{listed(1)};
     {
         lifecycle::told heard;
-        auto engine = take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -6701,7 +9739,7 @@ seastar::future<successor_order_outcome> successor_order(
               target,
               blocks,
               block_bytes,
-              budget,
+              budgets.appends,
               work,
               drive);
             crashed = true;
@@ -6720,6 +9758,7 @@ seastar::future<successor_order_outcome> successor_order(
           files,
           owner,
           std::span<const local_device_spec>{devices},
+          0,
           publishing,
           config.metadata,
           work)))
@@ -6729,7 +9768,14 @@ seastar::future<successor_order_outcome> successor_order(
     auto control = take(
       co_await drive.lifecycle(
         control_type::open(
-          files, owner, spec, 0, true, reserve, config.metadata, work)));
+          files,
+          owner,
+          spec,
+          0,
+          true,
+          budgets.metadata,
+          config.metadata,
+          work)));
     std::unique_ptr<allocator_type> ids;
     std::unique_ptr<wal_type> writer;
     runtime::first_failure failed;
@@ -6767,6 +9813,7 @@ seastar::future<successor_order_outcome> successor_order(
             decided,
             publishing,
             config.metadata,
+            config.merge.segment,
             work)));
         auto planner = take(recovery_planner::make(found.targets, publishing));
         std::vector<recovery_obligation> rows;
@@ -6801,13 +9848,14 @@ seastar::future<successor_order_outcome> successor_order(
               }),
           "the restart did not plan a successor and a publication for its "
           "segment");
-        ids = take(allocator_type::make(*control, reserve, config.id_block));
+        ids = take(
+          allocator_type::make(*control, budgets.metadata, config.id_block));
         writer = take(
           wal_type::make(
             *control,
             *ids,
             writing,
-            config.wal,
+            store_contract::zeros_lent(config.wal, writing),
             wal_start_intent::recovered_head));
         auto recovering = config.writer;
         recovering.retry_object = take(
@@ -6885,8 +9933,7 @@ seastar::future<restart_pools_outcome> restart_pools(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   workload_budget& finding,
   workload_budget& publishing,
   Driver drive,
@@ -6901,19 +9948,18 @@ seastar::future<restart_pools_outcome> restart_pools(
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
-    auto config = configuration();
+    auto config = owners_configuration<Backend, Owner, Clock>(
+      budgets.appends, configuration());
     config.table.maximum_writable = std::max<std::uint32_t>(2, unsealed + 1);
     {
         lifecycle::told heard;
-        auto engine = take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             runtime::first_failure memory;
@@ -6925,7 +9971,7 @@ seastar::future<restart_pools_outcome> restart_pools(
                   *engine->table(),
                   *engine->append(),
                   spec,
-                  budget,
+                  budgets.appends,
                   work,
                   drive,
                   timer,
@@ -6947,7 +9993,7 @@ seastar::future<restart_pools_outcome> restart_pools(
                   target,
                   100,
                   generation,
-                  budget,
+                  budgets.appends,
                   work,
                   drive,
                   timer);
@@ -6978,7 +10024,8 @@ seastar::future<restart_pools_outcome> restart_pools(
           files,
           owner,
           std::span<const local_device_spec>{devices},
-          budget,
+          0,
+          budgets.appends,
           config.metadata,
           work)))
           .verdict
@@ -6987,7 +10034,14 @@ seastar::future<restart_pools_outcome> restart_pools(
     auto control = take(
       co_await reader.lifecycle(
         control_type::open(
-          files, owner, spec, 0, true, reserve, config.metadata, work)));
+          files,
+          owner,
+          spec,
+          0,
+          true,
+          budgets.metadata,
+          config.metadata,
+          work)));
     std::unique_ptr<allocator_type> ids;
     runtime::first_failure failed;
     try {
@@ -7004,7 +10058,7 @@ seastar::future<restart_pools_outcome> restart_pools(
             0,
             fields,
             descriptors,
-            budget,
+            budgets.appends,
             config.decisions,
             work,
             [&decided](const recovery_decision_record& value) {
@@ -7021,6 +10075,7 @@ seastar::future<restart_pools_outcome> restart_pools(
           decided,
           finding,
           config.metadata,
+          config.merge.segment,
           work));
         if (!found) {
             output.failure = found.error();
@@ -7036,7 +10091,8 @@ seastar::future<restart_pools_outcome> restart_pools(
             }
         }
         if (found && unsealed != 0) {
-            auto planner = take(recovery_planner::make(found->targets, budget));
+            auto planner = take(
+              recovery_planner::make(found->targets, budgets.appends));
             std::vector<recovery_obligation> rows;
             recovery_tails tails;
             const auto merged = take(
@@ -7049,7 +10105,7 @@ seastar::future<restart_pools_outcome> restart_pools(
                 fields,
                 std::nullopt,
                 found->targets,
-                budget,
+                budgets.appends,
                 config.merge,
                 work,
                 recovery_successor_contract::restart_view{&planner, &rows},
@@ -7066,7 +10122,8 @@ seastar::future<restart_pools_outcome> restart_pools(
                   co_await store_contract::read_all_bytes(
                     files, published(generation), reader));
             ids = take(
-              allocator_type::make(*control, reserve, config.id_block));
+              allocator_type::make(
+                *control, budgets.metadata, config.id_block));
             auto recovering = config.writer;
             recovering.retry_object = take(
               co_await reader.lifecycle(ids->allocate_object(work)));
@@ -7128,29 +10185,25 @@ seastar::future<> failure_seal_over_held_run(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   std::uint32_t blocks,
   std::size_t block_bytes,
   Step step,
   std::uint64_t& most) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto a = appends::context(1);
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        held_run_configuration()));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, held_run_configuration());
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         shared_out<Clock>(*engine);
@@ -7162,7 +10215,13 @@ seastar::future<> failure_seal_over_held_run(
           co_await drive.lifecycle(
             table.create(lifecycle::creation(spec, 1), work)));
         co_await held_run_appended(
-          *engine->append(), target, blocks, block_bytes, budget, work, drive);
+          *engine->append(),
+          target,
+          blocks,
+          block_bytes,
+          budgets.appends,
+          work,
+          drive);
         require(
           table.fail(
             a,
@@ -7171,12 +10230,22 @@ seastar::future<> failure_seal_over_held_run(
           "a segment that met no space did not fail for its space");
         co_await lifecycle::left_append_owner<Clock>(table, a, drive, timer);
         const auto end = *table.failed_boundary(a)->sealable;
+        const auto held = [&] {
+            std::uint64_t bytes = 0;
+            for (const workload_budget* budget :
+                 {&budgets.appends,
+                  &budgets.readers,
+                  &budgets.metadata,
+                  &budgets.maintenance})
+                bytes += budget->snapshot().bytes;
+            return bytes;
+        };
         auto sealing = table.seal_failed(a, end, 1);
         std::uint64_t peak = 0;
         while (co_await step(sealing))
-            peak = std::max(peak, budget.snapshot().bytes);
+            peak = std::max(peak, held());
         const auto sealed = co_await drive.lifecycle(std::move(sealing));
-        const auto after = budget.snapshot().bytes;
+        const auto after = held();
         most = peak > after ? peak - after : 0;
         lifecycle::succeeded(
           "a failure seal over a held run", sealed.failure.outcome());
@@ -7193,7 +10262,7 @@ seastar::future<> failure_seal_over_held_run(
           co_await drive.lifecycle(table.open_session(
             a,
             lifecycle::sight(100 + blocks),
-            budget,
+            budgets.readers,
             work,
             &*sealed.expected)));
         const auto first = co_await lifecycle::read_all(session, 100, drive);
@@ -7223,20 +10292,18 @@ seastar::future<> wal_held_batches_rewritten_within_budget(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
-  workload_budget& restart,
+  const engine_budgets& budgets,
+  start_bound restart,
   Driver drive,
   Timer& timer,
   std::uint32_t batches,
   Crash crash,
   Step step = {},
   std::uint64_t* most = nullptr) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     // Every PREPARE in one WAL file: no rotation, so no checkpoint passes
     // them.
@@ -7253,14 +10320,12 @@ seastar::future<> wal_held_batches_rewritten_within_budget(
     const std::array catalog{listed(1)};
     {
         lifecycle::told heard;
-        auto engine = take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -7278,7 +10343,9 @@ seastar::future<> wal_held_batches_rewritten_within_budget(
                     auto stages = append.append(
                       target,
                       co_await appends::request(
-                        appends::child_wire(100 + done + i, 1), budget, work),
+                        appends::child_wire(100 + done + i, 1),
+                        budgets.appends,
+                        work),
                       work);
                     const auto decided = co_await drive.lifecycle(
                       std::move(stages.accepted));
@@ -7301,14 +10368,19 @@ seastar::future<> wal_held_batches_rewritten_within_budget(
         take(failed.outcome());
     }
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, restart},
-        config));
+    auto engine = made_engine<Clock>(
+      files,
+      owner,
+      devices,
+      spec,
+      budgets,
+      config,
+      restart.shared<local_engine_fitting<Backend, Owner, Clock>>(
+        budgets, config));
     runtime::first_failure failed;
     try {
         const auto began = co_await stepped_start(
-          *engine, timer, catalog, heard, restart, step, most, drive);
+          engine, timer, catalog, heard, step, most, drive);
         take(began.failure.outcome());
         const auto boundary = engine->table()->recovered_boundary(a);
         require(
@@ -7322,9 +10394,7 @@ seastar::future<> wal_held_batches_rewritten_within_budget(
     }
     failed.observe(co_await drive.lifecycle(engine->stop()));
     take(failed.outcome());
-    require(
-      restart.snapshot().tasks == 0 && restart.snapshot().bytes == 0,
-      "a start left its restart budget charged");
+    restart.require_kept(engine.lease());
 }
 
 // How the runs of the segments a start finds came through the crash before
@@ -7384,8 +10454,7 @@ seastar::future<streamed_tail_stored> streamed_tail_store(
   std::span<const local_device_spec> devices,
   const local_device_spec& control,
   const local_device_spec& data,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   const local_engine_config& config,
@@ -7394,7 +10463,6 @@ seastar::future<streamed_tail_stored> streamed_tail_store(
   bool synced,
   Crash crash,
   bool in_turn = true) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     constexpr std::uint32_t wave = 24;
@@ -7411,14 +10479,12 @@ seastar::future<streamed_tail_stored> streamed_tail_store(
         return in_turn ? i / segments : i % batches;
     };
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, control, 0, budget, budget, reserve, budget},
-        config));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, control, budgets, config);
     runtime::first_failure failed;
     bool crashed = false;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         shared_out<Clock>(
@@ -7428,9 +10494,10 @@ seastar::future<streamed_tail_stored> streamed_tail_store(
         std::vector<local_append_target> targets;
         targets.reserve(segments);
         for (std::uint32_t g = 1; g <= segments; ++g)
+            // Written with ordinary writes, which a crash may take.
             targets.push_back(take(
-              co_await drive.lifecycle(
-                engine->table()->create(lifecycle::creation(data, g), work))));
+              co_await drive.lifecycle(engine->table()->create(
+                lifecycle::whole_bound_creation(data, g), work))));
         const auto total = segments * batches;
         std::vector<seastar::future<local_append_outcome>> pending;
         pending.reserve(wave);
@@ -7442,7 +10509,7 @@ seastar::future<streamed_tail_stored> streamed_tail_store(
                   targets[segment],
                   co_await appends::request(
                     appends::child_wire(100 + place_of(i), segment + 1),
-                    budget,
+                    budgets.appends,
                     work),
                   work);
                 const auto decided = co_await drive.lifecycle(
@@ -7528,9 +10595,8 @@ seastar::future<std::string> wal_held_tail_streamed_within_budget(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
-  workload_budget& restart,
+  const engine_budgets& budgets,
+  start_bound restart,
   Driver drive,
   Timer& timer,
   std::uint32_t segments,
@@ -7539,11 +10605,10 @@ seastar::future<std::string> wal_held_tail_streamed_within_budget(
   Crash crash,
   Step step = {},
   std::uint64_t* most = nullptr) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto config = streamed_tail_configuration(segments);
     std::vector<recovery_catalog_entry> catalog;
@@ -7555,8 +10620,7 @@ seastar::future<std::string> wal_held_tail_streamed_within_budget(
                           devices,
                           spec,
                           spec,
-                          budget,
-                          reserve,
+                          budgets,
                           drive,
                           timer,
                           config,
@@ -7577,15 +10641,20 @@ seastar::future<std::string> wal_held_tail_streamed_within_budget(
         co_await store_contract::write_bytes(files, data, stored, drive);
     }
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, restart},
-        config));
+    auto engine = made_engine<Clock>(
+      files,
+      owner,
+      devices,
+      spec,
+      budgets,
+      config,
+      restart.shared<local_engine_fitting<Backend, Owner, Clock>>(
+        budgets, config));
     std::string written;
     runtime::first_failure failed;
     try {
         const auto began = co_await stepped_start(
-          *engine, timer, catalog, heard, restart, step, most, drive);
+          engine, timer, catalog, heard, step, most, drive);
         lifecycle::succeeded(
           "a start over tails the WAL held", began.failure.outcome());
         const auto all = segments * batches;
@@ -7605,9 +10674,7 @@ seastar::future<std::string> wal_held_tail_streamed_within_budget(
     }
     failed.observe(co_await drive.lifecycle(engine->stop()));
     take(failed.outcome());
-    require(
-      restart.snapshot().tasks == 0 && restart.snapshot().bytes == 0,
-      "a start left its restart budget charged");
+    restart.require_kept(engine.lease());
     co_return written;
 }
 
@@ -7631,20 +10698,18 @@ seastar::future<tails_read> wal_read_by_tails(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
-  workload_budget& restart,
+  const engine_budgets& budgets,
+  start_bound restart,
   Driver drive,
   Timer& timer,
   std::uint32_t segments,
   std::uint32_t batches,
   Crash crash,
   Count count) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto config = streamed_tail_configuration(segments);
     std::vector<recovery_catalog_entry> catalog;
@@ -7656,8 +10721,7 @@ seastar::future<tails_read> wal_read_by_tails(
       devices,
       spec,
       spec,
-      budget,
-      reserve,
+      budgets,
       drive,
       timer,
       config,
@@ -7673,14 +10737,19 @@ seastar::future<tails_read> wal_read_by_tails(
       = (co_await store_contract::read_all_bytes(files, wal, drive)).size();
     read.content = stored.ends.back();
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, restart},
-        config));
+    auto engine = made_engine<Clock>(
+      files,
+      owner,
+      devices,
+      spec,
+      budgets,
+      config,
+      restart.shared<local_engine_fitting<Backend, Owner, Clock>>(
+        budgets, config));
     runtime::first_failure failed;
     try {
         const auto reads = count(wal);
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         read.bytes = reads(0, std::numeric_limits<std::uint64_t>::max());
         lifecycle::succeeded(
@@ -7719,20 +10788,18 @@ seastar::future<apart_read> tails_read_apart(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
-  workload_budget& restart,
+  const engine_budgets& budgets,
+  start_bound restart,
   Driver drive,
   Timer& timer,
   std::uint32_t batches,
   bool damaged,
   Crash crash,
   Count count) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     constexpr std::uint32_t segments = 3;
     const auto config = streamed_tail_configuration(segments);
@@ -7745,8 +10812,7 @@ seastar::future<apart_read> tails_read_apart(
       devices,
       spec,
       spec,
-      budget,
-      reserve,
+      budgets,
       drive,
       timer,
       config,
@@ -7777,14 +10843,19 @@ seastar::future<apart_read> tails_read_apart(
       take(local_paths::make(spec.root)).wal(0, stored.wal));
     apart_read read;
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, restart},
-        config));
+    auto engine = made_engine<Clock>(
+      files,
+      owner,
+      devices,
+      spec,
+      budgets,
+      config,
+      restart.shared<local_engine_fitting<Backend, Owner, Clock>>(
+        budgets, config));
     runtime::first_failure failed;
     try {
         const auto reads = count(wal);
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         read.between = reads(stored.ends[0] + window, stored.ends[1] - window);
         read.bytes = reads(0, std::numeric_limits<std::uint64_t>::max());
@@ -7817,8 +10888,7 @@ seastar::future<bool> streamed_tail_cut(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   std::uint32_t batches,
@@ -7829,20 +10899,16 @@ seastar::future<bool> streamed_tail_cut(
   std::string& written,
   std::uint32_t segments = 1,
   std::optional<byte_count> window = std::nullopt) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = streamed_tail_configuration(segments);
     config.merge.write_bytes = maximum_segment_alignment_bytes;
     if (window) config.merge.tail_window = *window;
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
     };
     std::vector<recovery_catalog_entry> catalog;
     std::vector<runtime::file_path> data;
@@ -7856,8 +10922,7 @@ seastar::future<bool> streamed_tail_cut(
       devices,
       spec,
       spec,
-      budget,
-      reserve,
+      budgets,
       drive,
       timer,
       config,
@@ -7870,7 +10935,7 @@ seastar::future<bool> streamed_tail_cut(
         lifecycle::told heard;
         auto engine = make();
         const auto applied = count(std::span<const runtime::file_path>{data});
-        auto starting = engine->start(
+        auto starting = engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0);
         while (applied() < cut && co_await step(starting)) {
         }
@@ -7909,7 +10974,7 @@ seastar::future<bool> streamed_tail_cut(
     auto engine = make();
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         lifecycle::succeeded(
           "a start after a crash in a streamed tail's writes",
@@ -7941,8 +11006,7 @@ seastar::future<bool> merge_suspension_cut(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   std::uint32_t segments,
@@ -7952,11 +11016,10 @@ seastar::future<bool> merge_suspension_cut(
   Count count,
   Step step,
   std::string& written) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = streamed_tail_configuration();
     config.table.maximum_writable = std::max<std::uint32_t>(2, segments);
@@ -7965,10 +11028,7 @@ seastar::future<bool> merge_suspension_cut(
     config.merge.pending = 8;
     config.merge.write_bytes = maximum_segment_alignment_bytes;
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
     };
     std::vector<recovery_catalog_entry> catalog;
     std::vector<runtime::file_path> data;
@@ -7982,8 +11042,7 @@ seastar::future<bool> merge_suspension_cut(
       devices,
       spec,
       spec,
-      budget,
-      reserve,
+      budgets,
       drive,
       timer,
       config,
@@ -7996,7 +11055,7 @@ seastar::future<bool> merge_suspension_cut(
         lifecycle::told heard;
         auto engine = make();
         const auto applied = count(std::span<const runtime::file_path>{data});
-        auto starting = engine->start(
+        auto starting = engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0);
         while (applied() < cut && co_await step(starting)) {
         }
@@ -8035,7 +11094,7 @@ seastar::future<bool> merge_suspension_cut(
     auto engine = make();
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         lifecycle::succeeded(
           "a start after a crash in suspended walks' writes",
@@ -8063,23 +11122,18 @@ seastar::future<> damaged_pin_before_streamed_tail(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Crash crash) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto config = streamed_tail_configuration();
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
     };
     constexpr std::uint32_t pinned = 24, after = 100;
     std::optional<std::uint64_t> footer;
@@ -8089,7 +11143,7 @@ seastar::future<> damaged_pin_before_streamed_tail(
         runtime::first_failure failed;
         bool crashed = false;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -8108,7 +11162,7 @@ seastar::future<> damaged_pin_before_streamed_tail(
                   append.append(
                     target,
                     co_await appends::request(
-                      appends::child_wire(100 + i, 1), budget, work),
+                      appends::child_wire(100 + i, 1), budgets.appends, work),
                     work),
                   drive);
                 const auto& receipt = appends::durable(outcome);
@@ -8136,7 +11190,7 @@ seastar::future<> damaged_pin_before_streamed_tail(
     runtime::first_failure failed;
     try {
         const std::array catalog{listed(1)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         lifecycle::succeeded(
           "a start over a damaged pin before a long tail",
@@ -8166,9 +11220,8 @@ seastar::future<std::string> held_runs_across_segments(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
-  workload_budget& restart,
+  const engine_budgets& budgets,
+  start_bound restart,
   Driver drive,
   Timer& timer,
   std::uint32_t segments,
@@ -8177,11 +11230,10 @@ seastar::future<std::string> held_runs_across_segments(
   Crash crash,
   Step step = {},
   std::uint64_t* most = nullptr) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     // The one WAL file holds every PREPARE: a rotation's checkpoint would pass
     // the synced runs' PREPAREs.
@@ -8199,8 +11251,7 @@ seastar::future<std::string> held_runs_across_segments(
       devices,
       spec,
       spec,
-      budget,
-      reserve,
+      budgets,
       drive,
       timer,
       config,
@@ -8209,15 +11260,20 @@ seastar::future<std::string> held_runs_across_segments(
       true,
       crash));
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, restart},
-        config));
+    auto engine = made_engine<Clock>(
+      files,
+      owner,
+      devices,
+      spec,
+      budgets,
+      config,
+      restart.shared<local_engine_fitting<Backend, Owner, Clock>>(
+        budgets, config));
     std::string written;
     runtime::first_failure failed;
     try {
         const auto began = co_await stepped_start(
-          *engine, timer, catalog, heard, restart, step, most, drive);
+          engine, timer, catalog, heard, step, most, drive);
         lifecycle::succeeded(
           "a start over held runs in many segments", began.failure.outcome());
         require(
@@ -8232,9 +11288,7 @@ seastar::future<std::string> held_runs_across_segments(
     }
     failed.observe(co_await drive.lifecycle(engine->stop()));
     take(failed.outcome());
-    require(
-      restart.snapshot().tasks == 0 && restart.snapshot().bytes == 0,
-      "a start left its restart budget charged");
+    restart.require_kept(engine.lease());
     co_return written;
 }
 
@@ -8251,21 +11305,17 @@ seastar::future<> found_sealed_reported(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configuration()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, configuration());
     };
     const auto a = appends::context(1);
     std::optional<sealed_segment_expectation> own;
@@ -8275,7 +11325,7 @@ seastar::future<> found_sealed_reported(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -8284,7 +11334,14 @@ seastar::future<> found_sealed_reported(
               co_await drive.lifecycle(
                 table.create(lifecycle::creation(spec, 1), work)));
             co_await lifecycle::append_one<Clock>(
-              *engine->append(), target, 100, 1, budget, work, drive, timer);
+              *engine->append(),
+              target,
+              100,
+              1,
+              budgets.appends,
+              work,
+              drive,
+              timer);
             const auto sealed = co_await drive.lifecycle(table.seal(a));
             take(sealed.failure.outcome());
             require(sealed.expected.get() != nullptr, "a seal kept nothing");
@@ -8306,7 +11363,7 @@ seastar::future<> found_sealed_reported(
         runtime::first_failure failed;
         try {
             const std::array catalog{listed(1)};
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer,
               timer.deadlines(),
               catalog,
@@ -8342,7 +11399,7 @@ seastar::future<> found_sealed_reported(
         auto held = listed(1);
         held.sealed = own->generation;
         const std::array catalog{held};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, floor));
         take(began.failure.outcome());
         require(
@@ -8353,7 +11410,7 @@ seastar::future<> found_sealed_reported(
         {
             auto session = take(
               co_await drive.lifecycle(table.open_session(
-                a, lifecycle::sight(200), budget, work, &*own)));
+                a, lifecycle::sight(200), budgets.readers, work, &*own)));
             const auto whole = co_await lifecycle::read_all(
               session, 100, drive);
             require(
@@ -8389,23 +11446,19 @@ seastar::future<> recovered_decision_carried_at_start(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found,
   Watched& watched) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            wal_placed()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, wal_placed());
     };
     const auto a = appends::context(1);
     const auto paths = take(local_paths::make(spec.root));
@@ -8417,7 +11470,7 @@ seastar::future<> recovered_decision_carried_at_start(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -8430,7 +11483,7 @@ seastar::future<> recovered_decision_carried_at_start(
                   target,
                   logical,
                   1,
-                  budget,
+                  budgets.appends,
                   work,
                   drive,
                   timer);
@@ -8448,7 +11501,7 @@ seastar::future<> recovered_decision_carried_at_start(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             auto& table = *engine->table();
@@ -8494,7 +11547,7 @@ seastar::future<> recovered_decision_carried_at_start(
     auto engine = make();
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         const auto read = watched.reads();
         take(began.failure.outcome());
@@ -8533,7 +11586,7 @@ seastar::future<> recovered_decision_carried_at_start(
           "a carried-out decision was not retired");
         auto session = take(
           co_await drive.lifecycle(engine->table()->open_session(
-            a, lifecycle::sight(200), budget, work, &*expected)));
+            a, lifecycle::sight(200), budgets.readers, work, &*expected)));
         const auto whole = co_await lifecycle::read_all(session, 100, drive);
         require(
           lifecycle::begins(whole, {100, 101, 102})
@@ -8559,27 +11612,24 @@ seastar::future<> two_crashes_taken_in(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
     using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto life = [&](
                         std::span<const recovery_catalog_entry> catalogued,
                         auto body) -> seastar::future<> {
         lifecycle::told heard;
-        auto engine = take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configuration()));
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, configuration());
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalogued, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             co_await body(*engine, began);
@@ -8603,7 +11653,7 @@ seastar::future<> two_crashes_taken_in(
               target,
               100,
               generation,
-              budget,
+              budgets.appends,
               work,
               drive,
               timer);
@@ -8626,13 +11676,11 @@ seastar::future<> two_crashes_taken_in(
     });
     const std::array all{listed(1), listed(2), listed(3), listed(4)};
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        configuration()));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, configuration());
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), all, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         bool every = began.entries.size() == all.size();
@@ -8669,25 +11717,21 @@ seastar::future<> failure_seal_attempt_keeps_cutoff(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found,
   bool stopped,
   Crash crash = nullptr) {
     constexpr bool crashes = !std::is_same_v<Crash, std::nullptr_t>;
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            wal_placed()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, wal_placed());
     };
     const auto a = appends::context(1);
     const auto paths = take(local_paths::make(spec.root));
@@ -8701,7 +11745,7 @@ seastar::future<> failure_seal_attempt_keeps_cutoff(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             shared_out<Clock>(*engine);
@@ -8719,7 +11763,7 @@ seastar::future<> failure_seal_attempt_keeps_cutoff(
                   target,
                   logical,
                   1,
-                  budget,
+                  budgets.appends,
                   work,
                   drive,
                   timer);
@@ -8804,7 +11848,7 @@ seastar::future<> failure_seal_attempt_keeps_cutoff(
         runtime::first_failure failed;
         try {
             const std::array catalog{listed(1)};
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             require(
@@ -8819,7 +11863,11 @@ seastar::future<> failure_seal_attempt_keeps_cutoff(
               "the segment was not sealed at the decided end");
             auto session = take(
               co_await drive.lifecycle(engine->table()->open_session(
-                a, lifecycle::sight(200), budget, work, &*found_sealed)));
+                a,
+                lifecycle::sight(200),
+                budgets.readers,
+                work,
+                &*found_sealed)));
             const auto whole = co_await lifecycle::read_all(
               session, 100, drive);
             require(
@@ -8840,7 +11888,7 @@ seastar::future<> failure_seal_attempt_keeps_cutoff(
     runtime::first_failure failed;
     try {
         const std::array catalog{listed(1)};
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
         require(
           !began.failure.failed() && began.state == engine_state::ready
@@ -8863,7 +11911,7 @@ seastar::future<> failure_seal_attempt_keeps_cutoff(
           "a carried-out decision was not retired");
         auto session = take(
           co_await drive.lifecycle(engine->table()->open_session(
-            a, lifecycle::sight(200), budget, work, &*found_sealed)));
+            a, lifecycle::sight(200), budgets.readers, work, &*found_sealed)));
         const auto whole = co_await lifecycle::read_all(session, 100, drive);
         require(
           lifecycle::begins(whole, {100, 101}),
@@ -8888,21 +11936,16 @@ seastar::future<> recovered_seals_take_sealed_places(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto make = [&](local_engine_config config) {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            config));
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
     };
     const auto written = [&](
                            std::span<const recovery_catalog_entry> catalogued,
@@ -8911,7 +11954,7 @@ seastar::future<> recovered_seals_take_sealed_places(
         auto engine = make(configuration());
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer, timer.deadlines(), catalogued, {heard.sink(), {}, {}}, 0));
             take(began.failure.outcome());
             require(
@@ -8929,7 +11972,7 @@ seastar::future<> recovered_seals_take_sealed_places(
                   target,
                   100,
                   generation,
-                  budget,
+                  budgets.appends,
                   work,
                   drive,
                   timer);
@@ -8951,7 +11994,7 @@ seastar::future<> recovered_seals_take_sealed_places(
     auto engine = make(narrow);
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), all, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         auto& table = *engine->table();
@@ -9003,7 +12046,7 @@ seastar::future<> recovered_seals_take_sealed_places(
         {
             auto in_use = take(
               co_await drive.lifecycle(table.open_session(
-                context(1), lifecycle::sight(200), budget, work)));
+                context(1), lifecycle::sight(200), budgets.readers, work)));
             co_await seal(2, false);
             require(
               co_await lifecycle::eventually<Clock>(
@@ -9028,7 +12071,7 @@ seastar::future<> recovered_seals_take_sealed_places(
               co_await drive.lifecycle(table.open_session(
                 context(2),
                 lifecycle::sight(200),
-                budget,
+                budgets.readers,
                 work,
                 expected[1].get())));
             const auto whole = co_await lifecycle::read_all(cold, 100, drive);
@@ -9062,24 +12105,20 @@ seastar::future<> discard_retired_by_checkpoint(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     lifecycle::told heard;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        configuration()));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, configuration());
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         take(began.failure.outcome());
         shared_out<Clock>(*engine);
@@ -9089,7 +12128,7 @@ seastar::future<> discard_retired_by_checkpoint(
           *engine->table(),
           *engine->append(),
           spec,
-          budget,
+          budgets.appends,
           work,
           drive,
           timer,
@@ -9242,23 +12281,19 @@ seastar::future<> restart_marks_told(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     const auto a = appends::context(1);
     const auto b = appends::context(2);
     const auto make = [&] {
-        return take(
-          engine_type::make(
-            {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-            configuration()));
+        return made_engine<Clock>(
+          files, owner, devices, spec, budgets, configuration());
     };
     constexpr std::uint64_t floor = 6;
     std::uint64_t newest = 0;
@@ -9268,7 +12303,7 @@ seastar::future<> restart_marks_told(
         auto engine = make();
         runtime::first_failure failed;
         try {
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer,
               timer.deadlines(),
               {},
@@ -9281,7 +12316,14 @@ seastar::future<> restart_marks_told(
               co_await drive.lifecycle(
                 table.create(lifecycle::creation(spec, 1), work)));
             co_await lifecycle::append_one<Clock>(
-              *engine->append(), first, 100, 1, budget, work, drive, timer);
+              *engine->append(),
+              first,
+              100,
+              1,
+              budgets.appends,
+              work,
+              drive,
+              timer);
             engine->checkpoint()->release_marks();
             require(
               co_await lifecycle::eventually<Clock>(
@@ -9320,7 +12362,14 @@ seastar::future<> restart_marks_told(
               co_await drive.lifecycle(
                 table.create(lifecycle::creation(spec, 2), work)));
             co_await lifecycle::append_one<Clock>(
-              *engine->append(), second, 100, 2, budget, work, drive, timer);
+              *engine->append(),
+              second,
+              100,
+              2,
+              budgets.appends,
+              work,
+              drive,
+              timer);
             const auto before = told.size();
             const auto unpinned = co_await drive.lifecycle(table.seal(b));
             take(unpinned.failure.outcome());
@@ -9356,7 +12405,7 @@ seastar::future<> restart_marks_told(
         runtime::first_failure failed;
         try {
             const std::array catalog{listed(1), listed(2)};
-            const auto began = co_await drive.lifecycle(engine->start(
+            const auto began = co_await drive.lifecycle(engine.start(
               timer,
               timer.deadlines(),
               catalog,
@@ -9378,7 +12427,14 @@ seastar::future<> restart_marks_told(
               co_await drive.lifecycle(
                 table.create(lifecycle::creation(spec, 3), work)));
             co_await lifecycle::append_one<Clock>(
-              *engine->append(), third, 100, 3, budget, work, drive, timer);
+              *engine->append(),
+              third,
+              100,
+              3,
+              budgets.appends,
+              work,
+              drive,
+              timer);
             const auto sealed = co_await drive.lifecycle(table.seal(c));
             take(sealed.failure.outcome());
             require(
@@ -9429,17 +12485,15 @@ seastar::future<> restart_mark_cadence(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   std::uint32_t rolls,
   bool counted) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = configuration();
     config.table.maximum_prepared = config.table.maximum_writable;
@@ -9448,13 +12502,11 @@ seastar::future<> restart_mark_cadence(
       config.table.listed_unsealed() + room);
     lifecycle::told heard;
     checkpoints_told told;
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        config));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config);
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer,
           timer.deadlines(),
           {},
@@ -9475,7 +12527,7 @@ seastar::future<> restart_mark_cadence(
               target,
               100,
               generation,
-              budget,
+              budgets.appends,
               work,
               drive,
               timer);
@@ -9537,15 +12589,13 @@ seastar::future<> release_syncs_holders(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = configuration();
     config.table.maximum_prepared = config.table.maximum_writable;
@@ -9558,13 +12608,11 @@ seastar::future<> release_syncs_holders(
     checkpoints_told told;
     std::vector<sealed_places_pressure> places;
     places.reserve(8);
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        config));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config);
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer,
           timer.deadlines(),
           {},
@@ -9594,7 +12642,9 @@ seastar::future<> release_syncs_holders(
                 append.append(
                   target,
                   co_await appends::request(
-                    appends::child_wire(100, generation), budget, work),
+                    appends::child_wire(100, generation),
+                    budgets.appends,
+                    work),
                   work),
                 drive)));
         };
@@ -9664,15 +12714,13 @@ seastar::future<> release_held_back(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = configuration();
     config.table.maximum_prepared = config.table.maximum_writable;
@@ -9685,13 +12733,11 @@ seastar::future<> release_held_back(
     checkpoints_told told;
     std::vector<sealed_places_pressure> places;
     places.reserve(8);
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        config));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config);
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer,
           timer.deadlines(),
           {},
@@ -9727,7 +12773,9 @@ seastar::future<> release_held_back(
                 append.append(
                   target,
                   co_await appends::request(
-                    appends::child_wire(logical, generation), budget, work),
+                    appends::child_wire(logical, generation),
+                    budgets.appends,
+                    work),
                   work),
                 drive)));
         };
@@ -9735,7 +12783,7 @@ seastar::future<> release_held_back(
         const auto doomed = appends::context(2);
         const auto failing_target = co_await created(2);
         co_await lifecycle::append_one<Clock>(
-          append, failing_target, 100, 2, budget, work, drive, timer);
+          append, failing_target, 100, 2, budgets.appends, work, drive, timer);
         checkpoint.release_marks();
         static_cast<void>(take(co_await drive.lifecycle(checkpoint.request())));
         require(
@@ -9829,18 +12877,16 @@ seastar::future<> failure_seal_takes_its_own_row(
   Backend& files,
   Owner& owner,
   const local_device_spec& spec,
-  workload_budget& budget,
-  workload_budget& reserve,
+  const engine_budgets& budgets,
   Driver drive,
   Timer& timer,
   Found found,
   bool waiting) {
-    using engine_type = local_engine<Backend, Owner, Clock>;
     using access = segment_table_test_access;
     seastar::abort_source abort;
     codec::cooperative_work work{codec::limits::defaults(), abort};
     co_await installation_contract::bootstrap(
-      files, owner, spec, budget, work, drive);
+      files, owner, spec, budgets.metadata, work, drive);
     const std::array devices{spec};
     auto config = configuration();
     config.table.maximum_prepared = config.table.maximum_writable;
@@ -9853,14 +12899,12 @@ seastar::future<> failure_seal_takes_its_own_row(
     checkpoints_told told;
     std::vector<sealed_places_pressure> places;
     places.reserve(8);
-    auto engine = take(
-      engine_type::make(
-        {files, owner, devices, spec, 0, budget, budget, reserve, budget},
-        config));
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config);
     const auto paths = take(local_paths::make(spec.root));
     runtime::first_failure failed;
     try {
-        const auto began = co_await drive.lifecycle(engine->start(
+        const auto began = co_await drive.lifecycle(engine.start(
           timer,
           timer.deadlines(),
           {},
@@ -9896,7 +12940,9 @@ seastar::future<> failure_seal_takes_its_own_row(
                 append.append(
                   target,
                   co_await appends::request(
-                    appends::child_wire(logical, generation), budget, work),
+                    appends::child_wire(logical, generation),
+                    budgets.appends,
+                    work),
                   work),
                 drive)));
         };
@@ -10007,6 +13053,1915 @@ seastar::future<> failure_seal_takes_its_own_row(
     }
     failed.observe(co_await drive.lifecycle(engine->stop()));
     take(failed.outcome());
+}
+
+// What a start holds of the appends' and the readers' budgets never passes
+// what the fitting says their owners hold (fitted_charge()), on a fresh
+// start and on a restart, whatever DMA memory alignment the device's files
+// report; the start's own work is charged to its lease, never past what the
+// engine says a restart holds of it (lease_charge()), and the lease holds
+// nothing once start() returns.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> start_within_charge(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    // Groups placed in the WAL, so that a restart has a WAL to merge.
+    const auto config = wal_placed();
+    const auto made = fitted_on<fitting>(budgets, config);
+    const auto charged = take(
+      fitting::fitted_charge(budgets.appends, budgets.readers, made));
+    // What the start gives back of what the fitting prices: the WAL's making
+    // of its files but the header publication its head keeps, and, of each of
+    // its two files' completion reserves, what the largest any device needs
+    // holds past this device's.
+    using wal_type = wal_writer<Backend, Owner>;
+    const auto making = take(
+      wal_type::start_charge(budgets.appends, made.metadata));
+    const auto file = take(
+      completion_resources::largest_charge(
+        budgets.appends, made.wal.completion));
+    const auto a = appends::context(1);
+    // A restart's checkpoint (started(), let_go()) and a stop's run their
+    // own work on the metadata beside its owners and the control record's
+    // updates.
+    const auto owned = take(fitting::metadata_charge(budgets.metadata, made));
+    const auto within_metadata =
+      [&](const engine_budgets& life, const char* when) {
+          const auto held = life.metadata.snapshot();
+          std::printf(
+            "start within charge: %s, metadata peak %" PRIu64 " of %" PRIu64
+            ", %" PRIu64 " of %" PRIu64 " tasks, %" PRIu64 " of %" PRIu64
+            " handles\n",
+            when,
+            held.peak_bytes,
+            owned.bytes.value(),
+            held.peak_tasks,
+            owned.tasks,
+            held.peak_handles,
+            owned.handles);
+          require(
+            held.peak_bytes <= owned.bytes.value()
+              && held.peak_tasks <= owned.tasks
+              && held.peak_handles <= owned.handles,
+            "a start held more of the metadata than its charge");
+      };
+    const auto started = [&](
+                           const engine_budgets& life,
+                           auto& engine,
+                           lifecycle::told& heard,
+                           std::span<const recovery_catalog_entry> catalog)
+      -> seastar::future<engine_start> {
+        auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+        take(began.failure.outcome());
+        const auto held = life.appends.snapshot();
+        const auto read = life.readers.snapshot();
+        const auto lease = engine.lease().snapshot();
+        // Once a start returns its owners hold what the fitting prices of
+        // them, but what it gave back: an owner priced by nothing holds more.
+        const auto kept = local_engine_test_access::wal(*engine)
+                            ->header_publication()
+                            .charged_bytes();
+        const auto owners = held.bytes - kept.value() + making.value();
+        require(
+          owners <= charged.appends.value()
+            && owners + 2 * file.value() >= charged.appends.value(),
+          "what a start's owners hold of the appends once it returned is not "
+          "what the fitting prices of them");
+        // Every entry of these catalogs is a segment left unsealed.
+        const auto entries = static_cast<std::uint32_t>(catalog.size());
+        const auto bound = take(
+          fitting::lease_charge(engine.lease(), made, entries, entries));
+        std::printf(
+          "start within charge: %s, appends peak %" PRIu64 " of %" PRIu64
+          ", readers peak %" PRIu64 " of %" PRIu64 ", lease peak %" PRIu64
+          " of %" PRIu64 ", %" PRIu64 " of %" PRIu64 " tasks, %" PRIu64
+          " of %" PRIu64 " handles\n",
+          began.restarted ? "restart" : "fresh start",
+          held.peak_bytes,
+          charged.appends.value(),
+          read.peak_bytes,
+          charged.readers.value(),
+          lease.peak_bytes,
+          bound.bytes.value(),
+          lease.peak_tasks,
+          bound.tasks,
+          lease.peak_handles,
+          bound.handles);
+        require(
+          held.peak_bytes <= charged.appends.value()
+            && read.peak_bytes <= charged.readers.value(),
+          "a start held more of the appends or the readers than its charge");
+        require(
+          lease.peak_bytes <= bound.bytes.value()
+            && lease.peak_tasks <= bound.tasks
+            && lease.peak_handles <= bound.handles,
+          "a start held more of its lease than its lease charge");
+        within_metadata(life, began.restarted ? "restart" : "fresh start");
+        co_return began;
+    };
+    {
+        lifecycle::told heard;
+        const auto life = budgets.renewed();
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, life, config);
+        runtime::first_failure failed;
+        try {
+            const auto began = co_await started(life, engine, heard, {});
+            require(
+              began.state == engine_state::ready && !began.restarted,
+              "a store that was never used did not start ready");
+            require(
+              local_append_test_access::slots(*engine->append())
+                == began.segments,
+              "the append owner reserved a slot for a segment the shard "
+              "never writes");
+            shared_out<Clock>(*engine);
+            const auto target = take(
+              co_await drive.lifecycle(
+                engine->table()->create(lifecycle::creation(spec, 1), work)));
+            co_await lifecycle::append_one<Clock>(
+              *engine->append(),
+              target,
+              100,
+              1,
+              life.appends,
+              work,
+              drive,
+              timer);
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+        within_metadata(life, "fresh start, stopped");
+    }
+    {
+        lifecycle::told heard;
+        const auto life = budgets.renewed();
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, life, config);
+        runtime::first_failure failed;
+        try {
+            const std::array catalog{listed(1)};
+            const auto began = co_await started(life, engine, heard, catalog);
+            require(
+              began.state == engine_state::ready && began.restarted
+                && began.recovered == 1
+                && engine->table()->life(a) == segment_life::recovering,
+              "a restart did not take in the segment its catalog lists");
+            require(
+              engine.lease().snapshot().peak_bytes != 0,
+              "a restart's reading of the store was not charged to its "
+              "lease");
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+        within_metadata(life, "restart, stopped");
+    }
+}
+
+// A restart over a catalog of `sealed` segments sealed before the stop and
+// two left unsealed with PREPAREs after their boundary holds no more of its
+// lease than the engine says a restart over that catalog holds of it
+// (lease_charge()), and nothing once it has returned.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> restart_within_lease_charge(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  std::uint32_t sealed) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    // Groups placed in the WAL, so that the unsealed segments have a tail.
+    const auto config = wal_placed();
+    const auto made = fitted_on<fitting>(budgets, config);
+    const auto entries = sealed + 2;
+    const auto make = [&] {
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
+    };
+    {
+        lifecycle::told heard;
+        auto engine = make();
+        runtime::first_failure failed;
+        try {
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            auto& table = *engine->table();
+            for (std::uint64_t generation = 1; generation <= entries;
+                 ++generation) {
+                shared_out<Clock>(*engine);
+                const auto target = take(
+                  co_await drive.lifecycle(
+                    table.create(lifecycle::creation(spec, generation), work)));
+                co_await lifecycle::append_one<Clock>(
+                  *engine->append(),
+                  target,
+                  100,
+                  generation,
+                  budgets.appends,
+                  work,
+                  drive,
+                  timer);
+                if (generation <= sealed)
+                    take((co_await drive.lifecycle(
+                            table.seal(appends::context(generation))))
+                           .failure.outcome());
+            }
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    }
+    lifecycle::told heard;
+    auto engine = make();
+    runtime::first_failure failed;
+    try {
+        std::vector<recovery_catalog_entry> catalog;
+        catalog.reserve(entries);
+        for (std::uint64_t generation = 1; generation <= entries; ++generation)
+            catalog.push_back(listed(generation));
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+        take(began.failure.outcome());
+        const auto lease = engine.lease().snapshot();
+        const auto bound = take(
+          fitting::lease_charge(engine.lease(), made, entries, 2));
+        std::printf(
+          "restart over %" PRIu32 " entries: lease peak %" PRIu64 " of %" PRIu64
+          ", %" PRIu64 " of %" PRIu64 " tasks, %" PRIu64 " of %" PRIu64
+          " handles\n",
+          entries,
+          lease.peak_bytes,
+          bound.bytes.value(),
+          lease.peak_tasks,
+          bound.tasks,
+          lease.peak_handles,
+          bound.handles);
+        require(
+          began.state == engine_state::ready && began.restarted
+            && began.recovered == 2,
+          "a restart did not take in the two unsealed segments its catalog "
+          "lists");
+        require(
+          lease.peak_bytes != 0 && lease.peak_bytes <= bound.bytes.value()
+            && lease.peak_tasks <= bound.tasks
+            && lease.peak_handles <= bound.handles,
+          "a restart held more of its lease than its lease charge");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+}
+
+// A restart whose merge would fold a pin for more segments than the append
+// owner restores (local_append::restorable_pins()) is refused at the first
+// pin past them, before anything of the store changes: four segments'
+// PREPAREs kept in the WAL, none of them in the restart's catalog (an unknown
+// target's PREPAREs stay pinned until a supplied resolution), and a restart
+// with one request and one writable segment, which restores three.
+// `changes()` tells what the backend has changed so far.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Changes>
+seastar::future<> pins_past_restorable(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer,
+  Changes changes) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    constexpr std::uint32_t segments = 4;
+    auto written = wal_placed();
+    written.table.maximum_writable = segments;
+    auto restarted = wal_placed();
+    restarted.table.maximum_writable = 1;
+    restarted.append.maximum_requests = 1;
+    const auto restores = local_append<Backend, Owner, Clock>::restorable_pins(
+      fitted_on<fitting>(budgets, restarted).append);
+    require(
+      restores < segments,
+      "the restart restores a pin for each segment the WAL holds");
+    const auto make = [&](const local_engine_config& config) {
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
+    };
+    {
+        lifecycle::told heard;
+        auto engine = make(written);
+        runtime::first_failure failed;
+        try {
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            auto& table = *engine->table();
+            for (std::uint64_t generation = 1; generation <= segments;
+                 ++generation) {
+                shared_out<Clock>(*engine);
+                const auto target = take(
+                  co_await drive.lifecycle(
+                    table.create(lifecycle::creation(spec, generation), work)));
+                co_await lifecycle::append_one<Clock>(
+                  *engine->append(),
+                  target,
+                  100,
+                  generation,
+                  budgets.appends,
+                  work,
+                  drive,
+                  timer);
+            }
+            // The stop's checkpoint keeps the cutoff below them: the restart
+            // reads every PREPARE again.
+            engine->checkpoint()->keep_cutoff();
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    }
+    lifecycle::told heard;
+    auto engine = make(restarted);
+    runtime::first_failure failed;
+    try {
+        const auto before = changes();
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+        const auto& error = began.failure.error();
+        const auto refused = error
+                             && store_contract::refused_at(*error, restores);
+        std::printf(
+          "pins past restorable: %" PRIu64 " restored, start %s, state %d\n",
+          std::uint64_t{restores},
+          refused ? "refused" : "not refused",
+          static_cast<int>(began.state));
+        require(
+          refused && began.state == engine_state::stopped,
+          "a restart that folds more pins than the append owner restores "
+          "was not refused");
+        require(
+          changes() == before,
+          "a restart refused for its pins changed the store");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+}
+
+// The most an engine holds of the metadata, at a start and while it runs, fits
+// it exactly (metadata_charge()): a budget one byte, task or handle short is
+// refused by the fitting before a store is opened, naming the metadata and
+// the unit, and one of the charge itself carries a life that writes and
+// checkpoints, and a restart that checkpoints again, with nothing refused.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> metadata_at_charge(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  resource::resource_manager& manager,
+  Driver drive,
+  Timer& timer) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    const auto budgets_with = [&manager](const workload_charge& metadata) {
+        return engine_budgets{
+          manager,
+          {.metadata = {
+             .tasks = static_cast<std::uint32_t>(metadata.tasks),
+             .bytes = metadata.bytes,
+             .handles = static_cast<std::uint32_t>(metadata.handles)}}};
+    };
+    // Groups placed in the WAL, so that the restart has a WAL to merge and
+    // the checkpoints a cutoff to move.
+    const auto config = wal_placed();
+    workload_charge owned;
+    {
+        const auto budgets = budgets_with({byte_count{8_MiB}, 64, 16});
+        owned = take(
+          fitting::metadata_charge(
+            budgets.metadata, fitted_on<fitting>(budgets, config)));
+    }
+    std::printf(
+      "metadata charge: %" PRIu64 " bytes, %" PRIu64 " tasks, %" PRIu64
+      " handles\n",
+      owned.bytes.value(),
+      owned.tasks,
+      owned.handles);
+    const std::array devices{spec};
+    for (const auto unit :
+         {engine_unit::bytes, engine_unit::tasks, engine_unit::handles}) {
+        auto short_charge = owned;
+        std::uint64_t needed = 0;
+        switch (unit) {
+        case engine_unit::bytes:
+            needed = owned.bytes.value();
+            short_charge.bytes = byte_count{needed - 1};
+            break;
+        case engine_unit::tasks:
+            needed = owned.tasks;
+            --short_charge.tasks;
+            break;
+        case engine_unit::handles:
+            needed = owned.handles;
+            --short_charge.handles;
+            break;
+        }
+        const auto budgets = budgets_with(short_charge);
+        const auto refused = fit_on<fitting>(budgets, config);
+        const auto* short_of = refused ? nullptr
+                                       : std::get_if<engine_shortfall>(
+                                           &refused.error());
+        require(
+          short_of != nullptr && short_of->budget == engine_budget::metadata
+            && short_of->need == engine_need::start && short_of->unit == unit
+            && short_of->needed == needed && short_of->held == needed - 1,
+          "a metadata budget one short of its charge was not refused naming "
+          "the metadata and the unit");
+        // A lease of the plan on the whole charge: make() fits again and
+        // finds the metadata short itself.
+        const auto lease = budgets.cut_lease(
+          plan_lease<fitting>(
+            budgets, fitted_on<fitting>(budgets_with(owned), config))
+            .limits);
+        const auto made = local_engine<Backend, Owner, Clock>::make(
+          {.files = files,
+           .ownership = owner,
+           .devices = devices,
+           .control = spec,
+           .shard = 0,
+           .appends = budgets.appends,
+           .readers = budgets.readers,
+           .metadata = budgets.metadata,
+           .maintenance = budgets.maintenance,
+           .recovery = *lease,
+           .shared = budgets.shared},
+          config);
+        require(
+          !made && made.error() == fit_refusal_error(*short_of),
+          "an engine made on a metadata budget one short of its charge was "
+          "not refused for the metadata's shortfall");
+    }
+    const auto budgets = budgets_with(owned);
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    // A life that writes, checkpoints and stops, then a restart over its
+    // segment that checkpoints again: nothing of it is refused for the
+    // metadata, and it never holds more of it than the charge.
+    std::uint32_t published = 0;
+    const auto life = [&](
+                        std::span<const recovery_catalog_entry> catalog,
+                        std::uint64_t created) -> seastar::future<> {
+        lifecycle::told heard;
+        auto engine = made_engine<Clock>(
+          files, owner, devices, spec, budgets, config);
+        runtime::first_failure failed;
+        try {
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            require(
+              began.state == engine_state::ready,
+              "an engine on a metadata budget of its charge did not start");
+            shared_out<Clock>(*engine);
+            const auto target = take(
+              co_await drive.lifecycle(engine->table()->create(
+                lifecycle::creation(spec, created), work)));
+            for (std::uint64_t round = 0; round != 3; ++round) {
+                for (const std::uint64_t logical : {100U, 101U})
+                    co_await lifecycle::append_one<Clock>(
+                      *engine->append(),
+                      target,
+                      logical + 2 * round,
+                      created,
+                      budgets.appends,
+                      work,
+                      drive,
+                      timer);
+                const auto checkpointed = take(
+                  co_await drive.lifecycle(engine->checkpoint()->request()));
+                if (checkpointed.published) ++published;
+            }
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    };
+    co_await life({}, 1);
+    const std::array catalog{listed(1)};
+    co_await life(catalog, 2);
+    const auto held = budgets.metadata.snapshot();
+    std::printf(
+      "metadata at its charge: %" PRIu32 " checkpoints published, peak %" PRIu64
+      " of %" PRIu64 ", %" PRIu64 " of %" PRIu64 " tasks, %" PRIu64
+      " of %" PRIu64 " handles, %" PRIu64 " refused\n",
+      published,
+      held.peak_bytes,
+      owned.bytes.value(),
+      held.peak_tasks,
+      owned.tasks,
+      held.peak_handles,
+      owned.handles,
+      held.rejected);
+    require(
+      published >= 2,
+      "the lives at the metadata's charge published no checkpoint");
+    require(
+      held.rejected == 0 && held.peak_bytes <= owned.bytes.value()
+        && held.peak_tasks <= owned.tasks && held.peak_handles <= owned.handles,
+      "an engine on a metadata budget of its charge was refused for it, or "
+      "held more of it");
+}
+
+// A restart reads back a PREPARE of the largest batch a shard admits, its one
+// record the largest the default policy admits and compressed, under the
+// start's read-back sets at the largest object the store holds: it checks the
+// PREPARE by its checksums and fixed facts, so a set below a quarter of the
+// policy's expansion bound holds it. A restart that decoded it was refused
+// there. The seals' sets are fitted the same way.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> maximal_prepare_at_floors(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    seastar::abort_source abort;
+    const auto policy = codec::limits::defaults();
+    codec::cooperative_work work{policy, abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    auto config = wal_placed();
+    config.policy = policy;
+    // Every portion in the WAL, in files that hold the largest batch.
+    config.append.segment_placement_bytes = runtime::maximum_file_io_bytes;
+    config.wal.capacity_bytes = byte_count{8_MiB};
+    config.writer.admission.working_bytes = byte_count{8_MiB};
+    config.maximum_batch_bytes = default_shard_batch_bytes;
+    // The start's and the seals' read-back sets at the largest object the
+    // store holds: a decode of the PREPARE's batch needs more.
+    config.merge = recovery_merge_limits{};
+    const auto held = largest_store_object(
+      config.maximum_batch_bytes, policy, config.wal.alignment);
+    config.merge.wal.working_bytes = held;
+    config.merge.segment.working_bytes = held;
+    config.table.scan.working_bytes = held;
+    const auto made = fitted_on<fitting>(budgets, config);
+    std::printf(
+      "maximal PREPARE: fitted WAL scan %" PRIu64 "+%" PRIu64 ", walk %" PRIu64
+      "+%" PRIu64 ", window %" PRIu64 ", cursors %" PRIu32 ", C %" PRIu32 "\n",
+      made.merge.wal.working_bytes.value(),
+      made.merge.wal.decode_metadata_bytes.value(),
+      made.merge.segment.working_bytes.value(),
+      made.merge.segment.decode_metadata_bytes.value(),
+      made.merge.wal.reader.window_bytes.value(),
+      made.merge.cursors,
+      made.table.maximum_restart_catalog);
+    require(
+      made.merge.wal.working_bytes == held
+        && made.merge.segment.working_bytes == held
+        && made.table.wal_scan.working_bytes == held
+        && made.table.scan.working_bytes == held
+        && held.value() * 4 < policy.config().max_expanded_batch_bytes.value(),
+      "the read-back sets are not at the largest object the store holds, or "
+      "it is not well below the policy's expansion bound");
+    // The largest record the policy admits, alone in its batch, which its
+    // producer compressed: the decode expands it to about the policy's bound
+    // on a batch's expansion.
+    const auto value = policy.config().max_record_bytes.value() - 256;
+    const auto make = [&] {
+        return made_engine<Clock>(files, owner, devices, spec, budgets, config);
+    };
+    {
+        lifecycle::told heard;
+        auto engine = make();
+        runtime::first_failure failed;
+        try {
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            shared_out<Clock>(*engine);
+            auto creation = lifecycle::creation(spec, 1);
+            creation.writer.policy = policy;
+            creation.writer.admission.working_bytes = byte_count{8_MiB};
+            const auto target = take(
+              co_await drive.lifecycle(
+                engine->table()->create(std::move(creation), work)));
+            auto request = co_await appends::large_request(
+              compressed_child(appends::valued_wire(100, value, 1)),
+              budgets.appends,
+              work);
+            static_cast<void>(appends::durable(
+              co_await appends::settle(
+                engine->append()->append(target, std::move(request), work),
+                drive)));
+            std::printf("maximal PREPARE: appended\n");
+            // The stop's checkpoint keeps the cutoff below it: the restart
+            // reads the PREPARE again.
+            engine->checkpoint()->keep_cutoff();
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    }
+    lifecycle::told heard;
+    auto engine = make();
+    runtime::first_failure failed;
+    try {
+        const std::array catalog{listed(1)};
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+        take(began.failure.outcome());
+        std::printf(
+          "maximal PREPARE: restarted, %" PRIu32 " recovered, %" PRIu64
+          " WAL files\n",
+          began.recovered,
+          began.wal_files);
+        auto& table = *engine->table();
+        const auto boundary = table.recovered_boundary(appends::context(1));
+        require(
+          began.state == engine_state::ready && began.recovered == 1 && boundary
+            && boundary->logical_end.value() == 101,
+          "a restart did not take in the largest batch its WAL held");
+        // A seal reads the batch's block back under its own set.
+        const auto sealed = co_await drive.lifecycle(
+          table.seal_recovered(appends::context(1), boundary->file_end, 1));
+        lifecycle::succeeded(
+          "a recovered seal over the largest batch", sealed.failure.outcome());
+        require(
+          sealed.sealed && sealed.expected
+            && sealed.expected->extent.coverage.logical().end().value() == 101,
+          "a segment holding the largest batch was not sealed at its end");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+}
+
+// The engine's configuration at the production defaults, as the broker makes
+// it: each limit's own default, the charge every budget charges with, a WAL on
+// 4 KiB units, the cache's capacity `cache` and 1,024 consume streams.
+inline local_engine_config production_configuration(byte_count cache) {
+    local_engine_config config{.wal = {alignment(4096)}};
+    config.metadata = store_contract::limits();
+    config.cache.capacity = cache;
+    config.consume_streams = 1024;
+    return config;
+}
+// One fitting of the engine at a scale point.
+struct scale_row final {
+    std::uint64_t total{0};
+    std::uint64_t foreground{0}, maintenance{0}, metadata{0};
+    std::uint64_t appends{0}, readers{0}, cache{0}, lease{0};
+    // W after the first stage; what the shard's owners hold of the appends
+    // and the readers at the fitted W (U), the lease the class less that;
+    // what a start over C holds of the lease.
+    std::uint32_t first{0};
+    std::uint64_t start_appends{0}, start_readers{0}, held{0};
+    std::uint64_t held_tasks{0}, held_handles{0};
+    // What the engine holds of the metadata class (metadata_charge()).
+    workload_charge owned;
+    std::optional<local_engine_config> fitted;
+    std::optional<engine_shortfall> shortfall;
+};
+// What the cases below find of the fitting, as they found it under the layout
+// their figures were measured under (measured_layout): the least shard memory
+// whose engine fits; the first, in steps of 8 MiB from it, where the
+// configured start sets give a catalog between the table's places and the one
+// the halved sets give; the first, in the same steps, where the first stage
+// cuts a seal slot and keeps every observer; and the least where it keeps more
+// than one writable segment.
+inline constexpr std::uint64_t measured_smallest_point = 114_MiB;
+inline constexpr std::uint64_t measured_catalog_between = 242_MiB;
+inline constexpr std::uint64_t measured_seal_slot_cut = 130_MiB;
+inline constexpr std::uint64_t measured_lowering_point = 114_MiB;
+
+// The shortfall of a refused fitting; a refusal of the configuration
+// itself fails the case.
+inline engine_shortfall shortfall_of(const engine_fit_refusal& refused) {
+    if (const auto* short_of = std::get_if<engine_shortfall>(&refused))
+        return *short_of;
+    take(
+      runtime::result<void>{
+        runtime::failure(std::get<runtime::operation_error>(refused))});
+    return {};
+}
+// A configuration and the budgets of the shard it is fitted to.
+struct point_budgets final {
+    engine_budgets budgets;
+    local_engine_config config;
+};
+// A budget of `bytes` with as many tasks and handles as any asks for.
+inline workload_budget_limits unbounded_units(byte_count bytes) {
+    return {.tasks = most_units, .bytes = bytes, .handles = most_units};
+}
+// The configuration of a shard at a scale point: a cache of 1 MiB, and the
+// fewest reads.
+template<typename Fitting>
+local_engine_config point_configuration() {
+    return Fitting::least_reads(production_configuration(byte_count{1_MiB}));
+}
+// The budgets of a shard whose classes are `classes`, cut from `manager`: the
+// appends all the foreground class but what the readers' owners and the table's
+// reads hold; the readers that, at the most writable segments the appends then
+// hold too; the metadata and the maintenance their classes. Refused with the
+// appends' own shortfall when they hold no owners.
+template<runtime::monotonic_clock Clock, typename Backend, typename Owner>
+engine_fitted<point_budgets> budgets_at(
+  resource::resource_manager& manager,
+  const resource::resource_config& classes,
+  local_engine_config config) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    using resource::workload_class;
+    constexpr auto foreground = workload_class::foreground_protocol;
+    const auto shared = classes.budget(foreground);
+    const auto cut = manager_cut(manager);
+    const auto whole = cut(foreground, unbounded_units(shared));
+    const auto running = fitting::fit_running(*whole, *whole, config);
+    if (!running) return std::unexpected(running.error());
+    const auto reads = take(fitting::reads_charge(*whole, config));
+    byte_count readers, appends;
+    for (auto writable = running->table.maximum_writable; writable != 0;
+         --writable) {
+        const auto fewer = fitting::lower(*running, writable);
+        if (!fewer) return std::unexpected(fewer.error());
+        const auto owners = fitting::fitted_charge(*whole, *whole, *fewer);
+        if (!owners) return std::unexpected(owners.error());
+        readers = byte_count{owners->readers.value() + reads.bytes.value()};
+        appends = byte_count{shared.value() - readers.value()};
+        const auto kept = fitting::fit_running(
+          *cut(foreground, unbounded_units(appends)),
+          *cut(foreground, unbounded_units(readers)),
+          config);
+        if (kept && kept->table.maximum_writable >= writable) break;
+    }
+    return point_budgets{
+      engine_budgets{
+        manager,
+        {.appends = unbounded_units(appends),
+         .readers = unbounded_units(readers),
+         .metadata = unbounded_units(classes.budget(workload_class::metadata)),
+         .maintenance = unbounded_units(
+           classes.budget(workload_class::maintenance)),
+         .shared = shared}},
+      std::move(config)};
+}
+// The point of a shard of `total` bytes, which holds its owners.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Classes>
+point_budgets point_at(
+  resource::resource_manager& manager,
+  Classes classes_of,
+  std::uint64_t total) {
+    auto point = budgets_at<Clock, Backend, Owner>(
+      manager,
+      classes_of(byte_count{total}),
+      point_configuration<local_engine_fitting<Backend, Owner, Clock>>());
+    if (!point)
+        take(
+          runtime::result<void>{
+            runtime::failure(fit_refusal_error(point.error()))});
+    return std::move(*point);
+}
+// The fitting of a shard whose classes are `classes` (budgets_at()), the lease
+// cut as the class less what the owners hold at the fitted W.
+template<runtime::monotonic_clock Clock, typename Backend, typename Owner>
+scale_row fit_at_point(
+  resource::resource_manager& manager,
+  const resource::resource_config& classes) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    using resource::workload_class;
+    scale_row row{.total = classes.total_memory().value()};
+    row.foreground
+      = classes.budget(workload_class::foreground_protocol).value();
+    row.maintenance = classes.budget(workload_class::maintenance).value();
+    row.metadata = classes.budget(workload_class::metadata).value();
+    const auto config = point_configuration<fitting>();
+    row.cache = config.cache.capacity.value();
+    const auto point = budgets_at<Clock, Backend, Owner>(
+      manager, classes, config);
+    if (!point) {
+        row.appends = row.foreground;
+        row.shortfall = shortfall_of(point.error());
+        return row;
+    }
+    const auto& budgets = point->budgets;
+    row.appends = budgets.appends.limits().bytes.value();
+    row.readers = budgets.readers.limits().bytes.value();
+    const auto running = fitting::fit_running(
+      budgets.appends, budgets.readers, point->config);
+    if (!running) {
+        row.shortfall = shortfall_of(running.error());
+        return row;
+    }
+    row.first = running->table.maximum_writable;
+    auto fitted = fit_on<fitting>(budgets, point->config);
+    if (!fitted) {
+        row.shortfall = shortfall_of(fitted.error());
+        return row;
+    }
+    const auto owners = take(
+      fitting::fitted_charge(budgets.appends, budgets.readers, *fitted));
+    row.start_appends = owners.appends.value();
+    row.start_readers = owners.readers.value();
+    const auto planned = plan_lease<fitting>(budgets, *fitted);
+    row.lease = planned.limits.bytes.value();
+    row.held = planned.start.bytes.value();
+    row.held_tasks = planned.start.tasks;
+    row.held_handles = planned.start.handles;
+    row.owned = take(fitting::metadata_charge(budgets.metadata, *fitted));
+    row.fitted = std::move(*fitted);
+    return row;
+}
+// The least shard memory, in whole MiB, whose engine fits at its point
+// (fit_at_point()), found by halving from the registry's least to 1 GiB: every
+// memory from it to 1 GiB fits, which the scale test's full sweep checks.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Classes>
+std::uint64_t
+smallest_point(resource::resource_manager& manager, Classes classes_of) {
+    const auto fits = [&](std::uint64_t mebibytes) {
+        return fit_at_point<Clock, Backend, Owner>(
+                 manager, classes_of(byte_count{mebibytes * 1_MiB}))
+          .fitted.has_value();
+    };
+    auto low = resource::resource_config::minimum_total_memory().value()
+               / 1_MiB;
+    auto high = std::uint64_t{1_GiB} / 1_MiB;
+    while (low < high) {
+        const auto middle = low + (high - low) / 2;
+        if (fits(middle))
+            high = middle;
+        else
+            low = middle + 1;
+    }
+    std::printf("smallest point: %" PRIu64 " MiB\n", high);
+    return high * 1_MiB;
+}
+// What the fitting's catalog is at one point: at the W fit_start() chose,
+// the catalog the configured sets give, the one the sets at their floors
+// give, and the least halving step whose sets reach that.
+struct catalog_steps final {
+    local_engine_config fitted;
+    std::uint64_t listed{0};
+    std::uint32_t configured{0}, floors{0}, last{0}, least{0};
+    local_engine_config at_least;
+};
+template<runtime::monotonic_clock Clock, typename Backend, typename Owner>
+std::optional<catalog_steps> catalog_steps_at(const point_budgets& point) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    const auto& budgets = point.budgets;
+    auto fitted = fit_on<fitting>(budgets, point.config);
+    if (!fitted) return std::nullopt;
+    const auto running = fitting::fit_running(
+      budgets.appends, budgets.readers, point.config);
+    require(running.has_value(), "a fitted start's owners were refused");
+    const auto base = take(
+      fitting::lower(*running, fitted->table.maximum_writable));
+    const auto most = std::min<std::uint32_t>(
+      base.table.maximum_restart_catalog,
+      static_cast<std::uint32_t>(maximum_recovery_catalog));
+    const auto room = take(
+      fitting::room_at(
+        budgets.appends,
+        budgets.readers,
+        {budgets.shared, most_units, most_units},
+        base));
+    const auto catalog_of = [&](std::uint32_t step) {
+        return take(
+          fitting::largest_catalog(
+            room, budgets.maintenance, fitting::start_sets(base, step), most));
+    };
+    catalog_steps steps{.fitted = *fitted, .at_least = base};
+    steps.listed = base.table.listed_unsealed();
+    steps.configured = catalog_of(0);
+    while (fitting::scale_start(base, steps.last + 1))
+        ++steps.last;
+    steps.floors = catalog_of(steps.last);
+    while (catalog_of(steps.least) < steps.floors)
+        ++steps.least;
+    steps.at_least = fitting::with_catalog(
+      fitting::start_sets(base, steps.least), steps.floors);
+    return steps;
+}
+// The catalog bounds the segments a shard holds, while the start's working
+// sets only pace its start: a shard, found in steps of 8 MiB from the smallest
+// point, where the configured sets give a catalog past the table's places but
+// short of the one the halved sets give, has the larger, with the sets of the
+// least halving step that reaches it. Larger shards reach a memory where the
+// configured sets reach it, 1 GiB where the figures were measured.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Classes>
+void fit_takes_largest_catalog(
+  resource::resource_manager& manager, Classes classes_of) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    const auto steps_at = [&manager, &classes_of](std::uint64_t total) {
+        auto steps = catalog_steps_at<Clock, Backend, Owner>(
+          point_at<Clock, Backend, Owner>(manager, classes_of, total));
+        require(steps.has_value(), "a scale point refused its start");
+        std::printf(
+          "largest catalog at %" PRIu64 " MiB: W %" PRIu32 ", places %" PRIu64
+          ", configured sets %" PRIu32 ", floors %" PRIu32 " (step %" PRIu32
+          "), least step %" PRIu32 ", fitted %" PRIu32 "\n",
+          total / 1_MiB,
+          steps->fitted.table.maximum_writable,
+          steps->listed,
+          steps->configured,
+          steps->floors,
+          steps->last,
+          steps->least,
+          steps->fitted.table.maximum_restart_catalog);
+        return std::move(*steps);
+    };
+    const auto least = smallest_point<Clock, Backend, Owner>(
+      manager, classes_of);
+    std::optional<std::uint64_t> between;
+    for (auto memory = least; memory <= 1_GiB && !between; memory += 8_MiB) {
+        const auto steps = steps_at(memory);
+        if (
+          steps.configured <= steps.listed || steps.configured >= steps.floors)
+            continue;
+        between = memory;
+        require(
+          steps.fitted.table.maximum_restart_catalog == steps.floors,
+          "the fitting kept a smaller catalog than its halved sets give");
+        require(
+          steps.least != 0
+            && fitting::same_start_sets(steps.fitted, steps.at_least),
+          "the fitting did not take the sets of the least halving step that "
+          "reaches its catalog");
+    }
+    require(
+      between.has_value(),
+      "no shard's configured sets give a catalog between the table's places "
+      "and the one the halved sets give");
+    std::printf(
+      "configured sets between the places and the halved sets' catalog at "
+      "%" PRIu64 " MiB\n",
+      *between / 1_MiB);
+    if constexpr (measured_layout)
+        require(
+          *between == measured_catalog_between,
+          "the first shard whose configured sets give a catalog between the "
+          "places and the halved sets' moved");
+    const auto reached = [&](std::uint64_t memory) {
+        const auto steps = steps_at(memory);
+        return steps.least == 0
+               && steps.fitted.table.maximum_restart_catalog == steps.floors
+               && fitting::same_start_sets(steps.fitted, steps.at_least);
+    };
+    std::optional<std::uint64_t> reaches;
+    for (auto memory = *between; memory <= 4_GiB && !reaches; memory += 64_MiB)
+        if (reached(memory)) reaches = memory;
+    require(
+      reaches.has_value(),
+      "the fitting halved the configured sets of every shard to 4 GiB");
+    std::printf(
+      "configured sets reach the catalog from %" PRIu64 " MiB\n",
+      *reaches / 1_MiB);
+    if constexpr (measured_layout)
+        require(
+          reached(1_GiB),
+          "the fitting halved the configured sets where they reach the "
+          "largest catalog");
+}
+// A start shares the foreground class's bytes with what the owners the shard
+// runs hold for the writable segments and the restart catalog it is fitted for:
+// there is a shard, of the first 64 MiB above the least, that fits on a lease
+// that one cut beside the first stage's owners, which keep the marks of the
+// configured catalog, is short of. An engine is made on the lease the class
+// leaves beside the fitted owners, and one on the other is refused for want of
+// the start it was fitted for.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Classes>
+void fit_beside_fitted_owners(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  resource::resource_manager& manager,
+  Classes classes_of) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    const auto least = smallest_point<Clock, Backend, Owner>(
+      manager, classes_of);
+    for (auto memory = least;; memory += 1_MiB) {
+        require(
+          memory < least + 64_MiB,
+          "no shard near the least is short on a lease cut beside the first "
+          "stage's owners");
+        const auto point = point_at<Clock, Backend, Owner>(
+          manager, classes_of, memory);
+        const auto& budgets = point.budgets;
+        const auto running = fitting::fit_running(
+          budgets.appends, budgets.readers, point.config);
+        require(running.has_value(), "the point refused its owners");
+        const auto first = take(
+          fitting::fitted_charge(budgets.appends, budgets.readers, *running));
+        const auto plan = fit_on<fitting>(budgets, point.config);
+        if (!plan) {
+            const auto short_of = shortfall_of(plan.error());
+            std::printf(
+              "%" PRIu64 " MiB refused: budget %d, need %d, unit %d, "
+              "needed %" PRIu64 ", held %" PRIu64 "\n",
+              memory / 1_MiB,
+              static_cast<int>(short_of.budget),
+              static_cast<int>(short_of.need),
+              static_cast<int>(short_of.unit),
+              short_of.needed,
+              short_of.held);
+        }
+        require(plan.has_value(), "a shard above the least refused its plan");
+        const auto& made = *plan;
+        const auto owners = take(
+          fitting::fitted_charge(budgets.appends, budgets.readers, made));
+        const auto [leased, start] = plan_lease<fitting>(budgets, made);
+        const auto beside_first = budgets.shared.value() - first.appends.value()
+                                  - first.readers.value();
+        if (start.bytes.value() <= beside_first) continue;
+        std::printf(
+          "%" PRIu64 " MiB: W %" PRIu32 " of %" PRIu32 ", C %" PRIu32
+          ", places %" PRIu64 ", owners %" PRIu64 " of %" PRIu64
+          " at W %" PRIu32 ", lease %" PRIu64
+          " (beside the first stage %" PRIu64 "), a start at C holds %" PRIu64
+          "\n",
+          memory / 1_MiB,
+          made.table.maximum_writable,
+          running->table.maximum_writable,
+          made.table.maximum_restart_catalog,
+          made.table.listed_unsealed(),
+          owners.appends.value() + owners.readers.value(),
+          first.appends.value() + first.readers.value(),
+          running->table.maximum_writable,
+          leased.bytes.value(),
+          beside_first,
+          start.bytes.value());
+        require(
+          start.bytes <= leased.bytes && leased.bytes.value() > beside_first,
+          "the start fitted beside its owners does not fit the lease the class "
+          "less those owners leaves");
+        const std::array devices{spec};
+        {
+            const auto engine = take(
+              engine_on<Clock>(
+                files, owner, devices, spec, budgets, point.config));
+            require(
+              engine->state() == engine_state::constructed,
+              "an engine made on the derived lease was not constructed");
+        }
+        {
+            auto beside = leased;
+            beside.bytes = byte_count{beside_first};
+            const auto lease = budgets.cut_lease(beside);
+            const auto refused = local_engine<Backend, Owner, Clock>::make(
+              {.files = files,
+               .ownership = owner,
+               .devices = devices,
+               .control = spec,
+               .shard = 0,
+               .appends = budgets.appends,
+               .readers = budgets.readers,
+               .metadata = budgets.metadata,
+               .maintenance = budgets.maintenance,
+               .recovery = *lease,
+               .shared = budgets.shared},
+              point.config);
+            require(
+              !refused && refused.error().code() == errc::resource_exhausted,
+              "an engine was made on a lease cut beside the first stage's "
+              "owners, "
+              "which does not hold the start fitted beside its own");
+        }
+        return;
+    }
+}
+// The group commit's observers are on every append's commit path and a seal
+// slot is on the failure path: some shard, found in steps of 8 MiB from the
+// smallest point, has the first stage cut a seal slot and keep every observer.
+// Were the observers cut first, none would.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Classes>
+void fit_cuts_seal_slots_first(
+  resource::resource_manager& manager, Classes classes_of) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    std::optional<std::uint64_t> cut;
+    for (auto memory = smallest_point<Clock, Backend, Owner>(
+           manager, classes_of);
+         memory <= 1_GiB && !cut;
+         memory += 8_MiB) {
+        const auto point = point_at<Clock, Backend, Owner>(
+          manager, classes_of, memory);
+        const auto running = fitting::fit_running(
+          point.budgets.appends, point.budgets.readers, point.config);
+        require(running.has_value(), "the scale point refused its owners");
+        if (
+          running->table.maximum_seals >= point.config.table.maximum_seals
+          || running->commit.maximum_observers
+               != point.config.commit.maximum_observers)
+            continue;
+        cut = memory;
+        std::printf(
+          "first stage at %" PRIu64 " MiB: W %" PRIu32 ", seals %" PRIu32
+          " of %" PRIu32 ", observers %" PRIu32 " of %" PRIu32 "\n",
+          memory / 1_MiB,
+          running->table.maximum_writable,
+          running->table.maximum_seals,
+          point.config.table.maximum_seals,
+          running->commit.maximum_observers,
+          point.config.commit.maximum_observers);
+    }
+    require(
+      cut.has_value(),
+      "no shard had the first stage cut a seal slot and keep every observer");
+    if constexpr (measured_layout)
+        require(
+          *cut == measured_seal_slot_cut,
+          "the first shard whose seal slots are cut before its observers "
+          "moved");
+}
+// A start's lease is fitted in tasks and handles as in bytes: at the smallest
+// point, the fewest tasks (handles) of a lease whose start fits are what the
+// least start the fitting derives holds, and one fewer is refused naming the
+// lease, the start and that unit.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Classes>
+void fit_names_lease_units(
+  resource::resource_manager& manager, Classes classes_of) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    const auto point = point_at<Clock, Backend, Owner>(
+      manager,
+      classes_of,
+      smallest_point<Clock, Backend, Owner>(manager, classes_of));
+    const auto& budgets = point.budgets;
+    static constexpr std::uint32_t most = most_units;
+    const auto fitted_on = [&](std::uint32_t tasks, std::uint32_t handles) {
+        return fitting::fit_start(
+          budgets.appends,
+          budgets.readers,
+          budgets.metadata,
+          budgets.maintenance,
+          {budgets.shared, tasks, handles},
+          point.config);
+    };
+    for (const auto unit : {engine_unit::tasks, engine_unit::handles}) {
+        const bool tasks = unit == engine_unit::tasks;
+        const auto limits = [tasks](std::uint32_t count) {
+            return tasks ? std::pair{count, most} : std::pair{most, count};
+        };
+        std::uint32_t low = 0, high = most;
+        while (high - low > 1) {
+            const auto mid = low + (high - low) / 2;
+            const auto [t, h] = limits(mid);
+            if (fitted_on(t, h))
+                high = mid;
+            else
+                low = mid;
+        }
+        std::printf(
+          "the fewest %s of a lease whose start fits: %" PRIu32 "\n",
+          tasks ? "tasks" : "handles",
+          high);
+        require(high > 1, "a start's lease was not fitted in that unit");
+        const auto [t, h] = limits(high - 1);
+        const auto refused = fitted_on(t, h);
+        const auto* short_of = refused ? nullptr
+                                       : std::get_if<engine_shortfall>(
+                                           &refused.error());
+        require(
+          short_of != nullptr && short_of->budget == engine_budget::lease
+            && short_of->need == engine_need::start && short_of->unit == unit
+            && short_of->needed == high && short_of->held == high - 1,
+          "a lease one short of what the least start holds was not refused "
+          "naming the lease, the start and the unit");
+    }
+}
+// At the smallest point the start's working sets are
+// fitted down, the decodes to the codec's floor, and the table lists fewer
+// places than its catalog; at the least shard where the first stage keeps
+// more than one writable segment, a smaller share of the class lowers the
+// writable segments, as far as a catalog past the places they list fits and
+// no further.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Classes>
+void fit_lowers_writable(
+  resource::resource_manager& manager, Classes classes_of) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    const auto least = smallest_point<Clock, Backend, Owner>(
+      manager, classes_of);
+    // On the smallest point's own share: the sets of the least halving step
+    // that reaches the largest catalog the sets give.
+    {
+        const auto point = point_at<Clock, Backend, Owner>(
+          manager, classes_of, least);
+        const auto made = fit_on<fitting>(point.budgets, point.config);
+        require(made.has_value(), "the smallest point refused its start");
+        const auto steps = catalog_steps_at<Clock, Backend, Owner>(point);
+        require(steps.has_value(), "the smallest point refused its start");
+        // The read-back sets at the largest object the store holds, below
+        // the defaults.
+        const auto floor = made->merge.wal.working_bytes;
+        std::printf(
+          "smallest point: W %" PRIu32 ", C %" PRIu32 ", places %" PRIu64
+          ", least step %" PRIu32 " of %" PRIu32 ", decode %" PRIu64
+          ", tail window %" PRIu64 "\n",
+          made->table.maximum_writable,
+          made->table.maximum_restart_catalog,
+          made->table.listed_unsealed(),
+          steps->least,
+          steps->last,
+          floor.value(),
+          made->merge.tail_window.value());
+        require(
+          steps->least != 0 && fitting::same_start_sets(*made, steps->at_least)
+            && made->table.maximum_restart_catalog == steps->floors,
+          "the start's working sets are not the least halving step's that "
+          "reaches the largest catalog at the smallest point");
+        // The largest object, or what its retained windows are charged past
+        // its own bytes when that is more: those its bytes fill and two at
+        // its ends; with the codec's metadata ceiling beyond it.
+        const auto& walk = made->merge.wal;
+        const auto object = largest_store_object(
+                              made->maximum_batch_bytes,
+                              made->policy,
+                              made->wal.alignment)
+                              .value();
+        const auto window = walk.reader.window_bytes.value();
+        const auto served = bytes::charge(walk.reader.window_bytes).value();
+        const auto retained = (object * served + window - 1) / window
+                              + 2 * served;
+        const byte_count held{
+          std::max(object, retained - object)
+          + walk.decode_metadata_bytes.value()};
+        require(
+          floor == held && floor < wal_scan_limits{}.working_bytes
+            && made->merge.segment.working_bytes == floor,
+          "the start's read-back sets are not what a check holds at the "
+          "smallest point");
+        require(
+          made->table.listed_unsealed() < made->table.maximum_restart_catalog,
+          "the table lists as many places as its catalog");
+    }
+    // The least shard, a MiB at a time from the smallest point, whose first
+    // stage keeps more than one writable segment.
+    auto lowering = least;
+    for (;; lowering += 1_MiB) {
+        require(
+          lowering <= 1_GiB,
+          "no shard to 1 GiB keeps more than one writable segment");
+        const auto at = point_at<Clock, Backend, Owner>(
+          manager, classes_of, lowering);
+        const auto kept = fitting::fit_running(
+          at.budgets.appends, at.budgets.readers, at.config);
+        require(kept.has_value(), "a shard above the least refused its owners");
+        if (kept->table.maximum_writable > 1) break;
+    }
+    std::printf(
+      "the first stage keeps more than one writable segment from %" PRIu64
+      " MiB\n",
+      lowering / 1_MiB);
+    if constexpr (measured_layout)
+        require(
+          lowering == measured_lowering_point,
+          "the least shard keeping more than one writable segment moved");
+    const auto point = point_at<Clock, Backend, Owner>(
+      manager, classes_of, lowering);
+    const auto& budgets = point.budgets;
+    const auto& appends = budgets.appends;
+    const auto& readers = budgets.readers;
+    const auto running = fitting::fit_running(appends, readers, point.config);
+    require(running.has_value(), "the lowering point refused its owners");
+    const auto first = take(fitting::fitted_charge(appends, readers, *running));
+    const auto writable = running->table.maximum_writable;
+    const auto fitted_on = [&](std::uint64_t bytes) {
+        return fit_on<fitting>(budgets, point.config, byte_count{bytes});
+    };
+    // The least share that keeps the first stage's W, found by halving; a
+    // byte less lowers W.
+    std::uint64_t low = 0, high = budgets.shared.value();
+    while (high - low > 1) {
+        const auto mid = low + (high - low) / 2;
+        const auto made = fitted_on(mid);
+        if (made && made->table.maximum_writable == writable)
+            high = mid;
+        else
+            low = mid;
+    }
+    const auto made = fitted_on(low);
+    require(made.has_value(), "a share a byte short of W refused the start");
+    const auto w = made->table.maximum_writable;
+    const auto catalog = made->table.maximum_restart_catalog;
+    std::printf(
+      "lowered on a share of %" PRIu64 " (a byte below %" PRIu64 "): W %" PRIu32
+      " of %" PRIu32 ", C %" PRIu32 ", places %" PRIu64 "\n",
+      low,
+      high,
+      w,
+      writable,
+      catalog,
+      made->table.listed_unsealed());
+    require(
+      w < writable && made->table.listed_unsealed() < catalog,
+      "lowering the writable segments left the catalog no place past its "
+      "unsealed ones");
+    // What the made engine's owners hold beside the lease is no more than at
+    // the first stage's W, and with the start's fits the share.
+    const auto lowered = take(fitting::fitted_charge(appends, readers, *made));
+    const auto [lease, held] = plan_lease<fitting>(
+      budgets, *made, byte_count{low});
+    std::printf(
+      "lowered start charge: appends %" PRIu64 " of %" PRIu64
+      ", readers %" PRIu64 " of %" PRIu64 ", start %" PRIu64 " of %" PRIu64
+      "\n",
+      lowered.appends.value(),
+      first.appends.value(),
+      lowered.readers.value(),
+      first.readers.value(),
+      held.bytes.value(),
+      lease.bytes.value());
+    require(
+      lowered.appends <= first.appends && lowered.readers <= first.readers,
+      "lowering the writable segments raised what the owners hold");
+    require(
+      held.bytes <= lease.bytes,
+      "the lowered start does not fit the share beside its owners");
+    // The least share whose plan fits, found by halving, is its start beside
+    // what the owners hold at the W it lowered to (not at the first
+    // stage's), and a byte less is refused naming the share.
+    {
+        std::uint64_t none = 0, some = budgets.shared.value();
+        while (some - none > 1) {
+            const auto mid = none + (some - none) / 2;
+            if (fitted_on(mid))
+                some = mid;
+            else
+                none = mid;
+        }
+        const auto least = fitted_on(some);
+        require(least.has_value(), "the least share's plan was refused");
+        const auto c = least->table.maximum_restart_catalog;
+        const auto w_least = least->table.maximum_writable;
+        const auto start = take(
+          fitting::lease_charge(appends, *least, c, std::min(c, 2 * w_least)));
+        const auto owners = take(
+          fitting::fitted_charge(appends, readers, *least));
+        std::printf(
+          "least share %" PRIu64 ": W %" PRIu32 " of %" PRIu32 ", C %" PRIu32
+          ", start %" PRIu64 ", owners %" PRIu64 " at W %" PRIu32 ", %" PRIu64
+          " at W %" PRIu32 "\n",
+          some,
+          w_least,
+          writable,
+          c,
+          start.bytes.value(),
+          owners.appends.value() + owners.readers.value(),
+          w_least,
+          first.appends.value() + first.readers.value(),
+          writable);
+        require(
+          w_least < writable
+            && start.bytes.value() + owners.appends.value()
+                   + owners.readers.value()
+                 == some,
+          "the least share is not the least start beside what the owners "
+          "hold at the writable segments it was fitted for");
+        const auto refused = fitted_on(some - 1);
+        const auto* short_of = refused ? nullptr
+                                       : std::get_if<engine_shortfall>(
+                                           &refused.error());
+        require(
+          short_of != nullptr && short_of->budget == engine_budget::shared
+            && short_of->need == engine_need::start
+            && short_of->unit == engine_unit::bytes
+            && short_of->held == some - 1 && short_of->needed >= some,
+          "a share a byte short of the least plan was not refused naming the "
+          "share");
+    }
+    // One more writable segment, and no catalog past its places fits the
+    // share beside what the owners hold there.
+    auto more = *made;
+    more.table.maximum_writable = w + 1;
+    more.table.maximum_prepared = w + 1;
+    more.append.maximum_segments = w + 1;
+    more.decisions.decisions = std::max(
+      more.decisions.decisions, 2 * (w + 1) + more.checkpoint.pins.decisions);
+    const auto past = static_cast<std::uint32_t>(
+      more.table.listed_unsealed() + 1);
+    more.table.maximum_restart_catalog = past;
+    more.merge.obligations = past * more.wal.retained_files;
+    const auto owners = take(fitting::fitted_charge(appends, readers, more));
+    const auto start = take(
+      fitting::lease_charge(appends, more, past, std::min(past, 2 * (w + 1))));
+    require(
+      start.bytes.value() + owners.appends.value() + owners.readers.value()
+        > low,
+      "the writable segments were lowered further than the catalog needed");
+}
+
+// What a start over its catalog is watched by: told just before the start, with
+// the engine that starts and how many entries its catalog has, and once it has
+// returned; and whether what it was given to fail failed in it.
+struct unwatched_start final {
+    template<typename Backend, typename Engine>
+    void opened(Backend&, const Engine&, std::uint32_t) noexcept {}
+    void closed() noexcept {}
+    [[nodiscard]] bool failed() const noexcept { return false; }
+};
+// The writable segments and the catalog entries an engine is asked for.
+struct catalog_bound final {
+    std::uint32_t writable, catalog;
+};
+// A start over a catalog of C entries, 2W of them unsealed with PREPAREs
+// after their boundary and the rest sealed empty, at the point of a shard
+// whose classes are `classes` (budgets_at()), W and C at most `most` when it is
+// given: it succeeds, and its lease's peak is at most what the engine says such
+// a start holds (lease_charge()), within the lease. With a failure `watch` gave
+// it, the start may fail; either way its lease holds nothing once it returns,
+// the stop that follows succeeds, and no budget holds anything after it. The
+// fake device keeps every file in memory, so no file is preallocated and WAL
+// files are 8 MiB.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer,
+  typename Watch = unwatched_start>
+seastar::future<> start_at_catalog(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  resource::resource_manager& manager,
+  resource::resource_config classes,
+  Driver drive,
+  Timer& timer,
+  Watch watch = {},
+  std::optional<catalog_bound> most = std::nullopt) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    const auto policy = codec::limits::defaults();
+    auto asked = point_configuration<fitting>();
+    asked.wal.capacity_bytes = byte_count{8_MiB};
+    asked.wal.preallocation_bytes = {};
+    asked.writer.preallocation_bytes = {};
+    asked.writer.preallocation_extension_bytes = {};
+    if (most) {
+        asked.table.maximum_writable = most->writable;
+        asked.table.maximum_creations = std::min(
+          asked.table.maximum_creations, most->writable);
+        asked.table.maximum_prepared = most->writable;
+        asked.table.maximum_restart_catalog = most->catalog;
+    }
+    const auto point = budgets_at<Clock, Backend, Owner>(
+      manager, classes, std::move(asked));
+    require(point.has_value(), "the point refused its budgets");
+    const auto& budgets = point->budgets;
+    const auto& config = point->config;
+    const auto made = fitted_on<fitting>(budgets, config);
+    seastar::abort_source abort;
+    codec::cooperative_work work{policy, abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    const auto writable = made.table.maximum_writable;
+    const auto catalogued = made.table.maximum_restart_catalog;
+    const auto unsealed = std::min(catalogued, 2 * writable);
+    const auto sealed = catalogued - unsealed;
+    std::printf(
+      "start at C: %" PRIu64 " MiB, W %" PRIu32 ", C %" PRIu32
+      ", lease %" PRIu64 "\n",
+      classes.total_memory().value() / 1_MiB,
+      writable,
+      catalogued,
+      plan_lease<fitting>(budgets, made).limits.bytes.value());
+    const auto make = [&] {
+        return take(
+          engine_on<Clock>(files, owner, devices, spec, budgets, config));
+    };
+    const auto listing = [](std::uint64_t entries) {
+        std::vector<recovery_catalog_entry> catalog;
+        catalog.reserve(entries);
+        for (std::uint64_t generation = 1; generation <= entries; ++generation)
+            catalog.push_back(listed(generation));
+        return catalog;
+    };
+    // Each life makes segments, sealing those below `seal_below` as they are
+    // made and writing one request to each of the rest; with `kept`, its
+    // stop's checkpoint keeps the cutoff below them, so the next start reads
+    // them again.
+    const auto life = [&](
+                        std::uint64_t listed_entries,
+                        std::uint64_t from,
+                        std::uint64_t to,
+                        std::uint64_t seal_below,
+                        bool kept) -> seastar::future<> {
+        lifecycle::told heard;
+        auto engine = make();
+        runtime::first_failure failed;
+        try {
+            const auto catalog = listing(listed_entries);
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            auto& table = *engine->table();
+            for (auto generation = from; generation < to; ++generation) {
+                shared_out<Clock>(*engine);
+                const auto target = take(
+                  co_await drive.lifecycle(
+                    table.create(lifecycle::creation(spec, generation), work)));
+                if (generation < seal_below) {
+                    take((co_await drive.lifecycle(
+                            table.seal(appends::context(generation))))
+                           .failure.outcome());
+                    continue;
+                }
+                co_await lifecycle::append_one<Clock>(
+                  *engine->append(),
+                  target,
+                  100,
+                  generation,
+                  budgets.appends,
+                  work,
+                  drive,
+                  timer);
+            }
+            if (kept) engine->checkpoint()->keep_cutoff();
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    };
+    // The sealed segments and W written; then W more beside the W the
+    // restart takes in.
+    co_await life(0, 1, sealed + writable + 1, sealed + 1, false);
+    co_await life(
+      sealed + writable, sealed + writable + 1, sealed + unsealed + 1, 0, true);
+    lifecycle::told heard;
+    auto engine = make();
+    runtime::first_failure failed;
+    try {
+        const auto catalog = listing(catalogued);
+        watch.opened(files, *engine, catalogued);
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+        watch.closed();
+        const auto lease = engine.lease().snapshot();
+        if (watch.failed()) {
+            std::printf(
+              "start at C with a failure: %s\n",
+              began.failure.failed() ? "failed" : "started");
+        } else {
+            take(began.failure.outcome());
+        }
+        const auto bound = take(
+          fitting::lease_charge(engine.lease(), made, catalogued, unsealed));
+        std::printf(
+          "start at C: lease peak %" PRIu64 " of %" PRIu64 " (lease %" PRIu64
+          "), peak tasks %" PRIu64 " of %" PRIu64 ", peak handles %" PRIu64
+          " of %" PRIu64 "\n",
+          lease.peak_bytes,
+          bound.bytes.value(),
+          engine.lease().limits().bytes.value(),
+          lease.peak_tasks,
+          bound.tasks,
+          lease.peak_handles,
+          bound.handles);
+        require(
+          watch.failed()
+            || (began.state == engine_state::ready && began.restarted
+                && began.recovered + began.adoptable == unsealed),
+          "a start over its catalog did not take in every unsealed segment");
+        require(
+          lease.peak_bytes <= bound.bytes.value()
+            && bound.bytes <= engine.lease().limits().bytes,
+          "a start over its catalog held more of its lease than its lease "
+          "charge, or that charge is past the lease");
+        require(
+          lease.peak_tasks <= bound.tasks
+            && lease.peak_handles <= bound.handles,
+          "a start over its catalog held more of its lease's tasks or "
+          "handles than its lease charge");
+    } catch (...) {
+        watch.closed();
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+    budgets.require_released();
+}
+
+// The seal case's limits: a prepared place for each writable one, and
+// portions placed by size.
+inline local_engine_config seal_configuration() {
+    auto config = configuration();
+    config.table.maximum_prepared = config.table.maximum_writable;
+    config.append.segment_placement_bytes
+      = local_append_config{}.segment_placement_bytes;
+    return config;
+}
+// The foreground bytes whose start of `config` fits a catalog `past` entries
+// beyond the places the table lists with the start's sets at their floors: the
+// fitting takes the largest catalog any of its sets give.
+template<typename Fitting>
+byte_count shared_past_places(
+  const engine_budgets& budgets,
+  const local_engine_config& config,
+  std::uint32_t past) {
+    const auto running = Fitting::fit_running(
+      budgets.appends, budgets.readers, config);
+    require(running.has_value(), "a start's owners do not fit its budgets");
+    std::uint32_t last = 0;
+    while (Fitting::scale_start(*running, last + 1))
+        ++last;
+    const auto room = take(
+      Fitting::room_at(budgets.appends, budgets.readers, {}, *running));
+    const auto held = take(
+      Fitting::room_charge(
+        room,
+        Fitting::start_sets(*running, last),
+        static_cast<std::uint32_t>(running->table.listed_unsealed() + past)));
+    return byte_count{room.beside + held.bytes.value()};
+}
+// With the catalog C the engine derives from its lease, and the cutoff held so
+// that no checkpoint passes a mark: each seal takes a sealed place until C -
+// (2W
+// + P + D) are taken; the next waits for a place and its segment stays
+// unsealed, so a restart looks for no more than C; once the hold goes and a
+// checkpoint passes the marks, the seal ends. With the cutoff kept for good,
+// the seal that waits is told.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> seal_past_catalog(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  Driver drive,
+  Timer& timer) {
+    using fitting = local_engine_fitting<Backend, Owner, Clock>;
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    const auto config = seal_configuration();
+    // A catalog 16 entries past the table's places.
+    const auto shared = shared_past_places<fitting>(budgets, config, 16);
+    const auto made = fitted_on<fitting>(budgets, config, shared);
+    const auto catalog = made.table.maximum_restart_catalog;
+    const auto places = made.table.restart_headroom();
+    std::printf(
+      "seal past C: C %" PRIu32 " of %" PRIu32 ", %" PRIu32 " sealed places\n",
+      catalog,
+      config.table.maximum_restart_catalog,
+      places);
+    require(
+      catalog < config.table.maximum_restart_catalog && places != 0,
+      "the catalog was not derived from the lease");
+    lifecycle::told heard;
+    std::vector<sealed_places_pressure> told;
+    told.reserve(8);
+    auto engine = made_engine<Clock>(
+      files, owner, devices, spec, budgets, config, shared);
+    runtime::first_failure failed;
+    try {
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer,
+          timer.deadlines(),
+          {},
+          {heard.sink(),
+           {},
+           {},
+           {},
+           {},
+           [&told](const sealed_places_pressure& pressure) noexcept {
+               if (told.size() != told.capacity()) told.push_back(pressure);
+           }},
+          0));
+        take(began.failure.outcome());
+        auto& table = *engine->table();
+        std::optional cutoff{
+          take(co_await drive.lifecycle(engine->checkpoint()->hold_cutoff()))};
+        const auto written =
+          [&](std::uint64_t generation) -> seastar::future<> {
+            shared_out<Clock>(*engine);
+            const auto target = take(
+              co_await drive.lifecycle(
+                table.create(lifecycle::creation(spec, generation), work)));
+            co_await lifecycle::append_one<Clock>(
+              *engine->append(),
+              target,
+              100,
+              generation,
+              budgets.appends,
+              work,
+              drive,
+              timer);
+        };
+        for (std::uint64_t generation = 1; generation <= places; ++generation) {
+            co_await written(generation);
+            take((co_await drive.lifecycle(
+                    table.seal(appends::context(generation))))
+                   .failure.outcome());
+        }
+        const auto past = std::uint64_t{places} + 1;
+        co_await written(past);
+        auto waiting = table.seal(appends::context(past));
+        co_await lifecycle::pass<Clock>(drive, timer, 5);
+        require(
+          !waiting.available() && told.empty()
+            && table.life(appends::context(past)) != segment_life::sealed,
+          "a seal past the catalog did not wait for a place");
+        cutoff.reset();
+        take(co_await drive.lifecycle(engine->checkpoint()->request()));
+        take((co_await drive.lifecycle(std::move(waiting))).failure.outcome());
+        require(
+          table.life(appends::context(past)) == segment_life::sealed,
+          "a seal that waited for a place did not end once one was free");
+
+        // Each seal takes a place that no checkpoint frees again.
+        engine->checkpoint()->keep_cutoff();
+        auto last = past;
+        std::optional<decltype(table.seal(appends::context(last)))> refused;
+        while (!refused) {
+            require(
+              last++ <= past + places, "a seal past the catalog did not wait");
+            co_await written(last);
+            auto sealing = table.seal(appends::context(last));
+            co_await lifecycle::eventually<Clock>(drive, timer, [&] {
+                return sealing.available() || !told.empty();
+            });
+            if (told.empty())
+                take((co_await drive.lifecycle(std::move(sealing)))
+                       .failure.outcome());
+            else
+                refused.emplace(std::move(sealing));
+        }
+        require(
+          !refused->available() && last >= past + places && told.size() == 1
+            && told[0].waiting == 1 && told[0].places == places,
+          "a seal past the catalog was not told it waits for a place");
+        take(
+          co_await drive.lifecycle(
+            table.close_segment(appends::context(last))));
+        static_cast<void>(co_await drive.lifecycle(std::move(*refused)));
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+}
+
+// One row as the record reads it.
+inline void print_scale_row(const scale_row& row) {
+    std::printf(
+      "fit %5" PRIu64 " MiB: F %" PRIu64 " M %" PRIu64 " A %" PRIu64
+      " R %" PRIu64 " K %" PRIu64,
+      row.total / 1_MiB,
+      row.foreground,
+      row.maintenance,
+      row.appends,
+      row.readers,
+      row.cache);
+    if (row.shortfall) {
+        std::printf(
+          " first %" PRIu32 " refused budget %d need %d unit %d needed %" PRIu64
+          " held %" PRIu64 "\n",
+          row.first,
+          static_cast<int>(row.shortfall->budget),
+          static_cast<int>(row.shortfall->need),
+          static_cast<int>(row.shortfall->unit),
+          row.shortfall->needed,
+          row.shortfall->held);
+        return;
+    }
+    const auto& made = *row.fitted;
+    std::printf(
+      " W %" PRIu32 " (first %" PRIu32 ") C %" PRIu32 " U %" PRIu64
+      " (appends %" PRIu64 ", readers %" PRIu64 ") lease %" PRIu64
+      " (%.0f%%) held at C %" PRIu64 " (%" PRIu64 " tasks, %" PRIu64
+      " handles) metadata %" PRIu64 " (%" PRIu64 " tasks, %" PRIu64
+      " handles) of %" PRIu64 " seals %" PRIu32 " observers %" PRIu32
+      " wal %" PRIu64 "+%" PRIu64 " walk %" PRIu64 "+%" PRIu64
+      " window %" PRIu64 " cursors %" PRIu32 " records %" PRIu32
+      " tail %" PRIu64 " write %" PRIu64 " jobs %" PRIu32 "/%" PRIu32
+      " decisions %" PRIu32 " obligations %" PRIu32 " seal wal %" PRIu64
+      " seal walk %" PRIu64 " seal write %" PRIu64 "\n",
+      made.table.maximum_writable,
+      row.first,
+      made.table.maximum_restart_catalog,
+      row.start_appends + row.start_readers,
+      row.start_appends,
+      row.start_readers,
+      row.lease,
+      100.0 * static_cast<double>(row.lease)
+        / static_cast<double>(row.foreground),
+      row.held,
+      row.held_tasks,
+      row.held_handles,
+      row.owned.bytes.value(),
+      row.owned.tasks,
+      row.owned.handles,
+      row.metadata,
+      made.table.maximum_seals,
+      made.commit.maximum_observers,
+      made.merge.wal.working_bytes.value(),
+      made.merge.wal.decode_metadata_bytes.value(),
+      made.merge.segment.working_bytes.value(),
+      made.merge.segment.decode_metadata_bytes.value(),
+      made.merge.wal.reader.window_bytes.value(),
+      made.merge.cursors,
+      made.merge.records,
+      made.merge.tail_window.value(),
+      made.merge.write_bytes.value(),
+      made.inventory_jobs,
+      made.publications.jobs,
+      made.decisions.decisions,
+      made.merge.obligations,
+      made.table.wal_scan.working_bytes.value(),
+      made.table.scan.working_bytes.value(),
+      made.table.seal_write_bytes.value());
 }
 
 } // namespace kwaque::storage::testing::local_engine_contract

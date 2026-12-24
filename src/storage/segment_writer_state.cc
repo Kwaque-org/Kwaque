@@ -1,5 +1,6 @@
 #include "src/storage/segment_writer_state.h"
 
+#include "src/base/invariant.h"
 #include "src/base/units.h"
 #include "src/model/batch_codec.h"
 #include "src/model/record_codec.h"
@@ -588,8 +589,9 @@ detail::segment_capacity_constants::make(
 std::optional<byte_count>
 detail::segment_capacity_constants::fresh_root(std::size_t batches) {
     if (batches > maximum_segment_group_blocks) return std::nullopt;
-    if (!fresh_known[batches]) {
-        auto fresh = project_retries(
+    auto& kept = fresh_roots[batches];
+    if (kept == root_unasked) {
+        const auto fresh = project_retries(
           batches,
           descriptor.alignment,
           limits,
@@ -598,10 +600,17 @@ detail::segment_capacity_constants::fresh_root(std::size_t batches) {
           finalization_bytes,
           retry_wire_capacity,
           nullptr);
-        if (fresh) fresh_roots[batches] = fresh->root;
-        fresh_known[batches] = true;
+        // A root is one envelope, whose body's length is 32 bits on the wire.
+        KWAQUE_INVARIANT(
+          invariant_id{"KQ-SEGMENT-FRESH-ROOT"},
+          !fresh
+            || (fresh->root.value() != 0 && fresh->root.value() < root_unfit),
+          "a retry root's length does not fit its envelope");
+        kept = fresh ? static_cast<std::uint32_t>(fresh->root.value())
+                     : root_unfit;
     }
-    return fresh_roots[batches];
+    if (kept == root_unfit) return std::nullopt;
+    return byte_count{kept};
 }
 
 std::optional<std::uint32_t>

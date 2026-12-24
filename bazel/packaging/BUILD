@@ -73,6 +73,18 @@ pkg_files(
 )
 
 pkg_files(
+    name = "guide_files",
+    srcs = ["//docs:package_docs"],
+    attributes = pkg_attributes(
+        gid = 0,
+        mode = "0644",
+        uid = 0,
+    ),
+    prefix = "docs",
+    strip_prefix = strip_prefix.files_only(),
+)
+
+pkg_files(
     name = "abseil_license",
     srcs = ["@abseil-cpp//:LICENSE"],
     attributes = pkg_attributes(
@@ -105,18 +117,6 @@ pkg_files(
         uid = 0,
     ),
     prefix = "licenses/c-ares",
-    strip_prefix = strip_prefix.files_only(),
-)
-
-pkg_files(
-    name = "crc32c_license",
-    srcs = ["@crc32c//:LICENSE"],
-    attributes = pkg_attributes(
-        gid = 0,
-        mode = "0644",
-        uid = 0,
-    ),
-    prefix = "licenses/crc32c",
     strip_prefix = strip_prefix.files_only(),
 )
 
@@ -241,6 +241,18 @@ pkg_files(
 )
 
 pkg_files(
+    name = "xxhash_license",
+    srcs = ["@xxhash//:LICENSE"],
+    attributes = pkg_attributes(
+        gid = 0,
+        mode = "0644",
+        uid = 0,
+    ),
+    prefix = "licenses/xxhash",
+    strip_prefix = strip_prefix.files_only(),
+)
+
+pkg_files(
     name = "yaml_cpp_license",
     srcs = ["@yaml-cpp//:LICENSE"],
     attributes = pkg_attributes(
@@ -270,9 +282,9 @@ _PACKAGE_SRCS = [
     ":boost_license",
     ":cares_license",
     ":config_files",
-    ":crc32c_license",
     ":documentation_files",
     ":fmt_license",
+    ":guide_files",
     ":hwloc_license",
     ":liburing_license",
     ":lksctp_license",
@@ -283,6 +295,7 @@ _PACKAGE_SRCS = [
     ":systemd_files",
     ":unordered_dense_license",
     ":utf8_range_license",
+    ":xxhash_license",
     ":yaml_cpp_license",
     ":zlib_license",
 ]
@@ -334,9 +347,12 @@ kwaque_py_native_test(
     tags = ["package"],
 )
 
+# The test gives the WAL its least file size, as every broker test does, so its
+# first start zero-writes eight 16 MiB files a shard, which the readiness wait
+# allows 120 s for.
 kwaque_py_native_test(
     name = "package_smoke_test",
-    timeout = "short",
+    timeout = "moderate",
     srcs = ["package_smoke_test.py"],
     args = ["$(rootpath :kwaque_tar)"],
     data = [":kwaque_tar"],
@@ -345,7 +361,7 @@ kwaque_py_native_test(
         "package",
         "requires-network",
         "resources:cpu:2",
-        "resources:memory:384",
+        "resources:memory:1024",
         "smoke",
     ],
     deps = ["//tests/smoke:broker_test_support"],

@@ -11,7 +11,7 @@
 
 namespace kwaque::broker {
 
-bool notify_service_manager(std::string_view state) noexcept {
+bool notify_service_manager(std::string_view state, notify_wait wait) noexcept {
     const char* configured = std::getenv("NOTIFY_SOCKET");
     if (configured == nullptr || *configured == '\0') {
         return true;
@@ -32,8 +32,9 @@ bool notify_service_manager(std::string_view state) noexcept {
     const auto length = static_cast<socklen_t>(
       offsetof(sockaddr_un, sun_path) + name.size());
 
-    // One small datagram to a local socket: the send does not wait on the
-    // receiver, so this blocking call is brief even on a reactor thread.
+    // One small datagram to a local socket. It waits only while the
+    // receiver's queue is full (net.unix.max_dgram_qlen datagrams), which a
+    // service manager reading its socket keeps from happening.
     const int descriptor = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (descriptor < 0) {
         return false;
@@ -42,7 +43,7 @@ bool notify_service_manager(std::string_view state) noexcept {
       descriptor,
       state.data(),
       state.size(),
-      MSG_NOSIGNAL,
+      MSG_NOSIGNAL | (wait == notify_wait::never ? MSG_DONTWAIT : 0),
       reinterpret_cast<const sockaddr*>(&address),
       length);
     ::close(descriptor);

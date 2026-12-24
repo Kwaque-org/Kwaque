@@ -256,13 +256,13 @@ TEST(StartupPolicyTest, ReportsDisabledAndDeveloperCrashLoopLimiting) {
     const auto resources = test_resources();
     configuration.crash_loop_limit.reset();
     auto policy = render_startup_policy(
-      runtime, configuration, identity, resources, 2, "epoll");
+      runtime, configuration, identity, resources, 2, "epoll", {});
     EXPECT_EQ(policy_field(policy, "crash_loop_limit"), "null");
     EXPECT_EQ(policy_field(policy, "crash_loop_limiting"), "false");
     configuration.crash_loop_limit = 5;
     configuration.developer_mode = true;
     policy = render_startup_policy(
-      runtime, configuration, identity, resources, 2, "epoll");
+      runtime, configuration, identity, resources, 2, "epoll", {});
     EXPECT_EQ(policy_field(policy, "crash_loop_limit"), "5");
     EXPECT_EQ(policy_field(policy, "crash_loop_limiting"), "false");
 }
@@ -273,7 +273,7 @@ TEST(StartupPolicyTest, ReportsCapabilitiesAndResolvedProfile) {
     const auto identity = identify_configuration("fixture");
     const auto resources = test_resources();
     const auto policy = render_startup_policy(
-      runtime, configuration, identity, resources, 2, "epoll");
+      runtime, configuration, identity, resources, 2, "epoll", {});
     EXPECT_EQ(policy_field(policy, "profile"), "production");
     EXPECT_EQ(policy_field(policy, "developer_mode"), "false");
     EXPECT_EQ(policy_field(policy, "crash_loop_limit"), "5");
@@ -332,7 +332,7 @@ TEST(StartupPolicyTest, ReportsCapabilitiesAndResolvedProfile) {
     configuration.developer_mode = true;
     configuration.admin_address = "0.0.0.0";
     const auto development = render_startup_policy(
-      runtime, configuration, identity, resources, 2, "epoll");
+      runtime, configuration, identity, resources, 2, "epoll", {});
     EXPECT_EQ(policy_field(development, "profile"), "development");
     EXPECT_EQ(policy_field(development, "admin_exposure"), "non_loopback");
     EXPECT_EQ(policy_field(development, "unsafe_bypass_fsync"), "false");
@@ -359,7 +359,8 @@ TEST(StartupPolicyTest, DistinguishesRequestedValuesFromUnobservedOutcomes) {
       identify_configuration("fixture"),
       test_resources(),
       4,
-      "epoll");
+      "epoll",
+      {});
     EXPECT_EQ(policy_field(policy, "shards_requested"), "4");
     EXPECT_EQ(policy_field(policy, "cpuset_requested"), "1,3,5,7");
     EXPECT_EQ(policy_field(policy, "cpuset_requested_count"), "4");
@@ -399,7 +400,13 @@ TEST(StartupPolicyTest, BoundsDiagnosticsAndOmitsIoContentsAndPaths) {
     const auto identity = identify_configuration("secret-yaml-snapshot");
     const auto resources = test_resources();
     const auto inline_policy = render_startup_policy(
-      runtime, configuration, identity, resources, 2, std::string(8192, '\n'));
+      runtime,
+      configuration,
+      identity,
+      resources,
+      2,
+      std::string(8192, '\n'),
+      {});
     EXPECT_EQ(policy_field(inline_policy, "io_properties_source"), "inline");
     EXPECT_EQ(policy_field(inline_policy, "cpuset_requested_count"), "64");
     EXPECT_NE(inline_policy.find("<truncated>"), std::string::npos);
@@ -411,7 +418,7 @@ TEST(StartupPolicyTest, BoundsDiagnosticsAndOmitsIoContentsAndPaths) {
     file_runtime.smp_opts.io_properties_file.set_value(
       "/secret-io-properties-path");
     const auto file_policy = render_startup_policy(
-      file_runtime, configuration, identity, resources, 2, "epoll");
+      file_runtime, configuration, identity, resources, 2, "epoll", {});
     EXPECT_EQ(policy_field(file_policy, "io_properties_source"), "file");
     EXPECT_EQ(file_policy.find("secret-"), std::string::npos);
 }

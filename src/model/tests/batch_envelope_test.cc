@@ -1,10 +1,10 @@
 #include "src/base/error.h"
 #include "src/base/result.h"
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer.h"
 #include "src/bytes/fragmented_buffer_parser.h"
 #include "src/bytes/fragmented_buffer_test_support.h"
-#include "src/bytes/test_allocation_profile.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/crc32c.h"
 #include "src/codec/integer.h"
@@ -52,9 +52,9 @@ namespace oracle = kwaque::model::testing;
 using kwaque::byte_count;
 using kwaque::errc;
 using kwaque::item_count;
+using kwaque::bytes::charge;
 using kwaque::bytes::fragmented_buffer;
 using kwaque::bytes::fragmented_buffer_parser;
-using kwaque::bytes::testing::charge;
 using kwaque::literals::operator""_KiB;
 using kwaque::literals::operator""_MiB;
 using kwaque::runtime::wall_time;

@@ -9,6 +9,7 @@ from pathlib import Path
 from tests.smoke.broker_test_support import (
     BrokerProcess,
     assert_clean_shutdown,
+    assert_released_pid_file,
     log_path,
     test_directory,
     wait_for_loopback_endpoint,
@@ -42,10 +43,15 @@ class DefaultConfigSmokeTest(unittest.TestCase):
                     "startup stage=admin state=ready"
                     f" address={endpoint.address} port={endpoint.port}"
                 )
-                broker.wait_until_ready(endpoint)
+                # The committed example keeps the default WAL, so this first
+                # start zero-writes eight 128 MiB files.
+                broker.wait_until_ready(endpoint, timeout=120.0)
                 self.assertTrue((root / "data" / "kwaque.pid").exists())
                 output = broker.stop(signal.SIGTERM)
                 assert_clean_shutdown(output)
+                assert_released_pid_file(
+                    root / "data" / "kwaque.pid", broker.process.pid
+                )
                 self.assertIn(f"path={root / 'conf' / 'kwaque.yaml'}", output)
                 # Resolution is not normalization: "." is kept, and ".." is
                 # never removed lexically because a symlink can make it differ.
