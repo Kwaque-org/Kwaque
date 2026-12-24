@@ -30,10 +30,6 @@ public:
       byte_count total_memory, byte_count reactor_headroom) noexcept;
     [[nodiscard]] static result<resource_config> from_total_memory(
       byte_count total_memory, memory_reservations reservations) noexcept;
-    // The production suitability floor and budget accounting are separate:
-    // the baseline is not deducted again from the workload shares.
-    [[nodiscard]] static result<resource_config> from_production_memory(
-      byte_count total_memory, memory_reservations reservations) noexcept;
 
     [[nodiscard]] static constexpr byte_count minimum_total_memory() noexcept {
         return byte_count{64_MiB};
@@ -41,10 +37,6 @@ public:
     [[nodiscard]] static constexpr byte_count
     default_reactor_headroom() noexcept {
         return byte_count{16_MiB};
-    }
-    [[nodiscard]] static constexpr byte_count
-    production_baseline_memory() noexcept {
-        return byte_count{128_MiB};
     }
     [[nodiscard]] static constexpr byte_count
     recommended_total_memory() noexcept {

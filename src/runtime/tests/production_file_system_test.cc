@@ -1,5 +1,6 @@
 #include "src/base/units.h"
 #include "src/runtime/file.h"
+#include "src/runtime/file_error.h"
 #include "src/runtime/production/file.h"
 #include "src/runtime/testing/contracts/cleanup.h"
 #include "src/runtime/testing/contracts/file_system_contract.h"
@@ -14,6 +15,7 @@
 #include <seastar/util/tmp_file.hh>
 
 #include <boost/test/unit_test.hpp>
+#include <sys/resource.h>
 #include <sys/statvfs.h>
 
 #include <algorithm>
@@ -651,5 +653,113 @@ SEASTAR_TEST_CASE(
               BOOST_CHECK(files.verified_directory(path));
           }
           co_return;
+      });
+}
+
+#if !__has_feature(address_sanitizer)                                          \
+  && !__has_feature(undefined_behavior_sanitizer)
+namespace {
+// Makes a call with no descriptor to be had: the soft open-file limit is
+// lowered to the lowest free one until the call ends.
+struct without_descriptors final {
+    template<typename Call>
+    auto operator()(Call call) const {
+        struct ::rlimit kept{};
+        BOOST_REQUIRE_EQUAL(::getrlimit(RLIMIT_NOFILE, &kept), 0);
+        const int lowest = ::dup(0);
+        BOOST_REQUIRE_GE(lowest, 0);
+        ::close(lowest);
+        struct ::rlimit lowered = kept;
+        lowered.rlim_cur = static_cast<rlim_t>(lowest);
+        BOOST_REQUIRE_EQUAL(::setrlimit(RLIMIT_NOFILE, &lowered), 0);
+        return call().finally([kept] { ::setrlimit(RLIMIT_NOFILE, &kept); });
+    }
+};
+} // namespace
+#endif
+
+SEASTAR_TEST_CASE(production_file_system_runs_shared_descriptor_clock) {
+#if __has_feature(address_sanitizer)                                           \
+  || __has_feature(undefined_behavior_sanitizer)
+    // The sanitizer's type checks open a pipe to probe memory and abort
+    // without a descriptor. The simulated file system runs the contract in
+    // this build.
+    BOOST_TEST_MESSAGE("a sanitizer needs the descriptors this case takes");
+    return seastar::make_ready_future<>();
+#else
+    return seastar::tmp_dir::do_with(
+      kwaque::runtime::testing::test_directory_template(),
+      [](seastar::tmp_dir& directory) -> seastar::future<> {
+          kwaque::runtime::production::file_system files;
+          co_await kwaque::runtime::testing::run_descriptor_clock_contract(
+            files,
+            path_of(directory.get_path() / "descriptors"),
+            native_file_driver{},
+            without_descriptors{});
+      });
+#endif
+}
+
+namespace {
+// A watch's clock, which is read once as each operation enters a flight.
+thread_local std::uint64_t flights_entered = 0;
+kwaque::runtime::monotonic_time counting_clock() noexcept {
+    return kwaque::runtime::monotonic_time{++flights_entered};
+}
+} // namespace
+
+// Making directories looks for the parts that are there first, and looking is
+// in no device's flight: a root that is there already enters none.
+SEASTAR_TEST_CASE(production_file_system_flies_only_the_directories_it_makes) {
+    return seastar::tmp_dir::do_with(
+      kwaque::runtime::testing::test_directory_template(),
+      [](seastar::tmp_dir& directory) -> seastar::future<> {
+          kwaque::runtime::file_flight_stamp stamp;
+          kwaque::runtime::production::file_system files;
+          const auto root = path_of(directory.get_path());
+          BOOST_REQUIRE(files.watch_device(root, {&counting_clock, &stamp}));
+          const auto nested = path_of(directory.get_path() / "a" / "b");
+          flights_entered = 0;
+          BOOST_REQUIRE(co_await files.create_directories(root));
+          BOOST_CHECK_EQUAL(flights_entered, 0U);
+          BOOST_REQUIRE(co_await files.create_directories(nested));
+          BOOST_CHECK_EQUAL(flights_entered, 1U);
+          BOOST_CHECK(
+            std::filesystem::is_directory(directory.get_path() / "a" / "b"));
+          BOOST_REQUIRE(co_await files.create_directories(nested));
+          BOOST_CHECK_EQUAL(flights_entered, 1U);
+          BOOST_CHECK_EQUAL(
+            stamp.start.load(), kwaque::runtime::no_file_operation_in_flight);
+      });
+}
+
+// A synced directory, by its path or through a cursor, is its device's
+// progress; what makes, renames or removes a name is answered before the
+// device is asked.
+SEASTAR_TEST_CASE(production_file_system_tells_progress_by_its_syncs) {
+    return seastar::tmp_dir::do_with(
+      kwaque::runtime::testing::test_directory_template(),
+      [](seastar::tmp_dir& directory) -> seastar::future<> {
+          kwaque::runtime::file_flight_stamp stamp;
+          kwaque::runtime::production::file_system files;
+          const auto root = path_of(directory.get_path());
+          BOOST_REQUIRE(files.watch_device(root, {&counting_clock, &stamp}));
+          const auto made = path_of(directory.get_path() / "a");
+          const auto renamed = path_of(directory.get_path() / "b");
+          BOOST_REQUIRE(co_await files.create_directories(made));
+          BOOST_REQUIRE(co_await files.rename(made, renamed));
+          BOOST_CHECK(!co_await files.sync_directory(made));
+          BOOST_CHECK_EQUAL(stamp.progress.load(), 0U);
+          BOOST_REQUIRE(co_await files.sync_directory(root));
+          BOOST_CHECK_EQUAL(stamp.progress.load(), 1U);
+          auto cursor = co_await files.open_directory(root);
+          BOOST_REQUIRE(cursor.has_value());
+          BOOST_CHECK(co_await cursor->sync());
+          BOOST_CHECK(co_await cursor->close());
+          BOOST_CHECK_EQUAL(stamp.progress.load(), 2U);
+          BOOST_REQUIRE(co_await files.remove_directory(renamed));
+          BOOST_CHECK_EQUAL(stamp.progress.load(), 2U);
+          BOOST_CHECK_EQUAL(
+            stamp.start.load(), kwaque::runtime::no_file_operation_in_flight);
       });
 }

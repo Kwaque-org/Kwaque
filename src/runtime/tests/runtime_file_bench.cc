@@ -1,6 +1,8 @@
 #include "src/base/units.h"
 #include "src/runtime/file.h"
+#include "src/runtime/file_flight.h"
 #include "src/runtime/fragmented_buffer_internal.h"
+#include "src/runtime/production/clocks.h"
 
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/file.hh>
@@ -183,6 +185,13 @@ seastar::temporary_buffer<char> make_source(std::size_t size) {
     return source;
 }
 
+// A device the stall judge watches, which every file of a broker's store is on.
+struct watched_device final {
+    file_flight_stamp stamp;
+    file_flight_ptr flight{seastar::make_lw_shared<file_flight>(
+      file_flight_watch{&production::monotonic_clock::now, &stamp})};
+};
+
 class kwaque_file_fixture {
 public:
     kwaque_file_fixture(
@@ -190,7 +199,7 @@ public:
       std::size_t source_offset,
       std::size_t write_size,
       std::uint64_t position)
-      : owner_(make_native_file(state_))
+      : owner_(make_native_file(state_), {}, {}, device_.flight)
       , source_(make_source(source_size))
       , source_offset_(source_offset)
       , write_size_(write_size)
@@ -221,6 +230,7 @@ public:
 
 private:
     benchmark_file_state state_;
+    watched_device device_;
     file owner_;
     seastar::temporary_buffer<char> source_;
     std::size_t source_offset_;
@@ -259,7 +269,7 @@ private:
 class kwaque_reserved_flush_fixture {
 public:
     kwaque_reserved_flush_fixture()
-      : owner_(make_native_file(state_)) {
+      : owner_(make_native_file(state_), {}, {}, device_.flight) {
         auto reserved = owner_.try_reserve_metadata();
         if (!reserved) std::terminate();
         reservation_.emplace(std::move(*reserved));
@@ -276,6 +286,7 @@ public:
 
 private:
     benchmark_file_state state_;
+    watched_device device_;
     file owner_;
     std::optional<file::metadata_reservation> reservation_;
 };
@@ -323,7 +334,7 @@ private:
 class kwaque_fragmented_file_fixture {
 public:
     kwaque_fragmented_file_fixture()
-      : owner_(make_native_file(state_)) {}
+      : owner_(make_native_file(state_), {}, {}, device_.flight) {}
 
     ~kwaque_fragmented_file_fixture() {
         const auto outcome = owner_.close().get();
@@ -344,6 +355,7 @@ public:
 
 private:
     benchmark_file_state state_;
+    watched_device device_;
     file owner_;
     fragmented_write_source source_;
 };

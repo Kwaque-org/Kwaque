@@ -112,7 +112,10 @@ public:
     [[nodiscard]] byte_count write_buffer_limit() const noexcept {
         return write_buffer_limit_;
     }
-    // Conservative scratch layout, excluding input backing and control frames.
+    // The most a write of `length` bytes at `position` stages at once,
+    // excluding its input's backing and control frames: an allocation for each
+    // native request in flight, and a second for each where the device's memory
+    // alignment does not divide those it writes by.
     [[nodiscard]] file_write_buffer_layout
     write_buffers(file_position position, byte_count length) const noexcept;
     [[nodiscard]] static constexpr byte_count allocation_limit() noexcept {
@@ -261,6 +264,13 @@ enum class file_kind : std::uint8_t {
 struct file_status final {
     file_kind kind;
     byte_count size;
+    // Which file the name led to: its filesystem and its inode there. Equal
+    // identities are one file.
+    std::uint64_t device{0};
+    std::uint64_t inode{0};
+    // What its blocks take on the filesystem, which may pass its size: what
+    // removing it gives back.
+    byte_count allocated{};
 
     bool operator==(const file_status&) const = default;
 };
@@ -372,6 +382,16 @@ enum class file_state : std::uint8_t {
     closed,
 };
 
+// What the caller of file::write() says of its bytes. Uniform: every one is the
+// same, so what a short write left is written from the start of its fragment,
+// and no request copies to align it.
+enum class file_write_contents : std::uint8_t { any, uniform };
+
+// `size` zeros in one fragment at an address that is a multiple of `size`, a
+// power of two no larger than the contiguous ceiling: a write of it, or of
+// shares of it, is borrowed by any device whose memory alignment is no larger.
+[[nodiscard]] bytes::fragmented_buffer zeroed_buffer(byte_count size);
+
 // What file::write_zeroes did. Unsupported is an answer, not a failure:
 // nothing changed and the file stays usable.
 enum class write_zeroes_outcome : std::uint8_t {
@@ -466,8 +486,8 @@ public:
         bool active_{false};
     };
 
-    // `flight`, when given, keeps this file's operations in start order
-    // among those of its device.
+    // `flight`, when given, keeps this file's write-side operations in start
+    // order among those of its device.
     explicit file(
       seastar::file&& native_file,
       file_io_limits limits = {},
@@ -512,8 +532,10 @@ public:
         }
         return read_validated(position, maximum_bytes);
     }
-    [[nodiscard, gnu::always_inline]] seastar::future<result<byte_count>>
-    write(file_position position, bytes::fragmented_buffer data) {
+    [[nodiscard, gnu::always_inline]] seastar::future<result<byte_count>> write(
+      file_position position,
+      bytes::fragmented_buffer data,
+      file_write_contents contents = file_write_contents::any) {
         owner_.assert_current();
         if (auto valid = validate_file_write_request(position, data); !valid) {
             statistics_->reject();
@@ -535,7 +557,7 @@ public:
             return seastar::make_ready_future<result<byte_count>>(
               std::move(outcome));
         }
-        return write_validated(position, std::move(data));
+        return write_validated(position, std::move(data), contents);
     }
     [[nodiscard]] seastar::future<result<void>> flush();
     [[nodiscard]] seastar::future<result<void>> truncate(std::uint64_t size);
@@ -645,11 +667,14 @@ private:
     read_validated(file_position position, byte_count maximum_bytes);
     // These helpers do not suspend; pending writes must retain their payload
     // in an owning continuation or writer before returning.
-    [[nodiscard]] seastar::future<result<byte_count>>
-    write_validated(file_position position, bytes::fragmented_buffer&& data);
+    [[nodiscard]] seastar::future<result<byte_count>> write_validated(
+      file_position position,
+      bytes::fragmented_buffer&& data,
+      file_write_contents contents);
     [[nodiscard]] seastar::future<result<byte_count>> write_general(
       file_position position,
       bytes::fragmented_buffer&& data,
+      file_write_contents contents,
       std::optional<seastar::semaphore_units<>> serialization,
       std::size_t units);
     [[nodiscard]] seastar::future<result<file_read_result>> read_chunked(
@@ -660,7 +685,14 @@ private:
       file_operation metric);
     [[nodiscard]] seastar::future<result<void>> close_once();
 
+    // A read-side operation (a read, a size, the close): counted, never in
+    // its device's flight, so a read held by one bad sector ends nothing.
     [[nodiscard]] file_operation admit() noexcept {
+        return file_operation{*statistics_, nullptr};
+    }
+    // A write-side operation (a write, a flush, an allocation, a truncation,
+    // zeroes): in its device's flight, which the stall judge reads.
+    [[nodiscard]] file_operation admit_write() noexcept {
         return file_operation{*statistics_, flight_.get()};
     }
 

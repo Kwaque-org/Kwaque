@@ -61,6 +61,11 @@ constexpr std::array descriptors{
     .name = "append_refused",
     .allowed_fields = allowed_event_fields(event_kind::append_refused),
   },
+  event_descriptor{
+    .kind = event_kind::device_state_changed,
+    .name = "device_state_changed",
+    .allowed_fields = allowed_event_fields(event_kind::device_state_changed),
+  },
 };
 
 constexpr std::array field_descriptors{
@@ -152,6 +157,11 @@ constexpr std::array field_descriptors{
   event_field_descriptor{
     .key = event_field_key::reasons,
     .name = "reasons",
+    .type = event_field_type::unsigned_integer,
+  },
+  event_field_descriptor{
+    .key = event_field_key::device,
+    .name = "device",
     .type = event_field_type::unsigned_integer,
   },
 };
@@ -513,6 +523,58 @@ constexpr std::array text_descriptors{
     .id = event_public_text::outcome_unknown_producer,
     .role = event_field_key::outcome,
     .value = "unknown_producer"},
+  event_text_descriptor{
+    .id = event_public_text::state_in_service,
+    .role = event_field_key::state,
+    .value = "in_service"},
+  event_text_descriptor{
+    .id = event_public_text::state_low,
+    .role = event_field_key::state,
+    .value = "low"},
+  event_text_descriptor{
+    .id = event_public_text::state_full,
+    .role = event_field_key::state,
+    .value = "full"},
+  event_text_descriptor{
+    .id = event_public_text::state_stale,
+    .role = event_field_key::state,
+    .value = "stale"},
+  event_text_descriptor{
+    .id = event_public_text::state_set_aside,
+    .role = event_field_key::state,
+    .value = "set_aside"},
+  event_text_descriptor{
+    .id = event_public_text::reason_space,
+    .role = event_field_key::reason,
+    .value = "space"},
+  event_text_descriptor{
+    .id = event_public_text::reason_quota,
+    .role = event_field_key::reason,
+    .value = "quota"},
+  event_text_descriptor{
+    .id = event_public_text::reason_inodes,
+    .role = event_field_key::reason,
+    .value = "inodes"},
+  event_text_descriptor{
+    .id = event_public_text::reason_unsampled,
+    .role = event_field_key::reason,
+    .value = "unsampled"},
+  event_text_descriptor{
+    .id = event_public_text::reason_io_error,
+    .role = event_field_key::reason,
+    .value = "io_error"},
+  event_text_descriptor{
+    .id = event_public_text::reason_read_only,
+    .role = event_field_key::reason,
+    .value = "read_only"},
+  event_text_descriptor{
+    .id = event_public_text::reason_gone,
+    .role = event_field_key::reason,
+    .value = "gone"},
+  event_text_descriptor{
+    .id = event_public_text::reason_permission,
+    .role = event_field_key::reason,
+    .value = "permission"},
 };
 
 constexpr std::array forbidden_text_fragments{

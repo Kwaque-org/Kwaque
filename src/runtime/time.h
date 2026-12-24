@@ -2,6 +2,7 @@
 #define KWAQUE_SRC_RUNTIME_TIME_H_
 
 #include <bit>
+#include <chrono>
 #include <compare>
 #include <concepts>
 #include <cstdint>
@@ -48,6 +49,23 @@ public:
 private:
     rep nanoseconds_{0};
 };
+
+// A chrono duration as a runtime one, its unit made explicit by the
+// conversion: one that is not positive is none, and one past what nanoseconds
+// count in 63 bits is that many.
+template<typename Rep, typename Period>
+[[nodiscard]] constexpr monotonic_duration
+duration_of(std::chrono::duration<Rep, Period> span) noexcept {
+    using given = std::chrono::duration<Rep, Period>;
+    using nanoseconds = std::chrono::nanoseconds;
+    if (span <= given::zero()) return monotonic_duration{};
+    const auto most = std::chrono::duration_cast<given>(nanoseconds::max());
+    const auto counted = span < most
+                           ? std::chrono::duration_cast<nanoseconds>(span)
+                           : nanoseconds::max();
+    return monotonic_duration{
+      static_cast<monotonic_duration::rep>(counted.count())};
+}
 
 // Monotonic values are meaningful only within the clock/environment that
 // produced them.

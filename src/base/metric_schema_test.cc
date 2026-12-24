@@ -9,6 +9,7 @@
 
 namespace {
 
+// The inventory's fingerprint: any change to a descriptor changes it.
 std::uint64_t schema_fingerprint() {
     std::uint64_t value = UINT64_C(14695981039346656037);
     const auto mix = [&value](std::uint8_t byte) {
@@ -37,9 +38,9 @@ std::uint64_t schema_fingerprint() {
 
 static_assert(kwaque::metric_inventory_size == 82U);
 static_assert(kwaque::metric_workload_values == 8U);
-static_assert(kwaque::metric_series_per_shard == 110U);
+static_assert(kwaque::metric_series_per_shard == 138U);
 
-TEST(MetricSchemaTest, InventoryIsAppendOnlyBoundedAndLowCardinality) {
+TEST(MetricSchemaTest, InventoryIsPinnedBoundedAndLowCardinality) {
     const auto descriptors = kwaque::metric_descriptors();
     ASSERT_EQ(descriptors.size(), kwaque::metric_inventory_size);
     std::size_t series = 0;
@@ -53,7 +54,8 @@ TEST(MetricSchemaTest, InventoryIsAppendOnlyBoundedAndLowCardinality) {
         EXPECT_TRUE(descriptor.aggregate_shard);
         EXPECT_TRUE(
           descriptor.labels == kwaque::metric_label_domain::none
-          || descriptor.labels == kwaque::metric_label_domain::workload);
+          || descriptor.labels == kwaque::metric_label_domain::workload
+          || descriptor.labels == kwaque::metric_label_domain::device);
         series += kwaque::metric_series_count(descriptor.labels);
 
         for (const auto forbidden : std::array{
@@ -70,8 +72,8 @@ TEST(MetricSchemaTest, InventoryIsAppendOnlyBoundedAndLowCardinality) {
         }
     }
     EXPECT_EQ(series, kwaque::metric_series_per_shard);
-    EXPECT_EQ(series, 110U);
-    EXPECT_EQ(schema_fingerprint(), UINT64_C(0x109cbaa7c8052923));
+    EXPECT_EQ(series, 138U);
+    EXPECT_EQ(schema_fingerprint(), UINT64_C(9550954713384940951));
     EXPECT_EQ(
       kwaque::metric_series_count(kwaque::metric_label_domain::none), 1U);
     EXPECT_EQ(
@@ -149,6 +151,60 @@ TEST(MetricSchemaTest, DeviceChainStepAndRefusalLabelsHaveClosedValueSets) {
       kwaque::metric_series_count(kwaque::metric_label_domain::chain_step), 7U);
     EXPECT_EQ(
       kwaque::metric_series_count(kwaque::metric_label_domain::refusal), 21U);
+}
+
+// Only the storage space families carry a device, and the storage group's
+// budget holds every family it registers.
+TEST(MetricSchemaTest, StorageSpaceFamiliesFitTheRebalancedBudgets) {
+    std::size_t storage_families = 0;
+    std::size_t storage_series = 0;
+    for (const auto& descriptor : kwaque::metric_descriptors()) {
+        if (descriptor.labels == kwaque::metric_label_domain::device) {
+            EXPECT_EQ(descriptor.group, "storage");
+            EXPECT_GE(
+              static_cast<std::uint16_t>(descriptor.id),
+              static_cast<std::uint16_t>(
+                kwaque::metric_id::storage_device_state));
+            EXPECT_LE(
+              static_cast<std::uint16_t>(descriptor.id),
+              static_cast<std::uint16_t>(
+                kwaque::metric_id::storage_device_capacity_bytes));
+        }
+        if (descriptor.group == "storage") {
+            ++storage_families;
+            storage_series += kwaque::metric_series_count(descriptor.labels);
+        }
+    }
+    EXPECT_EQ(storage_families, 31U);
+    EXPECT_EQ(storage_series, 59U);
+    std::size_t families = kwaque::metric_native_families
+                           + kwaque::metric_io_queue_families
+                           + kwaque::metric_build_info_families;
+    std::size_t series = kwaque::metric_native_series
+                         + kwaque::metric_io_queue_series
+                         + kwaque::metric_build_info_series;
+    for (const auto& budget : kwaque::metric_group_budgets) {
+        families += budget.families;
+        series += budget.series;
+        if (budget.group == "storage") {
+            EXPECT_EQ(budget.families, 53U);
+            EXPECT_EQ(budget.series, 113U);
+        }
+        if (budget.group == "range") {
+            EXPECT_EQ(budget.families, 13U);
+            EXPECT_EQ(budget.series, 159U);
+        }
+    }
+    // The broker shard's budgets meet the caps exactly.
+    EXPECT_EQ(families, kwaque::metric_shard_families_cap);
+    EXPECT_EQ(series, kwaque::metric_shard_series_cap);
+    EXPECT_EQ(static_cast<int>(kwaque::metric_device_state::healthy), 0);
+    EXPECT_EQ(static_cast<int>(kwaque::metric_device_state::alert), 1);
+    EXPECT_EQ(static_cast<int>(kwaque::metric_device_state::low), 2);
+    EXPECT_EQ(static_cast<int>(kwaque::metric_device_state::stale), 3);
+    EXPECT_EQ(static_cast<int>(kwaque::metric_device_state::full), 4);
+    EXPECT_EQ(static_cast<int>(kwaque::metric_device_state::stalled), 5);
+    EXPECT_EQ(static_cast<int>(kwaque::metric_device_state::failed), 6);
 }
 
 TEST(MetricSchemaTest, OnlyResourceMetricsUseTheWorkloadLabel) {

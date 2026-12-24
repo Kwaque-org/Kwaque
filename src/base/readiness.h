@@ -2,7 +2,10 @@
 #define KWAQUE_SRC_BASE_READINESS_H_
 
 #include <array>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string_view>
 
 namespace kwaque {
@@ -17,6 +20,17 @@ enum class readiness_reason : std::uint8_t {
 };
 
 using readiness_reasons = std::uint8_t;
+
+// The storage devices a reason is held for, by their index in the configured
+// device list: one bit each, so as many devices as the type has bits.
+using readiness_devices = std::uint8_t;
+inline constexpr std::size_t readiness_device_count{
+  std::numeric_limits<readiness_devices>::digits};
+
+// A reason stays published this long after the last shard released it, so
+// readiness is withdrawn at once and restored only after one default probe
+// period with no reason held.
+inline constexpr std::chrono::seconds readiness_restore_delay{10};
 
 inline constexpr std::array readiness_reason_values{
   readiness_reason::wal_ceiling,

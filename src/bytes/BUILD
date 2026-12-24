@@ -77,19 +77,26 @@ kwaque_cc_library(
     ],
 )
 
+# Seastar defines SEASTAR_HEAPPROF for its own sources alone; the charge reads
+# the flag that selects it.
+config_setting(
+    name = "heap_profiling",
+    flag_values = {"@seastar//:heap_profiling": "true"},
+)
+
 kwaque_cc_library(
-    name = "allocation_test_profile",
-    testonly = True,
-    hdrs = ["test_allocation_profile.h"],
-    visibility = [
-        "//src/codec/tests:__pkg__",
-        "//src/compression/tests:__pkg__",
-        "//src/model/tests:__pkg__",
-        "//src/protocol/tests:__pkg__",
-        "//src/simulation/tests:__pkg__",
-        "//src/storage/tests:__pkg__",
+    name = "allocation_profile",
+    hdrs = ["allocation_profile.h"],
+    defines = select({
+        ":heap_profiling": ["KWAQUE_HEAP_PROFILING"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//src/base",
+        # Says which allocator the build links.
+        "@seastar",
     ],
-    deps = ["//src/base"],
 )
 
 kwaque_cc_seastar_gtest(

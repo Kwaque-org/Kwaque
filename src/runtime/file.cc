@@ -187,6 +187,18 @@ stage_aligned_write(
 
 } // namespace
 
+bytes::fragmented_buffer zeroed_buffer(byte_count size) {
+    KWAQUE_INVARIANT(
+      file_alignment_invariant,
+      std::has_single_bit(size.value()) && size.value() >= sizeof(void*)
+        && size.value() <= maximum_contiguous_allocation_bytes,
+      "a zeroed buffer is not one aligned allocation");
+    const auto bytes = static_cast<std::size_t>(size.value());
+    auto storage = seastar::temporary_buffer<char>::aligned(bytes, bytes);
+    std::memset(storage.get_write(), 0, bytes);
+    return detail::fragmented_buffer_io_access::adopt(std::move(storage), size);
+}
+
 file_write_buffer_layout file_geometry::write_buffers(
   file_position position, byte_count length) const noexcept {
     if (length.value() == 0) return {byte_count{}, 0};
@@ -210,7 +222,13 @@ file_write_buffer_layout file_geometry::write_buffers(
                                    write_concurrency_,
                                    write_buffer_limit_)
                                : 1U;
-    return {byte_count{allocation}, 2 * count};
+    // A short write ends on the alignment it was written by. What it left is
+    // written from there, and copied first only where that is no address a
+    // native request may begin at.
+    const bool recopied
+      = !is_aligned(write_.value(), memory)
+        || (!aligned && !is_aligned(overwrite_.value(), memory));
+    return {byte_count{allocation}, recopied ? 2 * count : count};
 }
 
 bool file_geometry::supports_disk_alignment(
@@ -268,10 +286,12 @@ public:
       file& owner,
       file_position position,
       bytes::fragmented_buffer data,
+      file_write_contents contents,
       seastar::gate::holder holder,
       file_operation metric)
       : owner_(owner)
       , data_(std::move(data))
+      , contents_(contents)
       , initial_position_(position.value())
       , total_bytes_(data_.size().value())
       , holder_(std::move(holder))
@@ -409,6 +429,7 @@ public:
                         throw detail::file_operation_exception{make_file_error(
                           errc::io_failure, file_failure_detail::unknown)};
                     }
+                    self.metric_.progressed();
                     if (written != fragment.size()) {
                         co_await recover_short_write(
                           self.owner_,
@@ -418,6 +439,7 @@ public:
                           written,
                           self.write_alignment_,
                           self.memory_alignment_,
+                          self.contents_,
                           nullptr,
                           &self.native_submissions_);
                     }
@@ -457,6 +479,7 @@ public:
                     throw detail::file_operation_exception{make_file_error(
                       errc::io_failure, file_failure_detail::unknown)};
                 }
+                self.metric_.progressed();
                 if (written != staged_size) {
                     co_await recover_short_write(
                       self.owner_,
@@ -466,6 +489,7 @@ public:
                       written,
                       self.write_alignment_,
                       self.memory_alignment_,
+                      self.contents_,
                       nullptr,
                       &self.native_submissions_);
                 }
@@ -501,6 +525,7 @@ public:
       std::size_t completed,
       std::uint64_t write_alignment,
       std::uint64_t memory_alignment,
+      file_write_contents contents,
       file_operation metric) {
         static_cast<void>(holder);
         static_cast<void>(data);
@@ -516,6 +541,7 @@ public:
               completed,
               write_alignment,
               memory_alignment,
+              contents,
               nullptr,
               &submissions);
             metric.add_completed_bytes(static_cast<std::uint64_t>(size));
@@ -595,6 +621,7 @@ private:
                 if (written == 0 || written > size)
                     throw detail::file_operation_exception{make_file_error(
                       errc::io_failure, file_failure_detail::unknown)};
+                metric_.progressed();
                 if (written != size)
                     co_await recover_short_write(
                       owner_,
@@ -604,6 +631,7 @@ private:
                       written,
                       write_alignment_,
                       memory_alignment_,
+                      contents_,
                       &first,
                       &native_submissions_);
             }
@@ -661,6 +689,7 @@ private:
       std::size_t completed,
       std::uint64_t write_alignment,
       std::uint64_t memory_alignment,
+      file_write_contents contents,
       const first_failure* stopped = nullptr,
       std::uint64_t* submissions = nullptr) {
         if (completed > size) {
@@ -682,7 +711,10 @@ private:
                   errc::io_failure, file_failure_detail::unknown)};
             }
 
-            const char* submitted = data + completed;
+            // `data` is aligned; what lies past `completed` in it may not be.
+            const char* submitted = contents == file_write_contents::uniform
+                                      ? data
+                                      : data + completed;
             std::optional<seastar::temporary_buffer<char>> realigned;
             if (!is_aligned(submitted, memory_alignment)) {
                 const auto allocation = round_up(
@@ -725,9 +757,12 @@ private:
           static_cast<std::size_t>(rmw_alignment_));
         std::memset(block.get_write(), 0, block.size());
 
-        if (block_start < original_size_) {
+        // What the block holds already, this write's own earlier bytes too:
+        // they may share one where it is wider than what the device writes by.
+        const auto written_end = std::max(original_size_, physical_end_);
+        if (block_start < written_end) {
             const auto existing = std::min(
-              rmw_alignment_, original_size_ - block_start);
+              rmw_alignment_, written_end - block_start);
             const auto read = co_await owner_.native_file_.dma_read(
               block_start, block.get_write(), block.size(), &owner_.io_intent_);
             if (read < existing || read > block.size()) {
@@ -751,6 +786,7 @@ private:
             throw detail::file_operation_exception{
               make_file_error(errc::io_failure, file_failure_detail::unknown)};
         }
+        metric_.progressed();
         if (written != block.size()) {
             co_await recover_short_write(
               owner_,
@@ -760,6 +796,7 @@ private:
               written,
               write_alignment_,
               memory_alignment_,
+              file_write_contents::any,
               nullptr,
               &native_submissions_);
         }
@@ -769,6 +806,7 @@ private:
 
     file& owner_;
     bytes::fragmented_buffer data_;
+    file_write_contents contents_;
     std::uint64_t initial_position_;
     std::uint64_t total_bytes_;
     seastar::gate::holder holder_;
@@ -1142,9 +1180,10 @@ seastar::future<result<void>> file::flush(metadata_reservation& reservation) {
     reservation.active_ = true;
     auto active = seastar::defer(
       [&reservation] noexcept { reservation.active_ = false; });
-    [[maybe_unused]] auto metric = admit();
+    auto metric = admit_write();
     try {
         co_await native_file_.flush();
+        metric.progressed();
         if (first_failure_.failed()) co_return first_failure_.outcome();
         co_return result<void>{};
     } catch (...) {
@@ -1208,9 +1247,10 @@ seastar::future<result<void>> file::flush() {
       file_gate_invariant,
       holder.has_value(),
       "open file rejected operation gate entry");
-    [[maybe_unused]] auto metric = admit();
+    auto metric = admit_write();
     try {
         co_await native_file_.flush();
+        metric.progressed();
         if (first_failure_.failed()) co_return first_failure_.outcome();
         co_return result<void>{};
     } catch (...) {
@@ -1327,8 +1367,10 @@ seastar::future<result<file_read_result>> file::read_chunked(
     }
 }
 
-seastar::future<result<byte_count>>
-file::write_validated(file_position position, bytes::fragmented_buffer&& data) {
+seastar::future<result<byte_count>> file::write_validated(
+  file_position position,
+  bytes::fragmented_buffer&& data,
+  file_write_contents contents) {
     try {
         const auto append_alignment = disk_write_dma_alignment_;
         const auto memory_alignment = memory_dma_alignment_;
@@ -1349,7 +1391,7 @@ file::write_validated(file_position position, bytes::fragmented_buffer&& data) {
         if (serialization && single_request) {
             // Held through short-write recovery, so close drains it.
             seastar::gate::holder holder{operations_};
-            auto metric = admit();
+            auto metric = admit_write();
             seastar::temporary_buffer<char> fragment;
             if (has_one_fragment && aligned_front) {
                 auto consumer = detail::fragmented_buffer_io_access::consume(
@@ -1374,6 +1416,7 @@ file::write_validated(file_position position, bytes::fragmented_buffer&& data) {
                     return seastar::make_ready_future<result<byte_count>>(
                       failure(remember_error(file_error(errc::io_failure))));
                 }
+                metric.progressed();
                 if (written == expected) {
                     metric.add_completed_bytes(
                       static_cast<std::uint64_t>(expected));
@@ -1390,6 +1433,7 @@ file::write_validated(file_position position, bytes::fragmented_buffer&& data) {
                   written,
                   append_alignment,
                   memory_alignment,
+                  contents,
                   std::move(metric));
             }
 #endif
@@ -1403,7 +1447,8 @@ file::write_validated(file_position position, bytes::fragmented_buffer&& data) {
                metric = std::move(metric),
                expected,
                append_alignment,
-               memory_alignment](seastar::future<std::size_t> completed) mutable
+               memory_alignment,
+               contents](seastar::future<std::size_t> completed) mutable
                 -> seastar::future<result<byte_count>> {
                   try {
                       const auto written = completed.get();
@@ -1413,6 +1458,7 @@ file::write_validated(file_position position, bytes::fragmented_buffer&& data) {
                           return seastar::make_ready_future<result<byte_count>>(
                             std::move(outcome));
                       }
+                      metric.progressed();
                       if (written == expected) {
                           metric.add_completed_bytes(
                             static_cast<std::uint64_t>(expected));
@@ -1431,6 +1477,7 @@ file::write_validated(file_position position, bytes::fragmented_buffer&& data) {
                         written,
                         append_alignment,
                         memory_alignment,
+                        contents,
                         std::move(metric));
                   } catch (...) {
                       result<byte_count> outcome = failure(
@@ -1441,7 +1488,7 @@ file::write_validated(file_position position, bytes::fragmented_buffer&& data) {
               });
         }
         return write_general(
-          position, std::move(data), std::move(serialization), units);
+          position, std::move(data), contents, std::move(serialization), units);
     } catch (...) {
         return seastar::futurize_invoke(
           [this, exception = std::current_exception()] -> result<byte_count> {
@@ -1453,6 +1500,7 @@ file::write_validated(file_position position, bytes::fragmented_buffer&& data) {
 seastar::future<result<byte_count>> file::write_general(
   file_position position,
   bytes::fragmented_buffer&& data,
+  file_write_contents contents,
   std::optional<seastar::semaphore_units<>> serialization,
   std::size_t units) {
     std::optional<admission_reservation> queued;
@@ -1471,12 +1519,13 @@ seastar::future<result<byte_count>> file::write_general(
       file_gate_invariant,
       holder.has_value(),
       "open file rejected operation gate entry");
-    auto metric = admit();
+    auto metric = admit_write();
     return writer::run(
       writer{
         *this,
         position,
         std::move(data),
+        contents,
         std::move(*holder),
         std::move(metric)},
       std::move(serialization),
@@ -1506,7 +1555,7 @@ seastar::future<result<void>> file::truncate(std::uint64_t size) {
       file_gate_invariant,
       holder.has_value(),
       "open file rejected operation gate entry");
-    [[maybe_unused]] auto metric = admit();
+    [[maybe_unused]] auto metric = admit_write();
     try {
         if (!serialization) {
             serialization.emplace(
@@ -1552,7 +1601,7 @@ file::allocate(file_position position, byte_count length) {
       file_gate_invariant,
       holder.has_value(),
       "open file rejected operation gate entry");
-    [[maybe_unused]] auto metric = admit();
+    [[maybe_unused]] auto metric = admit_write();
     try {
         if (!serialization) {
             serialization.emplace(
@@ -1607,7 +1656,7 @@ file::write_zeroes(file_position position, byte_count length) {
       file_gate_invariant,
       holder.has_value(),
       "open file rejected operation gate entry");
-    [[maybe_unused]] auto metric = admit();
+    auto metric = admit_write();
     try {
         if (!serialization) {
             serialization.emplace(
@@ -1634,6 +1683,7 @@ file::write_zeroes(file_position position, byte_count length) {
                 co_return write_zeroes_outcome::unsupported;
             throw;
         }
+        metric.progressed();
         co_return write_zeroes_outcome::written;
     } catch (...) {
         co_return failure(remember_io_failure(std::current_exception()));

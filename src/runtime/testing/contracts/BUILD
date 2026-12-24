@@ -155,6 +155,8 @@ kwaque_cc_library(
     testonly = True,
     hdrs = ["hand_alarm.h"],
     visibility = [
+        "//src/admin:__pkg__",
+        "//src/broker:__pkg__",
         "//src/runtime/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],

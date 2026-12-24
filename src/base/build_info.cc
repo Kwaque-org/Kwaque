@@ -30,6 +30,12 @@
 
 namespace kwaque::build_info {
 
+static_assert(std::string_view{KWAQUE_VERSION}.size() <= maximum_version_bytes);
+static_assert(
+  detail::stamped_git_revision.size() <= maximum_git_revision_bytes);
+static_assert(
+  std::string_view{KWAQUE_BUILD_MODE}.size() <= maximum_build_mode_bytes);
+
 namespace {
 
 #if defined(__clang__)

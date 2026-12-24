@@ -23,7 +23,10 @@ kwaque_cc_library(
     }),
     local_defines = ["KWAQUE_INVARIANT_TEST_OBSERVER=0"],
     visibility = ["//visibility:public"],
-    deps = [":base"],
+    deps = [
+        ":base",
+        ":fixed_text",
+    ],
 )
 
 kwaque_cc_library(
@@ -47,7 +50,10 @@ kwaque_cc_library(
         "//src/simulation:__pkg__",
         "//src/simulation/tests:__pkg__",
     ],
-    deps = [":base"],
+    deps = [
+        ":base",
+        ":fixed_text",
+    ],
 )
 
 kwaque_cc_library(
@@ -59,6 +65,16 @@ kwaque_cc_library(
     ],
     visibility = ["//visibility:public"],
     deps = [":error"],
+)
+
+kwaque_cc_library(
+    name = "fixed_text",
+    hdrs = ["fixed_text.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/runtime:__pkg__",
+        "//src/storage:__pkg__",
+    ],
 )
 
 kwaque_cc_library(
@@ -135,6 +151,12 @@ kwaque_cc_test(
         ":base",
         ":error",
     ],
+)
+
+kwaque_cc_test(
+    name = "fixed_text_test",
+    srcs = ["fixed_text_test.cc"],
+    deps = [":fixed_text"],
 )
 
 kwaque_cc_test(

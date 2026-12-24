@@ -3,6 +3,8 @@
 #include "src/runtime/alarm.h"
 #include "src/runtime/time.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <optional>
 #include <utility>
 
@@ -29,5 +31,21 @@ private:
     alarm_callback callback_;
     std::optional<monotonic_time> armed_;
 };
+
+// Passes the time `now`, which `deadlines`' clock reads, to `until`, ringing
+// their alarm at each moment it is armed for on the way.
+template<typename Deadlines>
+void pass_until(
+  Deadlines& deadlines, monotonic_time& now, std::uint64_t until) {
+    for (;;) {
+        const auto armed = deadlines.alarm().armed();
+        if (!armed || armed->nanoseconds() > until) {
+            now = monotonic_time{until};
+            return;
+        }
+        now = std::max(now, *armed);
+        deadlines.alarm().ring();
+    }
+}
 
 } // namespace kwaque::runtime::testing

@@ -2,7 +2,9 @@
 
 #include "src/base/invariant.h"
 #include "src/runtime/directory_cursor_internal.h"
+#include "src/runtime/file_error.h"
 #include "src/runtime/file_error_internal.h"
+#include "src/runtime/production/clocks.h"
 
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/file-types.hh>
@@ -95,7 +97,7 @@ native_file_kind(seastar::directory_entry_type type) noexcept {
 
 struct directory_cursor::state final : shard_affine {
     state(
-      seastar::lw_shared_ptr<detail::directory_cursor_memory> budget,
+      seastar::lw_shared_ptr<runtime::detail::directory_cursor_memory> budget,
       operation_statistics_owner metrics,
       file_flight_ptr order)
       : memory(std::move(budget))
@@ -115,7 +117,8 @@ struct directory_cursor::state final : shard_affine {
       seastar::semaphore_units<> reservation,
       seastar::gate::holder holder) {
         busy = true;
-        [[maybe_unused]] file_operation metric{statistics.get(), flight.get()};
+        // A listing is read-side: no flight.
+        [[maybe_unused]] file_operation metric{statistics.get(), nullptr};
         auto idle = seastar::defer([this] noexcept { busy = false; });
         static_cast<void>(holder);
         try {
@@ -189,9 +192,10 @@ struct directory_cursor::state final : shard_affine {
         busy = true;
         auto idle = seastar::defer([this] noexcept { busy = false; });
         static_cast<void>(holder);
-        [[maybe_unused]] file_operation metric{statistics.get(), flight.get()};
+        file_operation metric{statistics.get(), flight.get()};
         try {
             co_await directory.flush();
+            metric.progressed();
         } catch (...) {
             try {
                 failed = file_system_error_from_exception(
@@ -207,7 +211,9 @@ struct directory_cursor::state final : shard_affine {
 
     seastar::future<result<void>> drain() {
         closing = true;
-        [[maybe_unused]] file_operation metric{statistics.get(), flight.get()};
+        // A close is read-side: it waits for a listing held by one bad
+        // sector, which ends nothing.
+        [[maybe_unused]] file_operation metric{statistics.get(), nullptr};
         co_await operations.close();
         // No generator awaiter or relative stat can still borrow this frame/fd.
         lister.reset();
@@ -232,7 +238,7 @@ struct directory_cursor::state final : shard_affine {
         co_return result<void>{};
     }
 
-    seastar::lw_shared_ptr<detail::directory_cursor_memory> memory;
+    seastar::lw_shared_ptr<runtime::detail::directory_cursor_memory> memory;
     operation_statistics_owner statistics;
     // The order its device's operations are kept in, when one is.
     file_flight_ptr flight;
@@ -339,16 +345,18 @@ seastar::future<result<void>> directory_cursor::close() {
 seastar::future<result<directory_cursor>>
 file_system::open_directory(file_path path) {
     assert_current();
-    [[maybe_unused]] auto metric = admit(path);
+    [[maybe_unused]] auto metric = admit_read();
     // Opening takes no listing slot: an open directory is a descriptor bounded
     // by its holder's handle credits.
-    auto memory = seastar::make_lw_shared<detail::directory_cursor_memory>(
-      cursor_slots_);
+    auto memory
+      = seastar::make_lw_shared<runtime::detail::directory_cursor_memory>(
+        cursor_slots_);
     auto state = std::make_unique<directory_cursor::state>(
       std::move(memory), statistics_owner_, flights_.under(path.value()));
     std::exception_ptr exception;
     try {
         state->directory = co_await seastar::open_directory(path.value());
+        opened();
         state->lister.emplace(state->directory.experimental_list_directory());
     } catch (...) {
         exception = std::current_exception();
@@ -362,7 +370,9 @@ file_system::open_directory(file_path path) {
             }
             state->directory = {};
         }
-        co_return failure(file_system_error_from_exception(exception));
+        auto error = file_system_error_from_exception(exception);
+        open_refused(error);
+        co_return failure(std::move(error));
     }
     co_return directory_cursor{std::move(state)};
 }
@@ -374,7 +384,10 @@ file_system::open(file_path path, file_open_options options) {
         statistics_->reject();
         co_return failure(valid.error());
     }
-    [[maybe_unused]] auto metric = admit(path);
+    // Only an open that creates or truncates writes.
+    [[maybe_unused]] auto metric = options.create || options.truncate
+                                     ? admit(path)
+                                     : admit_read();
     try {
         seastar::file_open_options native_options;
         native_options.create_permissions
@@ -382,6 +395,7 @@ file_system::open(file_path path, file_open_options options) {
         native_options.durable = true;
         auto native = co_await seastar::open_file_dma(
           path.value(), native_open_flags(options), native_options);
+        opened();
         co_return file{
           std::move(native),
           file_io_limits{},
@@ -390,14 +404,15 @@ file_system::open(file_path path, file_open_options options) {
     } catch (const std::bad_alloc&) {
         throw;
     } catch (...) {
-        co_return failure(
-          file_system_error_from_exception(std::current_exception()));
+        auto error = file_system_error_from_exception(std::current_exception());
+        open_refused(error);
+        co_return failure(std::move(error));
     }
 }
 
 seastar::future<result<bool>> file_system::exists(file_path path) {
     assert_current();
-    [[maybe_unused]] auto metric = admit(path);
+    [[maybe_unused]] auto metric = admit_read();
     try {
         co_return co_await seastar::file_exists(path.value());
     } catch (const std::bad_alloc&) {
@@ -410,7 +425,7 @@ seastar::future<result<bool>> file_system::exists(file_path path) {
 
 seastar::future<result<file_status>> file_system::stat(file_path path) {
     assert_current();
-    [[maybe_unused]] auto metric = admit(path);
+    [[maybe_unused]] auto metric = admit_read();
     try {
         const auto native = co_await seastar::file_stat(
           path.value(), seastar::follow_symlink::no);
@@ -418,13 +433,25 @@ seastar::future<result<file_status>> file_system::stat(file_path path) {
         if (!kind) {
             co_return failure(file_system_error(errc::io_failure));
         }
-        co_return file_status{.kind = *kind, .size = byte_count{native.size}};
+        co_return file_status{
+          .kind = *kind,
+          .size = byte_count{native.size},
+          .device = native.device_id,
+          .inode = native.inode_number,
+          .allocated = byte_count{native.allocated_size}};
     } catch (const std::bad_alloc&) {
         throw;
     } catch (...) {
         co_return failure(
           file_system_error_from_exception(std::current_exception()));
     }
+}
+
+void file_system::open_refused(const operation_error& error) noexcept {
+    if (
+      !descriptor_short_since_
+      && file_detail(error) == file_failure_detail::descriptor_limit)
+        descriptor_short_since_ = monotonic_clock::now();
 }
 
 bool file_system::device_queue(std::uint64_t device) const noexcept {
@@ -435,7 +462,7 @@ bool file_system::device_queue(std::uint64_t device) const noexcept {
 
 seastar::future<result<file_system_space>> file_system::space(file_path path) {
     assert_current();
-    [[maybe_unused]] auto metric = admit(path);
+    [[maybe_unused]] auto metric = admit_read();
     try {
         const auto native = co_await seastar::engine().statvfs(path.value());
         co_return file_system_space::from_blocks(
@@ -454,6 +481,19 @@ seastar::future<result<file_system_space>> file_system::space(file_path path) {
     }
 }
 
+seastar::future<seastar::file>
+file_system::open_clocked(const file_path& path) {
+    try {
+        auto directory = co_await seastar::open_directory(path.value());
+        opened();
+        co_return directory;
+    } catch (...) {
+        open_refused(
+          file_system_error_from_exception(std::current_exception()));
+        throw;
+    }
+}
+
 seastar::future<result<directory_listing>>
 file_system::list(file_path path, directory_listing_limits limits) {
     assert_current();
@@ -461,7 +501,7 @@ file_system::list(file_path path, directory_listing_limits limits) {
         statistics_->reject();
         co_return failure(valid.error());
     }
-    [[maybe_unused]] auto metric = admit(path);
+    [[maybe_unused]] auto metric = admit_read();
 
     seastar::file directory;
     seastar::chunked_vector<directory_entry> entries;
@@ -481,7 +521,7 @@ file_system::list(file_path path, directory_listing_limits limits) {
         }
     };
     try {
-        directory = co_await seastar::open_directory(path.value());
+        directory = co_await open_clocked(path);
         std::uint64_t name_bytes = 0;
         {
             auto lister = directory.experimental_list_directory();
@@ -556,7 +596,8 @@ file_system::list(file_path path, directory_listing_limits limits) {
 
 seastar::future<result<void>> file_system::create_directories(file_path path) {
     assert_current();
-    [[maybe_unused]] auto metric = admit(path);
+    // The walk reads: only what it creates is in its device's flight.
+    [[maybe_unused]] auto metric = admit_read();
     try {
         // Every prefix that ends at a component, shortest first. A relative
         // path starts at the working directory, which exists.
@@ -583,8 +624,11 @@ seastar::future<result<void>> file_system::create_directories(file_path path) {
         // Creation only: a new entry is durable once the caller syncs its
         // directory. Seastar's recursive_touch_directory also syncs every
         // existing ancestor.
-        for (auto next = present; next < prefixes.size(); ++next)
-            co_await seastar::touch_directory(prefixes[next]);
+        if (present != prefixes.size()) {
+            const file_flight::entry creating{flights_.under(value).get()};
+            for (auto next = present; next < prefixes.size(); ++next)
+                co_await seastar::touch_directory(prefixes[next]);
+        }
         co_return result<void>{};
     } catch (const std::bad_alloc&) {
         throw;
@@ -690,7 +734,7 @@ seastar::future<result<void>> file_system::rename(
 
 seastar::future<result<void>> file_system::sync_directory(file_path path) {
     assert_current();
-    [[maybe_unused]] auto metric = admit(path);
+    auto metric = admit(path);
     first_failure failed;
     seastar::file directory;
     const auto remember = [&failed](std::exception_ptr exception) {
@@ -702,8 +746,9 @@ seastar::future<result<void>> file_system::sync_directory(file_path path) {
         }
     };
     try {
-        directory = co_await seastar::open_directory(path.value());
+        directory = co_await open_clocked(path);
         co_await directory.flush();
+        metric.progressed();
     } catch (...) {
         remember(std::current_exception());
     }

@@ -1035,6 +1035,70 @@ SEASTAR_TEST_CASE(event_log_of_readiness_and_refusals_matches_golden_bytes) {
     co_return;
 }
 
+// A storage device's state change carries every field its kind allows: its
+// state and its cause as closed texts and the device's configured index.
+// Written by an encoder independent of this one, from the format.
+SEASTAR_TEST_CASE(event_log_of_a_device_state_change_matches_golden_bytes) {
+    static constexpr std::array<std::uint8_t, 172> expected_bytes{
+      0x4b, 0x51, 0x45, 0x4c, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+      0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23,
+      0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
+      0x01, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x6e, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x14, 0x64, 0x65, 0x76,
+      0x69, 0x63, 0x65, 0x5f, 0x73, 0x74, 0x61, 0x74, 0x65, 0x5f, 0x63, 0x68,
+      0x61, 0x6e, 0x67, 0x65, 0x64, 0x04, 0x28, 0x27, 0x26, 0x25, 0x24, 0x23,
+      0x22, 0x21, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x07, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+      0x01, 0x00, 0x05, 0x04, 0x04, 0x00, 0x73, 0x74, 0x61, 0x74, 0x65, 0x66,
+      0x75, 0x6c, 0x6c, 0x04, 0x00, 0x06, 0x04, 0x05, 0x00, 0x72, 0x65, 0x61,
+      0x73, 0x6f, 0x6e, 0x71, 0x75, 0x6f, 0x74, 0x61, 0x13, 0x00, 0x06, 0x02,
+      0x08, 0x00, 0x64, 0x65, 0x76, 0x69, 0x63, 0x65, 0x03, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00,
+    };
+    const std::array fields{
+      event_field{
+        .key = event_field_key::device,
+        .value = event_field_value::from_unsigned(3)},
+      event_field{
+        .key = event_field_key::reason,
+        .value = event_field_value::from_text(
+          text(event_public_text::reason_quota))},
+      event_field{
+        .key = event_field_key::state,
+        .value = event_field_value::from_text(
+          text(event_public_text::state_full))},
+    };
+    auto request = event_request::make(
+      event_request_context{
+        .kind = event_kind::device_state_changed,
+        .severity = event_severity::warning,
+        .monotonic = kwaque::runtime::monotonic_time{UINT64_C(
+          0x2122232425262728)},
+        .wall = kwaque::runtime::wall_time{7},
+        .workload = kwaque::resource::workload_class::maintenance,
+      },
+      fields);
+    BOOST_REQUIRE(request.has_value());
+    const auto sink_identity = identity();
+    const auto fixture_limits = limits(1, expected_bytes.size());
+    event_log source{sink_identity, fixture_limits};
+    auto sequence = event_sequence_test_access::make(sink_identity);
+    BOOST_REQUIRE(source.append(stamp(*sequence, *request)).has_value());
+    const auto encoded = source.encode();
+    BOOST_REQUIRE(encoded.has_value());
+    BOOST_REQUIRE_EQUAL(encoded->size(), expected_bytes.size());
+    std::array<std::uint8_t, expected_bytes.size()> actual_bytes{};
+    BOOST_REQUIRE(encoded->copy_to(0, actual_bytes));
+    BOOST_CHECK(actual_bytes == expected_bytes);
+    const auto decoded = event_log::decode(
+      std::span<const std::uint8_t>{expected_bytes}, fixture_limits);
+    BOOST_REQUIRE(decoded.has_value());
+    BOOST_REQUIRE_EQUAL((*decoded)->entries().size(), 1U);
+    BOOST_CHECK((*decoded)->entries()[0] == source.entries()[0]);
+    co_return;
+}
+
 // A sequence writes a suppressed count only when it dropped something.
 SEASTAR_TEST_CASE(a_suppressed_count_decodes_only_when_it_is_not_zero) {
     constexpr std::uint64_t second = 1'000'000'000;

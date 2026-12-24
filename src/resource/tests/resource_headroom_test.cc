@@ -188,7 +188,7 @@ SEASTAR_TEST_CASE(
     co_return;
 #else
     const auto before = seastar::memory::stats();
-    const auto configuration = resource_config::from_production_memory(
+    const auto configuration = resource_config::from_total_memory(
       byte_count{static_cast<std::uint64_t>(before.total_memory())},
       memory_reservations{
         .reactor_headroom = resource_config::default_reactor_headroom(),

@@ -45,6 +45,7 @@ kwaque_cc_library(
     visibility = [
         "//src/broker:__pkg__",
         "//src/runtime/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
 )
@@ -87,7 +88,22 @@ kwaque_cc_library(
     name = "allocation_failures",
     testonly = True,
     hdrs = ["allocation_failures.h"],
-    visibility = ["//src/simulation/tests:__pkg__"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/simulation/tests:__pkg__",
+    ],
+    deps = ["@seastar"],
+)
+
+kwaque_cc_library(
+    name = "control_progress",
+    testonly = True,
+    hdrs = ["control_progress.h"],
+    visibility = [
+        "//src/compression/tests:__pkg__",
+        "//src/model/tests:__pkg__",
+        "//src/protocol/tests:__pkg__",
+    ],
     deps = ["@seastar"],
 )
 

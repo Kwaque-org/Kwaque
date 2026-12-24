@@ -1,31 +1,57 @@
 #include "src/runtime/production/stall_judge.h"
 
+#include <chrono>
 #include <csignal>
+#include <cstdint>
+#include <memory>
+#include <new>
 #include <system_error>
 #include <utility>
 
 namespace kwaque::runtime::production {
 
+namespace {
+// The clock every stamp is taken on: the shards' monotonic clock has its epoch.
+std::uint64_t now_nanoseconds() noexcept {
+    return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch())
+        .count());
+}
+} // namespace
+
 stall_judge::stall_judge(
-  const stall_stamps& stamps,
+  stall_stamps& stamps,
   stall_judge_config config,
-  ended_fn ended,
+  stalled_fn stalled,
   void* context) noexcept
   : stamps_(stamps)
   , config_(config)
-  , ended_(ended)
+  , stalled_(stalled)
   , context_(context) {}
 
 stall_judge::~stall_judge() { stop(); }
 
 result<void> stall_judge::start() {
     if (
-      ended_ == nullptr || config_.threshold.count() <= 0
+      stalled_ == nullptr || config_.threshold.count() <= 0
       || config_.period.count() <= 0)
         return failure(
           operation_error{errc::invalid_argument, operation_kind::file});
     if (thread_.joinable())
         return failure(operation_error{errc::closed, operation_kind::file});
+    try {
+        reading_ = std::make_unique<stall_reading>(
+          stamps_,
+          static_cast<std::uint64_t>(config_.threshold.count()),
+          static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(config_.period)
+              .count()),
+          now_nanoseconds());
+    } catch (const std::bad_alloc&) {
+        return failure(
+          operation_error{errc::resource_exhausted, operation_kind::file});
+    }
     {
         const std::scoped_lock lock{mutex_};
         stopping_ = false;
@@ -59,32 +85,19 @@ void stall_judge::stop() noexcept {
         stopping_ = true;
     }
     wake_.notify_all();
-    if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id())
-        thread_.join();
-}
-
-std::optional<stalled_operation> stall_judge::ended() const {
-    const std::scoped_lock lock{mutex_};
-    return found_;
+    if (thread_.joinable()) thread_.join();
 }
 
 void stall_judge::run() noexcept {
-    const auto threshold = static_cast<std::uint64_t>(
-      config_.threshold.count());
     std::unique_lock lock{mutex_};
     while (!stopping_) {
         wake_.wait_for(lock, config_.period, [this] { return stopping_; });
         if (stopping_) return;
-        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::steady_clock::now().time_since_epoch())
-                           .count();
-        const auto found = stamps_.oldest_past(
-          static_cast<std::uint64_t>(now), threshold);
+        const auto found = reading_->read(now_nanoseconds());
         if (!found) continue;
-        found_ = found;
         lock.unlock();
-        ended_(context_, *found);
-        return;
+        stalled_(context_, *found);
+        lock.lock();
     }
 }
 

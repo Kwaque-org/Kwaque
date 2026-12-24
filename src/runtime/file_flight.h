@@ -19,16 +19,33 @@
 
 namespace kwaque::runtime {
 
+// Whether `path` is `root` or under it, both absolute and normal.
+[[nodiscard]] constexpr bool
+path_covers(std::string_view root, std::string_view path) noexcept {
+    return root == "/"
+           || (path.starts_with(root)
+               && (path.size() == root.size() || path[root.size()] == '/'));
+}
+
 // What a stamp holds while no file operation is in flight.
 inline constexpr std::uint64_t no_file_operation_in_flight
   = std::numeric_limits<std::uint64_t>::max();
 
-// `stamp`, when given, is written with the start of the oldest operation in
-// flight each time that operation changes; another thread may read it. It
-// outlives the file system.
+// What another thread reads of one shard's operations on one device. Only that
+// shard writes it, so each is a load and a store of its own.
+struct file_flight_stamp final {
+    // When the oldest operation in flight started.
+    std::atomic<std::uint64_t> start{no_file_operation_in_flight};
+    // Counts the native writes and syncs the device completed: while it moves,
+    // the device makes progress.
+    std::atomic<std::uint64_t> progress{0};
+};
+
+// `stamp`, when given, is written each time what it says changes. It outlives
+// the file system.
 struct file_flight_watch final {
     monotonic_time (*now)() noexcept {nullptr};
-    std::atomic<std::uint64_t>* stamp{nullptr};
+    file_flight_stamp* stamp{nullptr};
 };
 
 // The file operations in flight on one device of one shard, in the order
@@ -67,6 +84,9 @@ public:
             (later_ ? later_->earlier_ : flight_->newest_) = earlier_;
             if (first) flight_->publish();
         }
+        void progressed() noexcept {
+            if (flight_ != nullptr) flight_->progressed();
+        }
 
     private:
         friend class file_flight;
@@ -84,23 +104,24 @@ public:
     file_flight& operator=(const file_flight&) = delete;
     ~file_flight() {
         if (watch_.stamp != nullptr)
-            watch_.stamp->store(
+            watch_.stamp->start.store(
               no_file_operation_in_flight, std::memory_order_relaxed);
     }
 
-    [[nodiscard]] std::optional<monotonic_time> oldest() const noexcept {
-        return oldest_ != nullptr
-                 ? std::optional{monotonic_time{oldest_->start_}}
-                 : std::nullopt;
-    }
-
 private:
-    // One store, and only when the oldest operation changed.
+    // One store, and only when the oldest operation changed; released, so a
+    // reader that sees it sees the progress counted before it.
     void publish() noexcept {
         if (watch_.stamp == nullptr) return;
-        watch_.stamp->store(
+        watch_.stamp->start.store(
           oldest_ != nullptr ? oldest_->start_ : no_file_operation_in_flight,
-          std::memory_order_relaxed);
+          std::memory_order_release);
+    }
+    void progressed() noexcept {
+        if (watch_.stamp == nullptr) return;
+        auto& count = watch_.stamp->progress;
+        count.store(
+          count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     }
 
     file_flight_watch watch_;
@@ -112,6 +133,10 @@ private:
 // admitted operation cannot outlive the order it is in.
 using file_flight_ptr = seastar::lw_shared_ptr<file_flight>;
 
+// One file operation, counted; in its device's flight only when it is a
+// write-side one (a write, a flush or sync, an allocation, a truncation, an
+// open that creates or truncates, a rename, a removal, a directory sync).
+// Reads, stats, listings, space samples and closes carry no flight.
 class file_operation final {
 public:
     file_operation(
@@ -124,6 +149,10 @@ public:
     void add_completed_bytes(std::uint64_t bytes) noexcept {
         metric_.add_completed_bytes(bytes);
     }
+    // The device completed a native write or sync of this operation. Nothing
+    // else is progress: a file system refuses, fails, and changes names and
+    // sizes in memory while its device is stuck.
+    void progressed() noexcept { flight_.progressed(); }
 
 private:
     operation_statistics::reservation metric_;
@@ -145,7 +174,8 @@ public:
               operation_error{errc::invalid_argument, operation_kind::file});
         for (std::size_t i = 0; i != count_; ++i)
             if (
-              covers(devices_[i].root, root) || covers(root, devices_[i].root))
+              path_covers(devices_[i].root, root)
+              || path_covers(root, devices_[i].root))
                 return failure(
                   operation_error{errc::already_exists, operation_kind::file});
         if (count_ == maximum_devices)
@@ -162,21 +192,11 @@ public:
     [[nodiscard]] const file_flight_ptr&
     under(std::string_view path) const noexcept {
         for (std::size_t i = 0; i != count_; ++i)
-            if (covers(devices_[i].root, path)) return devices_[i].flight;
+            if (path_covers(devices_[i].root, path)) return devices_[i].flight;
         return none_;
-    }
-    [[nodiscard]] std::optional<monotonic_time>
-    oldest(std::string_view root) const noexcept {
-        const auto& flight = under(root);
-        return flight ? flight->oldest() : std::nullopt;
     }
 
 private:
-    [[nodiscard]] static bool
-    covers(std::string_view root, std::string_view path) noexcept {
-        return path.starts_with(root)
-               && (path.size() == root.size() || path[root.size()] == '/');
-    }
     struct device final {
         std::string root;
         file_flight_ptr flight;
