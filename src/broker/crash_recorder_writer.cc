@@ -1,15 +1,19 @@
 #include "src/broker/crash_recorder_writer.h"
 
-#include <seastar/util/backtrace.hh>
+#include "src/base/fixed_text.h"
+#include "src/codec/crc32c.h"
 
-#include <crc32c/crc32c.h>
+#include <seastar/util/backtrace.hh>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <ctime>
+#include <span>
 #include <stdexcept>
 #include <unistd.h>
+#include <utility>
 
 namespace kwaque::broker::detail {
 namespace {
@@ -45,35 +49,14 @@ std::uint64_t load_number(const char* input, std::size_t width) noexcept {
     return result;
 }
 
+// "0x" and the address's digits, without leading zeros.
 template<std::size_t Capacity>
-class prepared_text final {
-public:
-    void append(std::string_view text) noexcept {
-        const auto length = std::min(Capacity - size_, text.size());
-        std::copy_n(text.data(), length, bytes_.data() + size_);
-        size_ += length;
-    }
-
-    void append_hex(std::uintptr_t value) noexcept {
-        constexpr std::string_view digits = "0123456789abcdef";
-        std::array<char, sizeof(value) * 2> text{};
-        auto cursor = text.size();
-        do {
-            text[--cursor] = digits[value & 0xfU];
-            value >>= 4U;
-        } while (value != 0);
-        append("0x");
-        append({text.data() + cursor, text.size() - cursor});
-    }
-
-    [[nodiscard]] std::string_view view() const noexcept {
-        return {bytes_.data(), size_};
-    }
-
-private:
-    std::array<char, Capacity> bytes_{};
-    std::size_t size_{0};
-};
+void append_address(
+  fixed_text<Capacity>& text, std::uintptr_t address) noexcept {
+    const auto digits = (std::bit_width(address) + 3) / 4;
+    text.append("0x");
+    text.append_hex(address, static_cast<std::size_t>(std::max(digits, 1)));
+}
 
 std::string_view message_for(crash_kind kind) noexcept {
     switch (kind) {
@@ -92,10 +75,10 @@ std::string_view message_for(crash_kind kind) noexcept {
 } // namespace
 
 struct prepared_crash_writer::storage final {
-    prepared_text<crash_field_capacity> message;
-    prepared_text<crash_field_capacity> stack;
-    prepared_text<crash_version_capacity> version;
-    prepared_text<crash_architecture_capacity> architecture;
+    fixed_text<crash_field_capacity> message;
+    fixed_text<crash_field_capacity> stack;
+    fixed_text<crash_version_capacity> version;
+    fixed_text<crash_architecture_capacity> architecture;
     std::array<char, crash_serialization_capacity> serialized{};
     std::size_t serialized_size{0};
 };
@@ -116,8 +99,12 @@ void prepared_crash_writer::initialize(
     auto prepared = std::make_unique<storage>();
     prepared->version.append(version);
     prepared->architecture.append(crash_architecture());
-    // Resolve the checksum implementation before publishing to fatal handlers.
-    static_cast<void>(crc32c::Crc32c("prepare", 7));
+    // The checksum's engine is made at its first use past the length it
+    // computes inline, with an allocation under a guarded static: neither is
+    // safe in a fatal handler. Checksum as much as a report can hold, as
+    // record() will, so the engine exists before any handler can run; once
+    // made it takes no lock and allocates nothing.
+    static_cast<void>(codec::crc32c::of(prepared->serialized));
     seastar::backtrace([](const seastar::frame&) noexcept {});
     storage_ = std::move(prepared);
     descriptor_ = descriptor;
@@ -162,7 +149,7 @@ bool prepared_crash_writer::record(
                 prepared.stack.append(basename.substr(0, 128));
                 prepared.stack.append("+");
             }
-            prepared.stack.append_hex(frame.addr);
+            append_address(prepared.stack, frame.addr);
         });
     }
     timespec now{};
@@ -192,7 +179,7 @@ bool prepared_crash_writer::record(
         std::copy(field.begin(), field.end(), output + offset);
         offset += field.size();
     }
-    store_number(output + offset, crc32c::Crc32c(output, offset), 4);
+    store_number(output + offset, codec::crc32c::of({output, offset}), 4);
     prepared.serialized_size = offset + 4U;
     const bool success = write_record();
     state_.store(state::written);
@@ -275,7 +262,7 @@ bool crash_report_timestamp(
     const auto protected_size = record.size() - 4U;
     if (
       load_number(record.data() + protected_size, 4)
-      != crc32c::Crc32c(record.data(), protected_size)) {
+      != codec::crc32c::of(record.first(protected_size))) {
         return false;
     }
     timestamp = static_cast<std::int64_t>(time);

@@ -2,6 +2,7 @@
 
 #include "src/admin/admin_limits.h"
 #include "src/base/build_info.h"
+#include "src/broker/identity_text.h"
 
 #include <seastar/core/memory.hh>
 #include <seastar/net/inet_address.hh>
@@ -18,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace kwaque::broker::detail {
 
@@ -130,6 +132,61 @@ void validate_broker_profile(const config::bootstrap_config& configuration) {
 #endif
 }
 
+namespace {
+
+// Each operator command and the options only it takes.
+struct operator_mode_options final {
+    std::string_view mode;
+    std::array<std::string_view, 2> only;
+};
+inline constexpr std::array operator_modes{
+  operator_mode_options{"initialize-store", {"cluster-id", "add-device"}}};
+
+// At most one command, and each command's options only with it.
+void validate_operator_modes(const bpo::variables_map& options) {
+    std::string_view selected;
+    for (const auto& mode : operator_modes) {
+        if (!given(options, mode.mode)) {
+            continue;
+        }
+        if (!selected.empty()) {
+            throw bpo::error(
+              "--" + std::string{selected} + " and --" + std::string{mode.mode}
+              + " cannot be used together");
+        }
+        selected = mode.mode;
+    }
+    for (const auto& mode : operator_modes) {
+        for (const auto option : mode.only) {
+            if (
+              !option.empty() && given(options, option)
+              && selected != mode.mode) {
+                throw bpo::error(
+                  "--" + std::string{option} + " requires --"
+                  + std::string{mode.mode});
+            }
+        }
+    }
+    if (
+      given(options, "cluster-id")
+      && !parse_cluster_id(options["cluster-id"].as<std::string>())) {
+        throw bpo::error(
+          "--cluster-id is not a UUID: "
+          + options["cluster-id"].as<std::string>());
+    }
+}
+
+} // namespace
+
+bool given(const bpo::variables_map& options, std::string_view name) {
+    const std::string key{name};
+    if (!options.contains(key) || options[key].defaulted()) {
+        return false;
+    }
+    const auto* flag = boost::any_cast<bool>(&options[key].value());
+    return flag == nullptr || *flag;
+}
+
 void validate_runtime_configuration(bpo::variables_map& options) {
     if (
       options.contains("help") || options.contains("help-seastar")
@@ -142,6 +199,7 @@ void validate_runtime_configuration(bpo::variables_map& options) {
           "abort-on-seastar-bad-alloc requires the native Seastar allocator");
     }
 #endif
+    validate_operator_modes(options);
     reject_enabled_bool(options, "unsafe-bypass-fsync");
     reject_enabled_bool(options, "kernel-page-cache");
     if (options.contains("relaxed-dma")) {
@@ -172,7 +230,8 @@ std::string render_startup_policy(
   const configuration_identity& identity,
   const resource::resource_config& resources,
   unsigned actual_shards,
-  std::string_view actual_backend) {
+  std::string_view actual_backend,
+  std::span<const config::config_value> storage) {
     const auto& smp = runtime.smp_opts;
     const auto& reactor = runtime.reactor_opts;
 #if defined(SEASTAR_DEFAULT_ALLOCATOR)
@@ -230,9 +289,6 @@ std::string render_startup_policy(
       resources.reactor_headroom().value());
     const std::string admin_memory = std::to_string(
       resources.admin_memory_reservation().value());
-    const std::string production_floor = std::to_string(
-      resource::resource_config::production_baseline_memory().value()
-      + resources.admin_memory_reservation().value());
     const std::string idle_poll_time = std::to_string(
       reactor.idle_poll_time_us.get_value());
     const std::string task_quota = std::to_string(
@@ -320,8 +376,6 @@ std::string render_startup_policy(
       config_value{"reactor_headroom_bytes", headroom, safe},
       config_value{"admin_memory_reservation_bytes", admin_memory, safe},
       config_value{
-        "production_suitability_floor_bytes", production_floor, safe},
-      config_value{
         "native_reclaim_observation",
         allocator == "system" ? "unsupported" : "unobserved",
         safe},
@@ -397,7 +451,9 @@ std::string render_startup_policy(
       config_value{"admin_authentication", "false", safe},
       config_value{"admin_tls", "false", safe},
     };
-    return config::render_config(values);
+    std::vector<config_value> rendered{values.begin(), values.end()};
+    rendered.insert(rendered.end(), storage.begin(), storage.end());
+    return config::render_config(rendered);
 }
 
 } // namespace kwaque::broker::detail

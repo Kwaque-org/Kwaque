@@ -1,6 +1,7 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/broker/device_lock_test_support.h"
 #include "src/broker/storage_directories.h"
 #include "src/resource/resource_config.h"
 #include "src/resource/resource_manager.h"
@@ -13,6 +14,7 @@
 #include "src/runtime/testing/reactor_tasks.h"
 #include "src/runtime/testing/test_directory.h"
 #include "src/storage/local_store_config.h"
+#include "src/storage/tests/engine_budgets.h"
 #include "src/storage/tests/local_store_contract.h"
 #include "src/storage/workload_budget.h"
 
@@ -30,6 +32,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -130,75 +133,25 @@ std::array<storage::local_directory_identity, N> identities_of(
 // Each in bytes, at most its lease.
 struct native_budgets final {
     storage::workload_budget_limits appends{
-      .tasks = 128, .bytes = byte_count{48_MiB}, .handles = 32};
+      .tasks = 128, .bytes = byte_count{48_MiB}, .handles = 48};
     storage::workload_budget_limits reserve{
       .tasks = 64, .bytes = byte_count{8_MiB}, .handles = 16};
 };
 
-// A budget left charged is the body's failure.
-template<std::size_t N, typename Specify, typename Func>
-seastar::future<> with_native_devices(
-  std::array<std::filesystem::path, N> roots,
-  Specify specify,
-  Func function,
-  native_budgets limits = {}) {
-    using storage::testing::store_contract::require;
-    using storage::testing::store_contract::take;
-    auto config = resource::resource_config::from_total_memory(
-                    byte_count{seastar::memory::stats().total_memory()})
-                    .value();
+// One shard's resource owners, sized from the reactor's memory, and their
+// manager, from which `function(manager)` cuts its budgets.
+template<typename Func>
+seastar::future<> with_native_resources(Func function) {
+    const auto config = resource::resource_config::from_total_memory(
+                          byte_count{seastar::memory::stats().total_memory()})
+                          .value();
     resource::resource_registry registry;
     co_await registry.start(config);
     resource::resource_manager manager{registry.handles()};
     std::exception_ptr first;
     try {
         co_await manager.start();
-        // An optimized build does not keep an array filled across waits: it
-        // lies on the stack the wait gives up.
-        std::vector<storage::local_directory_identity> directories;
-        directories.reserve(N);
-        for (const auto& root : roots)
-            directories.push_back(co_await detail::made(root));
-        const std::array<storage::local_device_spec, N> devices = specify(
-          detail::paths_of(roots, std::make_index_sequence<N>{}),
-          detail::identities_of<N>(directories, std::make_index_sequence<N>{}));
-        auto ownership = take(
-          co_await broker::storage_directories::acquire(devices));
-        runtime::production::file_system files;
-        auto appends = manager.acquire_workload(
-          resource::workload_class::foreground_protocol);
-        limits.appends.bytes = std::min(
-          limits.appends.bytes, appends.hard_budget());
-        storage::workload_budget budget{
-          std::move(appends), limits.appends, bytes::testing::charge};
-        auto lease = manager.acquire_workload(
-          resource::workload_class::metadata);
-        limits.reserve.bytes = std::min(
-          limits.reserve.bytes, lease.hard_budget());
-        storage::workload_budget reserve{
-          std::move(lease), limits.reserve, bytes::testing::charge};
-        runtime::testing::native_shard_timer owned;
-        auto& timer = owned.timer();
-        std::exception_ptr failure;
-        try {
-            co_await function(
-              files,
-              *ownership,
-              devices,
-              budget,
-              reserve,
-              draining_driver{},
-              timer);
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        take(co_await timer.stop());
-        if (failure) std::rethrow_exception(failure);
-        require(
-          budget.snapshot().tasks == 0 && budget.snapshot().bytes == 0
-            && budget.snapshot().handles == 0 && reserve.snapshot().tasks == 0
-            && reserve.snapshot().bytes == 0,
-          "a store left a budget charged");
+        co_await function(manager);
     } catch (...) {
         first = std::current_exception();
     }
@@ -206,29 +159,121 @@ seastar::future<> with_native_devices(
     co_await registry.stop();
     if (first) std::rethrow_exception(first);
 }
+// `function(timer)` beside a shard timer of its own, stopped after it.
+template<typename Func>
+seastar::future<> with_native_timer(Func function) {
+    runtime::testing::native_shard_timer owned;
+    auto& timer = owned.timer();
+    std::exception_ptr failure;
+    try {
+        co_await function(timer);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    storage::testing::store_contract::take(co_await timer.stop());
+    if (failure) std::rethrow_exception(failure);
+}
+// A store over the devices `specify` makes of `roots`, locked, and the
+// manager its body cuts budgets from. Whoever cuts one requires it released.
+template<std::size_t N, typename Specify, typename Func>
+seastar::future<> with_native_classes(
+  std::array<std::filesystem::path, N> roots, Specify specify, Func function) {
+    return with_native_resources(
+      [roots = std::move(roots),
+       specify = std::move(specify),
+       function = std::move(function)](
+        resource::resource_manager& manager) mutable -> seastar::future<> {
+          // An optimized build does not keep an array filled across waits: it
+          // lies on the stack the wait gives up.
+          std::vector<storage::local_directory_identity> directories;
+          directories.reserve(N);
+          for (const auto& root : roots)
+              directories.push_back(co_await detail::made(root));
+          const std::array<storage::local_device_spec, N> devices = specify(
+            detail::paths_of(roots, std::make_index_sequence<N>{}),
+            detail::identities_of<N>(
+              directories, std::make_index_sequence<N>{}));
+          auto ownership = co_await broker::testing::locked_devices(devices);
+          runtime::production::file_system files;
+          co_await with_native_timer([&](auto& timer) {
+              return function(
+                files, *ownership, devices, manager, draining_driver{}, timer);
+          });
+      });
+}
 
-// One device that holds everything, in `root`.
+// The same with one budget for each role an engine gives one.
+template<std::size_t N, typename Specify, typename Func>
+seastar::future<> with_native_engine_devices(
+  std::array<std::filesystem::path, N> roots,
+  Specify specify,
+  Func function,
+  storage::testing::engine_budget_limits limits = {}) {
+    return with_native_classes(
+      std::move(roots),
+      std::move(specify),
+      [function = std::move(function), limits](
+        auto& files,
+        auto& owner,
+        const auto& devices,
+        resource::resource_manager& manager,
+        auto drive,
+        auto& timer) mutable -> seastar::future<> {
+          const storage::testing::engine_budgets budgets{manager, limits};
+          co_await function(files, owner, devices, budgets, drive, timer);
+          budgets.require_released();
+      });
+}
+
+// The one device of `roots`, which holds everything.
+inline std::array<storage::local_device_spec, 1> one_device(
+  std::array<runtime::file_path, 1> roots,
+  const std::array<storage::local_directory_identity, 1>& directories) {
+    return {storage::testing::store_contract::specification(
+      std::move(roots[0]), directories[0], 68)};
+}
+// One device that holds everything, in `root`, with the appends' budget and the
+// reserve.
 template<typename Func>
 seastar::future<> with_native_store(
   std::filesystem::path root, Func function, native_budgets limits = {}) {
-    return with_native_devices(
+    return with_native_classes(
       std::array{std::move(root)},
-      [](
-        std::array<runtime::file_path, 1> roots,
-        const std::array<storage::local_directory_identity, 1>& directories) {
-          return std::array{storage::testing::store_contract::specification(
-            std::move(roots[0]), directories[0], 68)};
-      },
+      one_device,
+      [function = std::move(function), limits](
+        auto& files,
+        auto& owner,
+        const auto& devices,
+        resource::resource_manager& manager,
+        auto drive,
+        auto& timer) mutable -> seastar::future<> {
+          const auto budget = storage::testing::manager_cut(manager)(
+            resource::workload_class::foreground_protocol, limits.appends);
+          const auto reserve = storage::testing::manager_cut(manager)(
+            resource::workload_class::metadata, limits.reserve);
+          co_await function(
+            files, owner, devices[0], *budget, *reserve, drive, timer);
+          storage::testing::require_released("appends", *budget);
+          storage::testing::require_released("reserve", *reserve);
+      });
+}
+// The same for an engine.
+template<typename Func>
+seastar::future<> with_native_engine_store(
+  std::filesystem::path root,
+  Func function,
+  storage::testing::engine_budget_limits limits = {}) {
+    return with_native_engine_devices(
+      std::array{std::move(root)},
+      one_device,
       [function = std::move(function)](
         auto& files,
         auto& owner,
         const auto& devices,
-        auto& budget,
-        auto& reserve,
+        const storage::testing::engine_budgets& budgets,
         auto drive,
         auto& timer) mutable {
-          return function(
-            files, owner, devices[0], budget, reserve, drive, timer);
+          return function(files, owner, devices[0], budgets, drive, timer);
       },
       limits);
 }
@@ -241,70 +286,37 @@ struct passing_driver final {
     }
 };
 
-// One device holding its whole store and one appends budget; the budget
-// holds nothing once it returns.
+// One device of a directory of its own holding its whole store and one appends
+// budget; the budget holds nothing once it returns.
 template<typename Func>
 seastar::future<> with_append_store(
   Func function,
-  std::uint32_t handles = 32,
+  std::uint32_t handles = 48,
   std::uint32_t tasks = 128,
   byte_count bytes = byte_count{48_MiB}) {
-    using storage::testing::store_contract::require;
-    using storage::testing::store_contract::take;
-    auto config = resource::resource_config::from_total_memory(
-                    byte_count{seastar::memory::stats().total_memory()})
-                    .value();
-    resource::resource_registry registry;
-    co_await registry.start(config);
-    resource::resource_manager manager{registry.handles()};
-    std::exception_ptr first;
-    try {
-        co_await manager.start();
-        co_await seastar::tmp_dir::do_with(
-          runtime::testing::test_directory_template(),
-          seastar::coroutine::lambda(
-            [&manager, &function, handles, tasks, bytes](
-              seastar::tmp_dir& directory) -> seastar::future<> {
-                const auto root = directory.get_path() / "store";
-                co_await seastar::recursive_touch_directory(root.string());
-                const auto status = co_await seastar::file_stat(
-                  root.string(), seastar::follow_symlink::no);
-                const auto spec
-                  = storage::testing::store_contract::specification(
-                    take(runtime::file_path::make(root.string())),
-                    {status.device_id, status.inode_number},
-                    68);
-                const std::array specs{spec};
-                auto ownership = take(
-                  co_await broker::storage_directories::acquire(specs));
-                runtime::production::file_system files;
-                storage::workload_budget budget{
-                  manager.acquire_workload(
-                    resource::workload_class::foreground_protocol),
-                  {.tasks = tasks, .bytes = bytes, .handles = handles},
-                  bytes::testing::charge};
-                runtime::testing::native_shard_timer owned;
-                auto& timer = owned.timer();
-                std::exception_ptr failure;
-                try {
-                    co_await function(
-                      files, *ownership, spec, budget, passing_driver{}, timer);
-                } catch (...) {
-                    failure = std::current_exception();
-                }
-                take(co_await timer.stop());
-                if (failure) std::rethrow_exception(failure);
-                require(
-                  budget.snapshot().tasks == 0 && budget.snapshot().bytes == 0
-                    && budget.snapshot().handles == 0,
-                  "a store left a budget charged");
-            }));
-    } catch (...) {
-        first = std::current_exception();
-    }
-    co_await manager.stop();
-    co_await registry.stop();
-    if (first) std::rethrow_exception(first);
+    co_await seastar::tmp_dir::do_with(
+      runtime::testing::test_directory_template(),
+      seastar::coroutine::lambda(
+        [&function, handles, tasks, bytes](
+          seastar::tmp_dir& directory) -> seastar::future<> {
+            co_await with_native_classes(
+              std::array{directory.get_path() / "store"},
+              one_device,
+              [&function, handles, tasks, bytes](
+                auto& files,
+                auto& owner,
+                const auto& devices,
+                resource::resource_manager& manager,
+                auto,
+                auto& timer) -> seastar::future<> {
+                  const auto budget = storage::testing::manager_cut(manager)(
+                    resource::workload_class::foreground_protocol,
+                    {.tasks = tasks, .bytes = bytes, .handles = handles});
+                  co_await function(
+                    files, owner, devices[0], *budget, passing_driver{}, timer);
+                  storage::testing::require_released("appends", *budget);
+              });
+        }));
 }
 
 } // namespace kwaque::broker::testing

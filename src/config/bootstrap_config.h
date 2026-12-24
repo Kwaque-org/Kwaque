@@ -48,6 +48,8 @@ inline constexpr std::array<std::string_view, 4> bootstrap_storage_keys{
 inline constexpr std::array<std::string_view, 3> bootstrap_device_keys{
   "path", "role", "mount_marker"};
 inline constexpr std::size_t max_bootstrap_devices = 8;
+// The most consume streams range.maximum_consume_streams admits for a shard.
+inline constexpr std::uint64_t maximum_consume_streams_bound = 1'000'000;
 inline constexpr std::array<std::string_view, 9> bootstrap_metadata_keys{
   "ring_size",
   "journal_file_bytes",
@@ -155,7 +157,8 @@ struct range_config final {
     std::uint64_t placement_byte_cost_ps{500};
     std::uint64_t placement_batch_cost_ns{5'000};
     std::uint64_t placement_minimum_load{100};
-    // No value means derived at start from the readers' budget.
+    // At most this many a shard, and no more than the readers' budget serves;
+    // with no value, the most that budget serves.
     std::optional<std::uint64_t> maximum_consume_streams;
     std::uint64_t wheel_touches_per_task{256};
 

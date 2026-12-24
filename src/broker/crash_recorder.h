@@ -8,8 +8,12 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <string_view>
 
 namespace kwaque::broker {
+
+// Where the crash recorder keeps its reports in the data directory.
+inline constexpr std::string_view crash_report_directory_name{"crash_reports"};
 
 class crash_recorder final {
 public:

@@ -12,31 +12,41 @@ import sys
 from pathlib import Path
 
 from tests.smoke.broker_test_support import (
+    ADMIN_RESERVATION_BYTES,
     EXIT_CRASH_LOOP,
     EXIT_DATA_DIRECTORY_IN_USE,
-    EXIT_FAILURE,
     EXIT_NOT_CONFIGURED,
+    EXIT_STORE_DAMAGED,
+    EXIT_SUCCESS,
     EXIT_USAGE,
     REACTOR_BACKEND,
+    STOP_SECONDS,
     BrokerProcess,
     Endpoint,
     assert_one_error,
+    assert_released_pid_file,
+    crash_reports,
     http_get,
+    initialize_store,
     lease_loopback_endpoint,
     log_path,
+    reactor_headroom,
     run_broker,
+    store_digest,
     test_directory,
     version_fields,
     write_config,
 )
 
+# Each shard has the memory its storage budget plan needs.
 REACTOR_ARGUMENTS = (
     f"--reactor-backend={REACTOR_BACKEND}",
     "--max-networking-io-control-blocks=1000",
     "--smp=2",
-    "--memory=384M",
+    "--memory=1G",
     "--overprovisioned",
 )
+SHARD_MEMORY_BYTES = 512 * 1024 * 1024
 ADMIN_EXPOSURE_WARNING = "admin API is exposed without authentication or TLS"
 # A configuration that is valid up to its range group.
 RANGE_TEMPLATE = (
@@ -223,6 +233,17 @@ def verify_product_metrics(exposition: str, *, aggregated: bool) -> None:
             raise AssertionError(f"admin listener does not export {name!r}")
 
 
+def mount_data_directory(config: Path, data_directory: Path) -> None:
+    """The installation makes the mount marker, where the configuration asks for
+    it, on the mounted filesystem."""
+    if re.search(
+        r"(?m)^\s*storage_strict_data_init:\s*true\s*$",
+        config.read_text(encoding="utf-8"),
+    ):
+        data_directory.mkdir(parents=True, exist_ok=True)
+        (data_directory / ".kwaque_data_dir").touch()
+
+
 def start_broker(
     binary: Path,
     logs: Path,
@@ -236,6 +257,7 @@ def start_broker(
     endpoint = endpoint or lease_loopback_endpoint()
     config = logs / f"{name}.yaml"
     write_config(template, config, data_directory, endpoint)
+    mount_data_directory(config, data_directory)
     broker = BrokerProcess(
         binary,
         config,
@@ -245,7 +267,7 @@ def start_broker(
         environment=environment,
     )
     try:
-        output = broker.wait_for("startup stage=admin state=ready")
+        output = broker.wait_for("startup stage=ready state=ready")
     except AssertionError:
         broker.kill_if_running()
         raise
@@ -425,6 +447,24 @@ def verify_configuration_rejections(
         )
 
 
+# The broker starts only with I/O queue mount point labels of at most this many
+# bytes (metric_io_queue_mountpoint_bytes in src/base/metric_schema.h).
+MOUNTPOINT_LABEL_BYTES = 128
+
+
+def inline_io_properties(label_bytes: int) -> str:
+    """Inline I/O properties naming one disk by the root directory, spelled in
+    `label_bytes` bytes, with rates no test reaches."""
+    mountpoint = "/" + "./" * ((label_bytes - 1) // 2) + "." * ((label_bytes - 1) % 2)
+    if len(mountpoint) != label_bytes:
+        raise AssertionError(f"a {label_bytes}-byte mount point is {mountpoint!r}")
+    return (
+        f'--io-properties=disks: [{{mountpoint: "{mountpoint}", '
+        "read_iops: 1000000, read_bandwidth: 10000000000, "
+        "write_iops: 1000000, write_bandwidth: 10000000000}]"
+    )
+
+
 def verify_runtime_rejections(
     binary: Path,
     directory: Path,
@@ -471,6 +511,24 @@ def verify_runtime_rejections(
             environment=environment,
             before_reactor=True,
         )
+    # An I/O queue's series carry its mount points: a label longer than the
+    # admin's snapshot prices refuses the start. The development template runs
+    # in every build.
+    assert_startup_rejected(
+        binary,
+        directory,
+        "--config",
+        str(directory / "runtime-policy-0.yaml"),
+        inline_io_properties(MOUNTPOINT_LABEL_BYTES + 1),
+        expected=(
+            f"of {MOUNTPOINT_LABEL_BYTES + 1} bytes, more than the "
+            f"{MOUNTPOINT_LABEL_BYTES} an I/O queue's metrics label holds",
+            "any shorter path on that file system, or a link to one, names the "
+            "same disk",
+        ),
+        environment=environment,
+        after_configuration=True,
+    )
 
 
 def verify_startup_policy(output: str, config: Path, profile: str) -> dict[str, str]:
@@ -509,6 +567,29 @@ def verify_startup_policy(output: str, config: Path, profile: str) -> dict[str, 
     for key in ("allocation_injection", "oom_abort_effective"):
         if fields.get(key) not in ("true", "false"):
             raise AssertionError(f"startup policy omitted {key}: {policies[0]}")
+    # Every value the storage engine's configuration takes from this one.
+    for key in (
+        "storage_wal_file_bytes",
+        "storage_wal_retained_files",
+        "storage_wal_alignment_bytes",
+        "storage_metadata_alignment_bytes",
+        "storage_unsealed_target_bytes",
+        "storage_consume_streams",
+        "storage_maximum_batch_bytes",
+        "storage_codec_policy",
+        "storage_stall_threshold_ms",
+        "storage_stall_period_ms",
+        "storage_placement_stall_ms",
+    ):
+        if key not in fields:
+            raise AssertionError(f"startup policy omitted {key}: {policies[0]}")
+    plans = [
+        line.partition("startup storage plan ")[2]
+        for line in output.splitlines()
+        if "startup storage plan " in line
+    ]
+    if len(plans) != 1 or not plans[0].startswith("shard_memory_bytes="):
+        raise AssertionError(f"expected one storage budget plan:\n{output}")
     expected_abort = "true" if allocator == "seastar" else "false"
     expected_capability = "native" if allocator == "seastar" else "unavailable"
     if (
@@ -534,7 +615,7 @@ def verify_memory_and_mount_policies(
 ) -> None:
     contents = template.read_text(encoding="utf-8")
     budget_pattern = r"(?m)^(\s*diagnostic_memory_per_shard_bytes:)\s*\d+\s*$"
-    diagnostic_bytes = 96 * 1024 * 1024
+    diagnostic_bytes = 448 * 1024 * 1024
     selected, count = re.subn(budget_pattern, rf"\g<1> {diagnostic_bytes}", contents)
     if count != 1:
         raise AssertionError("development template must contain one diagnostic budget")
@@ -575,7 +656,7 @@ def verify_memory_and_mount_policies(
     try:
         policy = verify_startup_policy(output, configuration, "development")
         expected_budget = (
-            diagnostic_bytes if allocator == "system" else 192 * 1024 * 1024
+            diagnostic_bytes if allocator == "system" else SHARD_MEMORY_BYTES
         )
         if int(policy["class_budget_input_bytes"]) != expected_budget:
             raise AssertionError(
@@ -586,10 +667,10 @@ def verify_memory_and_mount_policies(
         )
         if policy["class_budget_source"] != expected_source:
             raise AssertionError(f"incorrect workload budget source:\n{output}")
+        headroom = reactor_headroom(expected_budget, allocator == "system")
         for name, expected in (
-            ("admin_memory_reservation_bytes", 4 * 1024 * 1024),
-            ("reactor_headroom_bytes", 16 * 1024 * 1024),
-            ("production_suitability_floor_bytes", 132 * 1024 * 1024),
+            ("admin_memory_reservation_bytes", ADMIN_RESERVATION_BYTES),
+            ("reactor_headroom_bytes", headroom),
         ):
             if int(policy[name]) != expected:
                 raise AssertionError(f"startup reservation {name} changed:\n{output}")
@@ -597,7 +678,7 @@ def verify_memory_and_mount_policies(
         samples = metric_samples(
             exposition, "kwaque_resource_manager_memory_configured_bytes"
         )
-        expected_total = 2 * (expected_budget - 20 * 1024 * 1024)
+        expected_total = 2 * (expected_budget - headroom - ADMIN_RESERVATION_BYTES)
         actual_total = sum(float(sample.rsplit(maxsplit=1)[1]) for sample in samples)
         if (status, content_type, len(samples), actual_total) != (
             200,
@@ -635,8 +716,9 @@ def verify_memory_and_mount_policies(
         environment=environment,
         after_configuration=True,
         after_memory_observation=True,
-        # A missing mount is an environment failure, not a configuration error.
-        status=EXIT_FAILURE,
+        # The unit requires its mount, so a missing marker is the wrong file
+        # system or a skipped installation step, which no restart fixes.
+        status=EXIT_NOT_CONFIGURED,
     )
     if missing_data.exists():
         raise AssertionError(
@@ -661,13 +743,10 @@ def verify_memory_and_mount_policies(
         if policy["storage_strict_data_init"] != "true":
             raise AssertionError(f"strict initialization was not recorded:\n{output}")
         broker.stop(signal.SIGTERM)
-        if (
-            marker.read_bytes() != marker_contents
-            or (marked_data / "kwaque.pid").exists()
-        ):
-            raise AssertionError(
-                "broker shutdown changed the mount marker or retained its PID file"
-            )
+        if marker.read_bytes() != marker_contents:
+            raise AssertionError("broker shutdown changed the mount marker")
+        # The store was opened: its lock file stays for the next start.
+        assert_released_pid_file(marked_data / "kwaque.pid", broker.process.pid)
     finally:
         broker.kill_if_running()
 
@@ -694,7 +773,13 @@ def verify_explicit_io_sources(
     io_properties = directory / "io-properties.yaml"
     io_properties.write_text("disks: []\n", encoding="utf-8")
     for name, template, profile, arguments in (
-        ("inline-io", templates[0], "development", ("--io-properties=disks: []",)),
+        # The longest mount point label the broker starts with.
+        (
+            "inline-io",
+            templates[0],
+            "development",
+            (inline_io_properties(MOUNTPOINT_LABEL_BYTES),),
+        ),
         (
             "file-io",
             templates[1],
@@ -722,10 +807,17 @@ def verify_explicit_io_sources(
             broker.kill_if_running()
 
 
-def verify_crash_loop_refusal(
-    binary: Path, logs: Path, template: Path, environment: dict[str, str]
-) -> None:
-    """An unclean exit past crash_loop_limit refuses the next start with 11."""
+def crash_loop_count(data_directory: Path) -> int | None:
+    """The starts the crash-loop tracker counts; none where there is none. A
+    clean stop, or a start that is not counted, leaves it at zero."""
+    tracker = data_directory / ".kwaque-crash-loop"
+    if not tracker.is_file():
+        return None
+    return int(tracker.read_text(encoding="utf-8").splitlines()[1])
+
+
+def one_crash_template(logs: Path, template: Path) -> Path:
+    """The production template with a limit that one counted start reaches."""
     contents, count = re.subn(
         r"(?m)^(\s*crash_loop_limit:)\s*\d+\s*$",
         r"\g<1> 0",
@@ -735,9 +827,21 @@ def verify_crash_loop_refusal(
         raise AssertionError("production template must set crash_loop_limit")
     limited = logs / "crash-loop-template.yaml"
     limited.write_text(contents, encoding="utf-8")
+    return limited
+
+
+def verify_crash_loop_refusal(
+    binary: Path, logs: Path, template: Path, environment: dict[str, str]
+) -> None:
+    """An unclean exit past crash_loop_limit refuses the next start with 11."""
     data_directory = logs / "crash-loop-data"
     broker, config, _, _ = start_broker(
-        binary, logs, "crash-loop", limited, data_directory, environment=environment
+        binary,
+        logs,
+        "crash-loop",
+        one_crash_template(logs, template),
+        data_directory,
+        environment=environment,
     )
     # A killed broker never records a clean shutdown, so its start stays counted.
     broker.kill_if_running()
@@ -759,6 +863,65 @@ def verify_crash_loop_refusal(
         raise AssertionError(f"refused start passed crash tracking:\n{refused.stdout}")
     if tracker.read_bytes() != recorded:
         raise AssertionError("a refused start changed the crash-loop tracker")
+
+
+def verify_refusals_are_not_crashes(
+    binary: Path, logs: Path, template: Path, environment: dict[str, str]
+) -> None:
+    """What an operator must change, met by a command or by a start, is told at
+    every try: none is counted, and the next start that may run does."""
+    data_directory = logs / "refused-data"
+    limited = one_crash_template(logs, template)
+    config = logs / "refused.yaml"
+    write_config(limited, config, data_directory, lease_loopback_endpoint())
+    mount_data_directory(config, data_directory)
+    initialize_store(
+        binary, config, reactor_arguments=REACTOR_ARGUMENTS, environment=environment
+    )
+
+    def refused(expected: str, *arguments: str) -> None:
+        result = run_broker(
+            binary,
+            config,
+            *arguments,
+            environment=environment,
+            timeout=15.0 + STOP_SECONDS,
+        )
+        if (
+            result.returncode != EXIT_NOT_CONFIGURED
+            or expected not in result.stdout
+            or crash_loop_count(data_directory)
+            or crash_reports(data_directory)
+        ):
+            raise AssertionError(
+                f"a run refused for {expected!r} exited {result.returncode}, or was "
+                f"counted or reported as a crash:\n{result.stdout}"
+            )
+
+    other_shards = tuple(
+        "--smp=1" if argument.startswith("--smp=") else argument
+        for argument in REACTOR_ARGUMENTS
+    )
+    for _ in range(2):
+        refused(
+            "22222222-2222-4222-8222-222222222222",
+            "--initialize-store",
+            "--cluster-id",
+            "22222222-2222-4222-8222-222222222222",
+            *REACTOR_ARGUMENTS,
+        )
+        refused("start with --smp 2", *other_shards)
+    broker, _, _, _ = start_broker(
+        binary, logs, "refused", limited, data_directory, environment=environment
+    )
+    try:
+        if crash_loop_count(data_directory) != 1:
+            raise AssertionError("a running broker is not counted")
+        broker.stop(signal.SIGTERM)
+        if crash_loop_count(data_directory) != 0:
+            raise AssertionError("a clean stop left its start counted")
+    finally:
+        broker.kill_if_running()
 
 
 def wildcard_endpoint() -> Endpoint:
@@ -849,6 +1012,253 @@ def verify_logger_options(
             )
 
 
+def verify_operator_modes(
+    binary: Path, logs: Path, template: Path, environment: dict[str, str]
+) -> None:
+    """--initialize-store makes the only store a start opens."""
+    for arguments, expected in (
+        (
+            ("--cluster-id", "11111111-1111-4111-8111-111111111111"),
+            "--cluster-id requires --initialize-store",
+        ),
+        (("--add-device", "/dev/null"), "--add-device requires --initialize-store"),
+    ):
+        refused = run_broker(
+            binary,
+            None,
+            *arguments,
+            *REACTOR_ARGUMENTS,
+            cwd=logs,
+            environment=environment,
+            timeout=15.0,
+        )
+        if refused.returncode != EXIT_USAGE or expected not in refused.stdout:
+            raise AssertionError(
+                f"{arguments} without its mode exited {refused.returncode}, "
+                f"expected {EXIT_USAGE} naming {expected!r}:\n{refused.stdout}"
+            )
+
+    data_directory = logs / "modes-data"
+    config = logs / "modes.yaml"
+    write_config(template, config, data_directory, lease_loopback_endpoint())
+    # A start makes no store, and no directory for one.
+    refused = run_broker(
+        binary,
+        config,
+        *REACTOR_ARGUMENTS,
+        environment=environment,
+        timeout=15.0 + STOP_SECONDS,
+    )
+    if (
+        refused.returncode != EXIT_NOT_CONFIGURED
+        or "--initialize-store" not in refused.stdout
+        or data_directory.exists()
+    ):
+        raise AssertionError(
+            f"a start on no store exited {refused.returncode} or made the "
+            f"directory:\n{refused.stdout}"
+        )
+
+    initialized = run_broker(
+        binary,
+        config,
+        "--initialize-store",
+        *REACTOR_ARGUMENTS,
+        environment=environment,
+        timeout=15.0 + STOP_SECONDS,
+    )
+    lines = initialized.stdout.splitlines()
+    if initialized.returncode != EXIT_SUCCESS or not all(
+        any(line.startswith(prefix) for line in lines)
+        for prefix in (
+            "store initialized",
+            "cluster ",
+            "broker ",
+            "device ",
+            "shards 2",
+        )
+    ):
+        raise AssertionError(
+            f"--initialize-store exited {initialized.returncode}:\n{initialized.stdout}"
+        )
+    digest = store_digest(data_directory)
+    if not digest:
+        raise AssertionError("--initialize-store wrote no store")
+
+    # A complete matching store is left as it is.
+    again = run_broker(
+        binary,
+        config,
+        "--initialize-store",
+        *REACTOR_ARGUMENTS,
+        environment=environment,
+        timeout=15.0 + STOP_SECONDS,
+    )
+    if (
+        again.returncode != EXIT_SUCCESS
+        or "store already initialized" not in again.stdout
+        or store_digest(data_directory) != digest
+    ):
+        raise AssertionError(
+            f"a second --initialize-store exited {again.returncode} or wrote:\n"
+            f"{again.stdout}"
+        )
+
+    failed = run_broker(
+        binary,
+        config,
+        "--initialize-store",
+        "--cluster-id",
+        "22222222-2222-4222-8222-222222222222",
+        *REACTOR_ARGUMENTS,
+        environment=environment,
+        timeout=15.0 + STOP_SECONDS,
+    )
+    if failed.returncode != EXIT_NOT_CONFIGURED:
+        raise AssertionError(
+            f"a contradicted --cluster-id exited {failed.returncode}:\n{failed.stdout}"
+        )
+    if (data_directory / "crash_reports").exists():
+        raise AssertionError("a command prepared a crash report")
+    if store_digest(data_directory) != digest:
+        raise AssertionError("a refused command wrote the store")
+
+    # Another shard count is named with the --smp value the store needs.
+    other_shards = tuple(
+        "--smp=1" if argument.startswith("--smp=") else argument
+        for argument in REACTOR_ARGUMENTS
+    )
+    refused = run_broker(
+        binary,
+        config,
+        *other_shards,
+        environment=environment,
+        timeout=15.0 + STOP_SECONDS,
+    )
+    if (
+        refused.returncode != EXIT_NOT_CONFIGURED
+        or "made with 2 shards and this process runs 1: start with --smp 2"
+        not in refused.stdout
+        or store_digest(data_directory) != digest
+    ):
+        raise AssertionError(
+            f"another shard count exited {refused.returncode}:\n{refused.stdout}"
+        )
+
+    # Only a pristine data device is added.
+    refused = run_broker(
+        binary,
+        config,
+        "--initialize-store",
+        "--add-device",
+        str(data_directory),
+        *REACTOR_ARGUMENTS,
+        environment=environment,
+        timeout=15.0 + STOP_SECONDS,
+    )
+    if (
+        refused.returncode != EXIT_NOT_CONFIGURED
+        or "is not a data device" not in refused.stdout
+    ):
+        raise AssertionError(
+            f"--add-device of the control device exited {refused.returncode}:\n"
+            f"{refused.stdout}"
+        )
+
+    # A command and a broker exclude each other.
+    broker = BrokerProcess(
+        binary,
+        config,
+        log_path(logs, "modes.log"),
+        REACTOR_ARGUMENTS,
+        environment=environment,
+        initialize=False,
+    )
+    try:
+        broker.wait_for("startup stage=store state=ready")
+        locked = run_broker(
+            binary,
+            config,
+            "--initialize-store",
+            *REACTOR_ARGUMENTS,
+            environment=environment,
+            timeout=15.0,
+        )
+        if locked.returncode != EXIT_DATA_DIRECTORY_IN_USE:
+            raise AssertionError(
+                f"--initialize-store beside a broker exited {locked.returncode}:\n"
+                f"{locked.stdout}"
+            )
+        broker.stop(signal.SIGTERM)
+    finally:
+        broker.kill_if_running()
+
+    # The data directory's own marker as the device's marker.
+    marked_directory = logs / "modes-marked-data"
+    marked_config = logs / "modes-marked.yaml"
+    write_config(template, marked_config, marked_directory, lease_loopback_endpoint())
+    contents = marked_config.read_text(encoding="utf-8")
+    contents, strict = re.subn(
+        r"(?m)^(\s*storage_strict_data_init:)\s*false\s*$", r"\1 true", contents
+    )
+    contents, marked = re.subn(
+        r"(?m)^(\s*)role: all\s*$",
+        r'\g<1>role: all\n\g<1>mount_marker: ".kwaque_data_dir"',
+        contents,
+    )
+    if strict != 1 or marked != 1:
+        raise AssertionError("the template must name strict init and one device")
+    marked_config.write_text(contents, encoding="utf-8")
+    marked_directory.mkdir()
+    (marked_directory / ".kwaque_data_dir").touch()
+    broker = BrokerProcess(
+        binary,
+        marked_config,
+        log_path(logs, "modes-marked.log"),
+        REACTOR_ARGUMENTS,
+        environment=environment,
+    )
+    try:
+        broker.wait_for("startup stage=store state=ready")
+        broker.stop(signal.SIGTERM)
+    finally:
+        broker.kill_if_running()
+
+    # An identity that does not decode is damage: the start writes the
+    # marker and every later command that writes the store refuses.
+    store = data_directory / "store.meta"
+    flipped = bytearray(store.read_bytes())
+    flipped[80] ^= 1
+    store.write_bytes(bytes(flipped))
+    damaged = run_broker(
+        binary,
+        config,
+        *REACTOR_ARGUMENTS,
+        environment=environment,
+        timeout=15.0 + STOP_SECONDS,
+    )
+    if (
+        damaged.returncode != EXIT_STORE_DAMAGED
+        or not (data_directory / ".kwaque-store-damaged").is_file()
+    ):
+        raise AssertionError(
+            f"a damaged identity exited {damaged.returncode}:\n{damaged.stdout}"
+        )
+    refused = run_broker(
+        binary,
+        config,
+        "--initialize-store",
+        *REACTOR_ARGUMENTS,
+        environment=environment,
+        timeout=15.0,
+    )
+    if refused.returncode != EXIT_STORE_DAMAGED:
+        raise AssertionError(
+            f"--initialize-store on a damaged store exited {refused.returncode}:\n"
+            f"{refused.stdout}"
+        )
+
+
 def main() -> None:
     binary = Path(sys.argv[1]).resolve()
     default_template = Path(sys.argv[2]).resolve()
@@ -901,7 +1311,14 @@ def main() -> None:
                     "startup stage=pid_file state=ready",
                     "startup stage=resource_registry state=ready",
                     "startup stage=runtime_environment state=ready",
+                    "startup stage=storage_plan state=ready",
                     "startup stage=admin state=ready",
+                    "startup stage=stall_judge state=ready",
+                    "startup stage=store state=ready",
+                    "engine_start shard=0 state=ready restarted=false",
+                    "unresolved=0 wal_files=",
+                    "startup stage=storage state=ready shards=2 devices=1",
+                    "startup stage=ready state=ready",
                 ),
             )
 
@@ -1005,7 +1422,7 @@ def main() -> None:
                 )
             alternate_template = logs / "alternate-development-template.yaml"
             alternate_template.write_text(
-                contents + "\n  diagnostic_memory_per_shard_bytes: 134217728\n",
+                contents + "\n  diagnostic_memory_per_shard_bytes: 536870912\n",
                 encoding="utf-8",
             )
             alternate_profile = "development"
@@ -1070,13 +1487,17 @@ def main() -> None:
             output = alternate.stop(signal.SIGTERM)
             if "shutdown complete" not in output:
                 raise AssertionError(f"alternate broker did not shut down:\n{output}")
-            if tracker.exists() or any(crash_directory.iterdir()):
+            if crash_loop_count(tracker.parent) or any(crash_directory.iterdir()):
                 raise AssertionError("clean shutdown retained crash bookkeeping")
         finally:
             alternate.kill_if_running()
 
         if alternate_profile == "production":
             verify_crash_loop_refusal(binary, logs, alternate_template, environment)
+            verify_refusals_are_not_crashes(
+                binary, logs, alternate_template, environment
+            )
+        verify_operator_modes(binary, logs, default_template, environment)
 
         verify_explicit_io_sources(
             binary,

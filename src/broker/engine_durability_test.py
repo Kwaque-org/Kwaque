@@ -10,18 +10,12 @@ import time
 import unittest
 from pathlib import Path
 
+from bazel.native_test_environment import resolve_runfile
+
 # The test macros export the reactor backend selected for this build.
 REACTOR_BACKEND = os.environ.get("KWAQUE_REACTOR_BACKEND", "epoll")
 HOLDS = "kwaque-durability-verdict holds"
 LOST = "kwaque-durability-verdict lost"
-
-
-def runfile(path: str) -> Path:
-    if root := os.environ.get("RUNFILES_DIR"):
-        candidate = Path(root) / "_main" / path
-        if candidate.exists():
-            return candidate
-    return Path(path).resolve()
 
 
 def marks_of(record: Path) -> int:
@@ -35,7 +29,7 @@ def marks_of(record: Path) -> int:
 class EngineDurabilityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.binary = runfile("src/broker/engine_durability_probe")
+        cls.binary = resolve_runfile("src/broker/engine_durability_probe")
 
     def setUp(self) -> None:
         # A store needs a file system that takes Direct I/O.

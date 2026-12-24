@@ -64,13 +64,28 @@ ALLOWED_PRODUCTION_INCLUDE_LINES = {
     "src/broker/application_start.cc": frozenset(
         {'#include "src/runtime/production/random.h"'}
     ),
+    "src/broker/application_store.cc": frozenset(
+        {'#include "src/runtime/production/random.h"'}
+    ),
     "src/broker/application_internal.h": frozenset(
-        {'#include "src/runtime/production/environment.h"'}
+        {
+            '#include "src/runtime/production/environment.h"',
+            '#include "src/runtime/production/stall_judge.h"',
+        }
+    ),
+    # A probe binary composes the judge's thread as the broker does.
+    "src/broker/fatal_action_probe.cc": frozenset(
+        {'#include "src/runtime/production/stall_judge.h"'}
     ),
 }
 ALLOWED_CONCRETE_LIBRARY_DEPENDENCIES = {
     ("src/broker/BUILD", "application_internal"): frozenset(
-        {"//src/runtime/production:environment", "//src/runtime/production:random"}
+        {
+            "//src/runtime/production:clocks",
+            "//src/runtime/production:environment",
+            "//src/runtime/production:random",
+            "//src/runtime/production:stall_judge",
+        }
     ),
 }
 DECLARATION_OWNER_HEADERS = frozenset({"src/runtime/environment.h"})

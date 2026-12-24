@@ -1,5 +1,6 @@
 #include "src/base/units.h"
-#include "src/broker/storage_directories.h"
+#include "src/broker/device_lock_test_support.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/observability/event_identity.h"
 #include "src/resource/resource_registry.h"
 #include "src/runtime/production/clocks.h"
@@ -67,13 +68,13 @@ with_wal(std::uint8_t device, Func function, std::uint32_t tasks = 32) {
                     {status.device_id, status.inode_number},
                     device);
                 const std::array specs{spec};
-                auto ownership = take(
-                  co_await broker::storage_directories::acquire(specs));
+                auto ownership = co_await broker::testing::locked_devices(
+                  specs);
                 runtime::production::file_system files;
                 storage::workload_budget budget{
                   manager.acquire_workload(resource::workload_class::metadata),
                   {.tasks = tasks, .bytes = byte_count{16_MiB}, .handles = 32},
-                  bytes::testing::charge};
+                  bytes::charge};
                 if constexpr (requires {
                                   function(
                                     files,
@@ -156,8 +157,7 @@ SEASTAR_TEST_CASE(wal_writer_native_allocator_rounded_staging) {
               if (request.value() > UINT64_MAX / 2)
                   return byte_count{UINT64_MAX};
               return std::max(
-                bytes::testing::charge(request),
-                byte_count{2 * request.value()});
+                bytes::charge(request), byte_count{2 * request.value()});
           };
           storage::workload_budget budget{
             manager.acquire_workload(resource::workload_class::metadata),
@@ -657,13 +657,13 @@ SEASTAR_TEST_CASE(wal_group_commit_native_lifecycle_environment_abort) {
                         {status.device_id, status.inode_number},
                         0x33);
                     const std::array specs{spec};
-                    auto ownership = take(
-                      co_await broker::storage_directories::acquire(specs));
+                    auto ownership = co_await broker::testing::locked_devices(
+                      specs);
                     storage::workload_budget budget{
                       env.resource_manager().acquire_workload(
                         resource::workload_class::metadata),
                       {.tasks = 32, .bytes = byte_count{16_MiB}, .handles = 32},
-                      bytes::testing::charge};
+                      bytes::charge};
                     auto& files = env.file_system();
                     auto& timer = env.timer();
                     auto& source = env.tasks().abort_source();

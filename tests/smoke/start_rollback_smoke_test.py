@@ -10,6 +10,7 @@ from pathlib import Path
 
 from tests.smoke.broker_test_support import (
     EXIT_FAILURE,
+    EXIT_NOT_CONFIGURED,
     REACTOR_ARGUMENTS,
     assert_one_error,
     lease_loopback_endpoint,
@@ -34,10 +35,10 @@ class StartRollbackSmokeTest(unittest.TestCase):
     def _run(self, config: Path) -> subprocess.CompletedProcess[str]:
         return run_broker(self.binary, config, *REACTOR_ARGUMENTS)
 
-    def _assert_failed_before_admin(
+    def _assert_refused_before_admin(
         self, result: subprocess.CompletedProcess[str], expected: str
     ) -> None:
-        self.assertEqual(result.returncode, EXIT_FAILURE, result.stdout)
+        self.assertEqual(result.returncode, EXIT_NOT_CONFIGURED, result.stdout)
         assert_one_error(result.stdout, expected)
         self.assertNotIn("startup stage=admin state=ready", result.stdout)
 
@@ -51,7 +52,9 @@ class StartRollbackSmokeTest(unittest.TestCase):
 
             result = self._run(config)
 
-            self._assert_failed_before_admin(result, "Not a directory")
+            # No restart turns a file into the configured directory.
+            self.assertEqual(result.returncode, EXIT_NOT_CONFIGURED, result.stdout)
+            assert_one_error(result.stdout, "data directory path is not a directory")
             self.assertNotIn("startup stage=data_directory", result.stdout)
 
     @unittest.skipIf(os.geteuid() == 0, "root bypasses directory permissions")
@@ -71,13 +74,44 @@ class StartRollbackSmokeTest(unittest.TestCase):
             finally:
                 data_directory.chmod(0o700)
 
-            self._assert_failed_before_admin(result, "data directory is not writable")
+            # Permission is the operator's to grant: no restart does.
+            self._assert_refused_before_admin(result, "data directory is not writable")
             self.assertEqual(list(data_directory.iterdir()), [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses file permissions")
+    def test_data_directory_pid_file_is_not_the_brokers(self) -> None:
+        """A PID file the broker may not open, as a run by another user leaves
+        one, or that is no file of its own."""
+        with test_directory() as directory:
+            root = Path(directory)
+            data_directory = root / "data"
+            data_directory.mkdir()
+            config = root / "kwaque.yaml"
+            write_config(
+                self.template, config, data_directory, lease_loopback_endpoint()
+            )
+            pid_file = data_directory / "kwaque.pid"
+            pid_file.touch()
+            pid_file.chmod(0)
+            self._assert_refused_before_admin(
+                self._run(config), f"open PID file {pid_file}"
+            )
+            pid_file.unlink()
+            pid_file.mkdir()
+            self._assert_refused_before_admin(
+                self._run(config), f"open PID file {pid_file}"
+            )
+            pid_file.rmdir()
+            os.mkfifo(pid_file)
+            self._assert_refused_before_admin(
+                self._run(config), f"PID file is not a regular file: {pid_file}"
+            )
 
     def test_unavailable_admin_port_releases_the_pid_file(self) -> None:
         with test_directory() as directory:
             root = Path(directory)
             data_directory = root / "data"
+            data_directory.mkdir()
             config = root / "kwaque.yaml"
             endpoint = lease_loopback_endpoint()
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:

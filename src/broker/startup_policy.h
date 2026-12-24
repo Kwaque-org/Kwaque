@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -40,17 +41,23 @@ void configure_allocation_failure_policy(
   seastar::app_template::seastar_options& options);
 void validate_broker_profile(const config::bootstrap_config& configuration);
 
+// Whether the command line gave the option `name`; a switch, whether it is on.
+[[nodiscard]] bool given(
+  const boost::program_options::variables_map& options, std::string_view name);
 void validate_runtime_configuration(
   boost::program_options::variables_map& options);
 
 [[nodiscard]] bool admin_is_loopback(std::string_view address);
 
+// `storage` is what the storage engine's configuration takes from the
+// loaded one, rendered after the rest.
 [[nodiscard]] std::string render_startup_policy(
   const seastar::app_template::seastar_options& runtime,
   const config::bootstrap_config& configuration,
   const configuration_identity& identity,
   const resource::resource_config& resources,
   unsigned actual_shards,
-  std::string_view actual_backend);
+  std::string_view actual_backend,
+  std::span<const config::config_value> storage);
 
 } // namespace kwaque::broker::detail

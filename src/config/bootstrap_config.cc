@@ -806,7 +806,7 @@ decode_range(const YAML::Node& settings) {
         *group,
         "maximum_consume_streams",
         field,
-        integer_bounds{.minimum = 1, .maximum = 1'000'000},
+        integer_bounds{.minimum = 1, .maximum = maximum_consume_streams_bound},
         range.maximum_consume_streams);
       !read) {
         return std::unexpected(read.error());

@@ -149,14 +149,13 @@ seastar::future<int> run(
     // The sampler keeps what it is given only until it has called it, so
     // what it is given starts the run and is no coroutine itself.
     const auto stalls = co_await seastar::internal::report_reactor_stalls([&] {
-        return broker::testing::with_native_store(
+        return broker::testing::with_native_engine_store(
           root,
           [&](
             auto& files,
             auto& owner,
             const auto& spec,
-            auto& budget,
-            auto& reserve,
+            auto& budgets,
             auto drive,
             auto& timer) -> seastar::future<> {
               histories::history_hooks hooks;
@@ -181,8 +180,7 @@ seastar::future<int> run(
                 files,
                 owner,
                 spec,
-                budget,
-                reserve,
+                budgets,
                 drive,
                 timer,
                 broker::testing::one_turn{},
@@ -256,14 +254,13 @@ seastar::future<int> check(
         throw std::runtime_error("answers are asked for before they are heard");
     const auto told = read_record(record, answered, asked);
     histories::history_report report;
-    co_await broker::testing::with_native_store(
+    co_await broker::testing::with_native_engine_store(
       root,
       [&](
         auto& files,
         auto& owner,
         const auto& spec,
-        auto& budget,
-        auto& reserve,
+        auto& budgets,
         auto drive,
         auto& timer) -> seastar::future<> {
           using files_type = std::remove_reference_t<decltype(files)>;
@@ -280,8 +277,7 @@ seastar::future<int> check(
               files,
               owner,
               spec,
-              budget,
-              reserve,
+              budgets,
               drive,
               timer,
               broker::testing::one_turn{}};

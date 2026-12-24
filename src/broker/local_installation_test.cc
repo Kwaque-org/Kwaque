@@ -1,5 +1,6 @@
 #include "src/base/units.h"
-#include "src/broker/storage_directories.h"
+#include "src/broker/device_lock_test_support.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/resource/resource_registry.h"
 #include "src/runtime/production/clocks.h"
 #include "src/runtime/production/file.h"
@@ -65,13 +66,13 @@ seastar::future<> with_installation(
                     {status.device_id, status.inode_number},
                     device);
                 const std::array specs{spec};
-                auto ownership = take(
-                  co_await broker::storage_directories::acquire(specs));
+                auto ownership = co_await broker::testing::locked_devices(
+                  specs);
                 runtime::production::file_system files;
                 storage::workload_budget budget{
                   manager.acquire_workload(classification),
                   {.tasks = budget_tasks, .bytes = budget_bytes, .handles = 32},
-                  bytes::testing::charge};
+                  bytes::charge};
                 co_await function(
                   files, *ownership, spec, budget, native_driver{});
                 BOOST_CHECK_EQUAL(budget.snapshot().tasks, 0U);

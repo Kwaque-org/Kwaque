@@ -1,5 +1,6 @@
 #include "src/admin/admin_limits.h"
 #include "src/admin/admin_server.h"
+#include "src/admin/admin_server_test_support.h"
 #include "src/base/metric_schema.h"
 #include "src/base/units.h"
 #include "src/observability/event_identity.h"
@@ -173,6 +174,7 @@ SEASTAR_TEST_CASE(runtime_and_admin_metrics_follow_endpoint_lifecycle) {
     co_await environments.start(
       kwaque::runtime::production::environment_dependencies{
         registry.handles(), environment_logger(), event_identity()});
+    kwaque::admin::detail::restore_deadlines deadlines{256};
     co_await require_metric_range(
       kwaque::metric_id::task_active,
       kwaque::metric_id::task_abort_requests_total,
@@ -190,7 +192,11 @@ SEASTAR_TEST_CASE(runtime_and_admin_metrics_follow_endpoint_lifecycle) {
       kwaque::metric_id::observability_events_suppressed_total,
       2U);
 
-    co_await admin.start("127.0.0.1", 0, seastar::this_smp_shard_count());
+    co_await admin.start(
+      "127.0.0.1",
+      0,
+      seastar::this_smp_shard_count(),
+      kwaque::admin::detail::restores_on(deadlines));
     co_await admin.mark_started(std::chrono::steady_clock::duration::zero());
     co_await require_metric_range(
       kwaque::metric_id::broker_process_readiness,
@@ -264,10 +270,12 @@ SEASTAR_TEST_CASE(admin_registration_failure_removes_partial_owner_metrics) {
     BOOST_REQUIRE_EQUAL(seastar::this_smp_shard_count(), 2U);
     seastar::sharded<admin_metric_blocker> blocker;
     co_await blocker.start();
+    kwaque::admin::detail::restore_deadlines deadlines{256};
     kwaque::admin::admin_server admin;
     std::exception_ptr failure;
     try {
-        co_await admin.start("127.0.0.1", 0, 2);
+        co_await admin.start(
+          "127.0.0.1", 0, 2, kwaque::admin::detail::restores_on(deadlines));
     } catch (...) {
         failure = std::current_exception();
     }
@@ -291,10 +299,12 @@ SEASTAR_TEST_CASE(admin_listener_failure_removes_routes_states_and_metrics) {
       options);
     const auto port = occupied.local_address().port();
 
+    kwaque::admin::detail::restore_deadlines deadlines{256};
     kwaque::admin::admin_server admin;
     std::exception_ptr failure;
     try {
-        co_await admin.start("127.0.0.1", port, 2);
+        co_await admin.start(
+          "127.0.0.1", port, 2, kwaque::admin::detail::restores_on(deadlines));
     } catch (...) {
         failure = std::current_exception();
     }

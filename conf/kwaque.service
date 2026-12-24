@@ -6,29 +6,37 @@
 
 [Unit]
 Description=Kwaque broker
-Documentation=file:///opt/kwaque/README.md
+Documentation=file:///opt/kwaque/README.md file:///opt/kwaque/docs/operations.md
 Wants=network-online.target
 After=local-fs.target network-online.target
+# Add the path of every storage device on a file system of its own.
 RequiresMountsFor=/var/lib/kwaque
 
 [Service]
-# The broker reports READY=1 once it is ready and STOPPING=1 when it starts
-# to drain.
+# The broker reports each start step as STATUS=, READY=1 once its start has
+# ended, and STOPPING=1 as soon as a stop is requested.
 Type=notify
 User=kwaque
 Group=kwaque
 EnvironmentFile=-/etc/default/kwaque
 ExecStart=/opt/kwaque/bin/kwaque --config /etc/kwaque/kwaque.yaml $KWAQUE_ARGS
+# Bounds a start that stops making progress. A start that reads a large store
+# runs longer: every 5 s in which its file operations advanced it extends this
+# timeout by 30 s (EXTEND_TIMEOUT_USEC), so systemd ends only a start whose
+# work has stopped.
 TimeoutStartSec=900
-# Draining must finish before systemd sends SIGKILL: a killed broker counts
-# toward its crash-loop limit.
+# A stop must finish before systemd sends SIGKILL, which a later start recovers
+# as a crash and counts toward the crash-loop limit. It covers the longest stop
+# deadline a range may be given (range.stop_deadline_ms, 840 s) and the steps
+# after it.
 TimeoutStopSec=900
-# Exit status 1 is an unexpected failure and is retried. These statuses mean
-# the command line, configuration or host must change first: usage (2),
-# configuration (6), data directory in use (10), crash loop (11) and
-# unsupported CPU (12).
+# Exit status 1 is an unexpected failure or a failed storage device, and is
+# retried, as is an internal failure (SIGABRT). These statuses mean the command
+# line, configuration, host or store must change first: usage (2),
+# configuration (6), data directory in use (10), crash loop (11), unsupported
+# CPU (12) and a damaged store (13).
 Restart=on-failure
-RestartPreventExitStatus=2 6 10 11 12
+RestartPreventExitStatus=2 6 10 11 12 13
 LimitNOFILE=800000
 LimitMEMLOCK=infinity
 LimitCORE=infinity

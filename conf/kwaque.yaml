@@ -9,14 +9,17 @@ kwaque:
     port: 9644
   developer_mode: true
   # Cooperative workload budget for system-allocator diagnostic builds.
-  # Native-allocator builds use their observed shard capacity instead.
-  diagnostic_memory_per_shard_bytes: 134217728
+  # Native-allocator builds use their observed shard capacity instead. A
+  # shard needs at least the least memory its storage budget plan holds at,
+  # which a start refused for memory names.
+  diagnostic_memory_per_shard_bytes: 536870912
   # When enabled, .kwaque_data_dir must already exist in data_directory.
   storage_strict_data_init: false
   storage:
     # One to eight devices; exactly one holds the WAL and control records
     # (role wal_control or all), the rest hold data. A device may be the data
-    # directory itself.
+    # directory itself. A device on a file system of its own takes a
+    # mount_marker, a file the operator makes at that file system's root.
     devices:
       - path: "./data"
         role: all

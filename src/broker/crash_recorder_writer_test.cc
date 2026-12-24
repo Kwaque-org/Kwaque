@@ -9,6 +9,7 @@
 #include <barrier>
 #include <cerrno>
 #include <csignal>
+#include <cstdint>
 #include <fcntl.h>
 #include <limits>
 #include <string_view>
@@ -123,6 +124,20 @@ TEST_F(
     EXPECT_GT(timestamp, 0);
     EXPECT_FALSE(writer.release());
     EXPECT_FALSE(writer.record(crash_kind::abort, SIGABRT, 7, false));
+}
+
+TEST_F(CrashWriterTest, TrailerIsTheIndependentCastagnoliChecksum) {
+    // Past 64 bytes, as every report is, the checksum runs on the engine its
+    // initialization made, not inline.
+    ASSERT_TRUE(writer.record(crash_kind::abort, SIGABRT, 3, false));
+    ASSERT_GT(script.size, 68U);
+    std::uint32_t trailer = 0;
+    for (std::size_t index = 0; index < 4; ++index) {
+        trailer |= static_cast<std::uint32_t>(static_cast<unsigned char>(
+                     script.output[script.size - 4U + index]))
+                   << (8U * index);
+    }
+    EXPECT_EQ(trailer, crc32c::Crc32c(script.output.data(), script.size - 4U));
 }
 
 TEST_F(CrashWriterTest, ZeroProgressTerminatesWithoutClaimingPersistence) {

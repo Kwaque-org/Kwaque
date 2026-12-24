@@ -7,21 +7,23 @@ import unittest
 from pathlib import Path
 
 from tests.smoke.broker_test_support import (
+    ADMIN_RESERVATION_BYTES,
     REACTOR_BACKEND,
     BrokerProcess,
     assert_clean_shutdown,
+    assert_released_pid_file,
     http_get,
     lease_loopback_endpoint,
     log_path,
+    reactor_headroom,
     test_directory,
     write_config,
 )
 
-TOTAL_MEMORY_BYTES = 128 * 1024 * 1024
-REACTOR_HEADROOM_BYTES = 16 * 1024 * 1024
-ADMIN_RESERVATION_BYTES = 4 * 1024 * 1024
-DIAGNOSTIC_MEMORY_BYTES = 128 * 1024 * 1024
-MINIMUM_SHARD_MEMORY_BYTES = 64 * 1024 * 1024
+# One shard, or two of half each: every shard has the memory its storage
+# budget plan needs.
+TOTAL_MEMORY_BYTES = 1024 * 1024 * 1024
+DIAGNOSTIC_MEMORY_BYTES = 512 * 1024 * 1024
 CONFIGURED_MEMORY_METRIC = "kwaque_resource_manager_memory_configured_bytes"
 
 
@@ -30,7 +32,7 @@ def reactor_arguments(shards: int) -> tuple[str, ...]:
         f"--reactor-backend={REACTOR_BACKEND}",
         "--max-networking-io-control-blocks=1000",
         f"--smp={shards}",
-        "--memory=128M",
+        "--memory=1G",
         "--overprovisioned",
     )
 
@@ -84,7 +86,8 @@ class ResourceMemorySmokeTest(unittest.TestCase):
                         budget_per_shard = int(match.group(3))
                         expected_minimum = TOTAL_MEMORY_BYTES // shards
                         self.assertEqual(observed_shards, shards)
-                        if "allocator_stats=synthetic" in output:
+                        synthetic = "allocator_stats=synthetic" in output
+                        if synthetic:
                             self.assertEqual(match.group(2), "unavailable")
                             self.assertEqual(budget_per_shard, DIAGNOSTIC_MEMORY_BYTES)
                             self.assertIn(
@@ -94,9 +97,13 @@ class ResourceMemorySmokeTest(unittest.TestCase):
                             self.assertIn("allocator_stats=native", output)
                             self.assertEqual(int(match.group(2)), expected_minimum)
                             self.assertEqual(budget_per_shard, expected_minimum)
-                        self.assertGreaterEqual(
-                            budget_per_shard, MINIMUM_SHARD_MEMORY_BYTES
+                        # The plan is the smallest shard's.
+                        plan = re.search(
+                            r"startup storage plan shard_memory_bytes=(\d+) ",
+                            output,
                         )
+                        self.assertIsNotNone(plan, output)
+                        self.assertEqual(int(plan.group(1)), budget_per_shard)
 
                         status, content_type, metrics = http_get(endpoint, "/metrics")
                         self.assertEqual(status, 200)
@@ -106,14 +113,16 @@ class ResourceMemorySmokeTest(unittest.TestCase):
                             shards
                             * (
                                 budget_per_shard
-                                - REACTOR_HEADROOM_BYTES
+                                - reactor_headroom(budget_per_shard, synthetic)
                                 - ADMIN_RESERVATION_BYTES
                             ),
                         )
 
                         output = broker.stop(signal.SIGTERM)
                         assert_clean_shutdown(output)
-                        self.assertFalse((data_directory / "kwaque.pid").exists())
+                        assert_released_pid_file(
+                            data_directory / "kwaque.pid", broker.process.pid
+                        )
                     finally:
                         broker.kill_if_running()
 

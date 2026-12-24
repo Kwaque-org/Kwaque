@@ -12,6 +12,7 @@ from tests.smoke.broker_test_support import (
     assert_clean_shutdown,
     assert_json_response,
     assert_one_error,
+    assert_released_pid_file,
     lease_loopback_endpoint,
     log_path,
     run_broker,
@@ -48,7 +49,9 @@ class PidFileSmokeTest(unittest.TestCase):
 
                 output = broker.stop(signal.SIGTERM)
                 assert_clean_shutdown(output)
-                self.assertFalse(pid_file.exists())
+                # Kept for the next start, released, naming the owner.
+                self.assertEqual(original_pid, f"{broker.process.pid}\n")
+                assert_released_pid_file(pid_file, broker.process.pid)
             finally:
                 broker.kill_if_running()
 

@@ -82,7 +82,7 @@ TEST(BootstrapConfigTest, LoadsCommittedDevelopmentExample) {
     EXPECT_EQ(configuration->admin_port, 9644);
     EXPECT_TRUE(configuration->developer_mode);
     EXPECT_FALSE(configuration->storage_strict_data_init);
-    EXPECT_EQ(configuration->diagnostic_memory_per_shard_bytes, 134217728U);
+    EXPECT_EQ(configuration->diagnostic_memory_per_shard_bytes, 536870912U);
 }
 
 TEST(BootstrapConfigTest, LoadsCommittedProductionExample) {

@@ -1,11 +1,16 @@
 #include "src/broker/application_internal.h"
+#include "src/broker/application_storage.h"
 #include "src/broker/shutdown_watchdog.h"
 
 #include <seastar/core/coroutine.hh>
+#include <seastar/core/seastar.hh>
 #include <seastar/core/smp.hh>
 
 #include <exception>
+#include <memory>
+#include <ranges>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace kwaque::broker::detail {
@@ -121,18 +126,41 @@ seastar::future<> application_state::shutdown_with(
 seastar::future<> application_state::shutdown_once(
   service_lifecycle::action readiness_notification) {
     std::exception_ptr first_failure;
-    // Both notifications are issued before awaiting either acknowledgement.
-    // Their owners and diagnostics stay alive until both futures settle.
+    // The early notification, before any step: the service manager told the
+    // stop began (nothing is extended after it), readiness down, each
+    // environment's early abort, and admission closed at every shard's
+    // outermost request owner, which fails nothing it accepted. Each is
+    // issued before any is awaited; their owners and diagnostics stay alive
+    // until every future settles.
+    if (start_report_) {
+        start_report_->stopping();
+    }
     auto readiness = preserve_shutdown_failure(
       first_failure, "readiness", std::move(readiness_notification));
     auto abort = preserve_shutdown_failure(
       first_failure, "runtime_abort", [this] {
           return request_service_abort();
       });
+    auto admission = preserve_shutdown_failure(
+      first_failure, "admission", [this] {
+          return storage_ && storage_->owners
+                   ? storage_->owners->request_abort()
+                   : seastar::make_ready_future<>();
+      });
     co_await std::move(readiness);
     co_await std::move(abort);
+    co_await std::move(admission);
     if (stop_signal_) {
         stop_signal_->request_stop();
+    }
+    // Its periods count over the environments, which stop with the steps.
+    if (start_report_) {
+        co_await preserve_shutdown_failure(
+          first_failure, "start_report", [this] {
+              return start_report_->stop();
+          });
+        stop_reported_ = {};
+        start_report_.reset();
     }
     if (lifecycle_) {
         co_await preserve_shutdown_failure(
@@ -141,7 +169,13 @@ seastar::future<> application_state::shutdown_once(
 
     // HTTP callbacks go before the metrics and targets they reach.
     admin_server_.reset();
+    // The judge was stopped by its step's rollback; the stamps outlive the
+    // file systems that store to them, and the fatal action its callers.
+    stall_judge_.reset();
     environments_.reset();
+    // The fatal action holds the ending stamp, so it goes first.
+    fatal_action_.reset();
+    stall_stamps_.reset();
     resource_registry_.reset();
     lifecycle_.reset();
     if (crash_recorder_) {
@@ -156,9 +190,29 @@ seastar::future<> application_state::shutdown_once(
           first_failure, "restart_tracker", [this] {
               return crash_limiter_->record_clean_shutdown();
           });
+    } else if (crash_limiter_ && start_uncounted_ && !first_failure) {
+        // A start refused for what an operator must change, or ended by a
+        // stop request, is no unclean exit; a stop that failed leaves it
+        // counted. The refusal or the stop and its status stand, counted or
+        // not.
+        std::exception_ptr uncounted;
+        co_await preserve_shutdown_failure(
+          uncounted, "restart_tracker", [this] {
+              return crash_limiter_->withdraw_start();
+          });
     }
     crash_limiter_.reset();
     pid_file_.reset();
+    // Last, since the lock was in one of them. One that holds anything stays.
+    if (!fully_started_) {
+        for (const auto& made : std::views::reverse(made_directories_)) {
+            try {
+                co_await seastar::remove_file(made.native());
+            } catch (...) {
+            }
+        }
+    }
+    made_directories_.clear();
     stop_signal_.reset();
 
     if (first_failure) {
