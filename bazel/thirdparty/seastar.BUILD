@@ -30,6 +30,7 @@ bool_flag(
 bool_flag(
     name = "heap_profiling",
     build_setting_default = False,
+    visibility = ["//visibility:public"],
 )
 
 # Seastar enables compile-time logger format validation when fmt is 9.0.0 or

@@ -33,10 +33,11 @@ cover the generators used by proto3 and edition 2023 schemas;
 edition 2024 `VIEW` strings, whose generator paths are not patched. A Protobuf
 update must rebase both patches and keep their parser and accessor tests.
 
-The xxHash module carries one build patch. It caps the x86-64 run-time kernel
-selection at AVX2: 512-bit kernels can lower the clock of the whole core,
-which a shard-per-core runtime shares. It changes no digest; the published
-vectors in `//src/codec/tests:xxh3_test` fix the output.
+The xxHash module carries two build patches. The first caps the x86-64
+run-time kernel selection at AVX2: 512-bit kernels can lower the clock of the
+whole core, which a shard-per-core runtime shares. It changes no digest; the
+published vectors in `//src/codec/tests:xxh3_test` fix the output. The second
+exports the module's license file, which the release package bundles.
 
 The Seastar archive at this baseline has SHA-256
 `5918f72ec59c159a8d2fe36870e7d30c6e61426fde766d7dd6853fa7f9871f7f`.
@@ -50,9 +51,9 @@ registration fails. It also stores each sanitized family name in that reserved
 bookkeeping before publication and reuses it for allocation-free destruction
 and replica removal instead of reconstructing the name during `noexcept`
 teardown. A Seastar update must either retain that patch or prove the selected
-revision provides equivalent behavior. Non-release, non-sanitizer builds enable
+revision provides equivalent behavior. The default build and `ci-debug` enable
 Seastar's native allocation-failure injection so the rollback boundary is
-executable; release and system-allocator sanitizer builds disable it.
+executable; `ci-native`, release and the system-allocator builds disable it.
 
 A scoped Seastar HTTP/metrics patch adds optional connection admission,
 header/body bounds, absolute exchange deadlines, and bounded metrics collection
@@ -105,9 +106,16 @@ A file-removal patch adds `unlink_file` and `remove_directory`, which call
 `unlink` and `rmdir`, so removing a path of the other kind fails instead of
 removing whatever is there.
 
-The Boost rules carry a patch that adds a header-only `@boost//:uuid_value`
+A poller patch makes the making, adding and removing of a reactor poller
+critical allocation sections, as the reactor's other `noexcept` allocations
+already are: an armed allocation-failure injector no longer reaches them, where
+it ended the process. Dependency updates must keep
+`//src/runtime/tests:reactor_smoke_test` passing before removing this patch.
+
+The Boost rules carry two patches. One adds a header-only `@boost//:uuid_value`
 target: the UUID value type without the generator and serialization link
-dependencies of `@boost//:uuid`.
+dependencies of `@boost//:uuid`. The other exports Boost's license file, which
+the release package bundles.
 
 A separate Seastar patch makes its custom `chunked_vector` compatible with
 those failure guarantees: a new fragment is fully allocated before it is
@@ -253,10 +261,10 @@ buf build --config proto/buf.yaml --path proto --exclude-source-info \
 
 ### Automated update proposals
 
-Dependabot proposes updates for registry modules in `MODULE.bazel` and for the
-pinned GitHub Actions. It does not track the archives in
-`bazel/repositories.bzl`, the LLVM toolchain, the sysroots, or `.bazelversion`;
-check those by hand before each release.
+Dependabot proposes updates for registry modules in `MODULE.bazel`, for the
+pinned GitHub Actions and for the commit hooks' revisions. It does not track
+the archives in `bazel/repositories.bzl`, the LLVM toolchain, the sysroots, or
+`.bazelversion`; check those by hand before each release.
 
 ### Rolling back
 
