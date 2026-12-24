@@ -80,13 +80,22 @@ jobs:
   sweeps:
     name: Every cut of the storage crash sweeps (sanitizer)
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 330
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build
+      # The runner has four cores and 16 GB, and no build cache. One compile
+      # of the largest storage contract tests takes about 8 GB, so two at once
+      # with Bazel's server and the runner pass 16 GB; at Bazel's four, with
+      # the sweeps running beside the compiles, the runner ran out of memory.
+      # Everything is built first, one action at a time.
+      - name: Build every storage crash sweep one action at a time
+        run: >-
+          bazel build --config=ci-sanitizer --jobs=1
+          //src/storage/suites:storage_crash_tests
       # The commit seeds the shuffled task order: its first eight hexadecimal
       # digits, which the log prints for replay with
       # SEASTAR_SHUFFLE_TASK_QUEUE_SEED. A change takes a sample of each
@@ -99,8 +108,11 @@ jobs:
         id: tests
         env:
           SHUFFLE_SEED: ${{ steps.seed.outputs.value }}
+        # Two sweeps at a time take as long as four: the longest runs past
+        # all the others together.
         run: >-
           bazel test --config=ci-sanitizer
+          --local_test_jobs=2
           --cache_test_results=no
           --test_timeout=14400
           --test_env=KWAQUE_FULL_SWEEPS=1
@@ -123,15 +135,29 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-build
       # Only the debug build fails allocations on purpose. A change fails a
-      # dozen points of each window; this fails every one, one a round.
+      # dozen points of each window; this fails every one, one a round, except
+      # the start over its catalog at the smallest point, whose rounds each
+      # make the store of its catalog's segments again: 128 of its points, 64
+      # of its inventory and 64 of its merge and what follows, one in each of
+      # as many strides of the two. The run number places the point within
+      # each stride by the golden ratio's Weyl sequence, so successive nights'
+      # points spread across the stride rather than step through it. The log
+      # prints the offset and the points; a failure replays with
+      # KWAQUE_SWEEP_OFFSET set to the offset.
+      # The storage budget plan's test scans every MiB of shard memory to
+      # 1 GiB, where a change scans only near its floor and the powers of two.
       - name: Fail every allocation point of the engine's owners
         id: tests
+        env:
+          SWEEP_OFFSET: ${{ github.run_number }}
         run: >-
           bazel test --config=ci-debug
           --cache_test_results=no
           --test_timeout=14400
           --test_env=KWAQUE_FULL_SWEEPS=1
+          --test_env=KWAQUE_SWEEP_OFFSET="${SWEEP_OFFSET}"
           //src/storage/suites:storage_scale_tests
+          //src/broker:storage_plan_test
       - name: Retain failed test diagnostics
         if: failure() && steps.tests.outcome == 'failure'
         uses: ./.github/actions/retain-logs

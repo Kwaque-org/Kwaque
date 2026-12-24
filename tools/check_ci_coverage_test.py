@@ -52,6 +52,13 @@ STORAGE_SUITES = {
         "//src/storage/suites:storage_backend_tests",
     ),
 }
+# The tests that end a process, or race a thread against the shards, which
+# each release job runs optimized.
+PROCESS_ENDING_TESTS = (
+    "//src/broker:crash_recorder_process_test",
+    "//src/broker:fatal_action_process_test",
+    "//src/broker:storage_stage_process_test",
+)
 GATE_FAILURE = (
     "contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')"
     " || needs.workflow-lint.result != 'success'"
@@ -455,6 +462,14 @@ def coverage_errors(workflow: str) -> list[str]:
                 if command.startswith("bazel test ")
             ):
                 errors.append(f"{name}: execute the storage suite {suite}")
+    for name in ("build", "arm-build"):
+        for target in PROCESS_ENDING_TESTS:
+            if not any(
+                target in command.split()
+                for command in run_commands(jobs.get(name, ""))
+                if command.startswith("bazel test ")
+            ):
+                errors.append(f"{name}: execute {target} optimized")
     arm_commands = [
         command
         for command in run_commands(jobs.get("arm-build", ""))
@@ -584,6 +599,16 @@ class CiCoverageTest(unittest.TestCase):
             "python3 -m unittest tools.ci_changes_test tools.check_ci_coverage_test",
             run_commands(gate),
         )
+        # The guides' own tests run on a change to the guides alone.
+        guides = " ".join(run_commands(gate))
+        for command in (
+            "python3 src/broker/host_checks_documentation_test.py "
+            "src/broker/host_checks.cc docs/installation.md",
+            "python3 src/broker/service_unit_test.py conf/kwaque.service "
+            "src/broker/exit_code.h src/broker/host_checks.h docs/operations.md",
+        ):
+            with self.subTest(command=command):
+                self.assertIn(command, guides)
         # No job waits for another job's build; all start from the change check.
         for name in set(jobs_section(self.workflow)) - {"workflow-lint", "ci-ok"}:
             with self.subTest(job=name):
@@ -1068,14 +1093,24 @@ class CiCoverageTest(unittest.TestCase):
 
     def test_nightly_takes_every_cut_and_every_allocation_point(self) -> None:
         jobs = job_blocks(NIGHTLY_WORKFLOW.read_text())
-        for name, config, suite, extra in (
+        # The scale job also scans every memory of the storage budget plan,
+        # which a change scans only near its floor and the powers of two.
+        for name, config, suites, extra in (
             (
                 "sweeps",
                 "ci-sanitizer",
-                "//src/storage/suites:storage_crash_tests",
+                ("//src/storage/suites:storage_crash_tests",),
                 '--test_env=SEASTAR_SHUFFLE_TASK_QUEUE_SEED="${SHUFFLE_SEED}"',
             ),
-            ("scale", "ci-debug", "//src/storage/suites:storage_scale_tests", None),
+            (
+                "scale",
+                "ci-debug",
+                (
+                    "//src/storage/suites:storage_scale_tests",
+                    "//src/broker:storage_plan_test",
+                ),
+                None,
+            ),
         ):
             with self.subTest(job=name):
                 commands = [
@@ -1089,12 +1124,45 @@ class CiCoverageTest(unittest.TestCase):
                     f"--config={config}",
                     "--cache_test_results=no",
                     "--test_env=KWAQUE_FULL_SWEEPS=1",
-                    suite,
+                    *suites,
                 ):
                     self.assertIn(flag, words)
                 if extra:
                     self.assertIn(extra, words)
                     self.assertIn("$((16#${GITHUB_SHA:0:8}))", jobs[name])
+        # A failed point replays from the offset the run number gives.
+        scale = [
+            command
+            for command in run_commands(jobs["scale"])
+            if command.startswith("bazel test ")
+        ][0].split()
+        self.assertIn('--test_env=KWAQUE_SWEEP_OFFSET="${SWEEP_OFFSET}"', scale)
+        self.assertIn("SWEEP_OFFSET: ${{ github.run_number }}", jobs["scale"])
+
+    def test_the_sweeps_compile_one_at_a_time_before_they_run(self) -> None:
+        # Its runner has 16 GB, and one sanitizer compile of the largest storage
+        # contract tests takes about 8 GB.
+        commands = run_commands(job_blocks(NIGHTLY_WORKFLOW.read_text())["sweeps"])
+        built = [
+            index
+            for index, command in enumerate(commands)
+            if command.split()[:2] == ["bazel", "build"]
+            and {
+                "--config=ci-sanitizer",
+                "--jobs=1",
+                "//src/storage/suites:storage_crash_tests",
+            }
+            <= set(command.split())
+        ]
+        tested = [
+            index
+            for index, command in enumerate(commands)
+            if command.startswith("bazel test ")
+        ]
+        self.assertEqual(len(built), 1)
+        self.assertEqual(len(tested), 1)
+        self.assertLess(built[0], tested[0])
+        self.assertIn("--local_test_jobs=2", commands[tested[0]].split())
 
     def test_fuzz_cache_cannot_skip_a_campaign(self) -> None:
         config = BAZEL_CONFIG.read_text()
@@ -1257,6 +1325,15 @@ class CiCoverageTest(unittest.TestCase):
                     self.assertTrue(
                         coverage_errors(
                             self.workflow.replace(job, job.replace(suite + "\n", "\n"))
+                        )
+                    )
+        for name in ("build", "arm-build"):
+            job = jobs[name]
+            for target in PROCESS_ENDING_TESTS:
+                with self.subTest(job=name, target=target):
+                    self.assertTrue(
+                        coverage_errors(
+                            self.workflow.replace(job, job.replace(target + "\n", "\n"))
                         )
                     )
         arm = jobs["arm-build"]

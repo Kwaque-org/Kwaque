@@ -39,6 +39,12 @@ jobs:
         run: python3 tools/ci_changes.py
       - name: Check CI selection and coverage
         run: python3 -m unittest tools.ci_changes_test tools.check_ci_coverage_test
+      # A change to the guides alone runs no other job, so the tests that hold
+      # the guides to the code run here too; they need no build.
+      - name: Check the guides against the code
+        run: |
+          python3 src/broker/host_checks_documentation_test.py src/broker/host_checks.cc docs/installation.md
+          python3 src/broker/service_unit_test.py conf/kwaque.service src/broker/exit_code.h src/broker/host_checks.h docs/operations.md
       - name: Run actionlint
         run: >-
           docker run --rm
@@ -93,6 +99,8 @@ jobs:
           //src/runtime/tests:runtime_metrics_test
           //src/broker:failure_policy_test
           //src/broker:crash_recorder_process_test
+          //src/broker:fatal_action_process_test
+          //src/broker:storage_stage_process_test
           //src/simulation/tests:determinism_goldens
           //src/storage/tests:format_tests
           //src/model/tests:checkpoint_tests
@@ -480,6 +488,8 @@ jobs:
           //src/broker:crash_recorder_writer_test
           //src/broker:crash_recorder_test
           //src/broker:crash_recorder_process_test
+          //src/broker:fatal_action_process_test
+          //src/broker:storage_stage_process_test
           //src/resource/tests:resource_headroom_test
           //src/admin:admin_resource_test
           //src/admin:admin_memory_test
