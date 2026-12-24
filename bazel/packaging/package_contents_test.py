@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path, PurePosixPath
 
 EXECUTABLES = ("bin/iotune", "bin/kwaque", "bin/kwaque_native")
-# The oldest glibc the packaged binaries may require; README states it.
+# The oldest glibc the packaged binaries may require; docs/installation.md
+# states it.
 GLIBC_FLOOR = (2, 34)
 # Host libraries a packaged binary may load: the C runtime, its loader, and
 # the unwinder. Everything else, including OpenSSL and the C++ runtime, is
@@ -90,12 +91,18 @@ class PackageContentsTest(unittest.TestCase):
             f"{root}/bin/iotune",
             f"{root}/bin/kwaque",
             f"{root}/bin/kwaque_native",
+            f"{root}/docs/configuration.md",
+            f"{root}/docs/development.md",
+            f"{root}/docs/getting-started.md",
+            f"{root}/docs/installation.md",
+            f"{root}/docs/operations.md",
+            f"{root}/docs/protocol.md",
+            f"{root}/docs/troubleshooting.md",
             f"{root}/etc/kwaque/kwaque.development.yaml",
             f"{root}/etc/kwaque/kwaque.yaml",
             f"{root}/licenses/abseil/LICENSE",
             f"{root}/licenses/boost/LICENSE_1_0.txt",
             f"{root}/licenses/c-ares/LICENSE.md",
-            f"{root}/licenses/crc32c/LICENSE",
             f"{root}/licenses/fmt/LICENSE",
             f"{root}/licenses/hwloc/COPYING",
             f"{root}/licenses/liburing/LICENSE",
@@ -107,6 +114,7 @@ class PackageContentsTest(unittest.TestCase):
             f"{root}/licenses/seastar/NOTICE",
             f"{root}/licenses/unordered_dense/LICENSE",
             f"{root}/licenses/utf8_range/LICENSE",
+            f"{root}/licenses/xxhash/LICENSE",
             f"{root}/licenses/yaml-cpp/LICENSE",
             f"{root}/licenses/zlib/LICENSE",
             f"{root}/share/kwaque/systemd/kwaque.service",

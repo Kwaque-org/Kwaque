@@ -81,7 +81,6 @@ exports_files(
         "MODULE.bazel",
         "LICENSE",
         "NOTICE",
-        "README.md",
     ],
     visibility = ["//visibility:public"],
 )

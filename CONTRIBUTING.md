@@ -9,12 +9,14 @@ This file records what every change is expected to pass, whoever writes it.
 ## Before you start
 
 Install the build prerequisites listed in the
-[README requirements section](README.md#requirements). No project-specific
-system packages are needed; the build fetches its own compiler and dependencies.
+[build host requirements](docs/getting-started.md#build-hosts). No
+project-specific system packages are needed; the build fetches its own compiler
+and dependencies.
 
 Optionally install the commit hooks. They run the formatting, lint and
 generated-artifact checks that continuous integration also enforces, plus
-whitespace, line-ending and end-of-file fixes that it does not:
+merge-conflict, large-file, whitespace, line-ending and end-of-file checks that
+it does not:
 
 ```bash
 pre-commit install
@@ -22,16 +24,18 @@ pre-commit install
 
 ## What every change must pass
 
-The [README development section](README.md#development) contains the canonical
-commands. Before landing a change, run the ordinary debug suite, release build,
+The [development guide](docs/development.md) contains the canonical commands.
+Before landing a change, run the ordinary debug suite, release build,
 sanitizer suite, determinism goldens, bounded fuzz smoke, C++, Bazel and Python
 formatting and lint, and repository checks. Run ordinary and strict-production
 clang-tidy with a fresh debug compilation database, then ordinary clang-tidy for
 the separate fuzz configuration. Every enabled clang-tidy check is an error, in
 headers as well as sources. Keep commands using the same configuration together.
 Merging requires the `CI result` check, which passes only when every CI job
-passes. A pull request opened by Dependabot is not checked, and fails
-`CI result`, until a maintainer chooses "Re-run all jobs" on its CI run.
+that ran passed; a change to documentation alone runs only the workflow checks
+and the guides' own tests. A pull request opened by Dependabot is not checked,
+and fails `CI result`, until a maintainer chooses "Re-run all jobs" on its CI
+run.
 
 Changes to real adapters or environment ownership must also pass the ten-run
 sandboxed contract suite. The scheduled stateful fuzz campaigns retain crash
@@ -74,8 +78,9 @@ packaged binaries also needs its license under `licenses/` in the package;
   needs an explicit budget.
 - **State transitions are observable.** Ship metrics and structured events with
   the code that owns the transition, not later.
-- **Respect package boundaries.** Keep the dependency direction described in the
-  README, expose the narrowest visibility that works, and do not add
+- **Respect package boundaries.** Keep the
+  [dependency direction](docs/development.md#dependency-direction), expose the
+  narrowest visibility that works, and do not add
   speculative interfaces to packages that hold only an ownership boundary.
 - **Public files describe what exists.** Documentation, configuration, and
   comments describe current behavior and commands that currently work.
