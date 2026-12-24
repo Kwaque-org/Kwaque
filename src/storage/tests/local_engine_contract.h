@@ -1817,6 +1817,18 @@ seastar::future<> shortfall_owed_until_remade(
     take(failed.outcome());
 }
 
+// The size of each of a running engine's WAL files, found while the WAL moves
+// none of them: the successor it makes ahead takes one of its spares, and the
+// spares take the files it gives up, each move inside the spares' turn.
+template<typename Engine, typename Backend, typename Driver>
+seastar::future<wal_writer_contract::wal_file_sizes> wal_sizes_at_rest(
+  Engine& engine, Backend& files, const local_device_spec& spec, Driver drive) {
+    auto* wal = local_engine_test_access::wal(engine);
+    static_cast<void>(co_await drive.lifecycle(wal->successor_made()));
+    const auto turn = co_await drive.lifecycle(wal->spares().turn());
+    co_return co_await wal_writer_contract::wal_sizes_found(files, spec, drive);
+}
+
 // A WAL file size changed between two starts is taken at the second: every
 // file the WAL makes from then on, its spares among them, has the new size;
 // every chain file keeps the size its descriptor records for as long as it
@@ -1939,8 +1951,8 @@ seastar::future<> wal_file_size_taken_at_start(
             require(
               began.state == engine_state::ready,
               "a start that changed the WAL's size was not ready");
-            const auto pinned = co_await wal_writer_contract::wal_sizes_found(
-              files, spec, drive);
+            const auto pinned = co_await wal_sizes_at_rest(
+              *engine, files, spec, drive);
             std::size_t kept = 0;
             for (const auto& [name, size] : first.chain) {
                 if (!name.ends_with(".wal")) continue;
@@ -1993,9 +2005,8 @@ seastar::future<> wal_file_size_taken_at_start(
                 && boundary && boundary->logical_end.value() == logical,
               "an append acknowledged in a WAL file of the old size did not "
               "survive the start that changed the size");
-            const auto restarted
-              = co_await wal_writer_contract::wal_sizes_found(
-                files, spec, drive);
+            const auto restarted = co_await wal_sizes_at_rest(
+              *engine, files, spec, drive);
             require(
               !restarted.spares.empty(),
               "the start that changed the size kept no spare");
@@ -2018,8 +2029,8 @@ seastar::future<> wal_file_size_taken_at_start(
                 engine->table()->create(lifecycle::creation(spec, 2), work)));
             std::uint64_t next = 100;
             co_await rotating(*engine, target, 2, next, 2);
-            const auto later = co_await wal_writer_contract::wal_sizes_found(
-              files, spec, drive);
+            const auto later = co_await wal_sizes_at_rest(
+              *engine, files, spec, drive);
             std::size_t resized = 0;
             for (const auto* found : {&later.chain, &later.spares})
                 for (const auto& [name, size] : *found) {
@@ -2954,8 +2965,8 @@ seastar::future<> reclaimed_unlinked_for_space(
           timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
         lifecycle::succeeded(
           "a start over a body no rotation took", began.failure.outcome());
-        const auto sizes = co_await wal_writer_contract::wal_sizes_found(
-          files, spec, drive);
+        const auto sizes = co_await wal_sizes_at_rest(
+          *engine, files, spec, drive);
         require(
           began.state == engine_state::ready
             && sizes.chain.size() + sizes.spares.size() == 4
