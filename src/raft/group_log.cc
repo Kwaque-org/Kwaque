@@ -301,6 +301,38 @@ void group_log::truncate(log_index from, byte_count& freed) noexcept {
     });
 }
 
+void group_log::take_durable(
+  journal_change& change, byte_count& freed) noexcept {
+    const auto& entries = std::get<appended_entries>(change.what).entries;
+    if (change.replaces) {
+        if (change.first <= last_) ++replacements_;
+        truncate(change.first, freed);
+    }
+    // The first retained entry's term always has a place of its own: whatever
+    // is in force before it may be of entries that left.
+    auto place = change.terms.begin();
+    if (
+      change.first != first_
+      && terms_.at_or_before(previous(change.first))->value
+           == (*place)->value) {
+        add(freed, term_place_charge);
+        ++place;
+    }
+    for (; place != change.terms.end(); ++place)
+        terms_.add(std::move(*place));
+    for (std::size_t i = 0; i != change.records.size(); ++i) {
+        if (i < change.records_begun)
+            records_.add(std::move(change.records[i]));
+        else
+            add(freed, record_place_charge);
+    }
+    for (auto& configured : change.configurations)
+        configurations_.add(std::move(configured));
+    last_ = log_index{change.first.value() + entries.size() - 1};
+    last_term_ = entries.back().term;
+    last_chain_ = change.chain;
+}
+
 byte_count group_log::settle(journal_change& change) noexcept {
     KWAQUE_INVARIANT(
       invariant_id{"KQ-GROUP-LOG-ORDER"},
@@ -320,33 +352,7 @@ byte_count group_log::settle(journal_change& change) noexcept {
               if (snapshot_)
                   raise_commit(state_, snapshot_->snapshot.last_index);
           } else if constexpr (std::same_as<T, appended_entries>) {
-              if (change.replaces) {
-                  if (change.first <= last_) ++replacements_;
-                  truncate(change.first, freed);
-              }
-              // The first retained entry's term always has a place of its own:
-              // whatever is in force before it may be of entries that left.
-              auto place = change.terms.begin();
-              if (
-                change.first != first_
-                && terms_.at_or_before(previous(change.first))->value
-                     == (*place)->value) {
-                  add(freed, term_place_charge);
-                  ++place;
-              }
-              for (; place != change.terms.end(); ++place)
-                  terms_.add(std::move(*place));
-              for (std::size_t i = 0; i != change.records.size(); ++i) {
-                  if (i < change.records_begun)
-                      records_.add(std::move(change.records[i]));
-                  else
-                      add(freed, record_place_charge);
-              }
-              for (auto& configured : change.configurations)
-                  configurations_.add(std::move(configured));
-              last_ = log_index{change.first.value() + what.entries.size() - 1};
-              last_term_ = what.entries.back().term;
-              last_chain_ = change.chain;
+              take_durable(change, freed);
           } else if constexpr (std::same_as<T, marked_snapshot>) {
               auto& marker = *what;
               if (marker.kind == snapshot_marker_kind::installed) {
@@ -365,7 +371,8 @@ byte_count group_log::settle(journal_change& change) noexcept {
                   last_chain_ = prior_chain_ = marker.chain;
               }
               raise_commit(state_, marker.snapshot.last_index);
-              snapshot_ = std::move(marker);
+              snapshot_ = durable_snapshot{
+                marker.snapshot, marker.chain, std::move(marker.configuration)};
           } else if constexpr (std::same_as<T, group_compaction>) {
               first_ = next(what.index);
               prior_term_ = what.term;
@@ -386,6 +393,84 @@ byte_count group_log::settle(journal_change& change) noexcept {
     change.configurations.clear();
     change.durable = durable();
     return freed;
+}
+
+group_summary group_log::summary() const {
+    return {
+      .group = id_,
+      .state = *state_,
+      .first_index = first_,
+      .last_index = last_,
+      .last_term = last_term_,
+      .last_chain = *last_chain_,
+      .prior_term = prior_term_,
+      .prior_chain = prior_chain_,
+      .snapshot = snapshot_ ? std::optional{snapshot_->snapshot} : std::nullopt,
+      .configuration = snapshot_ ? std::optional{snapshot_->configuration}
+                                 : std::nullopt};
+}
+
+void group_log::restore(
+  base from, configuration_history::place_ptr configuration) noexcept {
+    KWAQUE_INVARIANT(
+      invariant_id{"KQ-GROUP-LOG-RESTORE"},
+      !state_ && pending_.empty() && records_.empty() && from.first.value() != 0
+        && from.snapshot.has_value() == bool(configuration),
+      "a group was restored that has a log, or without what its log goes on "
+      "from");
+    state_ = from.state;
+    snapshot_ = std::move(from.snapshot);
+    if (snapshot_) raise_commit(state_, snapshot_->snapshot.last_index);
+    first_ = from.first;
+    last_ = previous(from.first);
+    last_term_ = prior_term_ = from.prior_term;
+    last_chain_ = prior_chain_ = from.prior_chain;
+    // In force before every entry kept, and answered for from the snapshot's
+    // last index on.
+    if (configuration) {
+        configuration->from = last_;
+        configurations_.add(std::move(configuration));
+    }
+}
+
+byte_count group_log::replay(journal_change& change) noexcept {
+    KWAQUE_INVARIANT(
+      invariant_id{"KQ-GROUP-LOG-REPLAY"},
+      change.first >= first_ && change.first <= next(last_)
+        && change.records.size() == 1 && !change.terms.empty() && change.chain,
+      "entries were read back past a gap or before the log");
+    change.replaces = change.first <= last_;
+    change.records_begun = 1;
+    byte_count freed;
+    take_durable(change, freed);
+    change.records.clear();
+    change.terms.clear();
+    change.configurations.clear();
+    return freed;
+}
+
+byte_count group_log::cut_back(
+  log_index from, log_term last_term, entry_chain last_chain) noexcept {
+    byte_count freed;
+    truncate(from, freed);
+    last_ = previous(from);
+    last_term_ = last_term;
+    last_chain_ = last_chain;
+    return freed;
+}
+
+void group_log::restored() noexcept {
+    accepted_ = {
+      .state = state_,
+      .first = first_,
+      .last = last_,
+      .last_term = last_term_,
+      .snapshot
+      = snapshot_
+          ? log_point{snapshot_->snapshot.last_term, snapshot_->snapshot.last_index}
+          : log_point{},
+      .snapshot_chain = snapshot_ ? snapshot_->chain : empty_chain,
+      .kept = last_};
 }
 
 void group_log::abandon(journal_change& change) noexcept {

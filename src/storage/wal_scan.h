@@ -5,6 +5,7 @@
 #include "src/codec/limits.h"
 #include "src/codec/transaction.h"
 #include "src/storage/local_discovery.h"
+#include "src/storage/log_tail_scan.h"
 #include "src/storage/page_internal.h"
 #include "src/storage/retained_wal.h"
 #include "src/storage/storage_scan.h"
@@ -36,20 +37,7 @@ struct wal_target final {
 [[nodiscard]] wal_target
 make_wal_target(const local_located_segment& located) noexcept;
 
-// Why one file's content ends where it does.
-enum class wal_scan_stop : std::uint8_t {
-    // Content runs exactly to the scan end.
-    end,
-    // An all-zero prefix: unwritten, zero-written or reverted space.
-    unwritten,
-    // A prefix, header or PREPARE extends past the file end.
-    torn,
-    corrupt,
-    // Garbage, or an integrity-valid PREPARE with malformed content.
-    malformed,
-    // Integrity-valid bytes of another family, WAL file, position or layout.
-    foreign,
-};
+using wal_scan_stop = log_scan_stop;
 
 // How a PREPARE's claimed target was resolved. Only a resolved PREPARE was
 // decoded under independent context; the others stay WAL content without
@@ -299,15 +287,10 @@ seastar::future<codec::result<wal_prepare_expectation>> resolve_wal_prepare(
       target.profile};
 }
 
-// What one object of a WAL file says of itself: an intact PREPARE's claims, or
-// why its bytes are none.
-struct wal_object_claims final {
-    std::optional<wal_prepare_claims> claims;
-    std::optional<codec::error> cause;
-};
 // Reads the claims of the object `reader` is at. Refusing them ends the decode
 // before any child.
-inline seastar::future<runtime::result<wal_object_claims>> read_wal_claims(
+inline seastar::future<runtime::result<log_object<wal_prepare_claims>>>
+read_wal_claims(
   scan_reader& reader,
   const scan_slot& slot,
   const wal_scan_limits& limits,
@@ -325,11 +308,11 @@ inline seastar::future<runtime::result<wal_object_claims>> read_wal_claims(
       {},
       codec::input_boundary::complete);
     if (!memory) co_return runtime::failure(path_error(memory.error().code()));
-    wal_object_claims output;
-    // `claims` tells that refusal from a failure.
+    log_object<wal_prepare_claims> output;
+    // `record` tells that refusal from a failure.
     wal_prepare_resolver claims_only{
       [&output](const wal_prepare_claims& claims) {
-          output.claims = claims;
+          output.record = claims;
           return seastar::make_ready_future<
             codec::result<wal_prepare_expectation>>(
             codec::failure(codec::error{errc::aborted}));
@@ -341,7 +324,7 @@ inline seastar::future<runtime::result<wal_object_claims>> read_wal_claims(
       work,
       {.origin = slot.position.value()},
       codec::input_boundary::complete);
-    if (output.claims) co_return output;
+    if (output.record) co_return output;
     const auto code = decoded.error().code();
     if (
       code == errc::unsupported_format || code == errc::resource_exhausted
@@ -351,150 +334,80 @@ inline seastar::future<runtime::result<wal_object_claims>> read_wal_claims(
     co_return output;
 }
 
-struct wal_head_content final {
-    runtime::file_position end;
-    wal_scan_stop stop{wal_scan_stop::end};
-    std::optional<codec::error> cause;
-};
+// One WAL file's PREPAREs, to the passes over a head. They are read no further
+// than their claims.
+struct wal_log_format final {
+    using record = wal_prepare_claims;
 
-// Reads the head from `begin` to `end` up to its first damage and returns
-// the end of its last complete write. Zeros where a write would begin are
-// unwritten space; inside a write, or the file ending there, they are a tear.
-// A begin off the boundary is inside a write.
-inline seastar::future<runtime::result<wal_head_content>> scan_wal_head_content(
-  runtime::file& file,
-  workload_budget& budget,
-  const wal_resolution& identity,
-  runtime::file_position begin,
-  runtime::file_position end,
-  const wal_scan_limits& limits,
-  codec::cooperative_work& work) {
-    auto made = scan_reader::make(file, budget, begin, end, limits.reader);
-    if (!made) co_return runtime::failure(made.error());
-    auto reader = std::move(*made);
-    wal_head_content output{begin};
-    bool open = !identity.alignment.aligned(begin);
-    runtime::first_failure failed;
-    try {
-        for (;;) {
-            auto slot = co_await reader->next(work);
-            if (!slot) {
-                failed.observe(slot);
-                break;
-            }
-            if (slot->kind != scan_slot_kind::object) {
-                output.cause = slot->cause;
-                switch (slot->kind) {
-                case scan_slot_kind::end:
-                    output.stop = open ? wal_scan_stop::torn
-                                       : wal_scan_stop::end;
-                    break;
-                case scan_slot_kind::zero:
-                    output.stop = open ? wal_scan_stop::torn
-                                       : wal_scan_stop::unwritten;
-                    break;
-                case scan_slot_kind::torn:
-                    output.stop = wal_scan_stop::torn;
-                    break;
-                case scan_slot_kind::corrupt:
-                    output.stop = wal_scan_stop::corrupt;
-                    break;
-                default:
-                    output.stop = wal_scan_stop::malformed;
-                    break;
-                }
-                break;
-            }
-            const auto read = co_await read_wal_claims(
-              *reader, *slot, limits, work);
-            if (!read) {
-                failed.observe(read);
-                break;
-            }
-            if (read->cause) {
-                output.cause = read->cause;
-                output.stop = wal_decode_stop(*read->cause);
-                break;
-            }
-            if (!written_here(identity, *read->claims, slot->position)) {
-                output.stop = wal_scan_stop::foreign;
-                break;
-            }
-            if (auto moved = reader->advance(); !moved) {
-                failed.observe(moved);
-                break;
-            }
-            open = !read->claims->stamps.ends_write;
-            if (!open) output.end = reader->position();
-        }
-    } catch (...) {
-        failed.observe(std::current_exception());
+    const wal_resolution& file;
+    const wal_scan_limits& limits;
+    codec::cooperative_work& work;
+
+    seastar::future<runtime::result<log_object<record>>>
+    read(scan_reader& reader, const scan_slot& slot) const {
+        return read_wal_claims(reader, slot, limits, work);
     }
-    co_await reader->close();
-    if (failed.failed()) {
-        auto error = failed.outcome();
-        co_return runtime::failure(error.error());
+    [[nodiscard]] bool written_here(
+      const record& claims, runtime::file_position at) const noexcept {
+        return detail::written_here(file, claims, at);
     }
-    co_return output;
-}
+    [[nodiscard]] static bool ends_write(const record& claims) noexcept {
+        return claims.stamps.ends_write;
+    }
+    [[nodiscard]] static runtime::file_position
+    certified_end(const record& claims) noexcept {
+        return claims.stamps.wal_certified_end;
+    }
+    [[nodiscard]] static log_scan_stop
+    stop_of(const codec::error& cause) noexcept {
+        return wal_decode_stop(cause);
+    }
+};
 
 // Reads a head after its content to the reader's end, once, for intact
 // PREPAREs of its incarnation at their own positions: each raises the
 // file's proven end by its WAL stamp and is visited as a survival. False
-// once the visitor stops.
+// once the visitor stops. `stopped` is probe_log_tail()'s.
 template<typename Visitor>
 seastar::future<runtime::result<bool>> probe_wal_head(
   scan_reader& reader,
   const wal_resolution& identity,
   const wal_scan_limits& limits,
   codec::cooperative_work& work,
+  std::optional<runtime::file_position> stopped,
   wal_file_scan& report,
   Visitor& visit) {
-    const auto unit = identity.alignment.bytes().value();
-    for (;;) {
-        auto slot = co_await reader.next(work);
-        if (!slot) co_return runtime::failure(slot.error());
-        if (slot->kind == scan_slot_kind::end) co_return true;
-        if (slot->kind != scan_slot_kind::object) {
-            const auto next = (slot->position.value() / unit + 1) * unit;
-            if (next >= reader.end().value()) co_return true;
-            if (
-              auto skipped = reader.skip_to(runtime::file_position{next});
-              !skipped)
-                co_return runtime::failure(skipped.error());
-            continue;
-        }
-        const auto read = co_await read_wal_claims(reader, *slot, limits, work);
-        if (!read) co_return runtime::failure(read.error());
-        const auto& seen = read->claims;
-        if (seen && written_here(identity, *seen, slot->position)) {
-            report.proven_end = std::max(
-              report.proven_end, seen->stamps.wal_certified_end);
-            const auto begin = local_wal_cursor::make(
-              identity.incarnation, slot->position);
-            const auto end = local_wal_cursor::make(
-              identity.incarnation,
-              runtime::file_position{
-                slot->position.value()
-                + slot->prefix->encoded_bytes().value()});
-            if (!begin || !end)
-                co_return runtime::failure(path_error(errc::out_of_range));
-            const wal_scanned_prepare survival{
-              *begin,
-              *end,
-              wal_target_resolution::unknown,
-              *seen,
-              nullptr,
-              nullptr,
-              std::nullopt,
-              true};
-            auto proceed = co_await visit(survival);
-            if (!proceed) co_return runtime::failure(proceed.error());
-            if (!*proceed) co_return false;
-        }
-        if (auto moved = reader.advance(); !moved)
-            co_return runtime::failure(moved.error());
-    }
+    wal_log_format format{identity, limits, work};
+    const auto survives =
+      [&](this auto, const scan_slot& slot, const wal_prepare_claims& claims)
+      -> seastar::future<runtime::result<bool>> {
+        const auto begin = local_wal_cursor::make(
+          identity.incarnation, slot.position);
+        const auto end = local_wal_cursor::make(
+          identity.incarnation,
+          runtime::file_position{
+            slot.position.value() + slot.prefix->encoded_bytes().value()});
+        if (!begin || !end)
+            co_return runtime::failure(path_error(errc::out_of_range));
+        const wal_scanned_prepare survival{
+          *begin,
+          *end,
+          wal_target_resolution::unknown,
+          claims,
+          nullptr,
+          nullptr,
+          std::nullopt,
+          true};
+        co_return co_await visit(survival);
+    };
+    co_return co_await probe_log_tail(
+      reader,
+      format,
+      identity.alignment.bytes(),
+      work,
+      stopped,
+      report.proven_end,
+      survives);
 }
 } // namespace detail
 
@@ -576,14 +489,14 @@ seastar::future<runtime::result<bool>> holds_own_group(
                 failed.observe(read);
                 break;
             }
-            holds = read->claims
+            holds = read->record
                     && detail::written_here(
                       {descriptor.incarnation,
                        descriptor.alignment,
                        descriptor.profile,
                        descriptor.data_start,
                        descriptor.data_start},
-                      *read->claims,
+                      *read->record,
                       slot->position);
         } while (false);
     } catch (...) {
@@ -783,11 +696,20 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                     report.stop = wal_scan_stop::torn;
                     break;
                 }
-                std::optional<detail::wal_head_content> content;
+                std::optional<detail::log_content> content;
                 if (head && !bounded) {
                     state.reset(report.begin);
-                    auto found = co_await detail::scan_wal_head_content(
-                      file, budget, state, report.begin, end, limits, work);
+                    detail::wal_log_format format{state, limits, work};
+                    // A begin off the boundary is inside a write.
+                    auto found = co_await detail::scan_log_content(
+                      file,
+                      budget,
+                      format,
+                      report.begin,
+                      end,
+                      !state.alignment.aligned(report.begin),
+                      limits.reader,
+                      work);
                     if (!found) {
                         failed.observe(found);
                         break;
@@ -954,10 +876,20 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                 }
                 // A head whose content the first pass proved whole, but whose
                 // decode stopped inside a write, ends where that write began.
+                // Bytes whose sums held then and do not now are an error of the
+                // device.
                 if (
                   content && !stopped && !failed.failed()
-                  && report.content_end != content->end)
+                  && report.content_end != content->end) {
+                    if (
+                      report.stop == wal_scan_stop::corrupt
+                      || report.stop == wal_scan_stop::unwritten
+                      || report.stop == wal_scan_stop::torn) {
+                        failed.observe(detail::path_error(errc::io_failure));
+                        break;
+                    }
                     report.content_end = write_end;
+                }
                 if (
                   head && !bounded && limits.prove && !stopped
                   && !failed.failed()
@@ -976,7 +908,13 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                     }
                     reader = std::move(*probe);
                     auto proved = co_await detail::probe_wal_head(
-                      *reader, state, limits, work, report, visit_prepare);
+                      *reader,
+                      state,
+                      limits,
+                      work,
+                      content ? std::optional{content->stopped} : std::nullopt,
+                      report,
+                      visit_prepare);
                     if (!proved) {
                         failed.observe(proved);
                         break;

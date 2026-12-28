@@ -1688,6 +1688,7 @@ kwaque_cc_seastar_test(
         "//src/runtime/testing:test_directory",
         "//src/storage:workload_budget",
         "//src/storage/tests:local_reader_contract",
+        "//src/storage/tests:log_tail_contract",
         "//src/storage/tests:recovery_contract",
         "//src/storage/tests:segment_scan_contract",
         "//src/storage/tests:wal_scan_contract",

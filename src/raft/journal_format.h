@@ -41,6 +41,11 @@ inline constexpr byte_count journal_command_bytes_min{32};
 inline constexpr byte_count journal_command_bytes_max{64_KiB};
 // What frames a record: its envelope and the header every record has.
 inline constexpr byte_count journal_record_overhead{112};
+// A file header, and the largest group's summary, before padding.
+inline constexpr byte_count journal_file_header_bytes{248};
+inline constexpr byte_count journal_summary_bytes_max{2384};
+// What an entry takes in its record beside its data and the zeros after that.
+inline constexpr std::uint64_t journal_entry_head_bytes = 16;
 
 enum class journal_record_kind : std::uint16_t {
     file_header = 1,
@@ -97,6 +102,8 @@ struct group_summary final {
     std::optional<group_configuration> configuration;
     bool operator==(const group_summary&) const = default;
 };
+// Whether a file may hold the summary: what it says of the group agrees.
+[[nodiscard]] bool is_sound(const group_summary&) noexcept;
 struct hard_state_record final {
     group_id group;
     hard_state state;
@@ -350,6 +357,17 @@ decode_journal_record(
   codec::cooperative_work&,
   codec::field_context = {},
   codec::input_boundary = codec::input_boundary::open);
+
+// How much of a record is not padding, by a head that nothing vouches for: its
+// sums do not hold, or were not looked at. Nothing where it contradicts itself.
+struct journal_record_claim final {
+    // Of a journal_record_kind, or no kind at all.
+    std::uint16_t kind;
+    byte_count data;
+    bool ends_write;
+};
+[[nodiscard]] std::optional<journal_record_claim> claim_of(
+  const bytes::fragmented_buffer& record, storage::storage_alignment) noexcept;
 
 enum class operator_action : std::uint16_t {
     quarantine_segment = 1,

@@ -407,6 +407,8 @@ seastar::future<> application_state::plan_storage() {
           "the metadata journal's configuration was refused: "
           + error_text(journal.error()));
     }
+    if (const auto refusal = journal_file_refusal(*journal))
+        throw configuration_error(*refusal);
     auto plan = plan_shard<production_fitting>(
       cut, classes, configured, *journal, descriptors);
     if (!plan) {

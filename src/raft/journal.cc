@@ -3,15 +3,16 @@
 #include "src/base/allocation.h"
 #include "src/base/error.h"
 #include "src/base/invariant.h"
-#include "src/bytes/fragmented_buffer_builder.h"
-#include "src/bytes/fragmented_buffer_parser.h"
 #include "src/codec/limits.h"
+#include "src/raft/journal_recovery.h"
+#include "src/raft/record_read.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/local_publication.h"
 #include "src/storage/zero_fill.h"
 
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/with_scheduling_group.hh>
+#include <seastar/coroutine/all.hh>
 #include <seastar/coroutine/maybe_yield.hh>
 
 #include <algorithm>
@@ -32,6 +33,11 @@ std::unexpected<operation_error> refused(errc code) noexcept {
 }
 constexpr log_index next(log_index index) noexcept {
     return log_index{index.value() + 1};
+}
+
+// The low half of a file's sequence, by which a record's place names it.
+constexpr std::uint32_t low(std::uint64_t sequence) noexcept {
+    return static_cast<std::uint32_t>(sequence);
 }
 
 // Requests in flight in one write, and what the runtime may stage of them.
@@ -57,72 +63,18 @@ static_assert(
   sizeof(journal_batch) + 2 * sizeof(journal_change)
   <= proposal_slot_bytes.value() - 256);
 
-// A file's last blocks, each written over in place.
-constexpr std::uint64_t footers = 3;
 // Unhurried batches start a write of their own past this.
 constexpr std::uint64_t unhurried_bytes_max = 64_KiB;
 // Places of each of a group's histories dropped between two writes.
 constexpr std::size_t trimmed_at_once = 1024;
 
-// What reading a record holds beside its bytes and its entries' places: the
-// lists of its pieces and the counts their shares keep.
-constexpr byte_count read_lists{8_KiB};
-// The bytes an entry's head takes in its record.
-constexpr std::uint64_t entry_head_bytes = 16;
-
 } // namespace
-
-// What reading `bytes` from `position` on takes, in pieces that each end at a
-// multiple of `piece`, the most one allocation is charged for.
-struct journal::read_size final {
-    std::uint64_t pieces{0};
-    // Of the pieces as the device is read, and of what is decoded of them.
-    byte_count data, metadata;
-    // The most entries there may be.
-    std::uint64_t entries{0};
-    [[nodiscard]] byte_count bytes() const noexcept {
-        return byte_count{data.value() + metadata.value()};
-    }
-    // And of an answer that keeps them, in a list that grows by doubling.
-    [[nodiscard]] byte_count answered() const noexcept {
-        return byte_count{
-          bytes().value() + 2 * entries * sizeof(journal_entry)};
-    }
-};
-runtime::result<journal::read_size> journal::size_of_read(
-  const storage::workload_budget& budget,
-  std::uint64_t position,
-  std::uint64_t bytes,
-  byte_count whole_piece,
-  storage::storage_alignment alignment) {
-    const auto piece = whole_piece.value(), unit = alignment.bytes().value();
-    read_size size;
-    const auto end = position + bytes;
-    std::uint64_t data = 0;
-    for (auto at = position; at != end; ++size.pieces) {
-        const auto next = std::min(end, (at / piece + 1) * piece);
-        const auto read = budget.allocation_charge(
-          byte_count{(next + unit - 1) / unit * unit - at / unit * unit});
-        if (!read) return runtime::failure(read.error());
-        data += read->value();
-        at = next;
-    }
-    size.data = byte_count{data};
-    size.entries = std::min<std::uint64_t>(
-      journal_record_entries_max, bytes / entry_head_bytes);
-    const auto places = budget.allocation_charge(
-      byte_count{
-        std::max<std::uint64_t>(size.entries, 1)
-        * sizeof(journal_entry_place)});
-    if (!places) return runtime::failure(places.error());
-    size.metadata = byte_count{places->value() + read_lists.value()};
-    return size;
-}
 
 struct journal::standing final {
     // Of a write's buffers and of what the runtime stages.
     byte_count fragment;
     byte_count bytes;
+    journal_room::next_file next{};
 };
 
 runtime::result<journal::standing> journal::standing_of(
@@ -131,12 +83,10 @@ runtime::result<journal::standing> journal::standing_of(
     const auto cohort = config.cohort_bytes.value();
     const auto file = config.file_bytes.value();
     if (
-      config.files == 0 || config.groups == 0 || config.pending_proposals == 0
-      || cohort == 0 || cohort % unit != 0
-      || config.cohort_bytes > journal_payload_bytes_max
-      || file % unit != 0
-      // A cut's first write, a write and a seal, before the footers.
-      || file < 2 * unit + cohort + (footers + 1) * unit
+      config.files < journal_files_min || config.files > journal_files_max
+      || config.groups == 0 || config.pending_proposals == 0 || cohort < 128_KiB
+      || cohort % unit != 0 || config.cohort_bytes > journal_payload_bytes_max
+      || file % unit != 0 || file < least_file_bytes(config).value()
       || config.pending_proposal_bytes < config.cohort_bytes
       || config.history_bytes < least_history(config))
         return refused(errc::invalid_argument);
@@ -144,11 +94,12 @@ runtime::result<journal::standing> journal::standing_of(
       budget, config.alignment.bytes());
     if (!fragment) return runtime::failure(fragment.error());
     const auto fragments = (cohort + fragment->value() - 1) / fragment->value();
-    std::uint64_t total = config.pending_proposal_bytes.value()
-                          + freeing_proposal_bytes.value()
-                          + writes_in_flight * write_execution.value()
-                          + config.files * open_file_bytes.value()
-                          + config.history_bytes.value();
+    std::uint64_t total
+      = config.pending_proposal_bytes.value() + freeing_proposal_bytes.value()
+        + writes_in_flight * write_execution.value()
+        + std::uint64_t{config.files}
+            * (open_file_bytes.value() + sizeof(journal_file) + sizeof(journal_use))
+        + config.history_bytes.value();
     using group_node = std::pair<const group_id, group_log_ptr>;
     for (const auto& [count, bytes] : {
            std::pair{std::uint64_t{1}, std::uint64_t{sizeof(journal)}},
@@ -159,6 +110,9 @@ runtime::result<journal::standing> journal::standing_of(
              std::uint64_t{1},
              fragments * bytes::fragmented_buffer::fragment_descriptor_size()},
            std::pair{std::uint64_t{2} * write_concurrency, fragment->value()},
+           // A seal beside a cohort, and the record that a file given back is
+           // retired by.
+           std::pair{std::uint64_t{2}, unit},
            std::pair{
              std::uint64_t{1},
              std::uint64_t{
@@ -186,7 +140,13 @@ runtime::result<storage::workload_charge> journal::standing_charge(
   const storage::workload_budget& budget, const journal_config& config) {
     const auto held = standing_of(budget, config);
     if (!held) return runtime::failure(held.error());
-    return storage::reservation_units(budget, held->bytes, 1);
+    return storage::reservation_units(budget, held->bytes, config.files);
+}
+
+// An answer that keeps a record's entries, in a list that grows by doubling.
+constexpr byte_count answered(const record_read_size& size) noexcept {
+    return byte_count{
+      size.bytes().value() + 2 * size.entries * sizeof(journal_entry)};
 }
 
 runtime::result<storage::workload_charge> journal::charge(
@@ -199,14 +159,14 @@ runtime::result<storage::workload_charge> journal::charge(
       budget, config.alignment.bytes());
     if (!piece) return runtime::failure(piece.error());
     // The largest record there is, wherever it begins, and one read of it.
-    const auto read = size_of_read(
+    const auto read = record_read_size::of(
       budget,
       piece->value() - 1,
       config.cohort_bytes.value(),
       *piece,
       config.alignment);
     if (!read) return runtime::failure(read.error());
-    const auto reading = storage::reservation_units(budget, read->answered());
+    const auto reading = storage::reservation_units(budget, answered(*read));
     if (!reading) return runtime::failure(reading.error());
     if (!standing) return runtime::failure(standing.error());
     if (!zeros) return runtime::failure(zeros.error());
@@ -217,11 +177,25 @@ runtime::result<storage::workload_charge> journal::charge(
         (std::uint64_t{config.pending_proposals} + freeing_proposals)
         * proposal_slot_bytes.value()});
     if (!slots) return runtime::failure(slots.error());
-    auto total = *standing + *publication + *reading + *slots
-                 + storage::workload_charge{*zeros, 1, 0};
+    const storage::workload_charge zeros_held{*zeros, 1, 0};
+    auto total = *standing + *publication + *reading + *slots + zeros_held;
     total.tasks += other_reservations;
-    total.handles += config.files - 1 + repair_handles;
-    return total;
+    // A start's read comes before all of that, with the handles of the set and
+    // of its repair, which it holds by a reservation of their own.
+    const auto start = journal_reading_charge(budget, config);
+    if (!start) return runtime::failure(start.error());
+    const auto handles = storage::reservation_units(
+      budget, byte_count{4_KiB}, config.files + repair_handles);
+    if (!handles) return runtime::failure(handles.error());
+    return storage::either({total, *start + *handles + zeros_held});
+}
+
+byte_count journal::least_file_bytes(const journal_config& config) noexcept {
+    const auto unit = config.alignment.bytes().value();
+    return byte_count{std::max(
+      4 * config.cohort_bytes.value(),
+      journal_footers * unit
+        + std::max(4 * unit, std::uint64_t{config.groups} * 16_KiB))};
 }
 
 byte_count journal::least_history(const journal_config& config) noexcept {
@@ -246,22 +220,34 @@ journal::journal(
   const journal_config& config,
   const standing& stands,
   storage::workload_reservation held,
-  journal_head head,
-  std::uint32_t free_files,
+  journal_state state,
+  std::vector<std::uint32_t> pins,
+  std::vector<group_log_ptr> trimming,
   std::vector<journal_entry_view> views) noexcept
   : providers_(std::move(with))
   , config_(config)
   , held_(std::move(held))
   , fragment_(stands.fragment)
-  , head_(std::move(head))
-  , free_files_(free_files)
-  , end_(config.file_bytes.value() - footers * config.alignment.bytes().value())
-  , begun_(config.alignment.bytes().value())
-  , room_(config.alignment.bytes().value(), end_, begun_, head_.end.value())
+  , files_(std::move(state.files))
+  , pins_(std::move(pins))
+  , run_(std::move(state.run))
+  , free_(std::move(state.free))
+  , dirty_(std::move(state.dirty))
+  , start_number_(state.start_number)
+  , next_file_(stands.next)
+  , room_(
+      config.alignment.bytes().value(),
+      head().end.value(),
+      records_end(),
+      next_file_)
+  , groups_(std::move(state.groups))
+  , trimming_(std::move(trimming))
   , ordinary_(config.pending_proposal_bytes.value())
   , freeing_(freeing_proposal_bytes.value())
+  , history_held_(state.history_held.value())
   , views_(std::move(views))
-  , writer_(seastar::make_ready_future<>()) {
+  , writer_(seastar::make_ready_future<>())
+  , zeroer_(seastar::make_ready_future<>()) {
     const auto share = [](byte_count bytes, std::uint64_t count) {
         return (bytes.value() + count - 1) / count;
     };
@@ -278,48 +264,77 @@ journal::journal(
     freeing_.files_kept = 1;
 }
 
-runtime::result<std::unique_ptr<journal>> journal::make(
-  providers with,
-  journal_config config,
-  journal_head& head,
-  std::uint32_t free_files) {
+runtime::result<std::unique_ptr<journal>>
+journal::make(providers with, journal_config config, journal_state& state) {
     const auto unit = config.alignment.bytes().value();
+    if (
+      !with.budget || !with.zeros || !with.mint || with.owner.store_wide()
+      || !std::has_single_bit(std::uint64_t{config.ring_size})
+      || config.ring_size > vnode_groups_max || state.start_number == 0
+      || state.run.empty() || state.files.size() > config.files
+      || state.run.size() + state.free.size() + state.dirty.size()
+           != state.files.size()
+      || state.groups.size() > config.groups)
+        return refused(errc::invalid_argument);
+    auto stands = standing_of(*with.budget, config);
+    if (!stands) return runtime::failure(stands.error());
+    stands->next = {
+      journal_first_write_max(config.alignment, config.groups),
+      std::numeric_limits<std::uint64_t>::max()};
+    for (auto& file : state.files) {
+        if (
+          file.capacity.value() % unit != 0
+          || file.capacity.value() < least_file_bytes(config).value())
+            return refused(errc::invalid_argument);
+        // The least of them all: every one of them is begun in its turn.
+        stands->next.end = std::min(
+          stands->next.end,
+          journal_records_end(file.capacity, byte_count{unit}));
+        const auto geometry = file.file.geometry();
+        if (!geometry) return runtime::failure(geometry.error());
+        if (!geometry->supports_disk_alignment(config.alignment.bytes()))
+            return refused(errc::invalid_argument);
+        if (
+          auto limited = file.file.limit_write_allocation(stands->fragment);
+          !limited)
+            return runtime::failure(limited.error());
+        if (
+          auto limited = file.file.limit_write_concurrency(write_concurrency);
+          !limited)
+            return runtime::failure(limited.error());
+    }
+    const auto& head = state.run.back();
     const auto end = head.end.value();
     if (
-      !with.budget || with.owner.store_wide() || head.incarnation.is_nil()
-      || !std::has_single_bit(std::uint64_t{config.ring_size})
-      || config.ring_size > vnode_groups_max || end < unit || end % unit != 0
-      || end > config.file_bytes.value() - footers * unit)
+      end < unit || end % unit != 0
+      || end > journal_records_end(
+           state.files[head.file].capacity, byte_count{unit}))
         return refused(errc::invalid_argument);
-    const auto stands = standing_of(*with.budget, config);
-    if (!stands) return runtime::failure(stands.error());
-    const auto geometry = head.file.geometry();
-    if (!geometry) return runtime::failure(geometry.error());
-    if (!geometry->supports_disk_alignment(config.alignment.bytes()))
-        return refused(errc::invalid_argument);
-    if (
-      auto limited = head.file.limit_write_allocation(stands->fragment);
-      !limited)
-        return runtime::failure(limited.error());
-    if (
-      auto limited = head.file.limit_write_concurrency(write_concurrency);
-      !limited)
-        return runtime::failure(limited.error());
     try {
         auto held = with.budget->try_reserve(stands->bytes);
         if (!held) return runtime::failure(held.error());
-        if (auto handle = held->try_acquire_handles(1); !handle)
-            return runtime::failure(handle.error());
+        if (auto handles = held->try_acquire_handles(config.files); !handles)
+            return runtime::failure(handles.error());
         std::vector<journal_entry_view> views;
         views.reserve(journal_record_entries_max);
-        return std::unique_ptr<journal>{new journal{
+        std::vector<std::uint32_t> pins(state.files.size());
+        // Every group there is may need trimming at a report.
+        std::vector<group_log_ptr> trimming;
+        trimming.reserve(state.groups.size());
+        // Files change hands among them, which allocates nothing.
+        state.run.reserve(state.files.size());
+        state.free.reserve(state.files.size());
+        state.dirty.reserve(state.files.size());
+        auto made = std::unique_ptr<journal>{new journal{
           std::move(with),
           config,
           *stands,
           std::move(*held),
-          std::move(head),
-          free_files,
+          std::move(state),
+          std::move(pins),
+          std::move(trimming),
           std::move(views)}};
+        return made;
     } catch (const std::bad_alloc&) {
         return refused(errc::resource_exhausted);
     }
@@ -337,6 +352,8 @@ seastar::future<runtime::result<void>> journal::start() {
     assert_current();
     if (started_ || closing_) co_return refused(errc::invalid_argument);
     started_ = true;
+    // What the start found older than any group needs.
+    give_back_files();
     writer_ = seastar::with_scheduling_group(
       providers_.commits, [this]() noexcept -> seastar::future<> {
           try {
@@ -344,6 +361,17 @@ seastar::future<runtime::result<void>> journal::start() {
           } catch (...) {
               failure_.observe(std::current_exception());
               running_.set_value();
+              return seastar::make_ready_future<>();
+          }
+      });
+    zeroer_ = seastar::with_scheduling_group(
+      providers_.budget->scheduling_group(),
+      [this]() noexcept -> seastar::future<> {
+          try {
+              return zero_files();
+          } catch (...) {
+              failure_.observe(std::current_exception());
+              changed_.signal();
               return seastar::make_ready_future<>();
           }
       });
@@ -357,13 +385,18 @@ seastar::future<runtime::result<void>> journal::close() {
     closing_ = true;
     end_waiting();
     changed_.broadcast();
+    // An accepted batch may still need a file that is being zeroed.
     co_await std::move(writer_);
+    stop_zeroing_.request_abort();
+    given_back_.broadcast();
+    co_await std::move(zeroer_);
     co_await operations_.close();
-    try {
-        const auto closed = co_await head_.file.close();
-        failure_.observe(closed);
-    } catch (...) {
-        failure_.observe(std::current_exception());
+    for (auto& file : files_) {
+        try {
+            failure_.observe(co_await file.file.close());
+        } catch (...) {
+            failure_.observe(std::current_exception());
+        }
     }
     closed_ = true;
     co_return storage::detail::settled(failure_);
@@ -407,13 +440,18 @@ std::vector<group_log_ptr> journal::groups() const {
 
 runtime::result<void> journal::prepare(journal_batch& batch) {
     try {
-        if (auto prepared = batch.prepare(file_context()); !prepared)
+        if (
+          auto prepared = batch.prepare(context_of(head().incarnation));
+          !prepared)
             return prepared;
     } catch (const std::bad_alloc&) {
         return refused(errc::resource_exhausted);
     }
     const journal_room alone{
-      config_.alignment.bytes().value(), end_, begun_, begun_};
+      config_.alignment.bytes().value(),
+      next_file_.begun,
+      next_file_.end,
+      next_file_};
     const auto most = batch.record_bytes_ + batch.opening_bytes_;
     if (
       alone.padded(most) > config_.cohort_bytes.value() || !alone.fits(most)
@@ -436,7 +474,7 @@ bool journal::has_room(
   const journal_batch& batch, const lane& in) const noexcept {
     auto placed = room_;
     placed.place(batch.bytes());
-    return placed.files() + std::uint64_t{in.files_kept} <= free_files_
+    return placed.files() + std::uint64_t{in.files_kept} <= free_.size()
            && history_held_ + batch.places_charge_.value() <= in.history_limit;
 }
 
@@ -485,7 +523,10 @@ void journal::end_waiting() noexcept {
 
 void journal::recount_room() noexcept {
     room_ = journal_room{
-      config_.alignment.bytes().value(), end_, begun_, head_.end.value()};
+      config_.alignment.bytes().value(),
+      head().end.value(),
+      records_end(),
+      next_file_};
     for (const auto& batch : accepted_)
         room_.place(batch.record_bytes_);
 }
@@ -607,7 +648,13 @@ seastar::future<> journal::run() {
     try {
         while (!failure_.failed()) {
             trim();
-            if (write_due()) {
+            if (write_due() && (free_.empty() && !head_takes_next())) {
+                // It waits for a file that is being zeroed or read.
+                if (out_of_files())
+                    failure_.observe(journal_error(errc::resource_exhausted));
+                else
+                    co_await changed_.when();
+            } else if (write_due()) {
                 co_await write_next(work);
             } else if (!trimming_.empty()) {
                 co_await seastar::coroutine::maybe_yield();
@@ -626,10 +673,34 @@ seastar::future<> journal::run() {
     }
 }
 
-seastar::future<> journal::write_next(codec::cooperative_work& work) {
-    const auto position = head_.end;
+bool journal::head_takes_next() const noexcept {
     const journal_room here{
-      config_.alignment.bytes().value(), end_, begun_, position.value()};
+      config_.alignment.bytes().value(),
+      head().end.value(),
+      records_end(),
+      next_file_};
+    return here.fits(accepted_.front().record_bytes_);
+}
+
+bool journal::out_of_files() const noexcept {
+    if (!dirty_.empty()) return false;
+    // Only a read may hold the oldest back; anything else would take a write.
+    return run_.size() < 2 || pins_[run_.front().file] == 0;
+}
+
+seastar::future<> journal::write_next(codec::cooperative_work& work) {
+    if (!head_takes_next()) {
+        if (const auto begun = co_await cut(work); !begun) {
+            failure_.observe(begun);
+            co_return;
+        }
+    }
+    const auto position = head().end;
+    const journal_room here{
+      config_.alignment.bytes().value(),
+      position.value(),
+      records_end(),
+      next_file_};
     const auto most = std::min(config_.cohort_bytes.value(), here.left());
     std::uint64_t bytes = 0;
     while (!accepted_.empty()) {
@@ -645,11 +716,6 @@ seastar::future<> journal::write_next(codec::cooperative_work& work) {
         for (auto& change : batch.changes_)
             change.writing = true;
     }
-    if (writing_.empty()) {
-        // The head is full, and no file follows it.
-        failure_.observe(journal_error(errc::resource_exhausted));
-        co_return;
-    }
     auto data = co_await encode(here.padded(bytes), work);
     if (!data) {
         failure_.observe(data.error());
@@ -658,17 +724,26 @@ seastar::future<> journal::write_next(codec::cooperative_work& work) {
     const auto size = data->size();
     // Room is counted from here on as if the write were done: nothing else goes
     // where it does.
-    head_.end = *position.checked_add(size);
+    head().end = *position.checked_add(size);
     recount_room();
     admit_waiting();
-    const auto written = storage::latched(
-      providers_.latch, co_await head_.file.write(position, std::move(*data)));
-    if (!written)
-        failure_.observe(written.error());
-    else if (*written != size)
-        failure_.observe(journal_error(errc::io_failure));
-    else
-        failure_.observe(storage::latch_proof(providers_.latch));
+    // Nothing in a file begun is reported before the one it follows names it.
+    const auto [written, sealed] = co_await seastar::coroutine::all(
+      [&] { return write_durably(head().file, position, std::move(*data)); },
+      [&] {
+          if (!cutting_)
+              return seastar::make_ready_future<runtime::result<void>>();
+          const auto& left = run_[run_.size() - 2];
+          return write_alone(
+            left.file,
+            left.incarnation,
+            journal_seal{head().sequence, head().header},
+            left.end,
+            left.end);
+      });
+    failure_.observe(written);
+    failure_.observe(sealed);
+    cutting_ = false;
     if (failure_.failed()) co_return;
     ++statistics_.writes;
     statistics_.written_bytes += size.value();
@@ -687,6 +762,245 @@ seastar::future<> journal::write_next(codec::cooperative_work& work) {
     }
     report();
     admit_waiting();
+}
+
+seastar::future<runtime::result<void>> journal::write_durably(
+  std::uint32_t file,
+  runtime::file_position position,
+  bytes::fragmented_buffer data) {
+    const auto size = data.size();
+    const auto written = storage::latched(
+      providers_.latch,
+      co_await files_[file].file.write(position, std::move(data)));
+    if (!written) co_return runtime::failure(written.error());
+    if (*written != size) co_return refused(errc::io_failure);
+    co_return storage::latch_proof(providers_.latch);
+}
+
+seastar::future<runtime::result<void>> journal::write_alone(
+  std::uint32_t file,
+  journal_incarnation_id incarnation,
+  const journal_fixed_record& record,
+  runtime::file_position position,
+  runtime::file_position certified_end) {
+    auto out = gathering(config_.alignment.bytes().value());
+    const auto put = append_journal_record(
+      out,
+      record,
+      context_of(incarnation),
+      position,
+      {.ends_write = true, .certified_end = certified_end},
+      codec::limits::defaults());
+    if (!put) co_return refused(put.error().code());
+    co_return co_await write_durably(file, position, out.finish().value());
+}
+
+seastar::future<runtime::result<void>>
+journal::cut(codec::cooperative_work& work) {
+    const auto file = free_.front();
+    free_.erase(free_.begin());
+    cutting_ = true;
+    const auto sequence = head().sequence + 1;
+    run_.push_back(
+      {.file = file,
+       .sequence = sequence,
+       .incarnation = providers_.mint(),
+       .header = codec::immutable_object_digest{codec::content_digest{}},
+       .end = runtime::file_position{next_file_.begun}});
+    recount_room();
+    // No file is given back before the cut ends, so neither moves.
+    auto& into = run_.back();
+    const auto done = co_await write_first(into, *std::prev(&into), work);
+    if (!done) co_return done;
+    ++statistics_.cuts;
+    recount_room();
+    admit_waiting();
+    co_return done;
+}
+
+seastar::future<runtime::result<void>> journal::write_first(
+  journal_use& into, const journal_use& before, codec::cooperative_work& work) {
+    const auto unit = config_.alignment.bytes().value();
+    const auto most = config_.cohort_bytes.value();
+    const auto file = context_of(into.incarnation);
+    const auto policy = codec::limits::defaults();
+    // A group with no state is nobody's yet.
+    const auto held = [this](auto at) {
+        while (at != groups_.end() && !at->second->state())
+            ++at;
+        return at;
+    };
+    // Its parts are written one after another, whole units each.
+    auto out = gathering(most);
+    std::uint64_t begin = 0;
+    const auto stamps = [](bool last) {
+        return journal_stamps{.ends_write = last, .certified_end = {}};
+    };
+    auto at = held(groups_.begin());
+    const auto header = append_journal_file_header(
+      out,
+      {.sequence = into.sequence,
+       .capacity = files_[into.file].capacity,
+       .predecessor
+       = journal_predecessor{before.incarnation, before.end, before.header},
+       .start_number = start_number_},
+      file,
+      runtime::file_position{},
+      stamps(at == groups_.end()),
+      policy);
+    if (!header) co_return refused(header.error().code());
+    into.header = *header;
+    while (at != groups_.end()) {
+        const auto id = at->first;
+        const auto next = held(std::next(at));
+        const bool last = next == groups_.end();
+        const auto put = append_journal_record(
+          out,
+          at->second->summary(),
+          file,
+          runtime::file_position{begin + out.size().value()},
+          stamps(last),
+          policy);
+        if (!put) co_return refused(put.error().code());
+        if (last) break;
+        if (
+          out.size().value() + journal_summary_bytes_max.value() + unit
+          > most) {
+            auto whole = out.finish().value();
+            const auto size = whole.size().value();
+            const auto part = size / unit * unit;
+            auto rest = whole.share(byte_count{part}, byte_count{size - part});
+            auto full = whole.share(byte_count{}, byte_count{part});
+            whole = {};
+            if (!rest || !full) co_return refused(errc::resource_exhausted);
+            const auto written = co_await write_durably(
+              into.file, runtime::file_position{begin}, std::move(*full));
+            if (!written) co_return written;
+            begin += part;
+            out = gathering(most);
+            for (const auto piece : *rest)
+                if (!out.append({piece.data(), piece.size()}))
+                    co_return refused(errc::resource_exhausted);
+        }
+        if (auto ready = co_await work.checkpoint(); !ready)
+            co_return refused(ready.error().code());
+        // Groups that nobody made may have come and gone.
+        at = held(groups_.upper_bound(id));
+    }
+    into.end = runtime::file_position{begin + out.size().value()};
+    co_return co_await write_durably(
+      into.file, runtime::file_position{begin}, out.finish().value());
+}
+
+bool journal::needs(
+  const group_log& group, const journal_use& file) const noexcept {
+    // Whatever goes on from an entry lies after it, so a group's first record
+    // is its oldest.
+    const auto* first = group.first_record();
+    return first && first->value.file == low(file.sequence);
+}
+
+void journal::give_back_files() noexcept {
+    while (!cutting_ && run_.size() > 1 && pins_[run_.front().file] == 0) {
+        const auto& oldest = run_.front();
+        if (holds_oldest_ && needs(*holds_oldest_, oldest)) return;
+        const auto holder = std::ranges::find_if(
+          groups_,
+          [&](const auto& held) { return needs(*held.second, oldest); });
+        if (holder != groups_.end()) {
+            holds_oldest_ = holder->second;
+            return;
+        }
+        holds_oldest_ = nullptr;
+        dirty_.push_back(oldest.file);
+        run_.erase(run_.begin());
+        given_back_.signal();
+    }
+}
+
+void journal::unpinned() noexcept {
+    give_back_files();
+    // The writer may have waited for a file that some group still needs.
+    if (free_.empty()) changed_.signal();
+}
+
+seastar::future<> journal::zero_files() {
+    codec::cooperative_work work{codec::limits::defaults(), stop_zeroing_};
+    try {
+        while (!stop_zeroing_.abort_requested() && !failure_.failed()) {
+            if (dirty_.empty()) {
+                co_await given_back_.when();
+                continue;
+            }
+            const auto zeroed = co_await zero_file(dirty_.front(), work);
+            if (!zeroed) {
+                // The next start begins it again.
+                if (
+                  !stop_zeroing_.abort_requested()
+                  || zeroed.error().code() != errc::aborted)
+                    failure_.observe(zeroed);
+                break;
+            }
+            free_.push_back(dirty_.front());
+            dirty_.erase(dirty_.begin());
+            ++statistics_.zeroed;
+            admit_waiting();
+            changed_.signal();
+        }
+    } catch (...) {
+        failure_.observe(std::current_exception());
+    }
+    // The writer may wait for a file that will not come.
+    changed_.signal();
+}
+
+seastar::future<runtime::result<void>>
+journal::zero_file(std::uint32_t file, codec::cooperative_work& work) {
+    // Three writes, each durable before the next. The first block is written
+    // over first, so that no start takes a file that has lost its seal for the
+    // head; it is zeroed last, so that a file that begins with zeros is zeros.
+    const auto unit = config_.alignment.bytes().value();
+    const auto retired = co_await write_alone(
+      file,
+      providers_.mint(),
+      journal_seal{head().sequence + 1, head().header},
+      runtime::file_position{},
+      runtime::file_position{});
+    if (!retired) co_return retired;
+    for (const auto& [begin, end] :
+         {std::pair{unit, files_[file].capacity.value()},
+          std::pair{std::uint64_t{0}, unit}}) {
+        const auto zeroed = storage::latched(
+          providers_.latch,
+          co_await storage::detail::zero_fill(
+            files_[file].file, *providers_.zeros, begin, end, work));
+        if (!zeroed) co_return zeroed;
+        if (auto proof = storage::latch_proof(providers_.latch); !proof)
+            co_return proof;
+    }
+    co_return runtime::result<void>{};
+}
+
+bytes::fragmented_buffer_builder journal::gathering(std::uint64_t most) const {
+    // Whole pieces that the file takes as they are, a small write's its own
+    // size.
+    const auto fragment = std::min(byte_count{most}, fragment_);
+    const auto fragments = (most + fragment.value() - 1) / fragment.value();
+    return bytes::fragmented_buffer_builder{
+      {.initial_fragment_bytes = fragment,
+       .max_fragment_bytes = fragment,
+       .max_total_bytes = byte_count{most},
+       .max_retained_bytes = byte_count{fragments * fragment.value()},
+       .max_fragments = static_cast<std::size_t>(fragments)}};
+}
+
+const journal_use& journal::use_of(const record_place& place) const noexcept {
+    return run_[place.file - low(run_.front().sequence)];
+}
+
+std::uint64_t journal::records_end() const noexcept {
+    return journal_records_end(
+      files_[head().file].capacity, config_.alignment.bytes());
 }
 
 // One write as its records are gathered.
@@ -709,19 +1023,10 @@ struct journal::encoding final {
 
 seastar::future<runtime::result<bytes::fragmented_buffer>>
 journal::encode(std::uint64_t most, codec::cooperative_work& work) {
-    // Whole pieces that the file takes as they are, a small write's its own
-    // size.
-    const auto fragment = std::min(byte_count{most}, fragment_);
-    const auto fragments = (most + fragment.value() - 1) / fragment.value();
     encoding into{
-      .out = bytes::fragmented_buffer_builder{
-        {.initial_fragment_bytes = fragment,
-         .max_fragment_bytes = fragment,
-         .max_total_bytes = byte_count{most},
-         .max_retained_bytes = byte_count{fragments * fragment.value()},
-         .max_fragments = static_cast<std::size_t>(fragments)}},
-      .file = file_context(),
-      .begin = head_.end};
+      .out = gathering(most),
+      .file = context_of(head().incarnation),
+      .begin = head().end};
     for (const auto& batch : writing_)
         into.left += batch.changes_.size();
     for (auto& batch : writing_) {
@@ -860,7 +1165,7 @@ seastar::future<runtime::result<void>> journal::encode_entries(
     auto& place = *change.records[change.records_begun++];
     place.from = first;
     place.value = {
-      .file = 0,
+      .file = low(head().sequence),
       .bytes = static_cast<std::uint32_t>(
         into.out.size().value() - size.value()),
       .position = position,
@@ -942,6 +1247,7 @@ void journal::report() noexcept {
         batch.state_ = journal_batch::state::ended;
         batch.reported_.set_value(runtime::result<void>{});
     }
+    give_back_files();
 }
 
 void journal::trim() noexcept {
@@ -974,48 +1280,19 @@ void journal::fail_accepted() noexcept {
 seastar::future<runtime::result<journal_entries>> journal::read_record(
   const group_log& group,
   record_place place,
-  const read_size& size,
+  record_read_size size,
   codec::cooperative_work& work) {
-    const auto window = fragment_.value();
-    const auto end = place.position.value() + place.bytes;
-    bytes::fragmented_buffer_builder whole{
-      {.initial_fragment_bytes = byte_count{1},
-       .max_fragment_bytes = byte_count{1},
-       .max_total_bytes = byte_count{place.bytes},
-       .max_retained_bytes = byte_count{size.pieces * window},
-       .max_fragments = static_cast<std::size_t>(size.pieces)}};
-    if (!whole.reserve_fragments(item_count{size.pieces}))
-        co_return refused(errc::resource_exhausted);
-    for (auto at = place.position.value(); at != end;) {
-        const auto length = std::min(end, (at / window + 1) * window) - at;
-        auto read = co_await head_.file.read(
-          runtime::file_position{at}, byte_count{length});
-        if (!read) co_return runtime::failure(read.error());
-        if (read->data().size().value() != length)
-            co_return refused(errc::truncated_data);
-        if (!whole.append_buffer(std::move(*read).take_data()))
-            co_return refused(errc::resource_exhausted);
-        at += length;
-    }
-    auto data = whole.finish();
-    if (!data) co_return refused(errc::resource_exhausted);
-    bytes::fragmented_buffer_parser input{std::move(*data)};
-    const auto admitted = codec::reserve_decode_input(
-      input, work.policy(), {size.bytes(), size.metadata, bytes::charge});
-    if (!admitted) co_return refused(admitted.error().code());
-    auto decoded = co_await decode_journal_record(
-      input,
-      {.owner = providers_.owner,
-       .file = head_.incarnation,
-       .alignment = config_.alignment,
-       .position = place.position,
-       .group = group.id()},
-      *admitted,
+    // Its file stays what it is until the last read of it.
+    const auto use = use_of(place);
+    const pin held{*this, use.file};
+    co_return co_await read_entries_record(
+      files_[use.file].file,
+      context_of(use.incarnation),
+      group.id(),
+      place,
+      size,
+      fragment_,
       work);
-    if (!decoded) co_return refused(decoded.error().code());
-    auto* entries = std::get_if<journal_entries>(&decoded->value);
-    if (!entries) co_return refused(errc::corrupt_data);
-    co_return std::move(*entries);
 }
 
 seastar::future<runtime::result<void>>
@@ -1029,7 +1306,7 @@ journal::read_chain(journal_change& change) {
     seastar::abort_source never;
     codec::cooperative_work work{codec::limits::defaults(), never};
     try {
-        const auto size = size_of_read(
+        const auto size = record_read_size::of(
           *providers_.budget,
           place.position.value(),
           place.bytes,
@@ -1040,11 +1317,11 @@ journal::read_chain(journal_change& change) {
         if (!held) co_return runtime::failure(held.error());
         const auto read = co_await read_record(group, place, *size, work);
         if (!read) co_return runtime::failure(read.error());
-        if (read->first_index() != from || first > next(read->last_index()))
+        if (read->first_index() > from || first > next(read->last_index()))
             co_return refused(errc::corrupt_data);
         const auto chain = co_await fold_journal_entries(
           *read,
-          0,
+          static_cast<std::size_t>(from.value() - read->first_index().value()),
           static_cast<std::size_t>(first.value() - from.value()),
           place.before,
           work);
@@ -1086,14 +1363,14 @@ seastar::future<runtime::result<journal_read>> journal::entries(
             const auto from = record->from;
             const auto place = record->value;
             const auto limit = after ? std::min(end, after->from) : end;
-            const auto size = size_of_read(
+            const auto size = record_read_size::of(
               budget,
               place.position.value(),
               place.bytes,
               fragment_,
               config_.alignment);
             if (!size) co_return runtime::failure(size.error());
-            auto held = budget.try_reserve(size->answered());
+            auto held = budget.try_reserve(answered(*size));
             if (!held) {
                 if (index != first) break;
                 co_return runtime::failure(held.error());
@@ -1105,7 +1382,7 @@ seastar::future<runtime::result<journal_read>> journal::entries(
                 co_return out;
             }
             if (!read) co_return runtime::failure(read.error());
-            if (read->first_index() != from || next(read->last_index()) < limit)
+            if (read->first_index() > from || next(read->last_index()) < limit)
                 co_return refused(errc::corrupt_data);
             if (!out.held)
                 out.held = std::move(*held);
@@ -1113,8 +1390,9 @@ seastar::future<runtime::result<journal_read>> journal::entries(
                 co_return runtime::failure(taken.error());
             for (; index < limit; index = next(index)) {
                 const auto& entry
-                  = read->entries()[index.value() - from.value()];
-                bytes += entry_head_bytes + entry.head.bytes;
+                  = read
+                      ->entries()[index.value() - read->first_index().value()];
+                bytes += journal_entry_head_bytes + entry.head.bytes;
                 if (index != first && bytes > most.value()) co_return out;
                 auto data = read->data(entry);
                 if (!data) co_return refused(errc::corrupt_data);

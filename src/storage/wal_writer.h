@@ -14,6 +14,7 @@
 #include "src/storage/wal_inventory.h"
 #include "src/storage/wal_writer_state.h"
 #include "src/storage/zero_fill.h"
+#include "src/storage/zeroed_file.h"
 
 #include <seastar/core/condition-variable.hh>
 #include <seastar/core/when_all.hh>
@@ -2425,68 +2426,24 @@ private:
           "a spare made inside the spares' turn found them full");
         co_return runtime::result<void>{};
     }
-    // A fresh file at `path` of `bytes`: created exclusively, its whole range
-    // allocated, then zero-written and flushed (detail::zero_range()), and
-    // closed on every path. One whose making failed once it was created is
-    // unlinked (unmake()); `left` is set when that unlink failed too.
-    seastar::future<runtime::result<void>> make_zeroed(
+    // A zeroed file of the WAL's own (detail::make_zeroed_file()).
+    auto make_zeroed(
       const runtime::file_path& path,
       byte_count bytes,
       codec::cooperative_work& work,
       bool& left) {
-        file_slot made;
-        auto opened = latched(
+        return detail::make_zeroed_file(
+          control_.files_,
           latch_,
-          co_await control_.files_.open(
-            path,
-            {.access = runtime::file_access::read_write,
-             .create = true,
-             .exclusive = true}));
-        if (!opened) co_return runtime::failure(opened.error());
-        made.file.emplace(std::move(*opened));
-        runtime::first_failure failed;
-        try {
-            do {
-                if (
-                  auto limited = made.file->limit_write_allocation(
-                    write_allocation_);
-                  !limited) {
-                    failed.observe(limited);
-                    break;
-                }
-                auto unit = made.file->try_reserve_metadata();
-                if (!unit) {
-                    failed.observe(unit);
-                    break;
-                }
-                failed.observe(latched(
-                  latch_,
-                  co_await detail::zero_range(
-                    *made.file,
-                    *config_.zeros,
-                    0,
-                    bytes.value(),
-                    *unit,
-                    work)));
-            } while (false);
-        } catch (...) {
-            failed.observe(std::current_exception());
-        }
-        try {
-            failed.observe(co_await made.file->close());
-        } catch (...) {
-            failed.observe(std::current_exception());
-        }
-        made.file.reset();
-        if (!failed.failed()) co_return runtime::result<void>{};
-        left = !co_await unmake(path);
-        co_return detail::settled(failed);
+          path,
+          bytes,
+          write_allocation_,
+          *config_.zeros,
+          work,
+          left);
     }
-    // Unlinks a file the WAL made and let go, with no directory sync: whether
-    // it is gone.
-    seastar::future<bool> unmake(const runtime::file_path& path) {
-        co_return bool(
-          latched(latch_, co_await detail::unlink_file(control_.files_, path)));
+    auto unmake(const runtime::file_path& path) {
+        return detail::unmake_file(control_.files_, latch_, path);
     }
     // Makes `slot` the successor of `predecessor`, unless one is made
     // already: of a spare while one is kept, and otherwise a fresh file; a WAL

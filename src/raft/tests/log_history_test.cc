@@ -206,7 +206,8 @@ TEST(JournalRoomTest, CountsTheFilesThatAWriterMayTake) {
         const auto end = 2 * cohort + 4 + draw(20);
         const auto begun = 1 + draw(2);
         const auto start = begun + draw(end - begun);
-        journal_room room{unit, end * unit, begun * unit, start * unit};
+        journal_room room{
+          unit, start * unit, end * unit, {begun * unit, end * unit}};
         std::vector<std::uint64_t> sizes, bytes;
         for (auto count = draw(20); count != 0; --count) {
             sizes.push_back(1 + draw(cohort));
@@ -240,12 +241,12 @@ TEST(JournalRoomTest, CountsTheFilesThatAWriterMayTake) {
     }
 }
 TEST(JournalRoomTest, KeepsABlockForTheSeal) {
-    const journal_room room{4096, 40'960, 4096, 32'768};
+    const journal_room room{4096, 32'768, 40'960, {4096, 40'960}};
     EXPECT_EQ(room.left(), 4096U);
     EXPECT_TRUE(room.fits(4096));
     EXPECT_FALSE(room.fits(4097));
-    EXPECT_EQ((journal_room{4096, 40'960, 4096, 36'864}).left(), 0U);
-    EXPECT_EQ((journal_room{4096, 40'960, 4096, 40'960}).left(), 0U);
+    EXPECT_EQ((journal_room{4096, 36'864, 40'960, {4096, 40'960}}).left(), 0U);
+    EXPECT_EQ((journal_room{4096, 40'960, 40'960, {4096, 40'960}}).left(), 0U);
 }
 } // namespace
 } // namespace kwaque::raft

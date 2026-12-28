@@ -125,6 +125,100 @@ kwaque_cc_library(
 )
 
 kwaque_cc_library(
+    name = "journal_files",
+    srcs = ["journal_files.cc"],
+    hdrs = ["journal_files.h"],
+    implementation_deps = ["//src/base:invariant"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/raft/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
+    ],
+    deps = [
+        ":group_log",
+        ":journal_format",
+        ":journal_types",
+        "//src/base",
+        "//src/codec:digest",
+        "//src/runtime:error",
+        "//src/runtime:file",
+        "//src/runtime:file_position",
+        "//src/storage:local_types",
+    ],
+)
+
+kwaque_cc_library(
+    name = "record_read",
+    srcs = ["record_read.cc"],
+    hdrs = ["record_read.h"],
+    implementation_deps = [
+        "//src/base:error",
+        "//src/bytes:fragmented_buffer_builder",
+        "//src/bytes:fragmented_buffer_parser",
+        "//src/codec:integer",
+    ],
+    deps = [
+        ":group_log",
+        ":journal_format",
+        ":journal_types",
+        "//src/base",
+        "//src/codec:cooperative",
+        "//src/runtime:error",
+        "//src/runtime:file",
+        "//src/storage:local_types",
+        "//src/storage:workload_budget",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "journal_recovery",
+    srcs = ["journal_recovery.cc"],
+    hdrs = [
+        "journal_directory.h",
+        "journal_recovery.h",
+    ],
+    implementation_deps = [
+        ":record_read",
+        "//src/base:invariant",
+        "//src/bytes:allocation_profile",
+        "//src/bytes:fragmented_buffer_builder",
+        "//src/bytes:fragmented_buffer_parser",
+        "//src/codec:integer",
+        "//src/codec:limits",
+        "//src/storage:page_internal",
+        "//src/storage:scan_reader",
+    ],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/raft/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
+    ],
+    deps = [
+        ":group_log",
+        ":journal_files",
+        ":journal_format",
+        ":journal_types",
+        "//src/base",
+        "//src/base:error",
+        "//src/codec:cooperative",
+        "//src/runtime:error",
+        "//src/runtime:file",
+        "//src/runtime:file_error",
+        "//src/runtime:file_position",
+        "//src/runtime:first_failure",
+        "//src/storage:device_latch",
+        "//src/storage:device_placement",
+        "//src/storage:local_paths",
+        "//src/storage:local_types",
+        "//src/storage:workload_budget",
+        "//src/storage:zero_fill",
+        "//src/storage:zeroed_file",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
     name = "journal",
     srcs = [
         "journal.cc",
@@ -135,14 +229,12 @@ kwaque_cc_library(
         "journal_batch.h",
     ],
     implementation_deps = [
+        ":journal_recovery",
         "//src/base:error",
         "//src/base:invariant",
-        "//src/bytes:fragmented_buffer_builder",
-        "//src/bytes:fragmented_buffer_parser",
         "//src/codec:limits",
         "//src/storage:local_paths",
         "//src/storage:local_publication",
-        "//src/storage:zero_fill",
     ],
     visibility = [
         "//src/broker:__pkg__",
@@ -151,12 +243,15 @@ kwaque_cc_library(
     ],
     deps = [
         ":group_log",
+        ":journal_files",
         ":journal_format",
         ":journal_room",
         ":journal_types",
+        ":record_read",
         "//src/base",
         "//src/bytes:allocation_profile",
         "//src/bytes:fragmented_buffer",
+        "//src/bytes:fragmented_buffer_builder",
         "//src/codec:cooperative",
         "//src/runtime:deadlines",
         "//src/runtime:error",
@@ -168,6 +263,7 @@ kwaque_cc_library(
         "//src/storage:device_latch",
         "//src/storage:local_types",
         "//src/storage:workload_budget",
+        "//src/storage:zero_fill",
         "@boost//:intrusive",
         "@seastar",
     ],

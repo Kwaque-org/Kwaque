@@ -1,0 +1,333 @@
+#pragma once
+
+#include "src/base/units.h"
+#include "src/raft/tests/journal_contract.h"
+#include "src/raft/tests/journal_harness.h"
+#include "src/resource/resource_manager.h"
+#include "src/runtime/deadlines.h"
+#include "src/runtime/fault.h"
+#include "src/runtime/file.h"
+#include "src/runtime/testing/reactor_tasks.h"
+#include "src/runtime/time.h"
+#include "src/simulation/fake_file.h"
+#include "src/simulation/fake_file_test_support.h"
+#include "src/simulation/scheduler_driver.h"
+#include "src/simulation/tests/local_store_fixture.h"
+#include "src/storage/local_types.h"
+
+#include <seastar/core/abort_source.hh>
+#include <seastar/core/coroutine.hh>
+#include <seastar/core/future.hh>
+#include <seastar/core/shared_ptr.hh>
+#include <seastar/core/thread.hh>
+
+#include <boost/test/unit_test.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+#include <variant>
+#include <vector>
+
+// A shard's journal on a simulated device, whose power may go while any write
+// or flush is in flight.
+namespace kwaque::raft::testing::journal_simulation {
+namespace fixture = kwaque::simulation::testing::local_store_fixture;
+using simulation::fake_file_system;
+using simulation::fake_file_test_access;
+using simulation::fake_submission_kind;
+
+// What has changed the device, or is on its way to.
+inline std::uint64_t device_changes(const fake_file_system& files) {
+    return fake_file_test_access::submitted(files, fake_submission_kind::write)
+           + fake_file_test_access::submitted(
+             files, fake_submission_kind::flush);
+}
+struct power final {
+    fake_file_system* files;
+    // The device change that is in flight when the power goes.
+    std::optional<std::uint64_t> cut;
+    bool down{false};
+};
+// Runs the device an event at a time, once nothing runs without it. When the
+// power goes the operation waited for goes on, on a device that refuses
+// everything.
+struct power_driver final {
+    fixture::ordered_driver drive;
+    seastar::lw_shared_ptr<power> supply;
+
+    [[nodiscard]] simulation::scheduler& events() const noexcept {
+        return drive.events;
+    }
+    // One event of the device, or the power going. False when nothing is left
+    // to run.
+    seastar::future<bool> step() const {
+        co_await runtime::testing::drain_reactor_tasks();
+        if (
+          supply->cut && !supply->down
+          && device_changes(*supply->files) >= *supply->cut) {
+            supply->down = true;
+            must(co_await drive.lifecycle(supply->files->crash()));
+            co_return true;
+        }
+        if (events().pending_events() == 0) co_return false;
+        simulation::testing::scheduler_driver_detail::run_next_batch(
+          events(), 1);
+        co_await runtime::testing::drain_reactor_tasks();
+        co_return true;
+    }
+    template<typename T>
+    seastar::future<T> lifecycle(seastar::future<T> waiting) const {
+        co_await runtime::testing::drain_reactor_tasks();
+        while (!waiting.available())
+            if (!co_await step() && !waiting.available())
+                throw simulation::testing::scheduler_liveness_error{};
+        if constexpr (std::is_void_v<T>)
+            co_await std::move(waiting);
+        else
+            co_return co_await std::move(waiting);
+    }
+};
+using fake_shard = shard_journal<fake_file_system, power_driver>;
+
+// Everything that can run without the device, whose operations stay in flight.
+inline void settle() { runtime::testing::drain_reactor_tasks().get(); }
+
+// Files that a few writes fill, for few groups.
+inline journal_config short_files(std::uint32_t files = 4) {
+    auto config = small_journal();
+    config.groups = 4;
+    config.files = files;
+    config.file_bytes = byte_count{1_MiB};
+    config.cohort_bytes = byte_count{256_KiB};
+    return config;
+}
+
+struct simulated final {
+    fake_file_system& files;
+    runtime::file_path root;
+    storage::local_store_context owner;
+    resource::resource_manager& manager;
+    power_driver drive;
+    runtime::deadlines_handle deadlines;
+
+    [[nodiscard]] std::unique_ptr<fake_shard> journal(
+      const journal_config& config = small_journal(),
+      journal_options options = {}) const {
+        return std::make_unique<fake_shard>(
+          files, root, owner, manager, drive, config, options);
+    }
+    // Another shard of the same store.
+    [[nodiscard]] storage::local_store_context
+    owner_of(std::uint32_t shard) const {
+        return storage::local_store_context::make(
+                 owner.cluster(), owner.broker(), owner.device(), shard)
+          .value();
+    }
+    [[nodiscard]] std::uint64_t submitted(fake_submission_kind kind) const {
+        return fake_file_test_access::submitted(files, kind);
+    }
+    // The operations at a point so far, on one file or on them all.
+    [[nodiscard]] std::uint64_t
+    occurrences(runtime::builtin_fault_point point) const {
+        return fake_file_test_access::occurrences(files, point);
+    }
+    [[nodiscard]] std::uint64_t occurrences(
+      runtime::builtin_fault_point point, const runtime::file_path& of) const {
+        return fake_file_test_access::occurrences(files, point, object_of(of));
+    }
+    [[nodiscard]] simulation::fake_object_id
+    object_of(const runtime::file_path& of) const {
+        return must(
+          fake_file_test_access::lookup(
+            files, must(fake_file_test_access::resolve(files, of.value()))));
+    }
+    // Pages of the journal's file that a power loss would take.
+    [[nodiscard]] std::size_t volatile_pages(const fake_shard& shard) const {
+        return must(
+          fake_file_test_access::volatile_page_count(
+            files,
+            must(fake_file_test_access::resolve(files, shard.path().value()))));
+    }
+};
+
+template<typename Body>
+seastar::future<>
+simulate(Body body, fixture::environment_options options = {.long_run = true}) {
+    return fixture::with_store_classes(
+      [body = std::move(body)](
+        auto& files,
+        auto&,
+        const auto& spec,
+        resource::resource_manager& manager,
+        auto drive,
+        auto& timer) -> seastar::future<> {
+          simulated with{
+            files,
+            spec.root,
+            spec.shard_owner(0).value(),
+            manager,
+            {drive, seastar::make_lw_shared<power>(&files)},
+            runtime::deadlines_handle{timer.deadlines()}};
+          co_await seastar::async([&body, &with] { body(with); });
+      },
+      std::move(options));
+}
+// A proposal, from its offer to its report.
+struct proposal final {
+    explicit proposal(journal_durability durability = journal_durability::now)
+      : batch(durability) {}
+    staged_batch batch;
+    std::optional<seastar::future<runtime::result<void>>> accepted, reported;
+
+    void offer(
+      fake_shard& shard,
+      journal_lane lane = journal_lane::ordinary,
+      seastar::abort_source* abort = nullptr,
+      const runtime::deadlines_handle* deadlines = nullptr,
+      std::optional<runtime::monotonic_time> deadline = std::nullopt) {
+        reported.emplace(batch.batch.reported());
+        accepted.emplace(
+          shard.log->propose(batch.batch, lane, abort, deadlines, deadline));
+    }
+    void write(fake_shard& shard) {
+        reported.emplace(batch.batch.reported());
+        accepted.emplace(shard.log->write(batch.batch));
+    }
+    [[nodiscard]] bool is_accepted() { return answered() && *answer_; }
+    [[nodiscard]] bool is_waiting() { return !answered(); }
+    [[nodiscard]] std::optional<errc> refusal() {
+        if (!answered() || *answer_) return std::nullopt;
+        return answer_->error().code();
+    }
+    [[nodiscard]] bool is_reported() const { return reported->available(); }
+
+private:
+    bool answered() {
+        if (!answer_ && accepted->available()) answer_ = accepted->get();
+        return answer_.has_value();
+    }
+    std::optional<runtime::result<void>> answer_;
+};
+using proposals = std::vector<std::unique_ptr<proposal>>;
+
+inline std::unique_ptr<proposal> offered(
+  fake_shard& shard,
+  const group_log_ptr& group,
+  std::uint64_t seed,
+  std::size_t size = 40,
+  journal_lane lane = journal_lane::ordinary) {
+    auto made = std::make_unique<proposal>();
+    made->batch.append(group, std::nullopt, {command(1, seed, size)});
+    made->offer(shard, lane);
+    return made;
+}
+inline std::vector<group_log_ptr>
+create(fake_shard& shard, std::uint32_t count) {
+    std::vector<group_log_ptr> groups;
+    for (std::uint32_t number = 0; number != count; ++number)
+        groups.push_back(shard.create(number));
+    return groups;
+}
+// Runs the device until the proposal is reported, and answers its report.
+inline runtime::result<void> report(fake_shard& shard, proposal& of) {
+    return shard.done(std::move(*of.reported));
+}
+// The entries records of one write.
+inline std::vector<const journal_entries*> entry_records(const written& of) {
+    std::vector<const journal_entries*> found;
+    for (const auto& record : of)
+        if (const auto* held = std::get_if<journal_entries>(&record.value))
+            found.push_back(held);
+    return found;
+}
+
+// One group of a journal and its model.
+using twin = journal_contract::twin<fake_shard>;
+// What a write begins at a multiple of.
+inline constexpr std::uint64_t unit = 4096;
+
+inline journal_options all_files(std::uint32_t free = 3) {
+    return {.free_files = free};
+}
+inline std::unique_ptr<twin> made(fake_shard& shard, std::uint32_t number) {
+    auto log = std::make_unique<twin>(shard, number);
+    log->reading(false);
+    log->create(1, {configured(1, voters({7}))});
+    return log;
+}
+inline void fill(twin& log, std::size_t bytes = 60'000) {
+    const auto at = log.model.last() + 1;
+    log.append(at, {command(1, at, bytes)});
+}
+inline void fill_file(fake_shard& shard, twin& log) {
+    const auto cuts = shard.log->statistics().cuts;
+    while (shard.log->statistics().cuts == cuts)
+        fill(log);
+}
+// Lets what the journal does beside its writes end.
+inline void idle(const simulated& with, fake_shard& shard, std::size_t free) {
+    settle();
+    while (shard.log->files_free() != free && with.drive.step().get()) {
+    }
+    BOOST_REQUIRE_EQUAL(shard.log->files_free(), free);
+}
+// Ends the journal and leaves what it wrote.
+inline void end(fake_shard& shard) {
+    must(shard.close());
+    shard.log.reset();
+}
+inline void power_back(const simulated& with, fake_shard& shard) {
+    shard.end();
+    with.drive.supply->cut.reset();
+    with.drive.supply->down = false;
+    with.files.power_on();
+}
+inline void lose_power(const simulated& with, fake_shard& shard) {
+    with.drive.supply->down = true;
+    must(with.drive.drive.lifecycle(with.files.crash()).get());
+    power_back(with, shard);
+}
+
+// What a start would say, with nothing written by the read.
+inline journal_report judged(
+  const simulated& with, fake_shard& shard, journal_apply* apply = nullptr) {
+    const auto before = device_changes(with.files);
+    const auto found = must(shard.read(apply));
+    auto report = found->report();
+    shard.done(found->close());
+    found->release();
+    BOOST_CHECK_EQUAL(device_changes(with.files), before);
+    return report;
+}
+inline const recovered_group* lost_group(const journal_report& of) {
+    for (const auto& group : of.groups)
+        if (group.lost) return &group;
+    return nullptr;
+}
+// Where a record is: the n-th for which `is` holds, in a file.
+template<typename Is>
+const written_record&
+find(const std::vector<written>& in, Is is, std::size_t nth = 0) {
+    for (const auto& write : in)
+        for (const auto& record : write)
+            if (is(record) && nth-- == 0) return record;
+    throw std::runtime_error("a case's file has no such record");
+}
+inline auto entries_of_group(std::uint32_t number) {
+    return [number](const written_record& of) {
+        const auto* held = std::get_if<journal_entries>(&of.value);
+        return held && held->group() == vnode(number);
+    };
+}
+template<typename T>
+auto of_kind() {
+    return [](const written_record& of) {
+        return std::holds_alternative<T>(of.value);
+    };
+}
+
+} // namespace kwaque::raft::testing::journal_simulation

@@ -104,6 +104,12 @@ public:
     snapshot() const noexcept {
         return snapshot_;
     }
+    // What the journal keeps of it.
+    [[nodiscard]] std::optional<durable_snapshot> durable() const {
+        if (!snapshot_) return std::nullopt;
+        return durable_snapshot{
+          snapshot_->snapshot, snapshot_->chain, snapshot_->configuration};
+    }
 
 private:
     struct held final {
@@ -149,7 +155,7 @@ std::string difference(
     if (group->first_index().value() != model.first()) return "first index";
     if (group->last_index().value() != model.last()) return "last index";
     if (group->state() != model.state()) return "hard state";
-    if (group->snapshot() != model.snapshot()) return "snapshot";
+    if (group->snapshot() != model.durable()) return "snapshot";
     const auto first = model.first(), last = model.last();
     for (auto index = first < 3 ? 0 : first - 3; index <= last + 2; ++index) {
         const auto held = group->term(log_index{index});
@@ -172,7 +178,7 @@ std::string difference(
     }
     const log_point end{log_term{*model.term(last)}, log_index{last}};
     if (group->durable() != end) return "durable end";
-    if (group->encoded_chain() != model.chain(last)) return "chain";
+    if (group->last_chain() != model.chain(last)) return "chain";
     if (!entries) return {};
     seastar::abort_source never;
     codec::cooperative_work work{codec::limits::defaults(), never};

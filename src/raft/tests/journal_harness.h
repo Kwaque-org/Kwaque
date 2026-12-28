@@ -10,7 +10,10 @@
 #include "src/raft/group_log.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_batch.h"
+#include "src/raft/journal_directory.h"
+#include "src/raft/journal_files.h"
 #include "src/raft/journal_format.h"
+#include "src/raft/journal_recovery.h"
 #include "src/raft/journal_types.h"
 #include "src/resource/resource_manager.h"
 #include "src/resource/workload_class.h"
@@ -26,6 +29,7 @@
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/thread.hh>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -40,8 +44,8 @@
 #include <variant>
 #include <vector>
 
-// A shard's journal over one file of a file system, fake or native, and what
-// that file holds. Every function here runs on a Seastar thread.
+// A shard's journal over the files of a file system, fake or native, what they
+// hold, and its starts. Every function here runs on a Seastar thread.
 namespace kwaque::raft::testing {
 
 // Says what failed before anything is unwound: an owner that is destroyed on
@@ -176,6 +180,7 @@ private:
 };
 
 struct written_record final {
+    journal_incarnation_id use;
     std::uint64_t position;
     byte_count bytes;
     journal_stamps stamps;
@@ -189,14 +194,55 @@ inline journal_config small_journal() {
       .alignment = storage::storage_alignment::make(byte_count{4096}).value()};
     config.ring_size = 256;
     config.groups = 257;
+    config.files = 4;
     config.file_bytes = byte_count{8_MiB};
     config.history_bytes = byte_count{4_MiB};
     return config;
 }
 
+inline std::string rendered(const journal_report& of) {
+    auto text = "verdict " + std::to_string(static_cast<int>(of.verdict))
+                + ", tail " + std::to_string(static_cast<int>(of.tail))
+                + ", start " + std::to_string(of.start_number);
+    for (const auto& file : of.files)
+        text += "; file " + std::to_string(file.number) + " sequence "
+                + std::to_string(file.sequence) + " to "
+                + std::to_string(file.content_end.value()) + " proven "
+                + std::to_string(file.proven_end.value());
+    for (const auto& one : of.damage)
+        text += "; damage " + std::to_string(static_cast<int>(one.kind))
+                + " sequence " + std::to_string(one.sequence) + " at "
+                + std::to_string(one.position.value()) + " of "
+                + std::to_string(one.bytes.value());
+    for (const auto& group : of.groups) {
+        if (!group.lost) continue;
+        text += "; group " + std::to_string(group.id.number)
+                + " lost, to end at " + std::to_string(group.end.index.value());
+        if (group.missing)
+            text += ", missing " + std::to_string(group.missing->first.value())
+                    + " to " + std::to_string(group.missing->last.value());
+    }
+    return text;
+}
+
+struct journal_options final {
+    // Of the files the journal asks for, those that a case gives it beside its
+    // first one.
+    std::uint32_t free_files{2};
+    bool synchronous{true};
+    // Of its directory, among those a case makes.
+    std::uint32_t number{0};
+    // Whether every step of a contract is followed by a restart.
+    bool restarts{false};
+    // Whether the case lays the files itself, and starts on them.
+    bool existing{false};
+};
+
 template<typename Files, typename Driver>
 class shard_journal final {
 public:
+    using directory = journal_directory<Files>;
+
     shard_journal(
       Files& files,
       const runtime::file_path& root,
@@ -204,47 +250,27 @@ public:
       resource::resource_manager& manager,
       Driver drive,
       journal_config config = small_journal(),
-      std::uint32_t free_files = 2,
-      bool synchronous = true,
-      // Of its file, among those a case makes.
-      std::uint32_t number = 0)
+      journal_options options = {})
       : drive(std::move(drive))
+      , config(config)
+      , options(options)
       , files_(files)
+      , root_(root)
       , path_(
           runtime::file_path::make(
-            root.value() + "/journal-0" + std::to_string(number))
+            root.value() + "/journal-" + std::to_string(options.number))
             .value())
       , owner_(owner)
-      , config_(config)
+      , manager_(manager)
       , latch(seastar::make_lw_shared<storage::device_latch>()) {
-        const auto cut = [&manager](storage::workload_budget_limits limits) {
-            return storage::cut_budget(
-              manager.acquire_workload(resource::workload_class::metadata),
-              limits);
-        };
-        const auto whole = cut(
-          {64, manager.hard_budget(resource::workload_class::metadata), 64});
-        const auto held = must(journal::charge(*whole, config));
-        budget = cut(
-          {static_cast<std::uint32_t>(held.tasks),
-           held.bytes,
-           static_cast<std::uint32_t>(held.handles)});
-        reads = cut({16, byte_count{8_MiB}, 4});
-        make_file(*whole);
-        journal_head head{
-          .file = open(synchronous),
-          .incarnation = incarnation(),
-          .end = runtime::file_position{config.alignment.bytes().value()}};
-        log = must(
-          journal::make(
-            {.budget = budget.get(),
-             .owner = owner,
-             .latch = latch,
-             .commits = seastar::current_scheduling_group()},
-            config,
-            head,
-            free_files));
-        must(done(log->start()));
+        cut_budgets();
+        free_at_start_.reserve(journal_files_max);
+        if (options.existing) {
+            make_directory();
+            return;
+        }
+        make();
+        open();
     }
     ~shard_journal() {
         if (!log || closed_) return;
@@ -253,6 +279,140 @@ public:
     }
     shard_journal(const shard_journal&) = delete;
     shard_journal& operator=(const shard_journal&) = delete;
+
+    [[nodiscard]] journal_reading reading() const {
+        auto with = config;
+        with.files = 1 + options.free_files;
+        return {.owner = owner_, .config = with};
+    }
+    [[nodiscard]] directory names() {
+        return directory{files_, root_, path_, latch, reading()};
+    }
+    // What a start reads, with nothing changed. Its files stay open.
+    runtime::result<std::unique_ptr<recovered_journal>>
+    read(journal_apply* apply = nullptr) {
+        auto from = names();
+        return read(from, apply);
+    }
+    runtime::result<std::unique_ptr<recovered_journal>>
+    read(directory& from, journal_apply* apply = nullptr) {
+        return read_as(from, reading(), apply);
+    }
+    runtime::result<std::unique_ptr<recovered_journal>> read_as(
+      directory& from, journal_reading how, journal_apply* apply = nullptr) {
+        seastar::abort_source never;
+        return done(reading_as(from, std::move(how), apply, never));
+    }
+    seastar::future<runtime::result<std::unique_ptr<recovered_journal>>>
+    reading_with(directory& from, seastar::abort_source& stop) {
+        return reading_as(from, reading(), nullptr, stop);
+    }
+    // A start: a read that must find the journal sound, its repair, and the
+    // journal that goes on.
+    void open(journal_apply* apply = nullptr) { must(start(apply)); }
+    // One that fails leaves no file open and no journal.
+    runtime::result<void> start(journal_apply* apply = nullptr) {
+        auto from = names();
+        auto found = read(from, apply);
+        if (!found) return runtime::failure(found.error());
+        if ((*found)->report().verdict != journal_verdict::sound) {
+            done((*found)->close());
+            fail_case(
+              "a start refuses the journal: " + rendered((*found)->report()),
+              std::source_location::current());
+        }
+        auto gone_on = go_on(from, **found);
+        if (!gone_on) {
+            done((*found)->close());
+            return gone_on;
+        }
+        if (auto started = done(log->start()); !started) {
+            end();
+            return started;
+        }
+        return {};
+    }
+    runtime::result<void> go_on(directory& from, recovered_journal& found) {
+        try {
+            report = found.report();
+        } catch (const std::bad_alloc&) {
+            return runtime::failure(
+              storage::detail::path_error(errc::resource_exhausted));
+        }
+        seastar::abort_source never;
+        codec::cooperative_work work{codec::limits::defaults(), never};
+        const auto piece = must(
+          storage::largest_chargeable(*budget, config.alignment.bytes()));
+        if (auto repaired = done(from.repair(found, *zeros, work)); !repaired)
+            return repaired;
+        const auto fitted = done(from.fit(found.state(), *zeros, piece, work));
+        if (!fitted) return runtime::failure(fitted.error());
+        unmade = *fitted;
+        if (!options.synchronous) reopen_ordinary(found.state().files);
+        free_at_start_.clear();
+        for (const auto file : found.state().free)
+            free_at_start_.push_back(found.state().files[file].number);
+        found.release();
+        from.release();
+        auto made = journal::make(
+          {.budget = budget.get(),
+           .owner = owner_,
+           .latch = latch,
+           .commits = seastar::current_scheduling_group(),
+           .zeros = zeros,
+           .mint = [this]() noexcept { return incarnation(); }},
+          config,
+          found.state());
+        if (!made) return runtime::failure(made.error());
+        log = std::move(*made);
+        closed_ = false;
+        return {};
+    }
+    void restart() {
+        must(close());
+        log.reset();
+        open();
+    }
+    // The next start's keys, with no journal running.
+    void configure(std::uint32_t files, byte_count bytes) {
+        config.files = files;
+        config.file_bytes = bytes;
+        options.free_files = files - 1;
+        zeros = nullptr;
+        budget.reset();
+        cut_budgets();
+    }
+    // A start that may meet a failure, and then ends with nothing changed that
+    // the next one does not go on from.
+    void try_open() {
+        auto from = names();
+        auto found = read(from);
+        if (!found) return;
+        if ((*found)->report().verdict != journal_verdict::sound) {
+            report = (*found)->report();
+            done((*found)->close());
+            fail_case(
+              "a start refuses the journal: " + rendered(report),
+              std::source_location::current());
+        }
+        seastar::abort_source never;
+        codec::cooperative_work work{codec::limits::defaults(), never};
+        static_cast<void>(done(from.repair(**found, *zeros, work)));
+        done((*found)->close());
+    }
+    // Whether the last start found the file free.
+    [[nodiscard]] bool starts_free(std::uint32_t number) const {
+        return std::ranges::contains(free_at_start_, number);
+    }
+    // What is left of a journal whose device failed under it: nothing. The next
+    // start knows nothing of the failure.
+    void end() {
+        if (log && !closed_) {
+            [[maybe_unused]] const auto last = close();
+        }
+        log.reset();
+        latch = seastar::make_lw_shared<storage::device_latch>();
+    }
 
     // Closes the journal; answers its first failure. It stays until the case
     // is over, since what its batches hold is given back to it.
@@ -299,21 +459,117 @@ public:
         return group;
     }
 
-    // Every write the file holds from its first block to the first one that
-    // was never written, decoded from the device.
-    std::vector<written> scan() {
-        auto file = must(done(
-          files_.open(path_, {.access = runtime::file_access::read_only})));
-        const auto capacity = config_.file_bytes.value();
+    [[nodiscard]] runtime::file_path path(std::uint32_t file = 0) const {
+        return storage::local_child_path(path_, journal_file_name(file))
+          .value();
+    }
+    [[nodiscard]] const runtime::file_path& directory_path() const noexcept {
+        return path_;
+    }
+    // One that no use of a file had.
+    [[nodiscard]] journal_incarnation_id incarnation() noexcept {
+        std::array<std::uint8_t, journal_incarnation_id::width> bytes{};
+        bytes.fill(0x5a);
+        ++minted_;
+        for (std::size_t i = 0; i != 8; ++i)
+            bytes[i] = static_cast<std::uint8_t>(minted_ >> (8 * i));
+        return *journal_incarnation_id::make(bytes);
+    }
+
+    // The bytes of a file, and other ones put there, durable at once.
+    std::string
+    bytes(std::uint32_t number, std::uint64_t at, std::uint64_t length) {
+        auto file = must(done(files_.open(
+          path(number), {.access = runtime::file_access::read_only})));
+        auto data = read_bytes(file, at, length);
+        auto text = text_of(data);
+        data = {};
+        must(done(file.close()));
+        return text;
+    }
+    void put(std::uint32_t number, std::uint64_t at, const std::string& with) {
+        const auto unit = config.alignment.bytes().value();
+        const auto begin = at / unit * unit;
+        const auto end = (at + with.size() + unit - 1) / unit * unit;
+        auto whole = bytes(number, begin, end - begin);
+        whole.replace(static_cast<std::size_t>(at - begin), with.size(), with);
+        auto file = must(done(files_.open(
+          path(number),
+          {.access = runtime::file_access::read_write, .synchronous = true})));
+        must(done(file.write(runtime::file_position{begin}, bytes_of(whole))));
+        must(done(file.close()));
+    }
+    // Writes records of a file's present use at `at`, as one write that says
+    // nothing before `certified` is in doubt. Returns where it ends.
+    std::uint64_t put_records(
+      std::uint32_t number,
+      std::uint64_t at,
+      const std::vector<journal_fixed_record>& records,
+      std::uint64_t certified) {
+        const auto use = scan(number, 1).front().front().use;
+        bytes::fragmented_buffer_builder out;
+        for (std::size_t i = 0; i != records.size(); ++i)
+            must(append_journal_record(
+              out,
+              records[i],
+              {owner_, use, config.alignment, config.ring_size},
+              runtime::file_position{at + out.size().value()},
+              {.ends_write = i + 1 == records.size(),
+               .certified_end = runtime::file_position{certified}},
+              codec::limits::defaults()));
+        const auto data = text_of(out.finish().value());
+        put(number, at, data);
+        return at + data.size();
+    }
+    // Makes what a file holds durable.
+    void flush(std::uint32_t number) {
+        auto file = must(done(files_.open(
+          path(number), {.access = runtime::file_access::read_write})));
+        must(done(file.flush()));
+        must(done(file.close()));
+    }
+    // A whole file, and nothing else under its name.
+    void lay(std::uint32_t number, const std::string& with) {
+        auto file = must(done(files_.open(
+          path(number),
+          {.access = runtime::file_access::read_write,
+           .create = true,
+           .truncate = true,
+           .synchronous = true})));
+        must(done(file.write(runtime::file_position{}, bytes_of(with))));
+        must(done(file.close()));
+        must(done(files_.sync_directory(path_)));
+    }
+    void flip(std::uint32_t number, std::uint64_t at) {
+        auto byte = bytes(
+          number, at / 4096 * 4096, 4096)[static_cast<std::size_t>(at % 4096)];
+        byte = static_cast<char>(byte ^ 0x10);
+        put(number, at, std::string(1, byte));
+    }
+
+    // Every write a file holds from its first block to the first one that was
+    // never written, at most `most` of them, decoded from the device.
+    std::vector<written>
+    scan(std::uint32_t number = 0, std::size_t most = SIZE_MAX) {
+        auto file = must(done(files_.open(
+          path(number), {.access = runtime::file_access::read_only})));
+        const auto capacity = journal_records_end(
+          config.file_bytes, config.alignment.bytes());
         std::vector<written> found;
+        std::optional<journal_incarnation_id> use;
         try {
-            for (std::uint64_t at = 0; at < capacity;) {
-                const auto length = std::min<std::uint64_t>(
-                  capacity - at, config_.cohort_bytes.value());
-                auto data = read(file, at, length);
+            for (std::uint64_t at = 0; at < capacity && found.size() != most;) {
+                // A file's first write may be larger than any other.
+                const auto length = std::min(
+                  capacity - at,
+                  std::max(
+                    config.cohort_bytes.value(),
+                    journal_first_write_max(config.alignment, config.groups)));
+                auto data = read_bytes(file, at, length);
                 const auto text = text_of(data);
                 if (text.find_first_not_of('\0') == std::string::npos) break;
-                at += scan_write(std::move(data), at, found.emplace_back());
+                at += scan_write(
+                  std::move(data), at, use, found.emplace_back());
             }
         } catch (...) {
             must(done(file.close()));
@@ -322,58 +578,83 @@ public:
         must(done(file.close()));
         return found;
     }
-    [[nodiscard]] const runtime::file_path& path() const noexcept {
-        return path_;
-    }
-    [[nodiscard]] static journal_incarnation_id incarnation() {
-        return numbered<journal_incarnation_id>(0x5a);
-    }
 
     Driver drive;
+    journal_config config;
+    journal_options options;
     std::unique_ptr<storage::workload_budget> budget, reads;
+    storage::zero_chunk_ptr zeros;
+    // Of the last start, and the files it could not make.
+    journal_report report;
+    std::uint32_t unmade{0};
 
 private:
-    runtime::file open(bool synchronous) {
-        return must(done(files_.open(
-          path_,
-          {.access = runtime::file_access::read_write,
-           .synchronous = synchronous})));
+    seastar::future<runtime::result<std::unique_ptr<recovered_journal>>>
+    reading_as(
+      directory& from,
+      journal_reading how,
+      journal_apply* apply,
+      seastar::abort_source& stop) {
+        codec::cooperative_work work{codec::limits::defaults(), stop};
+        auto opened = co_await from.open(*budget, work);
+        if (!opened) co_return runtime::failure(opened.error());
+        co_return co_await read_journal(
+          std::move(*opened), std::move(how), *budget, apply, work);
     }
-    // Zeros, made durable, and then the file's header.
-    void make_file(storage::workload_budget& pay) {
+    // Of what the journal's configuration asks for.
+    void cut_budgets() {
+        const auto cut = [this](storage::workload_budget_limits limits) {
+            return storage::cut_budget(
+              manager_.acquire_workload(resource::workload_class::metadata),
+              limits);
+        };
+        const auto whole = cut(
+          {64, manager_.hard_budget(resource::workload_class::metadata), 64});
+        const auto held = must(journal::charge(*whole, config));
+        budget = cut(
+          {static_cast<std::uint32_t>(held.tasks),
+           held.bytes,
+           static_cast<std::uint32_t>(held.handles)});
+        reads = cut({16, byte_count{8_MiB}, 4});
+        zeros = must(storage::zero_chunk::make(*budget));
+    }
+    void make_directory() {
+        must(done(files_.create_directories(path_)));
+        must(done(files_.sync_directory(root_)));
+    }
+    // The set, zeros and durable with its names, and then the header of its
+    // first file.
+    void make() {
         seastar::abort_source never;
         codec::cooperative_work work{codec::limits::defaults(), never};
-        auto zeros = must(storage::zero_chunk::make(pay));
-        auto made = must(done(files_.open(
-          path_,
-          {.access = runtime::file_access::read_write,
-           .create = true,
-           .exclusive = true})));
-        {
-            auto metadata = must(made.try_reserve_metadata());
-            must(done(
-              storage::detail::zero_range(
-                made, *zeros, 0, config_.file_bytes.value(), metadata, work)));
+        const auto piece = must(
+          storage::largest_chargeable(*budget, config.alignment.bytes()));
+        make_directory();
+        auto to = names();
+        journal_state none;
+        if (must(done(to.fit(none, *zeros, piece, work))) != 0)
+            throw std::runtime_error("a case's journal could not be made");
+        must(done(
+          begin_journal(none.files.front(), reading(), incarnation(), latch)));
+        for (auto& file : none.files)
+            must(done(file.file.close()));
+    }
+    // A journal over handles whose completed writes are not durable.
+    void reopen_ordinary(std::vector<journal_file>& files) {
+        std::vector<journal_file> ordinary;
+        for (auto& file : files) {
+            must(done(file.file.close()));
+            ordinary.push_back(
+              {file.number,
+               file.capacity,
+               must(done(files_.open(
+                 path(file.number),
+                 {.access = runtime::file_access::read_write})))});
         }
-        must(done(made.close()));
-        bytes::fragmented_buffer_builder header;
-        static_cast<void>(must(append_journal_file_header(
-          header,
-          {.sequence = 1,
-           .capacity = config_.file_bytes,
-           .predecessor = std::nullopt,
-           .start_number = 1},
-          {owner_, incarnation(), config_.alignment, config_.ring_size},
-          runtime::file_position{},
-          {.ends_write = true, .certified_end = {}},
-          codec::limits::defaults())));
-        auto file = open(true);
-        must(
-          done(file.write(runtime::file_position{}, header.finish().value())));
-        must(done(file.close()));
+        files = std::move(ordinary);
     }
     bytes::fragmented_buffer
-    read(runtime::file& file, std::uint64_t at, std::uint64_t length) {
+    read_bytes(runtime::file& file, std::uint64_t at, std::uint64_t length) {
         // Pieces a decode is admitted with under any charge.
         constexpr std::uint64_t piece = 64_KiB;
         bytes::fragmented_buffer_builder whole{
@@ -394,8 +675,11 @@ private:
         }
         return whole.finish().value();
     }
-    std::uint64_t
-    scan_write(bytes::fragmented_buffer data, std::uint64_t at, written& into) {
+    std::uint64_t scan_write(
+      bytes::fragmented_buffer data,
+      std::uint64_t at,
+      std::optional<journal_incarnation_id>& use,
+      written& into) {
         seastar::abort_source never;
         codec::cooperative_work work{codec::limits::defaults(), never};
         bytes::fragmented_buffer_parser input{std::move(data)};
@@ -408,29 +692,36 @@ private:
             auto record = must(decode_journal_record(
                                  input,
                                  {.owner = owner_,
-                                  .file = incarnation(),
-                                  .alignment = config_.alignment,
+                                  .file = use,
+                                  .alignment = config.alignment,
                                   .position = runtime::file_position{position},
                                   .group = std::nullopt},
                                  admitted,
                                  work)
                                  .get());
+            use = record.file;
             const auto size = record.extent.size();
             // Nothing in a write is certain but what was durable before it.
             if (record.stamps.certified_end.value() != at)
                 throw std::runtime_error(
                   "a record does not certify the start of its write");
             into.push_back(
-              {position, size, record.stamps, std::move(record.value)});
+              {record.file,
+               position,
+               size,
+               record.stamps,
+               std::move(record.value)});
             position += size.value();
             if (record.stamps.ends_write) return position - at;
         }
     }
 
     Files& files_;
-    runtime::file_path path_;
+    runtime::file_path root_, path_;
     storage::local_store_context owner_;
-    journal_config config_;
+    resource::resource_manager& manager_;
+    std::uint64_t minted_{0};
+    std::vector<std::uint32_t> free_at_start_;
     bool closed_{false};
 
 public:

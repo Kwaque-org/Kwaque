@@ -1440,7 +1440,27 @@ kwaque_cc_library(
         ":storage_test_support",
         "//src/base",
         "//src/storage:local_metadata_layout",
+        "//src/storage:scan_reader",
         "//src/storage:storage_scan",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "log_tail_contract",
+    testonly = True,
+    hdrs = ["log_tail_contract.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/simulation/tests:__pkg__",
+    ],
+    deps = [
+        ":wal_scan_contract",
+        "//src/base",
+        "//src/codec:cooperative",
+        "//src/codec:limits",
+        "//src/codec/tests:envelope_test_fixture",
+        "//src/storage:scan_reader",
         "@seastar",
     ],
 )
@@ -1523,6 +1543,7 @@ kwaque_cc_library(
         "//src/storage:retained_wal",
         "//src/storage:retry_lookup",
         "//src/storage:retry_summary",
+        "//src/storage:scan_reader",
         "//src/storage:storage_scan",
         "//src/storage:wal_reclaimer",
         "@seastar",

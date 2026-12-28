@@ -9,6 +9,7 @@
 #include "src/runtime/time.h"
 #include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/scheduler_driver.h"
+#include "src/simulation/tests/journal_simulation.h"
 #include "src/simulation/tests/local_store_fixture.h"
 #include "src/storage/workload_budget.h"
 
@@ -32,6 +33,7 @@
 
 namespace {
 using namespace kwaque;
+using namespace kwaque::raft::testing::journal_simulation;
 using namespace kwaque::raft;
 using namespace kwaque::raft::testing;
 namespace contract = kwaque::raft::testing::journal_contract;
@@ -39,145 +41,31 @@ namespace fixture = kwaque::simulation::testing::local_store_fixture;
 using simulation::fake_file_system;
 using simulation::fake_file_test_access;
 using simulation::fake_submission_kind;
-using fake_shard = shard_journal<fake_file_system, fixture::ordered_driver>;
 
-// Everything that can run without the device, whose operations stay in flight.
-void settle() { runtime::testing::drain_reactor_tasks().get(); }
-
-struct simulated final {
-    fake_file_system& files;
-    runtime::file_path root;
-    storage::local_store_context owner;
-    resource::resource_manager& manager;
-    fixture::ordered_driver drive;
-    runtime::deadlines_handle deadlines;
-
-    [[nodiscard]] std::unique_ptr<fake_shard> journal(
-      const journal_config& config = small_journal(),
-      std::uint32_t free_files = 2,
-      bool synchronous = true,
-      std::uint32_t number = 0) const {
-        return std::make_unique<fake_shard>(
-          files,
-          root,
-          owner,
-          manager,
-          drive,
-          config,
-          free_files,
-          synchronous,
-          number);
-    }
-    [[nodiscard]] std::uint64_t submitted(fake_submission_kind kind) const {
-        return fake_file_test_access::submitted(files, kind);
-    }
-    // Pages of the journal's file that a power loss would take.
-    [[nodiscard]] std::size_t volatile_pages(const fake_shard& shard) const {
-        return must(
-          fake_file_test_access::volatile_page_count(
-            files,
-            must(fake_file_test_access::resolve(files, shard.path().value()))));
-    }
-};
-
-template<typename Body>
-seastar::future<>
-simulate(Body body, fixture::environment_options options = {.long_run = true}) {
-    return fixture::with_store_classes(
-      [body = std::move(body)](
-        auto& files,
-        auto&,
-        const auto& spec,
-        resource::resource_manager& manager,
-        auto drive,
-        auto& timer) -> seastar::future<> {
-          simulated with{
-            files,
-            spec.root,
-            spec.shard_owner(0).value(),
-            manager,
-            drive,
-            runtime::deadlines_handle{timer.deadlines()}};
-          co_await seastar::async([&body, &with] { body(with); });
-      },
-      std::move(options));
-}
-// One case of the contract, which ends with the journal closed and whole.
+// One case of the contract, which ends with the journal closed and whole: as it
+// is, and with a restart after every step.
 template<typename Case>
 seastar::future<> on_journal(Case of) {
-    return simulate([of](const simulated& with) {
+    for (const bool restarts : {false, true})
+        co_await simulate([of, restarts](const simulated& with) {
+            auto shard = with.journal(
+              small_journal(), {.free_files = 3, .restarts = restarts});
+            of(*shard);
+            must(shard->close());
+        });
+}
+
+// The operations at a point on a journal's first file until it has a group.
+seastar::future<std::uint64_t>
+operations_until_created(runtime::builtin_fault_point point) {
+    std::uint64_t before = 0;
+    co_await simulate([&before, point](const simulated& with) {
         auto shard = with.journal();
-        of(*shard);
+        static_cast<void>(shard->create(0));
+        before = with.occurrences(point, shard->path());
         must(shard->close());
     });
-}
-
-// A proposal, from its offer to its report.
-struct proposal final {
-    explicit proposal(journal_durability durability = journal_durability::now)
-      : batch(durability) {}
-    staged_batch batch;
-    std::optional<seastar::future<runtime::result<void>>> accepted, reported;
-
-    void offer(
-      fake_shard& shard,
-      journal_lane lane = journal_lane::ordinary,
-      seastar::abort_source* abort = nullptr,
-      const runtime::deadlines_handle* deadlines = nullptr,
-      std::optional<runtime::monotonic_time> deadline = std::nullopt) {
-        reported.emplace(batch.batch.reported());
-        accepted.emplace(
-          shard.log->propose(batch.batch, lane, abort, deadlines, deadline));
-    }
-    void write(fake_shard& shard) {
-        reported.emplace(batch.batch.reported());
-        accepted.emplace(shard.log->write(batch.batch));
-    }
-    [[nodiscard]] bool is_accepted() { return answered() && *answer_; }
-    [[nodiscard]] bool is_waiting() { return !answered(); }
-    [[nodiscard]] std::optional<errc> refusal() {
-        if (!answered() || *answer_) return std::nullopt;
-        return answer_->error().code();
-    }
-    [[nodiscard]] bool is_reported() const { return reported->available(); }
-
-private:
-    bool answered() {
-        if (!answer_ && accepted->available()) answer_ = accepted->get();
-        return answer_.has_value();
-    }
-    std::optional<runtime::result<void>> answer_;
-};
-using proposals = std::vector<std::unique_ptr<proposal>>;
-
-std::unique_ptr<proposal> offered(
-  fake_shard& shard,
-  const group_log_ptr& group,
-  std::uint64_t seed,
-  std::size_t size = 40,
-  journal_lane lane = journal_lane::ordinary) {
-    auto made = std::make_unique<proposal>();
-    made->batch.append(group, std::nullopt, {command(1, seed, size)});
-    made->offer(shard, lane);
-    return made;
-}
-std::vector<group_log_ptr> create(fake_shard& shard, std::uint32_t count) {
-    std::vector<group_log_ptr> groups;
-    for (std::uint32_t number = 0; number != count; ++number)
-        groups.push_back(shard.create(number));
-    return groups;
-}
-// Runs the device until the proposal is reported, and answers its report.
-runtime::result<void> report(fake_shard& shard, proposal& of) {
-    return shard.done(std::move(*of.reported));
-}
-// The entries records of one write.
-std::vector<const journal_entries*> entry_records(const written& of) {
-    std::vector<const journal_entries*> found;
-    for (const auto& record : of)
-        if (const auto* held = std::get_if<journal_entries>(&record.value))
-            found.push_back(held);
-    return found;
+    co_return before;
 }
 } // namespace
 
@@ -213,8 +101,21 @@ SEASTAR_TEST_CASE(journal_many_entries) {
 }
 SEASTAR_TEST_CASE(journal_random_logs) {
     for (const std::uint64_t seed : {1U, 2U, 3U})
-        co_await on_journal([seed](fake_shard& shard) {
-            contract::random_logs(shard, seed, 300);
+        co_await simulate([seed](const simulated& with) {
+            auto shard = with.journal();
+            contract::random_logs(*shard, seed, 300);
+            must(shard->close());
+        });
+}
+SEASTAR_TEST_CASE(journal_random_logs_and_restarts) {
+    for (const std::uint64_t seed : {4U, 5U, 6U})
+        co_await simulate([seed](const simulated& with) {
+            auto shard = with.journal(
+              short_files(8), {.free_files = 7, .restarts = true});
+            // Entries that fill some files, so that overwrites meet cuts.
+            contract::random_logs(*shard, seed, 80, 12'000);
+            BOOST_CHECK_GT(shard->report.files.back().sequence, 2U);
+            must(shard->close());
         });
 }
 
@@ -250,7 +151,7 @@ SEASTAR_TEST_CASE(journal_one_write_a_round) {
 // The control: through an ordinary handle the same reports are untrue.
 SEASTAR_TEST_CASE(journal_on_an_ordinary_handle_is_not_durable) {
     return simulate([](const simulated& with) {
-        auto shard = with.journal(small_journal(), 2, false);
+        auto shard = with.journal(small_journal(), {.synchronous = false});
         const auto group = shard->create(0);
         auto offer = offered(*shard, group, 1);
         must(report(*shard, *offer));
@@ -457,7 +358,7 @@ SEASTAR_TEST_CASE(journal_batches_split_between_writes) {
         for (const std::size_t large : {60'000U, 40'000U, 10'000U}) {
             auto config = small_journal();
             config.cohort_bytes = byte_count{256_KiB};
-            auto shard = with.journal(config, 2, true, number++);
+            auto shard = with.journal(config, {.number = number++});
             contract::twin one{*shard, 1}, two{*shard, 2};
             one.create_in({1, 1, 1, 1});
             two.create_in({1, 1});
@@ -685,6 +586,8 @@ SEASTAR_TEST_CASE(journal_waits_for_room) {
     return simulate([](const simulated& with) {
         auto config = small_journal();
         config.file_bytes = byte_count{2_MiB};
+        config.cohort_bytes = byte_count{512_KiB};
+        config.groups = 16;
         auto shard = with.journal(config);
         const auto group = shard->create(0);
         proposals written;
@@ -720,6 +623,8 @@ SEASTAR_TEST_CASE(journal_counts_room_as_it_is_used) {
     return simulate([](const simulated& with) {
         auto config = small_journal();
         config.file_bytes = byte_count{2_MiB};
+        config.cohort_bytes = byte_count{512_KiB};
+        config.groups = 16;
         auto shard = with.journal(config);
         const auto group = shard->create(0);
         for (unsigned round = 0; round != 2; ++round) {
@@ -741,7 +646,8 @@ SEASTAR_TEST_CASE(journal_keeps_its_last_files) {
     return simulate([](const simulated& with) {
         for (const std::uint32_t free_files : {0U, 1U}) {
             auto shard = with.journal(
-              small_journal(), free_files, true, free_files);
+              small_journal(),
+              {.free_files = free_files, .number = free_files});
             const auto group = shard->create(0);
             auto ordinary = offered(*shard, group, 1);
             auto freeing = offered(*shard, group, 2, 40, journal_lane::freeing);
@@ -866,6 +772,8 @@ SEASTAR_TEST_CASE(journal_leaving_a_lane_lets_the_next_by) {
     return simulate([](const simulated& with) {
         auto config = small_journal();
         config.file_bytes = byte_count{2_MiB};
+        config.cohort_bytes = byte_count{512_KiB};
+        config.groups = 16;
         auto shard = with.journal(config);
         const auto group = shard->create(0);
         seastar::abort_source abort;
@@ -1336,15 +1244,17 @@ SEASTAR_TEST_CASE(journal_batches_wait_behind_a_read) {
 // The read that fails ends the journal: what was called behind it is not
 // accepted over the entries it was to replace.
 SEASTAR_TEST_CASE(journal_ends_at_a_failed_read) {
+    const auto before = co_await operations_until_created(
+      runtime::builtin_fault_point::file_read);
     fixture::environment_options options{.long_run = true};
     options.faults.push_back(
       fixture::fault_at(
         1,
         runtime::builtin_fault_point::file_read,
         std::nullopt,
-        1,
+        before + 1,
         runtime::fault_action::file_failure_before_effect));
-    return simulate(
+    co_await simulate(
       [](const simulated& with) {
           auto shard = with.journal();
           const auto group = shard->create(0);
@@ -1401,58 +1311,63 @@ SEASTAR_TEST_CASE(journal_refuses_a_proposal_of_a_group_that_left) {
         must(shard->close());
     });
 }
-// What a journal cannot be made of leaves its file its caller's.
-SEASTAR_TEST_CASE(journal_refused_leaves_the_file_open) {
+// What a journal cannot be made of leaves its files their caller's.
+SEASTAR_TEST_CASE(journal_refused_leaves_the_files_open) {
     return simulate([](const simulated& with) {
         auto shard = with.journal();
         must(shard->close());
+        shard->log.reset();
         const auto config = small_journal();
-        journal_head head{
-          .file = must(shard->done(with.files.open(
-            shard->path(),
-            {.access = runtime::file_access::read_write,
-             .synchronous = true}))),
-          .incarnation = fake_shard::incarnation(),
-          .end = runtime::file_position{4096}};
+        auto from = shard->names();
+        const auto found = must(shard->read(from));
+        found->release();
+        auto& state = found->state();
+        state.start_number = 2;
         const auto need = must(
           journal::standing_charge(*shard->budget, config));
-        const auto refusal = [&](
-                               byte_count bytes,
-                               const journal_config& of,
-                               runtime::file_position end) {
+        const auto refusal = [&](byte_count bytes, const journal_config& of) {
             const auto budget = storage::cut_budget(
               with.manager.acquire_workload(resource::workload_class::metadata),
-              {1, bytes, 1});
-            head.end = end;
+              {1, bytes, config.files});
             const auto made = journal::make(
               {.budget = budget.get(),
                .owner = with.owner,
                .latch = shard->latch,
-               .commits = seastar::current_scheduling_group()},
+               .commits = seastar::current_scheduling_group(),
+               .zeros = shard->zeros,
+               .mint = [&]() noexcept { return shard->incarnation(); }},
               of,
-              head,
-              2);
+              state);
             BOOST_REQUIRE(!made.has_value());
-            BOOST_CHECK(head.file.state() == runtime::file_state::open);
+            BOOST_CHECK_EQUAL(state.files.size(), 3U);
+            for (auto& file : state.files)
+                BOOST_CHECK(file.file.state() == runtime::file_state::open);
             BOOST_CHECK_EQUAL(budget->snapshot().bytes, 0U);
             return made.error().code();
         };
-        const runtime::file_position begin{4096};
         BOOST_CHECK(
-          refusal(byte_count{need.bytes.value() - 1}, config, begin)
+          refusal(byte_count{need.bytes.value() - 1}, config)
           == errc::out_of_range);
-        BOOST_CHECK(
-          refusal(need.bytes, config, runtime::file_position{})
-          == errc::invalid_argument);
         auto other = config;
         other.ring_size = 3;
-        BOOST_CHECK(
-          refusal(need.bytes, other, begin) == errc::invalid_argument);
+        BOOST_CHECK(refusal(need.bytes, other) == errc::invalid_argument);
+        // Smaller than four writes, or than what its groups may need.
         other = config;
         other.cohort_bytes = byte_count{2_MiB};
-        BOOST_CHECK(
-          refusal(need.bytes, other, begin) == errc::invalid_argument);
-        must(shard->done(head.file.close()));
+        BOOST_CHECK(refusal(need.bytes, other) == errc::invalid_argument);
+        other = config;
+        other.groups = 512;
+        BOOST_CHECK(refusal(need.bytes, other) == errc::invalid_argument);
+        other = config;
+        other.files = 3;
+        BOOST_CHECK(refusal(need.bytes, other) == errc::invalid_argument);
+        const auto end = std::exchange(
+          state.run.back().end, runtime::file_position{});
+        BOOST_CHECK(refusal(need.bytes, config) == errc::invalid_argument);
+        state.run.back().end = end;
+        state.start_number = 0;
+        BOOST_CHECK(refusal(need.bytes, config) == errc::invalid_argument);
+        shard->done(found->close());
     });
 }
 // One record takes the entries of several batches, up to the most it holds, and
@@ -1512,7 +1427,7 @@ void random_flight(const simulated& with, std::uint64_t seed, unsigned steps) {
         // Every later one so far was accepted as it was sent.
         bool exact{true};
     };
-    auto shard = with.journal(small_journal(), 2);
+    auto shard = with.journal();
     std::vector<std::unique_ptr<contract::twin<fake_shard>>> logs;
     for (std::uint32_t number = 0; number != 3; ++number) {
         logs.push_back(
@@ -1560,9 +1475,9 @@ void random_flight(const simulated& with, std::uint64_t seed, unsigned steps) {
         case 0:
         case 1: {
             // The device takes one step.
-            if (with.drive.events.pending_events() != 0)
+            if (with.drive.events().pending_events() != 0)
                 simulation::testing::scheduler_driver_detail::run_next_batch(
-                  with.drive.events, 1);
+                  with.drive.events(), 1);
             break;
         }
         case 2: {
@@ -1607,7 +1522,7 @@ void random_flight(const simulated& with, std::uint64_t seed, unsigned steps) {
         // it.
         for (std::size_t i = 0; i != flights.size(); ++i)
             while (flights[i].batch->is_waiting())
-                fixture::one_event{&with.drive.events}(
+                fixture::one_event{&with.drive.events()}(
                   *flights[i].batch->accepted)
                   .get();
     }
@@ -1718,15 +1633,8 @@ SEASTAR_TEST_CASE(journal_opens_a_group_with_its_first_change) {
 // The first write that fails ends the journal: what was accepted is told so and
 // written never, and what waited ends as if it was closed.
 SEASTAR_TEST_CASE(journal_ends_at_its_first_failed_write) {
-    // The writes before the one that fails: the file's zeros and its header,
-    // and a group's creation.
-    std::uint64_t before = 0;
-    co_await simulate([&before](const simulated& with) {
-        auto shard = with.journal();
-        static_cast<void>(shard->create(0));
-        before = with.submitted(fake_submission_kind::write);
-        must(shard->close());
-    });
+    const auto before = co_await operations_until_created(
+      runtime::builtin_fault_point::file_write);
     for (const auto action :
          {runtime::fault_action::file_failure_before_effect,
           runtime::fault_action::file_failure_after_prefix}) {
@@ -1805,8 +1713,10 @@ SEASTAR_TEST_CASE(journal_accepted_batches_charge_nothing) {
         const auto standing = must(
           journal::standing_charge(*shard->budget, config));
         const auto made = shard->budget->snapshot();
-        BOOST_CHECK_EQUAL(made.bytes, standing.bytes.value());
-        BOOST_CHECK_EQUAL(made.tasks, standing.tasks);
+        // Beside the zeros its files are written over with.
+        const auto zeros = must(storage::zero_chunk::charge(*shard->budget));
+        BOOST_CHECK_EQUAL(made.bytes, standing.bytes.value() + zeros.value());
+        BOOST_CHECK_EQUAL(made.tasks, standing.tasks + 1);
         BOOST_CHECK_EQUAL(made.handles, standing.handles);
         const auto groups = create(*shard, 2);
         const auto rest = shard->log->history_held();
@@ -1940,7 +1850,7 @@ SEASTAR_TEST_CASE(journal_allocation_failures) {
                       if (!of->accepted) continue;
                       // It waits for a read.
                       while (of->is_waiting())
-                          fixture::one_event{&shard->drive.events}(
+                          fixture::one_event{&shard->drive.events()}(
                             *of->accepted)
                             .get();
                       if (!of->is_accepted()) continue;

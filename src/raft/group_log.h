@@ -30,16 +30,17 @@ struct log_point final {
     bool operator==(const log_point&) const = default;
 };
 
-// Where a record of a group's entries lies, held from its first entry's index.
-// An overwrite may have replaced its last entries: the next record says where
-// it ends.
+// Where a record of a group's entries lies, held from its first entry's index,
+// or from the log's first where a start found the record to begin before it. An
+// overwrite may have replaced its last entries: the next record says where it
+// ends.
 struct record_place final {
-    // The journal's number of its file.
+    // The low half of its file's sequence: the files in use are one short run.
     std::uint32_t file{0};
     // Of the whole record, its padding included.
     std::uint32_t bytes{0};
     runtime::file_position position;
-    // The group's chain before the record's first entry.
+    // The group's chain before the entry it is held from.
     entry_chain before{empty_chain};
 };
 using record_history = log_history<record_place>;
@@ -130,6 +131,14 @@ struct journal_change final
 using journal_changes = boost::intrusive::
   list<journal_change, boost::intrusive::constant_time_size<false>>;
 
+// A group's newest snapshot, once it is durable: its own or an installed one.
+struct durable_snapshot final {
+    snapshot_reference snapshot;
+    entry_chain chain;
+    group_configuration configuration;
+    bool operator==(const durable_snapshot&) const = default;
+};
+
 // What tells the chain before an entry to append.
 struct chain_source final {
     struct link final {
@@ -176,7 +185,7 @@ public:
     [[nodiscard]] log_answer<const group_configuration*>
       configuration_at(log_index) const noexcept;
     // The newest durable one.
-    [[nodiscard]] const std::optional<snapshot_marker>&
+    [[nodiscard]] const std::optional<durable_snapshot>&
     snapshot() const noexcept {
         return snapshot_;
     }
@@ -233,6 +242,43 @@ public:
     void encoded(entry_chain chain) noexcept { encoded_ = chain; }
     // Whether the journal is to trim it.
     bool trimming{false};
+    // Of the durable log, as a file's first write holds it. None between two
+    // reports of one record's entries.
+    [[nodiscard]] group_summary summary() const;
+    // The chain at the last entry, under the same condition.
+    [[nodiscard]] entry_chain last_chain() const noexcept {
+        return *last_chain_;
+    }
+    // The place of the record that holds the first entry, if there is any.
+    [[nodiscard]] const record_history::place* first_record() const noexcept {
+        return last_ < first_ ? nullptr : records_.at_or_before(first_);
+    }
+
+    // A start's, before anything is accepted. First what the journal's head
+    // says that the log goes on from, with no entry; `configuration`, a place
+    // for the snapshot's, is given exactly when there is a snapshot.
+    struct base final {
+        hard_state state;
+        log_index first;
+        log_term prior_term;
+        entry_chain prior_chain;
+        std::optional<durable_snapshot> snapshot;
+    };
+    void restore(base, configuration_history::place_ptr configuration) noexcept;
+    // Then the entries of each record read back, at or after the first index
+    // and at most one past the last, in place of those from there on. The
+    // change has one record, its first index and the chain after it; its
+    // replaces is set here. Returns what the places dropped were charged.
+    [[nodiscard]] byte_count replay(journal_change&) noexcept;
+    // Drops the entries from an index on, which end no later than the log.
+    [[nodiscard]] byte_count cut_back(
+      log_index from, log_term last_term, entry_chain last_chain) noexcept;
+    // Once the entries tell it.
+    void snapshot_chain(entry_chain chain) noexcept {
+        snapshot_->chain = chain;
+    }
+    // At last, whatever the log then is may be gone on from.
+    void restored() noexcept;
 
 private:
     // The group as it will be once everything accepted is durable.
@@ -266,6 +312,8 @@ private:
     [[nodiscard]] std::optional<std::pair<log_point, entry_chain>>
     anchor(const accepted&, log_index index) const noexcept;
     void truncate(log_index from, byte_count& freed) noexcept;
+    // Durable entries, in place of those from their first index on.
+    void take_durable(journal_change&, byte_count& freed) noexcept;
 
     group_id id_;
     std::optional<hard_state> state_;
@@ -273,7 +321,7 @@ private:
     // whether that change is still to be accepted.
     std::optional<hard_state> opening_;
     bool opens_{false};
-    std::optional<snapshot_marker> snapshot_;
+    std::optional<durable_snapshot> snapshot_;
     log_index first_{1}, last_;
     log_term last_term_;
     // Of the entry before the first one.

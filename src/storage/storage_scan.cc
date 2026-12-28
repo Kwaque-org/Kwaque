@@ -323,6 +323,26 @@ runtime::result<bytes::fragmented_buffer> scan_reader::object() {
     return share(cursor_, current_->prefix->encoded_bytes());
 }
 
+seastar::future<runtime::result<bytes::fragmented_buffer>>
+scan_reader::bytes(byte_count length, codec::cooperative_work& work) {
+    if (closed_) co_return runtime::failure(path_error(errc::closed));
+    if (broken_)
+        co_return runtime::failure(path_error(errc::invariant_violation));
+    const auto object = current_ && current_->kind == scan_slot_kind::object
+                          ? current_->prefix->encoded_bytes()
+                          : byte_count{};
+    if (
+      length.value() == 0 || length.value() > end_.value() - cursor_.value()
+      || length.value() > std::max(object, limits_.window_bytes).value())
+        co_return runtime::failure(path_error(errc::invalid_argument));
+    if (
+      auto filled = co_await fill(
+        runtime::file_position{cursor_.value() + length.value()}, work);
+      !filled)
+        co_return runtime::failure(filled.error());
+    co_return share(cursor_, length);
+}
+
 runtime::result<void> scan_reader::advance() {
     if (closed_ || !current_ || current_->kind != scan_slot_kind::object)
         return runtime::failure(path_error(errc::invalid_argument));

@@ -42,7 +42,7 @@ streams a shard serves, with no value the most its readers' budget serves.
 | Key | Default | Bounds |
 |---|---|---|
 | `metadata.ring_size` | `256` | 1 to 4,096, a power of two |
-| `metadata.journal_file_bytes` | 16 MiB | 4 MiB to 256 MiB, a multiple of 1 MiB |
+| `metadata.journal_file_bytes` | 16 MiB | 4 MiB to 256 MiB, a multiple of 1 MiB, and at least four times `metadata.cohort_bytes` and what the shard's metadata groups write when a file is begun (up to 16 KiB each) |
 | `metadata.journal_retained_files` | `8` | 4 to 64 |
 | `metadata.snapshot_floor_bytes` | 4 MiB | 1 MiB to 256 MiB |
 | `metadata.pending_proposals` | `1024` | 64 to 65,536 |

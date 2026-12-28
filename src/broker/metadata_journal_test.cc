@@ -26,15 +26,15 @@ using native_shard = shard_journal<
   broker::testing::draining_driver>;
 
 template<typename Case>
-seastar::future<> on_journal(Case of) {
+seastar::future<> on_journal(Case of, bool restarts = true) {
     co_await seastar::tmp_dir::do_with(
       runtime::testing::test_directory_template(),
       seastar::coroutine::lambda(
-        [&of](seastar::tmp_dir& directory) -> seastar::future<> {
+        [&of, restarts](seastar::tmp_dir& directory) -> seastar::future<> {
             co_await broker::testing::with_native_classes(
               std::array{directory.get_path() / "store"},
               broker::testing::one_device,
-              [&of](
+              [&of, restarts](
                 auto& files,
                 auto&,
                 const auto& devices,
@@ -47,7 +47,10 @@ seastar::future<> on_journal(Case of) {
                         devices[0].root,
                         devices[0].shard_owner(0).value(),
                         manager,
-                        drive};
+                        drive,
+                        small_journal(),
+                        // The device's own answer to every restart.
+                        {.free_files = 3, .restarts = restarts}};
                       of(shard);
                       must(shard.close());
                       // What the device holds decodes whole, write by write.
@@ -91,7 +94,11 @@ SEASTAR_TEST_CASE(metadata_journal_native_many_entries) {
 }
 SEASTAR_TEST_CASE(metadata_journal_native_random_logs) {
     return on_journal(
-      [](native_shard& shard) { contract::random_logs(shard, 4, 300); });
+      [](native_shard& shard) { contract::random_logs(shard, 4, 300); }, false);
+}
+SEASTAR_TEST_CASE(metadata_journal_native_random_logs_and_restarts) {
+    return on_journal(
+      [](native_shard& shard) { contract::random_logs(shard, 5, 30); });
 }
 // Proposals of many groups offered together, on a device that answers when it
 // likes.

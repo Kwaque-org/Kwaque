@@ -62,6 +62,10 @@ engine_configuration(const config::bootstrap_config& loaded, unsigned shards);
 // the least they may, until the plan gives them more.
 [[nodiscard]] runtime::result<raft::journal_config>
 journal_configuration(const config::bootstrap_config& loaded, unsigned shards);
+// Why no journal can be kept in files of the size asked for, with the key and
+// its least value; nothing when one can.
+[[nodiscard]] std::optional<std::string>
+journal_file_refusal(const raft::journal_config&);
 
 // The descriptors one of `shards` shards may hold: the soft open-file limit
 // less what the process holds outside the shards' budgets, divided evenly.

@@ -454,7 +454,7 @@ hooks.
 | `src/model` | Records, batches, identities and positions, and their codecs. |
 | `src/storage` | The storage engine: the write-ahead log, segments, checkpoints, recovery, devices and space. |
 | `src/protocol` | The control codecs over the Protocol Buffers schemas. |
-| `src/raft` | The metadata journal: the records of its files and of snapshots, the log of each group a shard holds, and the writer that makes them durable. The broker does not open one yet. |
+| `src/raft` | The metadata journal: the records of its files and of snapshots, the log of each group a shard holds, the writer that makes them durable, and the start that reads its files and repairs the last one. The broker does not open one yet. |
 | `src/metadata`, `src/cluster`, `src/replication`, `src/range`, `src/consumer`, `src/cloud`, `src/security` | Packages reserved for components not yet built; each holds only its `BUILD` file. |
 | `docs/` | The guides: getting started, installation, configuration, operations, troubleshooting, development and the protocol boundary. |
 | `proto/` | Versioned Protocol Buffers control schemas and their generated-code consumers. |

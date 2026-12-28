@@ -182,6 +182,16 @@ public:
         }
         return writes;
     }
+    // The operations at a point so far, on one object or on them all, as a
+    // fault rule counts them.
+    [[nodiscard]] static std::uint64_t occurrences(
+      const fake_file_system& filesystem,
+      runtime::builtin_fault_point point,
+      std::optional<fake_object_id> object = std::nullopt) {
+        filesystem.assert_current();
+        const auto next = filesystem.next_occurrence(point, object);
+        return next == 0 ? std::numeric_limits<std::uint64_t>::max() : next - 1;
+    }
     [[nodiscard]] static std::uint64_t
     submitted(const fake_file_system& filesystem, fake_submission_kind kind) {
         filesystem.assert_current();

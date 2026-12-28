@@ -782,7 +782,7 @@ SEASTAR_TEST_CASE(journal_configuration_maps_its_keys) {
     config::bootstrap_config loaded;
     loaded.storage.metadata_alignment_bytes = 65536;
     loaded.metadata.ring_size = 4096;
-    loaded.metadata.journal_file_bytes = 4_MiB;
+    loaded.metadata.journal_file_bytes = 22_MiB;
     loaded.metadata.journal_retained_files = 64;
     loaded.metadata.cohort_bytes = 256_KiB;
     loaded.metadata.pending_proposals = 65'536;
@@ -791,11 +791,21 @@ SEASTAR_TEST_CASE(journal_configuration_maps_its_keys) {
     BOOST_CHECK_EQUAL(other.alignment.bytes().value(), 65536U);
     BOOST_CHECK_EQUAL(other.ring_size, 4096U);
     BOOST_CHECK_EQUAL(other.files, 64U);
-    BOOST_CHECK_EQUAL(other.file_bytes.value(), 4_MiB);
+    BOOST_CHECK_EQUAL(other.file_bytes.value(), 22_MiB);
     BOOST_CHECK_EQUAL(other.cohort_bytes.value(), 256_KiB);
     BOOST_CHECK_EQUAL(other.pending_proposals, 65'536U);
     BOOST_CHECK_EQUAL(other.pending_proposal_bytes.value(), 64_MiB);
     BOOST_CHECK_EQUAL(other.groups, 1366U + 1U);
+    BOOST_CHECK(!broker::journal_file_refusal(mapped));
+    BOOST_CHECK(!broker::journal_file_refusal(other));
+    // Smaller files are refused with the key and the value that would do.
+    auto small = other;
+    small.file_bytes = byte_count{21_MiB};
+    const auto refusal = broker::journal_file_refusal(small);
+    BOOST_REQUIRE(refusal.has_value());
+    BOOST_CHECK(refusal->starts_with(
+      "metadata.journal_file_bytes is 22020096 and has to be at least "
+      "23068672: "));
     // Every bound of the keys makes a journal.
     co_await with_cut([&](const budget_cut& cut) -> seastar::future<> {
         const auto budget = cut(

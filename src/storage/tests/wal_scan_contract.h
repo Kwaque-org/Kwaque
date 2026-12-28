@@ -783,6 +783,67 @@ seastar::future<> proven_heads(
     take(failed.outcome());
 }
 
+// A whole head of three writes, scanned once over a device that may not answer
+// as it should: `around` is called with the file's path before the scan and
+// after it. The scan gives all of it, or fails.
+template<typename Backend, typename Owner, typename Driver, typename Around>
+seastar::future<> misread_head(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Around around) {
+    co_await seed_targets(files, owner, spec, budget, drive);
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    const std::array specs{spec};
+    using catalog_type = local_wal_target_catalog<Backend, Owner>;
+    const std::array<typename catalog_type::entry, 2> entries{
+      {{descriptor(), segment_head()}, {descriptor_b(), segment_head_b()}}};
+    auto catalog = take(
+      catalog_type::make(
+        files, owner, specs, 0, entries, budget, limits(), work));
+    observed out;
+    runtime::first_failure failed;
+    try {
+        co_await put_wal(
+          files,
+          spec,
+          wal(1),
+          local_fixture::read("wal_header") + stamped_member(4096, 4096)
+            + stamped_member(8192, 4096) + stamped_member(12288, 8192),
+          drive);
+        const auto path = take(
+          take(local_paths::make(spec.root)).wal(0, wal(1)));
+        auto proving = scan_limits();
+        proving.prove = true;
+        around(path);
+        const auto scanned = co_await scan(
+          files,
+          owner,
+          spec,
+          budget,
+          head_control(),
+          *catalog,
+          out,
+          drive,
+          std::nullopt,
+          proving);
+        around(path);
+        if (scanned)
+            require(
+              scanned->complete && scanned->content_end
+                && scanned->content_end->position().value() == 16384
+                && scanned->prepares == 3,
+              "a scan gave a part of a head that is whole");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    catalog.reset();
+    take(failed.outcome());
+}
+
 // A PREPARE of the head wal(1) that ends its write or continues it, framed
 // independently as the fixtures are.
 inline std::string member_at(

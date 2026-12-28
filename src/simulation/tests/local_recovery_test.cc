@@ -6,6 +6,7 @@
 #include "src/simulation/tests/local_store_environment.h"
 #include "src/simulation/virtual_time.h"
 #include "src/storage/tests/local_store_contract.h"
+#include "src/storage/tests/log_tail_contract.h"
 #include "src/storage/tests/recovery_contract.h"
 #include "src/storage/tests/segment_scan_contract.h"
 #include "src/storage/tests/wal_scan_contract.h"
@@ -85,6 +86,13 @@ SEASTAR_TEST_CASE(local_scan_reader_slots_fake) {
       }));
 }
 
+SEASTAR_TEST_CASE(local_log_tails_fake) {
+    co_await with_store_environment(
+      config(), on_one_device(51, [](auto&&... shared) {
+          return storage::testing::scan_contract::log_tails(shared...);
+      }));
+}
+
 SEASTAR_TEST_CASE(local_wal_scan_head_tails_fake) {
     co_await with_store_environment(
       config(), [](auto& env, auto& budget, auto drive) -> seastar::future<> {
@@ -106,6 +114,61 @@ SEASTAR_TEST_CASE(local_wal_scan_proven_heads_fake) {
       config(), on_one_device(51, [](auto&&... shared) {
           return storage::testing::scan_contract::proven_heads(shared...);
       }));
+}
+
+// One read of a head comes back with a bit changed, each in turn.
+SEASTAR_TEST_CASE(local_wal_scan_misread_head_fake) {
+    std::uint64_t object = 0;
+    std::vector<std::uint64_t> counts;
+    const auto scan_with = [&](environment_config chosen) {
+        return with_store_environment(
+          std::move(chosen),
+          [&](auto& env, auto& budget, auto drive) -> seastar::future<> {
+              auto& files = env.file_system();
+              const auto root = take(runtime::file_path::make("/kwaque/store"));
+              take(co_await drive.lifecycle(files.create_directories(root)));
+              stabilize(files, take(runtime::file_path::make("/kwaque")));
+              const auto spec = specification(root, {1, 1}, 51);
+              const std::array specs{spec};
+              ownership_input owner{specs};
+              co_await storage::testing::scan_contract::misread_head(
+                files,
+                owner,
+                spec,
+                budget,
+                drive,
+                [&](const runtime::file_path& path) {
+                    const auto found = take(
+                      fake_file_test_access::lookup(
+                        files,
+                        take(
+                          fake_file_test_access::resolve(
+                            files, path.value()))));
+                    object = found.value();
+                    counts.push_back(
+                      fake_file_test_access::occurrences(
+                        files, runtime::builtin_fault_point::file_read, found));
+                });
+          });
+    };
+    co_await scan_with(config());
+    BOOST_REQUIRE_EQUAL(counts.size(), 2U);
+    const auto first = counts[0] + 1, last = counts[1];
+    // Its header, its content twice, and what is behind it.
+    BOOST_REQUIRE_GE(last, first + 2);
+    for (auto nth = first; nth <= last; ++nth) {
+        const auto at = take(runtime::fault_occurrence::make(nth));
+        co_await scan_with(config(
+          {.faults = {take(
+             fault_rule::make(
+               take(fault_rule_id::make(1)),
+               runtime::builtin_fault_point::file_read,
+               runtime::fault_object_key::from_u64(object),
+               at,
+               at,
+               fault_selector::once(),
+               runtime::fault_decision::make_corrupt()))}}));
+    }
 }
 
 SEASTAR_TEST_CASE(local_wal_scan_packed_writes_fake) {

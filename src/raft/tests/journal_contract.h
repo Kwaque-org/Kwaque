@@ -110,7 +110,14 @@ public:
         const auto found = difference(shard_, group, model, reading_);
         BOOST_REQUIRE_MESSAGE(
           found.empty(), "the journal and its model differ in the " << found);
+        if (!shard_.options.restarts) return;
+        shard_.restart();
+        rejoin();
+        const auto after = difference(shard_, group, model, reading_);
+        BOOST_REQUIRE_MESSAGE(after.empty(), "a restart changed the " << after);
     }
+    // The group as the journal that runs now holds it.
+    void rejoin() { group = must(shard_.log->group(group->id())); }
     // Whether check() reads the entries back too.
     void reading(bool entries) noexcept { reading_ = entries; }
     // Entries [first, end) with at most `most` bytes of data.
@@ -520,7 +527,11 @@ void many_entries(Shard& shard) {
 
 // Any sequence of appends, overwrites, snapshots and compactions.
 template<typename Shard>
-void random_logs(Shard& shard, std::uint64_t seed, unsigned steps) {
+void random_logs(
+  Shard& shard,
+  std::uint64_t seed,
+  unsigned steps,
+  std::uint64_t largest = 232) {
     // A fixed stream: a failure is replayed by its seed.
     auto draw = [state = seed](std::uint64_t below) mutable {
         state += 0x9E3779B97F4A7C15;
@@ -575,7 +586,7 @@ void random_logs(Shard& shard, std::uint64_t seed, unsigned steps) {
                         : command(
                             term,
                             step * 1000 + entries.size(),
-                            32 + draw(200)));
+                            32 + draw(largest - 32)));
                 ++term;
             }
             log.append(at, entries);

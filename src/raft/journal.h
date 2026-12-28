@@ -2,12 +2,15 @@
 
 #include "src/base/units.h"
 #include "src/bytes/fragmented_buffer.h"
+#include "src/bytes/fragmented_buffer_builder.h"
 #include "src/codec/cooperative.h"
 #include "src/raft/group_log.h"
 #include "src/raft/journal_batch.h"
+#include "src/raft/journal_files.h"
 #include "src/raft/journal_format.h"
 #include "src/raft/journal_room.h"
 #include "src/raft/journal_types.h"
+#include "src/raft/record_read.h"
 #include "src/runtime/deadlines.h"
 #include "src/runtime/error.h"
 #include "src/runtime/file.h"
@@ -18,6 +21,7 @@
 #include "src/storage/device_latch.h"
 #include "src/storage/local_types.h"
 #include "src/storage/workload_budget.h"
+#include "src/storage/zero_fill.h"
 
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/chunked_vector.hh>
@@ -25,6 +29,7 @@
 #include <seastar/core/future.hh>
 #include <seastar/core/gate.hh>
 #include <seastar/core/scheduling.hh>
+#include <seastar/util/noncopyable_function.hh>
 
 #include <boost/intrusive/list.hpp>
 
@@ -47,24 +52,6 @@ enum class journal_lane : std::uint8_t {
 };
 inline constexpr std::size_t journal_lanes = 2;
 
-struct journal_config final {
-    storage::storage_alignment alignment;
-    std::uint32_t ring_size{256};
-    // The files a journal keeps, and the size of each.
-    std::uint32_t files{8};
-    byte_count file_bytes{16_MiB};
-    // The most one write holds, its padding included.
-    byte_count cohort_bytes{1_MiB};
-    // Ordinary proposals accepted and not yet applied, by number and by bytes.
-    std::uint32_t pending_proposals{1024};
-    byte_count pending_proposal_bytes{4_MiB};
-    // The most groups the shard holds.
-    std::uint32_t groups{257};
-    // What the groups' histories may hold: the places of their records, terms
-    // and configurations. The last eighth is the freeing commands'. It holds
-    // proposals back, not the groups' own batches.
-    byte_count history_bytes{1_MiB};
-};
 // The freeing commands accepted and not yet applied, beside the others.
 inline constexpr std::uint32_t freeing_proposals = 256;
 inline constexpr byte_count freeing_proposal_bytes{1_MiB};
@@ -73,20 +60,12 @@ inline constexpr byte_count freeing_proposal_bytes{1_MiB};
 // with it.
 inline constexpr byte_count proposal_slot_bytes{1_KiB};
 
-// The file the journal goes on in.
-struct journal_head final {
-    // Opened synchronous: its completed writes are durable.
-    runtime::file file;
-    journal_incarnation_id incarnation;
-    // Everything before it is durable, and everything from it to the footers
-    // reads as zeros.
-    runtime::file_position end;
-};
-
 // Of what became durable.
 struct journal_statistics final {
     std::uint64_t writes{0}, written_bytes{0};
     std::uint64_t batches{0}, records{0}, entries{0};
+    // Files begun, and files given back that are zeros again.
+    std::uint64_t cuts{0}, zeroed{0};
 };
 
 struct journal_entry final {
@@ -121,6 +100,15 @@ struct journal_read final {
 // is accepted while one is in flight goes into the next, and nothing waits for
 // company. The first failure ends the journal: it accepts nothing more, and no
 // batch accepted and not reported ever is but with that failure.
+//
+// When the next batch does not fit the head, a free file is begun: its first
+// write is durable, then a seal that names it goes into the old head beside the
+// first batches in the new one, and those are reported once both are. So the
+// file of any batch reported is named by a durable seal, and a start that does
+// not find it knows that it was lost. The oldest file in use is given back once
+// no group's first entry lies in it, and is written over with zeros before it
+// is used again. None of that makes, renames or unlinks a file, allocates a
+// block or flushes one.
 class journal final : public runtime::shard_affine {
 public:
     struct providers final {
@@ -130,8 +118,11 @@ public:
         // Shared with every owner on the device: no report follows a failure
         // that any of them met.
         storage::device_latch_ptr latch;
-        // Of the commit path.
+        // Of the commit path. The files given back are zeroed in the budget's.
         seastar::scheduling_group commits;
+        storage::zero_chunk_ptr zeros;
+        // An incarnation never used before, for a file's next use.
+        seastar::noncopyable_function<journal_incarnation_id() noexcept> mint;
     };
 
     // What make() reserves for the journal's life.
@@ -148,11 +139,14 @@ public:
     // a group at rest holds.
     [[nodiscard]] static byte_count
     least_history(const journal_config&) noexcept;
+    // The least file_bytes, given the largest write and the groups.
+    [[nodiscard]] static byte_count
+    least_file_bytes(const journal_config&) noexcept;
 
-    // Goes on in `head`, with `free_files` more to follow it. Takes `head` only
-    // when it does: a refusal leaves the file its caller's, to close.
-    [[nodiscard]] static runtime::result<std::unique_ptr<journal>> make(
-      providers, journal_config, journal_head& head, std::uint32_t free_files);
+    // Goes on from `state`, which a start read and repaired. Takes it only when
+    // it does: a refusal leaves the files their caller's, to close.
+    [[nodiscard]] static runtime::result<std::unique_ptr<journal>>
+    make(providers, journal_config, journal_state& state);
     journal(const journal&) = delete;
     journal& operator=(const journal&) = delete;
     journal(journal&&) = delete;
@@ -160,11 +154,11 @@ public:
     // Closed, and every batch it accepted destroyed or its units released.
     ~journal();
 
-    // Starts the writer. Nothing is accepted before.
+    // Starts the writer, and the zeroing of files. Nothing is accepted before.
     [[nodiscard]] seastar::future<runtime::result<void>> start();
     // Accepts nothing more: what waits ends closed. Every batch accepted is
-    // written and reported, then the head is closed. Answers the journal's
-    // first failure.
+    // written and reported, then the files are closed; a start goes on with one
+    // that is not all zeros yet. Answers the journal's first failure.
     [[nodiscard]] seastar::future<runtime::result<void>> close();
     [[nodiscard]] const runtime::first_failure& failure() const noexcept {
         return failure_;
@@ -212,6 +206,18 @@ public:
       storage::workload_budget& budget,
       codec::cooperative_work& work);
 
+    // Of the start that it goes on from. The entries accepted until the next
+    // one are of this term where a group's only voter takes them.
+    [[nodiscard]] std::uint64_t start_number() const noexcept {
+        return start_number_;
+    }
+    // The files in use, and those that the next ones are taken from.
+    [[nodiscard]] std::size_t files_in_use() const noexcept {
+        return run_.size();
+    }
+    [[nodiscard]] std::size_t files_free() const noexcept {
+        return free_.size();
+    }
     [[nodiscard]] const journal_statistics& statistics() const noexcept {
         return statistics_;
     }
@@ -248,24 +254,52 @@ private:
         &journal_batch::link_>,
       boost::intrusive::constant_time_size<false>>;
 
+    // A file held against being given back while something of it is read.
+    class pin final {
+    public:
+        pin(journal& of, std::uint32_t file) noexcept
+          : of_(&of)
+          , file_(file) {
+            ++of_->pins_[file_];
+        }
+        pin(const pin&) = delete;
+        pin& operator=(const pin&) = delete;
+        pin(pin&&) = delete;
+        pin& operator=(pin&&) = delete;
+        ~pin() {
+            if (--of_->pins_[file_] == 0) of_->unpinned();
+        }
+
+    private:
+        journal* of_;
+        std::uint32_t file_;
+    };
+
     journal(
       providers,
       const journal_config&,
       const standing&,
       storage::workload_reservation held,
-      journal_head head,
-      std::uint32_t free_files,
+      journal_state,
+      std::vector<std::uint32_t> pins,
+      std::vector<group_log_ptr> trimming,
       std::vector<journal_entry_view> views) noexcept;
 
     [[nodiscard]] static runtime::result<standing>
     standing_of(const storage::workload_budget&, const journal_config&);
-    [[nodiscard]] journal_file_context file_context() const noexcept {
+    [[nodiscard]] journal_file_context
+    context_of(journal_incarnation_id incarnation) const noexcept {
         return {
-          providers_.owner,
-          head_.incarnation,
-          config_.alignment,
-          config_.ring_size};
+          providers_.owner, incarnation, config_.alignment, config_.ring_size};
     }
+    [[nodiscard]] journal_use& head() noexcept { return run_.back(); }
+    [[nodiscard]] const journal_use& head() const noexcept {
+        return run_.back();
+    }
+    // The file in use that holds a durable record.
+    [[nodiscard]] const journal_use& use_of(const record_place&) const noexcept;
+    // Where the present head's records and its seal end.
+    [[nodiscard]] std::uint64_t records_end() const noexcept;
     [[nodiscard]] lane& of(journal_lane which) noexcept {
         return which == journal_lane::freeing ? freeing_ : ordinary_;
     }
@@ -289,6 +323,38 @@ private:
     seastar::future<> run();
     [[nodiscard]] bool write_due() const noexcept;
     seastar::future<> write_next(codec::cooperative_work&);
+    // Begins a free file and makes it the head. The file it leaves is to be
+    // sealed beside the next write.
+    seastar::future<runtime::result<void>> cut(codec::cooperative_work&);
+    // The first write of `into`, after `before`.
+    seastar::future<runtime::result<void>> write_first(
+      journal_use& into, const journal_use& before, codec::cooperative_work&);
+    // Whether the next batch goes into the head, with a block after it.
+    [[nodiscard]] bool head_takes_next() const noexcept;
+    // Whether no free file will come while nothing is written.
+    [[nodiscard]] bool out_of_files() const noexcept;
+    // One durable write of a record that is a write of its own.
+    seastar::future<runtime::result<void>> write_alone(
+      std::uint32_t file,
+      journal_incarnation_id,
+      const journal_fixed_record&,
+      runtime::file_position,
+      runtime::file_position certified_end);
+    // Writes through a file's own handle, durable when it ends.
+    seastar::future<runtime::result<void>> write_durably(
+      std::uint32_t file, runtime::file_position, bytes::fragmented_buffer);
+
+    // Gives back the oldest files that no group and no reader needs.
+    void give_back_files() noexcept;
+    // Nothing reads one of the files any more.
+    void unpinned() noexcept;
+    [[nodiscard]] bool
+    needs(const group_log&, const journal_use&) const noexcept;
+    seastar::future<> zero_files();
+    seastar::future<runtime::result<void>>
+    zero_file(std::uint32_t file, codec::cooperative_work&);
+    [[nodiscard]] bytes::fragmented_buffer_builder
+    gathering(std::uint64_t most) const;
     struct encoding;
     // The records of writing_, in `most` bytes before the last one's padding.
     seastar::future<runtime::result<bytes::fragmented_buffer>>
@@ -311,19 +377,11 @@ private:
     // Tells every accepted batch the journal's failure.
     void fail_accepted() noexcept;
 
-    struct read_size;
-    // `piece` is the most one allocation is charged for.
-    [[nodiscard]] static runtime::result<read_size> size_of_read(
-      const storage::workload_budget&,
-      std::uint64_t position,
-      std::uint64_t bytes,
-      byte_count piece,
-      storage::storage_alignment);
     // The record at `place`, whose memory its caller holds.
     seastar::future<runtime::result<journal_entries>> read_record(
       const group_log&,
       record_place,
-      const read_size&,
+      record_read_size,
       codec::cooperative_work&);
     seastar::future<runtime::result<void>> read_chain(journal_change&);
 
@@ -332,10 +390,20 @@ private:
     // Declared before all it pays for.
     storage::workload_reservation held_;
     byte_count fragment_;
-    journal_head head_;
-    std::uint32_t free_files_;
-    std::uint64_t end_, begun_;
+    std::vector<journal_file> files_;
+    // The reads in flight of each.
+    std::vector<std::uint32_t> pins_;
+    std::vector<journal_use> run_;
+    // First in, first out; the first of dirty_ may be half zeroed.
+    std::vector<std::uint32_t> free_, dirty_;
+    std::uint64_t start_number_;
+    journal_room::next_file next_file_;
     journal_room room_;
+    // From a new head's choice until the file it follows is sealed. Nothing
+    // proves the new one before that, so no file is given back meanwhile.
+    bool cutting_{false};
+    // A group whose first entry lay in the oldest file when it was last asked.
+    group_log_ptr holds_oldest_;
     std::map<group_id, group_log_ptr> groups_;
     // Groups whose histories hold places that no entry needs any more, each
     // kept by itself until they are dropped.
@@ -354,9 +422,10 @@ private:
 
     journal_statistics statistics_;
     runtime::first_failure failure_;
-    seastar::condition_variable changed_;
+    seastar::condition_variable changed_, given_back_;
+    seastar::abort_source stop_zeroing_;
     seastar::gate operations_;
-    seastar::future<> writer_;
+    seastar::future<> writer_, zeroer_;
     // Told once the writer runs, or that it cannot.
     seastar::promise<> running_;
     // The turn of the batch that waits for a read: one at a time, which is what

@@ -112,6 +112,11 @@ public:
     // Moves the cursor to `at` without examining what lies between, for a probe
     // after damage; those bytes are still read once.
     [[nodiscard]] runtime::result<void> skip_to(runtime::file_position at);
+    // The next `length` bytes, whatever they are, sharing the read windows: no
+    // more than a window or the object at the cursor holds, whichever is
+    // larger.
+    [[nodiscard]] seastar::future<runtime::result<bytes::fragmented_buffer>>
+    bytes(byte_count length, codec::cooperative_work& work);
     [[nodiscard]] runtime::file_position position() const noexcept {
         return cursor_;
     }

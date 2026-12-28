@@ -16,18 +16,22 @@ namespace kwaque::raft {
 // be lost.
 class journal_room final {
 public:
-    // `unit` is the files' alignment. A file's records and its seal end at
-    // `end`, and the first batch of one that is still to be begun starts at
-    // `begun`.
+    // Of files still to be begun: where the first batch of one starts at the
+    // latest, and its records and seal end at the earliest.
+    struct next_file final {
+        std::uint64_t begun, end;
+    };
+    // `unit` is the files' alignment. The records and the seal of the file that
+    // `position` is in end at `end`.
     constexpr journal_room(
       std::uint64_t unit,
+      std::uint64_t position,
       std::uint64_t end,
-      std::uint64_t begun,
-      std::uint64_t position) noexcept
+      next_file next) noexcept
       : unit_(unit)
       , end_(end)
-      , begun_(begun)
-      , position_(position) {}
+      , position_(position)
+      , next_(next) {}
 
     [[nodiscard]] constexpr std::uint64_t
     padded(std::uint64_t bytes) const noexcept {
@@ -43,7 +47,8 @@ public:
     constexpr void place(std::uint64_t bytes) noexcept {
         if (!fits(bytes)) {
             ++files_;
-            position_ = begun_;
+            position_ = next_.begun;
+            end_ = next_.end;
         }
         position_ += padded(bytes);
     }
@@ -56,7 +61,8 @@ public:
     }
 
 private:
-    std::uint64_t unit_, end_, begun_, position_;
+    std::uint64_t unit_, end_, position_;
+    next_file next_;
     std::uint32_t files_{0};
 };
 

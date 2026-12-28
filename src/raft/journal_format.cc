@@ -556,7 +556,16 @@ codec::result<std::size_t> entries_payload(
 }
 } // namespace
 
+bool is_sound(const group_summary& of) noexcept { return valid(of); }
+
 namespace detail {
+static_assert(
+  journal_file_header_bytes.value()
+  == journal_record_overhead.value() + fixed_payload_bytes(kind::file_header));
+static_assert(
+  journal_summary_bytes_max.value()
+  == journal_record_overhead.value() + payload_bytes_max);
+
 bool holds(
   const common_fields& of, storage::storage_alignment alignment) noexcept {
     if (of.kind == kind::operator_request)

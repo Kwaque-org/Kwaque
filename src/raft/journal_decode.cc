@@ -4,8 +4,10 @@
 #include "src/storage/format_internal.h"
 #include "src/storage/page_internal.h"
 
+#include <seastar/core/byteorder.hh>
 #include <seastar/core/coroutine.hh>
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <utility>
@@ -76,6 +78,42 @@ codec::result<model::file_byte_span> read_extent(
     return layout->at(of.position).value();
 }
 
+} // namespace
+
+std::optional<journal_record_claim> claim_of(
+  const bytes::fragmented_buffer& record,
+  storage::storage_alignment alignment) noexcept {
+    std::array<char, journal_record_overhead.value()> raw{};
+    if (record.size() < journal_record_overhead) return std::nullopt;
+    std::size_t taken = 0;
+    for (const auto part : record) {
+        const auto count = std::min(part.size(), raw.size() - taken);
+        std::copy_n(part.data(), count, raw.begin() + taken);
+        taken += count;
+        if (taken == raw.size()) break;
+    }
+    // After the envelope's own head: a kind, flags, a shard, a file, a position
+    // and a certified end, then the payload and the padding.
+    constexpr std::size_t flags = codec::envelope_prefix_bytes + 2;
+    constexpr std::size_t payload = codec::envelope_prefix_bytes + 40;
+    const auto ends = seastar::read_le<std::uint16_t>(raw.data() + flags);
+    const auto bytes = seastar::read_le<std::uint32_t>(raw.data() + payload);
+    const auto padding = seastar::read_le<std::uint32_t>(
+      raw.data() + payload + 4);
+    if (
+      ends > 1 || padding >= alignment.bytes().value()
+      || journal_record_overhead.value() + bytes + padding
+           != record.size().value()
+      || (ends == 0 && padding != 0))
+        return std::nullopt;
+    return journal_record_claim{
+      seastar::read_le<std::uint16_t>(
+        raw.data() + codec::envelope_prefix_bytes),
+      byte_count{journal_record_overhead.value() + bytes},
+      ends == 1};
+}
+
+namespace {
 std::optional<snapshot_reference> read_snapshot(wire_reader& in) noexcept {
     constexpr std::size_t width = 72;
     const auto before = in.size();
