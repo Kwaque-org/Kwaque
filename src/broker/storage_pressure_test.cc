@@ -220,8 +220,15 @@ TEST(StoragePressureTest, AFlappingCeilingWithdrawsReadinessOnce) {
         };
         storage_pressure pressure{
           &readiness, kwaque::runtime::deadlines_handle{deadlines}, 0, 0b1};
+        // What was told reaches the owner: a statement in flight sends the
+        // newest once it is answered.
+        const auto heard = [] {
+            for (int round = 0; round != 100; ++round)
+                seastar::thread::yield();
+        };
+        constexpr int flaps = 6'000;
         std::uint64_t time = second;
-        for (int flap = 0; flap != 6'000; ++flap) {
+        for (int flap = 0; flap != flaps; ++flap) {
             if (flap != 0) {
                 time += 5 * tick;
                 kwaque::runtime::testing::pass_until(
@@ -229,15 +236,15 @@ TEST(StoragePressureTest, AFlappingCeilingWithdrawsReadinessOnce) {
             }
             pressure.ceiling(refusal(), std::nullopt);
             seastar::thread::yield();
+            // The delay counts from the last release of a hold that was heard:
+            // one that its release overtook was never seen.
+            if (flap + 1 == flaps) heard();
             time += 5 * tick;
             kwaque::runtime::testing::pass_until(deadlines, pressure_now, time);
             pressure.ceiling(cleared(), std::nullopt);
             seastar::thread::yield();
         }
-        // The last release reaches the owner before the time moves: a
-        // statement in flight sends the newest once it is answered.
-        for (int round = 0; round != 100; ++round)
-            seastar::thread::yield();
+        heard();
         const auto last_clear = time;
         EXPECT_TRUE(settle(false, wal));
         ASSERT_TRUE(pressure.open());
