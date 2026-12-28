@@ -268,10 +268,10 @@ _CRC_TABLE = (
 
 MAX_FILE_BYTES = 131072
 MAX_FIXTURES = 64
-DEFAULT_MANIFEST = (
-    Path(__file__).resolve().parents[1]
-    / "src/codec/tests/testdata/formats/manifest.json"
-)
+_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MANIFEST = _ROOT / "src/codec/tests/testdata/formats/manifest.json"
+JOURNAL_MANIFEST = _ROOT / "src/raft/tests/testdata/journal/manifest.json"
+MANIFESTS = (DEFAULT_MANIFEST, JOURNAL_MANIFEST)
 
 
 class FixtureError(ValueError):
@@ -737,10 +737,10 @@ def verify(manifest: Path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifest", nargs="?", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("manifest", nargs="*", type=Path, default=MANIFESTS)
     args = parser.parse_args()
     try:
-        count = verify(args.manifest)
+        count = sum(verify(manifest) for manifest in args.manifest)
     except (OSError, ValueError, TypeError, KeyError) as error:
         parser.exit(1, f"format fixtures: {error}\n")
     print(f"Verified {count} format fixtures")

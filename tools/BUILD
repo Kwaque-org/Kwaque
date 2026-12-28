@@ -5,7 +5,10 @@ package(default_visibility = ["//visibility:private"])
 py_binary(
     name = "verify_format_fixtures",
     srcs = ["verify_format_fixtures.py"],
-    data = ["//src/codec/tests:format_fixture_data"],
+    data = [
+        "//src/codec/tests:format_fixture_data",
+        "//src/raft/tests:journal_fixture_data",
+    ],
     main = "verify_format_fixtures.py",
     visibility = ["//visibility:public"],
 )
@@ -17,7 +20,10 @@ py_test(
         "verify_format_fixtures.py",
         "verify_format_fixtures_test.py",
     ],
-    data = ["//src/codec/tests:format_fixture_data"],
+    data = [
+        "//src/codec/tests:format_fixture_data",
+        "//src/raft/tests:journal_fixture_data",
+    ],
     main = "verify_format_fixtures_test.py",
 )
 

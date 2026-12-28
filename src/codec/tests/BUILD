@@ -13,6 +13,7 @@ kwaque_cc_library(
         "//src/compression/tests:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol/tests:__pkg__",
+        "//src/raft/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
 )
@@ -624,6 +625,7 @@ kwaque_cc_library(
         "//src/broker:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol/tests:__pkg__",
+        "//src/raft/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
     deps = [

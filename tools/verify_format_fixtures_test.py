@@ -24,6 +24,10 @@ class FormatFixtureTest(unittest.TestCase):
 
     def test_all_checked_in_shapes_and_projections(self):
         self.assertEqual(verifier.verify(verifier.DEFAULT_MANIFEST), 31)
+        self.assertEqual(verifier.verify(verifier.JOURNAL_MANIFEST), 20)
+        self.assertEqual(
+            verifier.MANIFESTS, (verifier.DEFAULT_MANIFEST, verifier.JOURNAL_MANIFEST)
+        )
         self.assertEqual(
             {name for name in self.fixtures if name.startswith("frame_")},
             {
@@ -120,6 +124,22 @@ class FormatFixtureTest(unittest.TestCase):
             with self.subTest(size=size):
                 digest = verifier.xxh3_128(bytes(buffer[:size]))
                 self.assertEqual(digest.hex(), expected)
+
+    def test_every_journal_fixture_detects_byte_corruption(self):
+        manifest = verifier.JOURNAL_MANIFEST
+        document = json.loads(manifest.read_text())
+        fixtures = {
+            entry["name"]: bytes.fromhex((manifest.parent / entry["path"]).read_text())
+            for entry in document["fixtures"]
+        }
+        verifier.validate(document, fixtures)
+        for name, wire in fixtures.items():
+            for offset in (0, len(wire) // 2, len(wire) - 1):
+                with self.subTest(name=name, offset=offset):
+                    bad = bytearray(wire)
+                    bad[offset] ^= 1
+                    with self.assertRaises(verifier.FixtureError):
+                        verifier.validate(document, {**fixtures, name: bytes(bad)})
 
     def test_every_fixture_detects_byte_corruption(self):
         for name, wire in self.fixtures.items():

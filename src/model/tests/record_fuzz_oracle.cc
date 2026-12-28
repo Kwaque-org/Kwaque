@@ -436,7 +436,7 @@ batch_probe probe_batch(
     // Zero is an invalid family, not an unknown future family. Sender value
     // checks precede this; reader-profile compatibility and features follow it.
     if (family == 0) return {.error = errc::malformed_data};
-    if (family > 11 || reader != 1 || little(wire, 16, 8) != 0)
+    if (family > 13 || reader != 1 || little(wire, 16, 8) != 0)
         return {.error = errc::unsupported_format};
     std::size_t extension = 32;
     std::uint64_t previous_tag = 0, extensions = 0;

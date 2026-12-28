@@ -1,0 +1,177 @@
+load("//bazel:build.bzl", "kwaque_cc_library")
+load("//bazel:test.bzl", "kwaque_cc_fuzz_test", "kwaque_cc_seastar_gtest", "kwaque_cc_test")
+load("//src/codec/tests:allocation_observer.bzl", "ALLOCATION_OBSERVER_LINKOPTS")
+
+package(default_visibility = ["//visibility:private"])
+
+filegroup(
+    name = "journal_fixture_data",
+    srcs = glob(["testdata/journal/*.hex"]) + ["testdata/journal/manifest.json"],
+    visibility = ["//tools:__pkg__"],
+)
+
+kwaque_cc_library(
+    name = "journal_fixture",
+    testonly = True,
+    hdrs = ["journal_fixture.h"],
+    deps = [
+        "//src/base",
+        "//src/codec:digest",
+        "//src/codec/tests:format_fixture",
+        "//src/model:identity",
+        "//src/raft:journal_format",
+        "//src/raft:journal_types",
+        "//src/raft:snapshot_format",
+        "//src/runtime:file_position",
+        "//src/runtime:time",
+        "//src/storage:local_types",
+        "//src/storage/tests:storage_test_support",
+    ],
+)
+
+kwaque_cc_seastar_gtest(
+    name = "journal_format_test",
+    timeout = "moderate",
+    srcs = ["journal_format_test.cc"],
+    data = [":journal_fixture_data"],
+    memory = "256MiB",
+    deps = [
+        ":journal_fixture",
+        "//src/base",
+        "//src/base:error",
+        "//src/bytes:fragmented_buffer",
+        "//src/bytes:fragmented_buffer_builder",
+        "//src/bytes:fragmented_buffer_parser",
+        "//src/codec:cooperative",
+        "//src/codec:digest",
+        "//src/codec:envelope",
+        "//src/codec:error",
+        "//src/codec:integer",
+        "//src/codec:limits",
+        "//src/model:identity",
+        "//src/raft:journal_format",
+        "//src/raft:journal_types",
+        "//src/runtime:file_position",
+        "//src/storage:local_types",
+        "//src/storage/tests:storage_test_support",
+    ],
+)
+
+kwaque_cc_test(
+    name = "journal_types_test",
+    srcs = ["journal_types_test.cc"],
+    deps = [
+        "//src/base",
+        "//src/codec:digest",
+        "//src/model:identity",
+        "//src/raft:journal_types",
+    ],
+)
+
+kwaque_cc_seastar_gtest(
+    name = "snapshot_format_test",
+    timeout = "moderate",
+    srcs = ["snapshot_format_test.cc"],
+    data = [":journal_fixture_data"],
+    memory = "256MiB",
+    deps = [
+        ":journal_fixture",
+        "//src/base",
+        "//src/base:error",
+        "//src/bytes:fragmented_buffer",
+        "//src/bytes:fragmented_buffer_parser",
+        "//src/codec:cooperative",
+        "//src/codec:digest",
+        "//src/codec:error",
+        "//src/codec:limits",
+        "//src/codec:xxh3",
+        "//src/raft:journal_types",
+        "//src/raft:snapshot_format",
+        "//src/storage/tests:storage_test_support",
+    ],
+)
+
+# Read from the allocator, so in a process of its own.
+kwaque_cc_seastar_gtest(
+    name = "journal_allocation_test",
+    srcs = ["journal_allocation_test.cc"],
+    linkopts = ALLOCATION_OBSERVER_LINKOPTS,
+    # The wrapped allocator calls resolve only in one static link.
+    linkstatic = True,
+    memory = "256MiB",
+    deps = [
+        ":journal_fixture",
+        "//src/base",
+        "//src/bytes:fragmented_buffer",
+        "//src/bytes:fragmented_buffer_builder",
+        "//src/bytes:fragmented_buffer_parser",
+        "//src/codec:cooperative",
+        "//src/codec:limits",
+        "//src/codec/tests:allocation_observer",
+        "//src/raft:journal_format",
+        "//src/raft:journal_types",
+        "//src/runtime:file_position",
+        "//src/storage/tests:storage_test_support",
+    ],
+)
+
+kwaque_cc_library(
+    name = "metadata_journal_fuzz_cases",
+    testonly = True,
+    srcs = ["metadata_journal_fuzz_cases.cc"],
+    hdrs = ["metadata_journal_fuzz_cases.h"],
+    deps = [
+        ":journal_fixture",
+        "//src/base",
+        "//src/base:error",
+        "//src/bytes:fragmented_buffer",
+        "//src/bytes:fragmented_buffer_builder",
+        "//src/bytes:fragmented_buffer_parser",
+        "//src/codec:cooperative",
+        "//src/codec:digest",
+        "//src/codec:envelope",
+        "//src/codec:error",
+        "//src/codec:integer",
+        "//src/codec:limits",
+        "//src/codec:xxh3",
+        "//src/raft:journal_format",
+        "//src/raft:journal_types",
+        "//src/raft:snapshot_format",
+        "//src/runtime:file_position",
+        "//src/runtime/testing:fuzz_verdict",
+        "//src/storage/tests:storage_test_support",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_seastar_gtest(
+    name = "metadata_journal_fuzz_cases_test",
+    timeout = "long",
+    srcs = ["metadata_journal_fuzz_cases_test.cc"],
+    data = [":journal_fixture_data"] + glob(["testdata/metadata_journal_fuzz_corpus/*.bin"]),
+    memory = "256MiB",
+    deps = [
+        ":journal_fixture",
+        ":metadata_journal_fuzz_cases",
+    ],
+)
+
+kwaque_cc_fuzz_test(
+    name = "metadata_journal_fuzz",
+    srcs = ["metadata_journal_fuzz.cc"],
+    args = [
+        "-max_len=16384",
+        "-rss_limit_mb=1024",
+    ],
+    corpus = glob(["testdata/metadata_journal_fuzz_corpus/*.bin"]),
+    data = [":journal_fixture_data"],
+    tags = [
+        "fuzz-campaign",
+        "resources:cpu:1",
+        "resources:memory:1024",
+    ],
+    deps = [
+        ":metadata_journal_fuzz_cases",
+        "//src/runtime/testing:seastar_fuzz",
+    ],
+)

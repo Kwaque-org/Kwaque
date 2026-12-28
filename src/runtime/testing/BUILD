@@ -29,6 +29,7 @@ kwaque_cc_library(
         "//src/compression/tests:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol/tests:__pkg__",
+        "//src/raft/tests:__pkg__",
         "//src/simulation/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
@@ -79,6 +80,7 @@ kwaque_cc_library(
     testonly = True,
     hdrs = ["fuzz_verdict.h"],
     visibility = [
+        "//src/raft/tests:__pkg__",
         "//src/simulation/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],

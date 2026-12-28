@@ -60,7 +60,9 @@ constexpr std::array families{
   format_family::sparse_index,
   format_family::range_manifest,
   format_family::read_checkpoint,
-  format_family::local_storage};
+  format_family::local_storage,
+  format_family::metadata_journal,
+  format_family::metadata_snapshot};
 
 static_assert(
   std::same_as<std::underlying_type_t<format_family>, std::uint16_t>);
@@ -85,7 +87,7 @@ static_assert(std::same_as<
 static_assert(noexcept(lookup_format(1)));
 static_assert(lookup_format(1).has_value());
 static_assert(!lookup_format(0).has_value());
-static_assert(!lookup_format(12).has_value());
+static_assert(!lookup_format(14).has_value());
 static_assert(lookup_format(1)->current() == 1);
 static_assert(lookup_format(10)->family() == format_family::read_checkpoint);
 
@@ -107,7 +109,8 @@ consteval bool replacement_is_rejected(format_descriptor replacement) {
 static_assert(family_codes_match());
 static_assert(valid_format_registry(format_registry));
 static_assert(!valid_format_registry(
-  std::span<const format_descriptor>{format_registry}.first(9)));
+  std::span<const format_descriptor>{format_registry}.first(
+    families.size() - 1)));
 static_assert(!valid_format_registry(std::span<const format_descriptor>{}));
 static_assert(replacement_is_rejected(format_registry[1]));
 static_assert(replacement_is_rejected(
@@ -115,7 +118,7 @@ static_assert(replacement_is_rejected(
     static_cast<format_family>(0), 1, 1, 1, 1)));
 static_assert(replacement_is_rejected(
   format_registry_test_access::make(
-    static_cast<format_family>(12), 1, 1, 1, 1)));
+    static_cast<format_family>(14), 1, 1, 1, 1)));
 static_assert(replacement_is_rejected(
   format_registry_test_access::make(
     format_family::submitted_batch, 0, 0, 0, 0)));
@@ -179,7 +182,7 @@ TEST(FormatRegistryTest, EveryRawFamilyIsCheckedAndKeepsTrustedDiagnostics) {
     for (std::uint32_t raw = 0; raw <= maximum_version; ++raw) {
         const auto selected = lookup_format(
           static_cast<std::uint16_t>(raw), family_anchor);
-        ASSERT_EQ(selected.has_value(), raw >= 1U && raw <= 11U) << raw;
+        ASSERT_EQ(selected.has_value(), raw >= 1U && raw <= 13U) << raw;
         if (!selected) {
             EXPECT_EQ(
               selected.error(),

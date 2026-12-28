@@ -21,6 +21,8 @@ enum class format_family : std::uint16_t {
     range_manifest = 9,
     read_checkpoint = 10,
     local_storage = 11,
+    metadata_journal = 12,
+    metadata_snapshot = 13,
 };
 
 namespace detail {
@@ -92,7 +94,9 @@ inline constexpr std::array registered_format_families{
   format_family::sparse_index,
   format_family::range_manifest,
   format_family::read_checkpoint,
-  format_family::local_storage};
+  format_family::local_storage,
+  format_family::metadata_journal,
+  format_family::metadata_snapshot};
 
 struct format_registry_access final {
     [[nodiscard]] static consteval std::
@@ -110,6 +114,8 @@ struct format_registry_access final {
           {format_family::range_manifest, 1, 1, 1, 1, 0},
           {format_family::read_checkpoint, 1, 1, 1, 1, 0},
           {format_family::local_storage, 1, 1, 1, 1, 0},
+          {format_family::metadata_journal, 1, 1, 1, 1, 0},
+          {format_family::metadata_snapshot, 1, 1, 1, 1, 0},
         }};
     }
 };
