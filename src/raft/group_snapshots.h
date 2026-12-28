@@ -57,6 +57,12 @@ struct snapshot_statistics final {
     std::uint64_t left{0};
 };
 
+// Why a group's snapshot was refused.
+struct snapshot_refusal final {
+    group_id group;
+    runtime::operation_error why;
+};
+
 // Writes the snapshots of a shard's groups beside their journal, one at a time,
 // and keeps the newest of each group.
 //
@@ -188,7 +194,7 @@ public:
         const auto of = group->replica();
         auto point = co_await settled(
           [&] { return providers_.take(group, above, stop_); });
-        if (!point) co_return judge(point.error());
+        if (!point) co_return judge(of.group, point.error());
         attempt made{.of = of, .point = std::move(*point)};
         const auto ended = co_await settled([&] { return write(group, made); });
         // The walk ends before anything else is done.
@@ -196,6 +202,7 @@ public:
         if (ended && *ended) {
             ++statistics_.marked;
             statistics_.bytes += made.reference->state_bytes.value();
+            refusal_.reset();
             if (older)
                 co_await supersede({of, older->last_index, older->file_count});
             co_return failed_ ? snapshot_end::stopped : snapshot_end::marked;
@@ -207,7 +214,7 @@ public:
         // Whatever ended the journal is told by it.
         if (made.marked) co_return snapshot_end::stopped;
         if (made.differs) fail(ended.error());
-        co_return judge(ended.error());
+        co_return judge(of.group, ended.error());
     }
 
     // The group's newest snapshot, or nothing while it has none that is
@@ -224,6 +231,11 @@ public:
 
     [[nodiscard]] const snapshot_statistics& statistics() const noexcept {
         return statistics_;
+    }
+    // Of the last one, if it was refused.
+    [[nodiscard]] const std::optional<snapshot_refusal>&
+    refusal() const noexcept {
+        return refusal_;
     }
 
     // Writes nothing more: one that is being written ends at its next page, and
@@ -302,7 +314,10 @@ private:
         const auto space = co_await files_.space(directory_);
         if (!space) co_return runtime::failure(space.error());
         if (space->available() < made.point.bytes)
-            co_return refused(errc::resource_exhausted);
+            co_return runtime::failure(
+              runtime::make_file_error(
+                errc::resource_exhausted,
+                runtime::file_failure_detail::no_space));
         auto ahead = made.point.state->next();
         while (!made.reference) {
             KWAQUE_INVARIANT(
@@ -471,7 +486,7 @@ private:
     // What an attempt that ended so leaves to do. The device's failure ends the
     // journal's use; what is refused may be asked again.
     [[nodiscard]] snapshot_end
-    judge(const runtime::operation_error& why) noexcept {
+    judge(group_id group, const runtime::operation_error& why) noexcept {
         if (storage::fails_device(why)) fail(why);
         if (
           failed_ || log_.failure().failed() || stop_.abort_requested()
@@ -484,6 +499,7 @@ private:
           || why.code() == errc::queue_full
           || why.code() == errc::already_exists) {
             ++statistics_.refused;
+            refusal_ = snapshot_refusal{group, why};
             return snapshot_end::refused;
         }
         fail(why);
@@ -556,6 +572,7 @@ private:
     journal_opener open_;
     pinned_ones pinned_;
     snapshot_statistics statistics_;
+    std::optional<snapshot_refusal> refusal_;
     seastar::abort_source stop_;
     seastar::gate operations_;
     bool writing_{false}, failed_{false}, closed_{false};

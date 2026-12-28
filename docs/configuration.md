@@ -31,13 +31,29 @@ top-level `kwaque` mapping.
 | `wal_file_bytes` | `134217728` (128 MiB) | 16 MiB to 1 GiB, a multiple of 1 MiB | The size of each of a shard's WAL files |
 | `wal_retained_files` | `8` | 2 to 64 | The WAL files a shard holds on its device from its first start |
 
-The `metadata`, `topic_defaults` and `range` groups are optional and each key is
-checked against its bounds, so a file written for the components that will read
-them is accepted now. This broker reads three of their keys, for its storage
-budget plan: `topic_defaults.maximum_batch_bytes`, the largest batch a shard
-admits; `range.unsealed_bytes`, divided among the shards as the bytes each keeps
-in unsealed segments; and `range.maximum_consume_streams`, the most consume
-streams a shard serves, with no value the most its readers' budget serves.
+`metadata` sizes each shard's metadata journal, the log that every metadata
+command is made durable in before it counts. It is read whole but for
+`metadata.producer_expiration_ms`:
+
+- `ring_size` is the number of vnodes the cluster's metadata is divided among,
+  spread over the shards. It is fixed when the store is made: a start with
+  another value ends with status 6 and names both.
+- `journal_file_bytes` and `journal_retained_files` are the files each shard
+  makes at `--initialize-store` and uses again and again. Another size, or
+  another number, is taken at the next start: a file in use keeps its size until
+  it is given back, and a start that would leave fewer files than are in use and
+  two besides is refused.
+- `cohort_bytes` is the most one write of the journal holds;
+  `pending_proposals` and `pending_proposal_bytes` are the commands a shard takes
+  before others wait.
+
+The `topic_defaults` and `range` groups are optional too, and each key is checked
+against its bounds, so a file written for the components that will read them is
+accepted now. This broker reads three of their keys, for its storage budget plan:
+`topic_defaults.maximum_batch_bytes`, the largest batch a shard admits;
+`range.unsealed_bytes`, divided among the shards as the bytes each keeps in
+unsealed segments; and `range.maximum_consume_streams`, the most consume streams
+a shard serves, with no value the most its readers' budget serves.
 
 | Key | Default | Bounds |
 |---|---|---|
@@ -52,7 +68,7 @@ streams a shard serves, with no value the most its readers' budget serves.
 | `topic_defaults.maximum_batch_bytes` | `1052672` | at least 1 |
 | `topic_defaults.segment_bytes` | `1000000000` | at least 1 |
 | `topic_defaults.segment_lifetime_ms` | `3600000` | 60,000 to 31,536,000,000 |
-| `topic_defaults.retention_ms` | `604800000` | at least 1; `null` for no limit |
+| `topic_defaults.retention_ms` | `604800000` | at least 60,000, and no less than `retry_window_ms`; `null` for no limit |
 | `topic_defaults.retention_bytes` | unset | at least 1 |
 | `topic_defaults.retry_window_ms` | `86400000` | at least 60,000, and no more than `retention_ms` |
 | `topic_defaults.retry_depth` | `8` | 1 to 32 |

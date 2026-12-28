@@ -2,6 +2,7 @@
 #include "src/base/units.h"
 #include "src/broker/application_internal.h"
 #include "src/broker/application_test_support.h"
+#include "src/broker/damage_marker.h"
 #include "src/broker/log_capture_test_support.h"
 #include "src/broker/notify_socket_test_support.h"
 #include "src/broker/startup_policy.h"
@@ -133,6 +134,8 @@ config::bootstrap_config stored(const std::filesystem::path& root) {
     config.storage.devices = {
       {.path = config.data_directory, .role = config::device_role::all}};
     config.storage.wal_file_bytes = 16_MiB;
+    config.metadata.journal_file_bytes = 5_MiB;
+    config.metadata.journal_retained_files = 4;
     return config;
 }
 seastar::future<> initialize(const config::bootstrap_config& config) {
@@ -826,6 +829,76 @@ SEASTAR_TEST_CASE(broker_stop_reaches_every_shards_held_start) {
       });
 }
 
+// A shard's damaged journal ends every other shard's read at its next step,
+// however long the device holds that: no journal is gone on from, every one is
+// closed, and the store is marked.
+SEASTAR_TEST_CASE(broker_damaged_journal_ends_a_held_read) {
+    BOOST_REQUIRE_GE(seastar::this_smp_shard_count(), 2U);
+    co_await on_a_store(
+      stored, [](const config::bootstrap_config& config) -> seastar::future<> {
+          BOOST_CHECK(!co_await started(config, serves));
+          const auto journal = [&](unsigned shard) {
+              return shard_directory(config.data_directory, shard) / "metadata"
+                     / "journal-00";
+          };
+          const auto bytes = [](const std::filesystem::path& path) {
+              std::string text(std::filesystem::file_size(path), '\0');
+              std::ifstream file{path, std::ios::binary};
+              file.read(text.data(), static_cast<std::streamsize>(text.size()));
+              BOOST_REQUIRE(file);
+              return text;
+          };
+          {
+              std::fstream file{
+                journal(0), std::ios::binary | std::ios::in | std::ios::out};
+              file.seekp(4096 + 200);
+              file.write("x", 1);
+          }
+          const auto kept = bytes(journal(1));
+          held_system_calls calls{config.data_directory.parent_path()};
+          std::optional<broker::testing::log_capture> logged;
+          const auto held = [&](app_type& app) -> seastar::future<> {
+              auto starting = access::start_with(app, [&](std::size_t point) {
+                  if (point != access::journal_boundary) return;
+                  logged.emplace();
+                  calls.hold_on(1);
+              });
+              bool told = false;
+              for (int waited = 0; waited != 5000 && !told; ++waited) {
+                  told = logged
+                         && logged->count("metadata start refused shard=0")
+                              != 0;
+                  if (!told)
+                      co_await seastar::sleep(std::chrono::milliseconds{1});
+              }
+              const bool waits = !starting.available();
+              co_await calls.release();
+              std::exception_ptr ended;
+              try {
+                  co_await std::move(starting);
+              } catch (...) {
+                  ended = std::current_exception();
+              }
+              BOOST_CHECK(told);
+              BOOST_CHECK(waits);
+              if (ended) std::rethrow_exception(ended);
+          };
+          const auto ended = co_await started(config, held);
+          BOOST_REQUIRE(ended);
+          BOOST_CHECK_THROW(
+            std::rethrow_exception(ended), broker::store_damaged);
+          BOOST_REQUIRE(logged);
+          BOOST_CHECK_EQUAL(logged->count("metadata_journal_start"), 0U);
+          BOOST_CHECK_EQUAL(
+            logged->count("metadata_journal_closed shard=1"), 1U);
+          logged.reset();
+          BOOST_CHECK(
+            std::filesystem::exists(
+              config.data_directory / broker::damage_marker_name));
+          BOOST_CHECK(bytes(journal(1)) == kept);
+      });
+}
+
 // A start whose work advanced extends its timeout at the service manager, by
 // the operations every shard's file system completed: the store step's, here,
 // while the engines' start is held for longer than a report's period, so a
@@ -870,9 +943,9 @@ SEASTAR_TEST_CASE(broker_start_extends_its_timeout_while_work_advances) {
 
 // A stop asked for while a start fails ends it as a stop, and what it failed
 // with is told: nothing after it would say it. Shard 1 fails here, its record
-// on no device, held busy until the stop was asked for: every call of the
-// storage step reaches shard 1 behind that, so the request comes before its
-// refusal whatever the timing.
+// on no device, held busy until the stop was asked for: every call of the step
+// that makes the storage owners reaches shard 1 behind that, so the request
+// comes before its refusal whatever the timing.
 SEASTAR_TEST_CASE(broker_stop_does_not_hide_what_a_start_failed_with) {
     BOOST_REQUIRE_GE(seastar::this_smp_shard_count(), 2U);
     std::optional<broker::testing::log_capture> logged;
@@ -882,7 +955,7 @@ SEASTAR_TEST_CASE(broker_stop_does_not_hide_what_a_start_failed_with) {
           const auto failing = [&](app_type& app) -> seastar::future<> {
               std::vector<seastar::future<bool>> beside;
               auto starting = access::start_with(app, [&](std::size_t point) {
-                  if (point != access::storage_boundary) return;
+                  if (point != access::journal_boundary) return;
                   logged.emplace();
                   access::hold_records_of(app, 1);
                   beside.push_back(seastar::smp::submit_to(1, [&asked] {
@@ -894,8 +967,8 @@ SEASTAR_TEST_CASE(broker_stop_does_not_hide_what_a_start_failed_with) {
                       }
                       return true;
                   }));
-                  // Any later task runs after the storage step checked for a
-                  // request, which it does before it first suspends.
+                  // Any later task runs after the step checked for a request,
+                  // which it does before it first suspends.
                   beside.push_back(seastar::yield().then([&] {
                       access::request_stop(app);
                       asked.store(true);

@@ -931,6 +931,12 @@ seastar::future<> application_state::open_store_devices(
       "store opened temporaries_removed={} temporaries_left={}",
       outcome->temporaries_removed,
       outcome->temporaries_unremoved + outcome->temporaries_beyond);
+    const auto control = static_cast<std::size_t>(
+      std::ranges::find_if(specs, &storage::local_device_spec::controls)
+      - specs.begin());
+    headless_shards_ = outcome->reports[control].headless_controls;
+    headless_held_ = outcome->reports[control].headless_held;
+    store_was_made_ = already;
     // Before the first start fills the WAL of a shard with no WAL head yet.
     if (start) {
         co_await check_wal_ceiling(devices, opened, specs, &*outcome);
@@ -958,9 +964,8 @@ seastar::future<> application_state::open_store_devices(
                .why = device.judged.found.error()});
         }
     }
+    // What a command did is said once the journals are made too.
     if (mode_) {
-        mode_report_.push_back(
-          already ? "store already initialized" : "store initialized");
         mode_report_.push_back(
           "cluster " + identity_text(judgement.cluster->bytes()));
         mode_report_.push_back(
@@ -1058,30 +1063,21 @@ seastar::future<> application_state::check_wal_ceiling(
   std::span<const std::size_t> opened,
   std::span<const storage::local_device_spec> specs,
   const storage::local_bootstrap_outcome* found) {
-    const auto& config = storage_plan_->configuration;
-    // One device holds every shard's WAL and control record
+    // One device holds every shard's WAL, control record and metadata journal
     // (validate_local_device_set()).
     const auto control = static_cast<std::size_t>(
       std::ranges::find_if(specs, &storage::local_device_spec::controls)
       - specs.begin());
     auto& device = devices[opened[control]];
-    const auto headless = found != nullptr
-                            ? found->reports[control].headless_controls
-                            : seastar::this_smp_shard_count();
-    const auto held = found != nullptr ? found->reports[control].headless_held
-                                       : byte_count{};
-    if (headless == 0) {
-        co_return;
+    if (found == nullptr) {
+        headless_shards_ = seastar::this_smp_shard_count();
+        headless_held_ = {};
     }
-    const auto reserve = storage::control_reserve_bytes(
-      config.checkpoint,
-      specs[control].identity.metadata_alignment,
-      config.wal.alignment,
-      config.policy);
-    if (!reserve) {
-        throw std::system_error(
-          make_error_code(reserve.error().code()),
-          "the control reserve cannot be sized");
+    // A start makes no journal: one that is missing refuses it.
+    const unmade_journals missing{
+      .shards = found == nullptr ? headless_shards_ : 0, .held = {}};
+    if (headless_shards_ == 0) {
+        co_return;
     }
     // Read once: the first start's fill is what changes it next.
     const auto read = co_await environments_->local().file_system().space(
@@ -1096,36 +1092,92 @@ seastar::future<> application_state::check_wal_ceiling(
           make_error_code(read.error().code()),
           "the control device's free space cannot be read");
     }
+    require_first_start_room(
+      device.judged.path.native(),
+      *read,
+      specs[control].identity.metadata_alignment,
+      missing);
+    journals_have_room_ = missing.shards != 0;
+}
+
+seastar::future<>
+application_state::check_journal_room(const unmade_journals& missing) {
+    if (journals_have_room_) {
+        co_return;
+    }
+    const auto& control = *std::ranges::find_if(
+      store_devices_,
+      [](const opened_store_device& device) { return device.spec.controls(); });
+    const auto read = co_await environments_->local().file_system().space(
+      control.spec.root);
+    if (!read) {
+        throw std::system_error(
+          make_error_code(read.error().code()),
+          "the control device's free space cannot be read");
+    }
+    require_first_start_room(
+      std::string{control.spec.root.value()},
+      *read,
+      control.spec.identity.metadata_alignment,
+      missing);
+}
+
+void application_state::require_first_start_room(
+  const std::string& path,
+  const runtime::file_system_space& space,
+  storage::storage_alignment alignment,
+  const unmade_journals& missing) const {
+    const auto& config = storage_plan_->configuration;
+    const auto reserve = storage::control_reserve_bytes(
+      config.checkpoint, alignment, config.wal.alignment, config.policy);
+    if (!reserve) {
+        throw std::system_error(
+          make_error_code(reserve.error().code()),
+          "the control reserve cannot be sized");
+    }
+    const auto& journal = storage_plan_->journal;
+    const byte_count journals{
+      std::uint64_t{missing.shards} * journal.files
+      * journal.file_bytes.value()};
+    const byte_count held{headless_held_.value() + missing.held.value()};
     const auto ceiling = first_start_ceiling(
-      headless,
+      headless_shards_,
       config.wal,
       *reserve,
-      read->capacity(),
-      read->available(),
-      held);
-    const auto& path = device.judged.path.native();
+      space.capacity(),
+      space.available(),
+      held,
+      journals);
     log::broker().info(
-      "store wal ceiling device={} shards={} needed_bytes={} "
+      "store wal ceiling device={} shards={} journals={} needed_bytes={} "
       "available_bytes={} held_bytes={}",
       path,
-      headless,
+      headless_shards_,
+      missing.shards,
       ceiling.needed.value(),
-      read->available().value(),
+      space.available().value(),
       held.value());
-    if (!ceiling.fits) {
-        throw configuration_error(
-          fmt::format(
-            "the control device is too small for the WAL: {}: the WAL's files "
-            "and control reserves of {} shards need {} bytes with the space "
-            "kept free, and {} bytes are available beside the {} their files "
-            "already hold; lower storage.wal_file_bytes or "
-            "storage.wal_retained_files, or free space",
-            path,
-            headless,
-            ceiling.needed.value(),
-            read->available().value(),
-            held.value()));
+    if (ceiling.fits) {
+        return;
     }
+    const bool making = missing.shards != 0;
+    throw configuration_error(
+      fmt::format(
+        "the control device is too small for the store: {}: the WAL's files "
+        "and control reserves of {} shards{} need {} bytes with the space kept "
+        "free, and {} bytes are available beside the {} their files already "
+        "hold; lower storage.wal_file_bytes or storage.wal_retained_files{}, "
+        "or free space",
+        path,
+        headless_shards_,
+        making ? fmt::format(" and the metadata journals of {}", missing.shards)
+               : std::string{},
+        ceiling.needed.value(),
+        space.available().value(),
+        held.value(),
+        making ? ", metadata.journal_file_bytes or "
+                 "metadata.journal_retained_files"
+               : ""));
 }
 
 } // namespace kwaque::broker::detail

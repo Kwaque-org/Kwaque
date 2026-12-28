@@ -1,6 +1,7 @@
 #include "src/base/readiness.h"
 #include "src/base/units.h"
 #include "src/broker/fatal_action.h"
+#include "src/broker/start_verdict.h"
 #include "src/broker/storage_plan.h"
 #include "src/broker/storage_stage.h"
 #include "src/broker/storage_stage_plan_test_support.h"
@@ -62,6 +63,9 @@ struct fake_context final {
     using clock_type = simulation::monotonic_clock;
     using timer_type = simulation::environment::timer_type;
     using deadlines_type = simulation::environment::deadlines_type;
+    using wall_clock_type = simulation::environment::wall_clock;
+    using identity_entropy_type
+      = simulation::environment::identity_entropy_type;
 
     simulation::environment* simulated{nullptr};
     ownership_input* owner{nullptr};
@@ -70,6 +74,12 @@ struct fake_context final {
     owner_type& ownership() { return *owner; }
     timer_type& timer() { return simulated->timer(); }
     deadlines_type& deadlines() { return simulated->deadlines(); }
+    identity_entropy_type& identity_entropy() {
+        return simulated->identity_entropy();
+    }
+    resource::workload_handle workload(resource::workload_class of) {
+        return simulated->resource_manager().acquire_workload(of);
+    }
     broker::shard_budgets
     cut_budgets(const broker::shard_budget_limits& limits) {
         return broker::cut_shard_budgets(
@@ -384,4 +394,63 @@ SEASTAR_TEST_CASE(storage_stage_fake_failing_engine_stop_is_kept) {
                 "the stop raised something else than its engine's failure");
           }
       });
+}
+
+// What an initialization made is read back from the device before it is
+// answered for: a journal whose first records the device did not keep is not a
+// store.
+SEASTAR_TEST_CASE(storage_stage_fake_reads_back_the_journals_it_made) {
+    const auto journal = take(
+      runtime::file_path::make(
+        std::string{roots[0]} + "/shards/00000000/metadata/journal-00"));
+    // The journal's file, and its last writes but the footer and the header.
+    std::uint64_t object = 0, body = 0;
+    const auto making = [](fake_stage& stage) -> seastar::future<> {
+        stage.setup.journal = stage::small_journal(1);
+        owners_type owners{seastar::default_smp_service_group()};
+        const setup_type* shared = &stage.setup;
+        std::exception_ptr failure;
+        try {
+            co_await owners.start(shared);
+            const auto made = co_await stage.drive.lifecycle(
+              broker::make_every_metadata(
+                owners,
+                stage.setup,
+                [](const broker::unmade_journals& missing) {
+                    require(missing.shards == 1, "no journal was missing");
+                    return seastar::make_ready_future<>();
+                }));
+            require(made == 1, "no journal was made");
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await stage.drive.lifecycle(owners.stop());
+        if (failure) std::rethrow_exception(failure);
+    };
+    co_await with_fake_stage({}, [&](fake_stage& stage) -> seastar::future<> {
+        co_await making(stage);
+        auto& files = stage.simulated.file_system();
+        object = object_at(files, journal);
+        body = writes_of(files, journal) - 2;
+    });
+    const auto flipped = take(
+      fault_rule::make(
+        take(fault_rule_id::make(1)),
+        runtime::builtin_fault_point::file_write,
+        runtime::fault_object_key::from_u64(object),
+        take(runtime::fault_occurrence::make(body)),
+        take(runtime::fault_occurrence::make(body)),
+        fault_selector::once(),
+        runtime::fault_decision::make_corrupt()));
+    bool refused = false;
+    co_await with_fake_stage(
+      {flipped}, [&](fake_stage& stage) -> seastar::future<> {
+          try {
+              co_await making(stage);
+          } catch (const broker::storage_start_refused& why) {
+              BOOST_TEST_MESSAGE("refused: " << why.what());
+              refused = why.verdict().action == broker::start_action::damage;
+          }
+      });
+    BOOST_CHECK(refused);
 }

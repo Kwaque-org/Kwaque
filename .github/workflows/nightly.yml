@@ -159,11 +159,6 @@ jobs:
           //src/storage/suites:storage_scale_tests
           //src/broker:storage_plan_test
           //src/simulation/tests:journal_trace_test
-      - name: Retain failed test diagnostics
-        if: failure() && steps.tests.outcome == 'failure'
-        uses: ./.github/actions/retain-logs
-        with:
-          name: nightly-${{ github.job }}-${{ github.run_attempt }}
       # New runs of the metadata journal each night, which its model must allow.
       # The job above built the binary that writes them.
       - name: Set up Java
@@ -194,6 +189,11 @@ jobs:
             ${{ runner.temp }}/runs-logs
           retention-days: 30
           if-no-files-found: error
+      - name: Retain failed test diagnostics
+        if: failure() && steps.tests.outcome == 'failure'
+        uses: ./.github/actions/retain-logs
+        with:
+          name: nightly-${{ github.job }}-${{ github.run_attempt }}
 
   models:
     name: Protocol models, larger sizes and random walks

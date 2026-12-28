@@ -55,6 +55,8 @@ kwaque_cc_library(
         "//src/codec/tests:__pkg__",
         "//src/compression:__pkg__",
         "//src/compression/tests:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/model:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol:__pkg__",
@@ -82,6 +84,7 @@ kwaque_cc_library(
         "//src/codec/tests:__pkg__",
         "//src/compression:__pkg__",
         "//src/compression/tests:__pkg__",
+        "//src/metadata:__pkg__",
         "//src/model:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol:__pkg__",
@@ -187,6 +190,21 @@ kwaque_cc_library(
         ":crc32c",
         "//src/base:invariant",
         "//src/bytes:fragmented_buffer",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "wire",
+    hdrs = ["wire.h"],
+    visibility = [
+        "//src/metadata:__pkg__",
+        "//src/raft:__pkg__",
+    ],
+    deps = [
+        ":digest",
+        ":error",
+        ":integer",
         "@seastar",
     ],
 )
@@ -330,6 +348,7 @@ kwaque_cc_library(
     hdrs = ["format_registry.h"],
     visibility = [
         "//src/codec/tests:__pkg__",
+        "//src/metadata:__pkg__",
         "//src/model:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol:__pkg__",

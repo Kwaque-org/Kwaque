@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1039,4 +1040,65 @@ TEST(BootstrapConfigBoundsTest, TheFuzzDictionaryAndCorpusCoverEveryKey) {
           << word;
     }
     EXPECT_TRUE(parse_bootstrap_config(complete));
+}
+
+// A bound as the guide writes it: a number with commas, and a unit after it.
+std::uint64_t written_number(std::string text) {
+    std::erase(text, ',');
+    std::size_t end = 0;
+    const std::uint64_t value = std::stoull(text, &end);
+    const auto unit = text.substr(end);
+    if (unit == " KiB") return value << 10U;
+    if (unit == " MiB") return value << 20U;
+    if (unit == " GiB") return value << 30U;
+    return value;
+}
+
+// The guide's bounds of the optional groups are the parser's: each is taken,
+// and one past it is not.
+TEST(BootstrapConfigTest, TheGuideStatesTheParsersBounds) {
+    std::ifstream guide{
+      example_config_path().parent_path().parent_path() / "docs"
+      / "configuration.md"};
+    ASSERT_TRUE(guide);
+    const auto accepted = [](const std::string& name, std::uint64_t value) {
+        const auto dot = name.find('.');
+        return parse_with_device(
+                 "kwaque:\n  schema_version: 1\n  developer_mode: true\n  "
+                 + name.substr(0, dot) + ":\n    " + name.substr(dot + 1) + ": "
+                 + std::to_string(value)
+                 + "\n"
+                 // Which bounds it from below.
+                 + (name == "topic_defaults.retention_ms" ? "    retry_window_ms: 60000\n" : ""))
+          .has_value();
+    };
+    const std::regex row{
+      R"(^\| `((?:metadata|topic_defaults|range)\.[a-z_]+)` \| [^|]* \| ([^|]*) \|$)"};
+    const std::regex between{
+      R"(^([\d,]+(?: [KMG]iB)?) to ([\d,]+(?: [KMG]iB)?))"};
+    const std::regex least{R"(^at least ([\d,]+))"};
+    std::size_t rows = 0;
+    for (std::string line; std::getline(guide, line);) {
+        std::smatch cells;
+        if (!std::regex_match(line, cells, row)) continue;
+        SCOPED_TRACE(line);
+        const auto name = cells[1].str();
+        const auto stated = cells[2].str();
+        std::smatch bounds;
+        const bool both = std::regex_search(stated, bounds, between);
+        ASSERT_TRUE(both || std::regex_search(stated, bounds, least));
+        ++rows;
+        const auto low = written_number(bounds[1].str());
+        EXPECT_TRUE(accepted(name, low));
+        if (low != 0) {
+            EXPECT_FALSE(accepted(name, low - 1));
+        }
+        if (!both) continue;
+        const auto high = written_number(bounds[2].str());
+        EXPECT_TRUE(accepted(name, high));
+        EXPECT_FALSE(accepted(name, high + 1));
+        // A larger one that every multiple and power of two allows.
+        EXPECT_FALSE(accepted(name, 2 * high));
+    }
+    EXPECT_EQ(rows, 32U);
 }

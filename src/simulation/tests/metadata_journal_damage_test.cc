@@ -734,7 +734,7 @@ SEASTAR_TEST_CASE(journal_of_another_kind) {
                   told.verdict == journal_verdict::lost, rendered(told));
                 BOOST_REQUIRE(!told.damage.empty());
                 BOOST_CHECK(
-                  told.damage[0].kind == journal_damage_kind::file_begin);
+                  told.damage[0].kind == journal_damage_kind::foreign_file);
                 BOOST_CHECK(told.damage[0].file == 5U);
             }
             shard->options.free_files = 3;
@@ -1423,6 +1423,9 @@ SEASTAR_TEST_CASE(journal_larger_than_its_budget) {
         const auto found = shard->read_as(from, how);
         BOOST_REQUIRE(!found.has_value());
         BOOST_CHECK(found.error().code() == errc::resource_exhausted);
+        // Refused for what it is given, not for an allocation that failed.
+        BOOST_CHECK(
+          found.error().operation() == runtime::operation_kind::resource);
     });
 }
 

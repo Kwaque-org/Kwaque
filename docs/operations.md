@@ -19,9 +19,9 @@ Exit statuses are stable, so a service manager can decide whether to restart:
 | Status | Meaning | Retry? |
 |---|---|---|
 | 0 | Clean stop, or a stop requested before startup completed | |
-| 1 | Unexpected failure; a storage device the broker cannot serve without failed or stalled; a WAL or control record operation was refused memory or room; or descriptors ran out at a start, or stayed short for 20 seconds | Yes |
+| 1 | Unexpected failure; a storage device the broker cannot serve without failed or stalled; a WAL, control record or metadata journal operation was refused memory or room; or descriptors ran out at a start, or stayed short for 20 seconds | Yes |
 | 2 | Invalid command line | No |
-| 6 | Invalid configuration or runtime options; a store the configuration does not describe (none made yet, an unfinished initialization, another broker's or another shard count's) or of a format this build does not know; a missing mount marker, a refused deployment, or permission or space refused where the broker cannot go without | No; fix the configuration, the host or the command |
+| 6 | Invalid configuration or runtime options; a store the configuration does not describe (none made yet, an unfinished initialization, another broker's, another shard count's or another `metadata.ring_size`) or of a format this build does not know; a missing mount marker, a refused deployment, or permission or space refused where the broker cannot go without | No; fix the configuration, the host or the command |
 | 10 | Another process owns the data directory (`kwaque.pid` is locked) | No |
 | 11 | The crash-loop limit refused startup | No; inspect `crash_reports` |
 | 12 | The CPU lacks instructions the broker was built for | No |
@@ -120,11 +120,53 @@ whatever it was reading. The first shard whose start is refused stops every
 other shard's start at its next step, and its verdict is the one the start ends
 with.
 
+Each shard keeps its metadata in a journal of its own on the device that holds
+the control records, in `shards/<shard>/metadata`: a fixed set of files, made
+whole by `--initialize-store` and used again and again, and beside them the
+snapshots of its groups. Once the store is open, and before any storage engine
+starts, every shard reads its journal, all at once and changing nothing, and the
+start goes on only when each is sound: everything that a later write or a footer
+proves was durable is there, the ring is the configured `metadata.ring_size`, and
+the shard holds exactly the groups that are its own. A quiet journal is proven
+within a second, and at a stop. One `metadata_journal_read` line a
+shard gives the files, bytes and records it read, its groups, the snapshots they
+were given back from, the damaged places it passed over and the time, and one
+`metadata_journal_start` line says that it serves. Then:
+
+- What follows it, which nothing proves was durable, is written over, and one
+  warning, `metadata journal tail`, says where it was: `cut short`, as a crash
+  leaves a write that was never answered, or `damaged`, when a command of the last
+  second before the crash may have been in it.
+- Damage in bytes that no group needs any more is passed over with one warning,
+  `metadata journal damage that no group needs`, and counted in
+  `kwaque_metadata_journal_damaged_spans`.
+- Damage that lost something a group needs ends the start with status 13 and
+  `.kwaque-store-damaged`, whichever shard it is on. A start reads such a journal
+  a second time first, so that one bad read marks nothing. So does a journal that
+  is missing where a start once ran, and one that is another shard's or another
+  store's.
+- A shard without a journal, or with what is left of a header, on whose store no
+  start ever ran is an initialization that did not end: status 6, and
+  `--initialize-store` finishes it.
+
+A stop closes the journals after the storage engines and before the store's locks
+are let go. While a shard's commands have waited for a second for room in its
+journal, readiness is withdrawn with the reason `journal_ceiling`, and one
+`metadata journal ceiling` line says how many of its files are in use, whether
+files or memory are what is short (`short_of`), which group holds the oldest file,
+and which group's snapshot was refused last and for what, if the last one was.
+The first refusal of a snapshot is a `metadata snapshot refused` line of its own. A write of the journal that takes
+longer than a second is told by a `metadata journal write slow` warning, at most
+one in 10 s with the number not told since, and one held for 20 s ends the broker
+as any storage write does.
+
 A store's first start makes each shard's WAL files and control reserve whole,
 `storage.wal_retained_files` files of `storage.wal_file_bytes` and about 1.25
 MiB a shard. Before it writes any of them, and before `--initialize-store`
 writes anything, the broker reads the free space of the device that holds the
-control records: when it cannot hold them above the space the broker keeps free
+control records: when it cannot hold them, and for `--initialize-store` the
+shards' metadata journals, `metadata.journal_retained_files` files of
+`metadata.journal_file_bytes` a shard, above the space the broker keeps free
 (1 % of the filesystem, and at least 1 GiB), it ends with status 6, naming the
 device, the bytes it needs and the bytes available. A later start never refuses
 for it. A WAL file or reserve a start could not make
@@ -192,6 +234,18 @@ available bytes less what segments and WAL files are still owed) are fewer than
 5 % of its size or 2 GiB, whichever is larger, or when fewer than 5 % of its
 inodes are free; an alert refuses nothing.
 
+Metadata metrics, summed over the shards:
+`kwaque_metadata_journal_writes_total`, `kwaque_metadata_journal_records_total`,
+`kwaque_metadata_journal_bytes_total` and
+`kwaque_metadata_journal_write_microseconds_total`, whose ratios are the records,
+bytes and time of one commit write (the journal's own upkeep, zeroing a file it
+gives back, the footers that say how far it is durable and the records that begin
+a file, is in none of them but the time that a commit waited for its file);
+`kwaque_metadata_journal_waiting_proposals` (commands that wait to be taken),
+`kwaque_metadata_journal_files` (files in use),
+`kwaque_metadata_journal_damaged_spans` (what the last start passed over),
+`kwaque_metadata_snapshots_total` and `kwaque_metadata_snapshot_bytes_total`.
+
 Of the I/O scheduler's metrics the broker keeps `kwaque_io_queue_total_bytes`
 and `kwaque_io_queue_total_operations`, each by device queue and by the
 scheduling group that issued the I/O, and `kwaque_io_queue_flow_ratio` by
@@ -213,7 +267,8 @@ nothing is extended once a stop is requested.
 A stop first takes readiness down, tells the service manager, and closes
 admission on every shard: requests already accepted still complete. The storage
 engines then stop on every shard at once, each closing its writable segments 128
-at a time, and the store's locks are released. A step that fails does not stop
+at a time, then the metadata journals close, and the store's locks are
+released. A step that fails does not stop
 the rest: every step still runs and the broker exits with status 1. A stop ends
 early only as a serving broker would: a write-side operation a device holds for
 20 seconds, or a failure the broker cannot serve past, ends it with status 1,
@@ -235,14 +290,15 @@ Health endpoints:
 - `/v1/health/ready` returns 200 only after startup completes and 503 from the
   start of drain. Route traffic by readiness.
 - Readiness is also withdrawn while any shard holds a reason, such as
-  `wal_ceiling`, a WAL at its retained limit. The 503 names each reason and
+  `wal_ceiling`, a WAL at its retained limit, or `journal_ceiling`, a metadata
+  journal with no room. The 503 names each reason and
   the indexes of the devices it is held for, as `"reasons"` and `"devices"`.
   Readiness returns only 10 s after the last shard released the last reason,
   so it changes at most twice in 10 s however often a reason comes and goes;
   in those 10 s the reason is also listed under `"restoring"`.
 - The admin listener starts after the short startup stages and before the ones
-  that grow with stored data: opening the store and starting the storage engines
-  on every shard, whose first start writes each shard's WAL files and control
+  that grow with stored data: opening the store, reading the metadata journals
+  and starting the storage engines on every shard, whose first start writes each shard's WAL files and control
   reserve whole (about 1 GiB a shard at the defaults). Liveness answers
   through them; readiness waits for them. Before the
   listener starts, liveness requests are refused, so give a supervisor a
@@ -285,7 +341,7 @@ do what it was asked, and ends with status 1.
 
 | Command | Effect |
 |---|---|
-| `--initialize-store [--cluster-id <uuid>]` | Makes the store on every configured device, or finishes an interrupted initialization with the identities it finds, minting only what no device holds. A complete store that matches the configuration is left as it is. Prints the cluster, broker and device identities and the shard count. Refused with 13 while `.kwaque-store-damaged` exists |
+| `--initialize-store [--cluster-id <uuid>]` | Makes the store on every configured device and each shard's metadata journal, or finishes an interrupted initialization with the identities and the journals it finds, minting only what no device holds. A complete store that matches the configuration is left as it is. Prints the cluster, broker and device identities and the shard count. Refused with 13 while `.kwaque-store-damaged` exists |
 | `--initialize-store --add-device <path>` | Adds the configured data device at `<path>`, which must be empty, to a complete store |
 
 A start opens only a complete store that matches the configuration: one

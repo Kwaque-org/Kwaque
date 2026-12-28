@@ -144,7 +144,7 @@ bool valid(const group_summary& value) noexcept {
 }
 void put_vote(wire_writer& out, const std::optional<voter_key>& vote) noexcept {
     if (vote)
-        out.voter(*vote);
+        detail::put_voter(out, *vote);
     else
         out.zeros(voter_bytes);
 }
@@ -229,7 +229,7 @@ void put_payload(
         detail::put_configuration_head(out, configuration);
         if (configuration)
             for (const auto& member : configuration->members())
-                out.voter(member);
+                detail::put_voter(out, member);
     }
 }
 void put_common(wire_writer& out, const detail::common_fields& of) noexcept {
@@ -666,7 +666,7 @@ codec::result<void> check_configuration_entry(
     std::array<voter_key, configuration_members_max> keys;
     const auto members = std::span<voter_key>{keys}.first(head.members());
     for (auto& key : members)
-        key = in.voter();
+        key = detail::read_voter(in);
     in.require(
       group_configuration::valid(
         members, head.voters, head.outgoing, head.learners, head.auto_leave),
@@ -933,7 +933,7 @@ encode_configuration_entry(const group_configuration& configuration) {
     wire_writer fields{raw};
     detail::put_configuration_head(fields, &configuration);
     for (const auto& member : configuration.members())
-        fields.voter(member);
+        detail::put_voter(fields, member);
     auto encoded = bytes::fragmented_buffer::copy_of(
       std::span<const char>{raw}.first(fields.size()));
     if (!encoded)

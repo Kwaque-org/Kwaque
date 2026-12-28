@@ -57,8 +57,13 @@ protected:
         heard.push_back({reason, held, devices});
     };
     const kwaque::broker::testing::log_capture logged;
+    std::string holding = " oldest_file_held_by=\"vnode 7\"";
     journal_pressure pressure{
-      &readiness, kwaque::runtime::deadlines_handle{deadlines}, 3, 0b10};
+      &readiness,
+      kwaque::runtime::deadlines_handle{deadlines},
+      3,
+      0b10,
+      [this] { return holding; }};
 };
 
 // A wait for a file that is just being zeroed is nobody's business, however
@@ -87,7 +92,10 @@ TEST_F(JournalPressureTest, AWaitThatLastsIsOneEpisode) {
     EXPECT_EQ(heard[0].reason, readiness_reason::journal_ceiling);
     EXPECT_TRUE(heard[0].held);
     EXPECT_EQ(heard[0].devices, 0b10);
-    EXPECT_EQ(logged.count("metadata journal ceiling shard=3:"), 1U);
+    EXPECT_EQ(
+      logged.count(
+        "metadata journal ceiling shard=3 oldest_file_held_by=\"vnode 7\": "),
+      1U);
     until(5 * second);
     pressure.held_back(false);
     ASSERT_EQ(heard.size(), 2U);
@@ -97,7 +105,7 @@ TEST_F(JournalPressureTest, AWaitThatLastsIsOneEpisode) {
     until(8 * second);
     pressure.held_back(false);
     ASSERT_EQ(heard.size(), 4U);
-    EXPECT_EQ(logged.count("metadata journal ceiling shard=3:"), 1U);
+    EXPECT_EQ(logged.count("metadata journal ceiling shard=3 "), 1U);
     until(18 * second - tick);
     EXPECT_TRUE(pressure.open());
     until(18 * second + tick);

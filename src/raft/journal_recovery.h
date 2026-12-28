@@ -20,6 +20,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -52,9 +53,11 @@ enum class journal_tail : std::uint8_t {
 enum class journal_damage_kind : std::uint8_t {
     // Bytes of a file in use that are no record of it.
     record,
-    // A file in use whose first write does not say what it must, or one whose
-    // header is another journal's, whose sequence is then 0.
+    // A file in use whose first write does not say what it must.
     file_begin,
+    // One that another shard's journal began, or another store's. It has no
+    // sequence here.
+    foreign_file,
     // The seal of a file that was left.
     seal,
     // More of a file's footers than a crash can leave so.
@@ -114,6 +117,10 @@ struct recovered_file final {
 };
 struct journal_report final {
     journal_verdict verdict{journal_verdict::unmade};
+    // Whether any file begins with a journal's header, this one's or another's.
+    // Where none does there is no journal, and one that is not unmade either is
+    // what is left of a header.
+    bool begun{false};
     // Of the run, oldest first; the last is the head.
     std::vector<recovered_file> files;
     journal_tail tail{journal_tail::unwritten};
@@ -125,8 +132,12 @@ struct journal_report final {
     std::vector<journal_damage> damage;
     std::uint64_t damages{0};
     // Of groups that are not gone, in order.
-    std::vector<recovered_group> groups;
+    std::deque<recovered_group> groups;
     std::optional<group_id> outside_ring;
+    // What was read of the files that a group needs, and the snapshots that
+    // groups were given back from.
+    std::uint64_t records{0}, bytes{0};
+    std::uint32_t snapshots{0};
 };
 
 // Takes a group's entries as they are read, each once and in order: those of
@@ -240,8 +251,7 @@ read_journal(
   codec::cooperative_work&);
 
 // Writes the header of a new journal's first file, which is the moment the
-// journal exists: what the rest of the file holds is durable already. The file
-// reads as zeros otherwise.
+// journal exists: what the rest of the file holds is durable already.
 [[nodiscard]] seastar::future<runtime::result<void>> begin_journal(
   journal_file&,
   const journal_reading&,

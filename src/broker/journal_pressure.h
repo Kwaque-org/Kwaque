@@ -6,9 +6,12 @@
 #include "src/runtime/deadlines.h"
 #include "src/runtime/shard_affinity.h"
 
+#include <seastar/util/noncopyable_function.hh>
+
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <string>
 
 namespace kwaque::broker {
 
@@ -24,12 +27,17 @@ inline constexpr std::chrono::seconds journal_ceiling_after{1};
 // one for its end.
 class journal_pressure final : public runtime::shard_affine {
 public:
+    // What the line says of the journal beside its shard; empty, or it begins
+    // with a space.
+    using holding = seastar::noncopyable_function<std::string()>;
+
     // `readiness` outlives this; `control` names the control device.
     journal_pressure(
       const readiness_hook* readiness,
       runtime::deadlines_handle deadlines,
       std::uint32_t shard,
-      readiness_devices control) noexcept;
+      readiness_devices control,
+      holding what) noexcept;
     journal_pressure(const journal_pressure&) = delete;
     journal_pressure& operator=(const journal_pressure&) = delete;
     ~journal_pressure();
@@ -57,6 +65,7 @@ private:
 
     runtime::deadlines_handle deadlines_;
     std::uint32_t shard_;
+    holding what_;
     pressure_episodes episodes_;
     wait_timer waited_{*this};
 };

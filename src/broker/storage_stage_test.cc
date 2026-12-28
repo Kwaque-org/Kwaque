@@ -965,8 +965,11 @@ SEASTAR_TEST_CASE(storage_stage_tells_stale_when_the_passes_stop) {
       });
 }
 
-// The pool of the control device, set before any shard is asked.
+// The pool of the control device, and every pool, set before any shard is
+// asked.
 std::size_t control_pool{0};
+const std::vector<std::uint64_t>* asked_pools{nullptr};
+std::span<const std::uint64_t> pools() { return *asked_pools; }
 
 // What a shard owes on the control device's pool counts what the next snapshot
 // of its metadata takes, and no other pool's does.
@@ -977,6 +980,8 @@ SEASTAR_TEST_CASE(storage_stage_owes_what_a_metadata_snapshot_takes) {
         std::vector<test_context>& contexts) -> seastar::future<> {
           const auto control = std::ranges::find_if(
             setup.specs, [](const auto& spec) { return spec.controls(); });
+          setup.journal = small_journal(seastar::this_smp_shard_count());
+          asked_pools = &setup.pool_filesystems;
           control_pool = static_cast<std::size_t>(
             std::ranges::find(setup.pool_filesystems, control->directory.device)
             - setup.pool_filesystems.begin());
@@ -987,21 +992,15 @@ SEASTAR_TEST_CASE(storage_stage_owes_what_a_metadata_snapshot_takes) {
             false,
             [](storage_owner& owners) -> seastar::future<> {
                 co_await owners.invoke_on_all([](stage_type& shard) {
-                    static constexpr byte_count snapshot{5_MiB};
-                    auto owed = shard.space_owed().owed;
-                    shard.metadata_owes([]() noexcept { return snapshot; });
-                    const auto before = std::exchange(
-                      owed[control_pool],
-                      byte_count{
-                        owed[control_pool].value() + snapshot.value()});
+                    const auto snapshot = shard.metadata()->owed();
+                    require(
+                      snapshot >= byte_count{8_KiB}, "no snapshot is owed");
+                    auto owed = shard.engine()->space_owed(pools());
+                    owed[control_pool] = byte_count{
+                      owed[control_pool].value() + snapshot.value()};
                     require(
                       shard.space_owed().owed == owed,
                       "a snapshot's room was not owed once, on its pool");
-                    shard.metadata_owes({});
-                    owed[control_pool] = before;
-                    require(
-                      shard.space_owed().owed == owed,
-                      "a snapshot was owed after its owner left");
                 });
             });
           if (ended) std::rethrow_exception(ended);

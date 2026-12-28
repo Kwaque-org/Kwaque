@@ -385,6 +385,8 @@ SEASTAR_TEST_CASE(start_plans_storage_for_its_devices) {
       {.path = data_directory, .role = device_role::all}};
     // The first start fills the WAL: no more than it must.
     configuration.storage.wal_file_bytes = 16_MiB;
+    configuration.metadata.journal_file_bytes = 5_MiB;
+    configuration.metadata.journal_retained_files = 4;
     // A start opens only a store an initialization made.
     {
         kwaque::broker::detail::application_state initialize;

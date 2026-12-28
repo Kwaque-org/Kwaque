@@ -207,6 +207,21 @@ PATH_CHECKS = (
         lambda rule: is_library(rule) and under(rule.label, "//src/broker"),
     ),
     PathCheck(
+        "an owner package depends on the configuration",
+        # The broker maps what it loaded to what each owner is made with.
+        lambda rule: (
+            is_production_library(rule)
+            and under(
+                rule.label,
+                "//src/storage",
+                "//src/raft",
+                "//src/metadata",
+                "//src/range",
+            )
+        ),
+        lambda rule: is_library(rule) and under(rule.label, "//src/config"),
+    ),
+    PathCheck(
         "production code depends on simulation",
         lambda rule: (
             is_production_library(rule)

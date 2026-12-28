@@ -79,7 +79,6 @@ CLEAN = (
         "//src/metadata:apply",
         "//src/raft:journal",
         "//src/runtime:random",
-        "//src/config:bootstrap_config",
     ),
     rule(
         "//src/range:engine",
@@ -88,6 +87,7 @@ CLEAN = (
         "//src/storage:local_engine",
     ),
     rule("//src/broker:application_internal", "//src/range:engine"),
+    rule("//src/broker:storage_plan", "//src/config:bootstrap_config"),
     rule("//src/simulation:environment", "//src/runtime:random", testonly=True),
     rule(
         "//src/storage/tests:engine_harness",
@@ -169,6 +169,27 @@ class PackageEdgesTest(unittest.TestCase):
                 self.assertIn(
                     "pure metadata depends on a runtime service or an owner "
                     "package: //src/metadata:apply -> " + target,
+                    violations,
+                )
+
+    def test_no_owner_may_reach_the_configuration(self) -> None:
+        for source in (
+            "//src/storage:local_paths",
+            "//src/raft:journal",
+            "//src/metadata:proposer",
+            "//src/range:engine",
+        ):
+            with self.subTest(source=source):
+                violations = check(
+                    graph(
+                        rule(source, "//src/config:bootstrap_config"),
+                        without=(source,),
+                    ),
+                    PRIVATE,
+                )
+                self.assertIn(
+                    "an owner package depends on the configuration: "
+                    f"{source} -> //src/config:bootstrap_config",
                     violations,
                 )
 

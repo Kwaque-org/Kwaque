@@ -22,6 +22,7 @@
 #include "src/resource/workload_class.h"
 #include "src/runtime/deadlines.h"
 #include "src/runtime/file.h"
+#include "src/runtime/time.h"
 #include "src/storage/device_latch.h"
 #include "src/storage/local_types.h"
 #include "src/storage/workload_budget.h"
@@ -401,7 +402,11 @@ public:
                  ++failures_told;
                  if (on_failure) on_failure(why);
              },
-           .held_back = [this](bool held) noexcept { told_waiting = held; }},
+           .held_back = [this](bool held) noexcept { told_waiting = held; },
+           .slow_write =
+             [this](runtime::monotonic_duration took) noexcept {
+                 slow.push_back(took);
+             }},
           config,
           found.state());
         if (!made) return runtime::failure(made.error());
@@ -876,6 +881,8 @@ public:
     unsigned failures_told{0};
     // Whether they said that a proposal waits for room.
     bool told_waiting{false};
+    // What each slow write took.
+    std::vector<runtime::monotonic_duration> slow;
     seastar::noncopyable_function<void(const runtime::first_failure&) noexcept>
       on_failure;
     std::unique_ptr<journal> log;

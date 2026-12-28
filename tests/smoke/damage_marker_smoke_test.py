@@ -11,10 +11,10 @@ from tests.smoke.broker_test_support import (
     REACTOR_ARGUMENTS,
     assert_clean_shutdown,
     assert_one_error,
+    engine_digest,
     lease_loopback_endpoint,
     log_path,
     run_broker,
-    store_digest,
     test_directory,
     write_config,
 )
@@ -70,8 +70,8 @@ class DamageMarkerSmokeTest(unittest.TestCase):
 
     def test_a_restart_verdict_nothing_decides_ends_with_the_marker(self) -> None:
         """A decision record the control never handed out is damage: the start
-        ends with status 13, the marker names the record, and no byte of the
-        store changes."""
+        ends with status 13, the marker names the record, and no byte that an
+        engine keeps changes."""
         binary = Path(sys.argv[1])
         template = Path(sys.argv[2])
         with test_directory() as directory:
@@ -89,7 +89,7 @@ class DamageMarkerSmokeTest(unittest.TestCase):
                 broker.kill_if_running()
             decisions = next(data_directory.glob("shards/*/decisions"))
             (decisions / "0000000000000001.meta").write_bytes(b"\x00" * 4096)
-            before = store_digest(data_directory)
+            before = engine_digest(data_directory)
 
             result = run_broker(binary, config, *REACTOR_ARGUMENTS)
             self.assertEqual(result.returncode, EXIT_STORE_DAMAGED, result.stdout)
@@ -109,7 +109,7 @@ class DamageMarkerSmokeTest(unittest.TestCase):
                 if path.stat().st_size != 0
             ]
             self.assertEqual(reports, [])
-            self.assertEqual(store_digest(data_directory), before)
+            self.assertEqual(engine_digest(data_directory), before)
 
             # The marker refuses the next start before it reads anything.
             again = run_broker(binary, config, *REACTOR_ARGUMENTS)

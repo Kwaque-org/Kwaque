@@ -11,6 +11,7 @@ kwaque_cc_library(
     hdrs = ["format_fixture.h"],
     visibility = [
         "//src/compression/tests:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol/tests:__pkg__",
         "//src/raft/tests:__pkg__",

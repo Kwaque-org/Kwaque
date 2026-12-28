@@ -166,6 +166,7 @@ describe_failure(const store_device& device, const start_verdict& verdict) {
         text += "its identity cannot be read" + cause;
         break;
     case start_call::contents:
+    case start_call::journal:
     case start_call::engine:
         text += "its store cannot be read" + cause;
         break;

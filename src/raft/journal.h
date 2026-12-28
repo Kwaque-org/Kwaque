@@ -34,6 +34,7 @@
 
 #include <boost/intrusive/list.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -81,7 +82,12 @@ struct journal_statistics final {
     std::uint64_t cuts{0}, zeroed{0};
     // Quiet seconds, and closes, that a footer certified.
     std::uint64_t certified{0};
+    // What the writes took one after another, with the first write of a file
+    // where one was begun for them; footers and zeros apart.
+    std::uint64_t write_nanoseconds{0};
 };
+// A write that took longer than this is told.
+inline constexpr std::chrono::seconds slow_write_after{1};
 
 struct journal_entry final {
     log_term term;
@@ -155,6 +161,10 @@ public:
         // Told as a proposal finds no room in the files or in the histories,
         // and once there is room for it again, whether it still waits or not.
         seastar::noncopyable_function<void(bool held) noexcept> held_back{};
+        // Told what each write took that was slow, once it is durable.
+        seastar::noncopyable_function<void(
+          runtime::monotonic_duration) noexcept>
+          slow_write{};
     };
 
     // What make() reserves for the journal's life.
@@ -263,6 +273,9 @@ public:
     // to be dropped, since the last free file holds the records of one such
     // thing only.
     [[nodiscard]] journal_needs needs() const noexcept;
+    // What has no room for the proposal that was refused some last, as long as
+    // held_back() holds.
+    [[nodiscard]] journal_needs short_of() const noexcept;
     // Called where needs() may have become another, or the journal ended.
     void
     on_need(seastar::noncopyable_function<void() noexcept> changed) noexcept {
@@ -292,6 +305,8 @@ public:
     [[nodiscard]] const journal_statistics& statistics() const noexcept {
         return statistics_;
     }
+    // Proposals that wait for units, for room or for memory.
+    [[nodiscard]] std::size_t waiting() const noexcept;
     // Of what the groups' histories hold.
     [[nodiscard]] byte_count history_held() const noexcept {
         return byte_count{history_held_};
@@ -413,7 +428,12 @@ private:
     [[nodiscard]] runtime::result<void> prepare(journal_batch&);
     [[nodiscard]] static runtime::result<void> check(journal_batch&) noexcept;
     [[nodiscard]] static room_wanted wanted_by(const journal_batch&) noexcept;
-    [[nodiscard]] bool has_room(room_wanted, const lane&) const noexcept;
+    // What does not hold as much more.
+    [[nodiscard]] journal_needs lacks(room_wanted, const lane&) const noexcept;
+    [[nodiscard]] bool
+    has_room(room_wanted wanted, const lane& in) const noexcept {
+        return !lacks(wanted, in).any();
+    }
     void accept(journal_batch&) noexcept;
     // Accepts what waits in the lanes and has room now.
     void admit_waiting() noexcept;
@@ -431,6 +451,11 @@ private:
     seastar::future<> run();
     [[nodiscard]] bool write_due() const noexcept;
     seastar::future<> write_next(codec::cooperative_work&);
+    [[nodiscard]] runtime::monotonic_duration
+    since(runtime::monotonic_time began) const noexcept {
+        return runtime::monotonic_duration{
+          providers_.deadlines.now().nanoseconds() - began.nanoseconds()};
+    }
     // Whether the last write is to be certified now.
     [[nodiscard]] bool certificate_due() const noexcept {
         return uncertified_ && (quiet_due_ || closing_);

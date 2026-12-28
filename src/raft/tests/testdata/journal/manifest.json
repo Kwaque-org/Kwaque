@@ -2,6 +2,87 @@
  "version": 1,
  "fixtures": [
   {
+   "name": "cmd_catalog_bootstrap",
+   "path": "cmd_catalog_bootstrap.hex",
+   "size": 72,
+   "fields": [
+    {
+     "name": "header",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "command_kind",
+       "offset": 0,
+       "width": 2,
+       "le": 2
+      },
+      {
+       "name": "command_version",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "key_kind",
+       "offset": 4,
+       "width": 2,
+       "le": 6
+      },
+      {
+       "name": "command_flags",
+       "offset": 6,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "command_id",
+       "offset": 8,
+       "width": 16,
+       "hex": "673e6af6e23d4e5eb5d151a0cd113633"
+      },
+      {
+       "name": "proposed_at",
+       "offset": 24,
+       "width": 8,
+       "le": 1767225600000000001
+      }
+     ]
+    },
+    {
+     "name": "body",
+     "offset": 32,
+     "width": 40,
+     "fields": [
+      {
+       "name": "cluster",
+       "offset": 0,
+       "width": 16,
+       "hex": "9057767f9c7545cca62b5e7eb1627eeb"
+      },
+      {
+       "name": "broker",
+       "offset": 16,
+       "width": 16,
+       "hex": "641bbfcd6b504288879c3ff4d2621077"
+      },
+      {
+       "name": "shard",
+       "offset": 32,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "shard_count",
+       "offset": 36,
+       "width": 4,
+       "le": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
    "name": "cmd_vnode_bootstrap",
    "path": "cmd_vnode_bootstrap.hex",
    "size": 72,

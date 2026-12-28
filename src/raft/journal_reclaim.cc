@@ -331,6 +331,7 @@ journal_reclaimer::read(group_log_ptr group) {
                 hold_back();
                 co_return read_group{came::refused, nullptr};
             }
+            if (providers_.unread) providers_.unread(*group, part.error());
             co_return read_group{came::unread, nullptr};
         }
         if (part->end != journal_read_end::read)

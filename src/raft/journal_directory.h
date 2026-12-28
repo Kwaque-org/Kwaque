@@ -34,7 +34,7 @@ namespace kwaque::raft {
 // else. A journal that runs changes no name in it but those of the snapshots;
 // what else does is here: its making, a start that finds the set to be of
 // another number or size than the one asked for, and the removal of the
-// snapshots' files that no marker names.
+// snapshots' files that no marker names and of what a making left unfinished.
 template<runtime::file_system_backend Backend>
 class journal_directory final {
 public:
@@ -86,7 +86,7 @@ public:
             failed.observe(std::current_exception());
         }
         if (!failed.failed()) co_return std::move(opened);
-        co_await close_all(opened);
+        static_cast<void>(co_await close_all(opened));
         release();
         const auto why = storage::detail::settled(failed);
         co_return runtime::failure(why.error());
@@ -170,7 +170,7 @@ public:
         } catch (...) {
             failed.observe(std::current_exception());
         }
-        co_await close_all(ordinary);
+        static_cast<void>(co_await close_all(ordinary));
         co_return storage::detail::settled(failed);
     }
 
@@ -195,6 +195,67 @@ public:
         }
         const auto why = storage::detail::settled(failed);
         co_return runtime::failure(why.error());
+    }
+
+    // Why the last of the files that fit() counted is not there, or not of its
+    // size.
+    [[nodiscard]] const std::optional<runtime::operation_error>&
+    refusal() const noexcept {
+        return refusal_;
+    }
+
+    // What unlinking every file here gives back.
+    seastar::future<runtime::result<byte_count>>
+    holds(codec::cooperative_work& work) {
+        byte_count held;
+        const auto summed = co_await each_name(
+          work,
+          [&](this auto, const runtime::directory_entry& entry)
+            -> seastar::future<runtime::result<void>> {
+              const auto found = co_await files_.stat(path_of(entry.name));
+              if (!found) co_return runtime::failure(found.error());
+              held = held.checked_add(found->allocated).value_or(held);
+              co_return runtime::result<void>{};
+          });
+        if (!summed) co_return runtime::failure(summed.error());
+        co_return held;
+    }
+    // Closes each of them, whatever another's close answers; the first failure.
+    static seastar::future<runtime::result<void>>
+    close_all(std::vector<journal_file>& files) noexcept {
+        runtime::first_failure failed;
+        for (auto& file : files)
+            failed.observe(co_await close(file.file));
+        files.clear();
+        co_return storage::detail::settled(failed);
+    }
+
+    // Unlinks every file here: for a set that open() opened, so that no name
+    // here is another's, and that a read found never begun, whose files are
+    // closed. fit() makes the next one, and the names' ends durable.
+    seastar::future<runtime::result<void>>
+    clear(codec::cooperative_work& work) {
+        present_.clear();
+        surplus_.clear();
+        leftover_.clear();
+        co_return co_await each_name(
+          work, [this](const runtime::directory_entry& entry) {
+              return unlink(entry.name);
+          });
+    }
+    // Writes the first file's header, once what a new journal begins with is
+    // durable behind it: from then on there is a journal.
+    seastar::future<runtime::result<void>> begin(journal_incarnation_id use) {
+        auto first = co_await open_file(0, true);
+        if (!first) co_return runtime::failure(first.error());
+        runtime::first_failure failed;
+        try {
+            failed.observe(co_await begin_journal(*first, how_, use, latch_));
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await close(first->file));
+        co_return storage::detail::settled(failed);
     }
 
     // The handles are the journal's own from here on.
@@ -244,6 +305,7 @@ private:
             if (!comes_back(made.error()))
                 co_return runtime::failure(made.error());
             ++refused;
+            refusal_ = made.error();
             co_return false;
         };
         auto others = state.free;
@@ -303,12 +365,6 @@ private:
             failed.observe(std::current_exception());
         }
         co_return storage::detail::settled(failed);
-    }
-    static seastar::future<>
-    close_all(std::vector<journal_file>& files) noexcept {
-        for (auto& file : files)
-            static_cast<void>(co_await close(file.file));
-        files.clear();
     }
     [[nodiscard]] runtime::file_path
     path_of(const runtime::file_name& name) const {
@@ -497,6 +553,7 @@ private:
     std::vector<std::uint32_t> present_, surplus_, leftover_;
     std::optional<runtime::file_name> unknown_;
     std::uint32_t least_files_{0};
+    std::optional<runtime::operation_error> refusal_;
 };
 
 } // namespace kwaque::raft

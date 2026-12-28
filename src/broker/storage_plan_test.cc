@@ -1069,6 +1069,26 @@ SEASTAR_TEST_CASE(storage_plan_first_start_ceiling) {
       broker::first_start_ceiling(
         4, growing, reserve, byte_count{1_GiB}, byte_count{}, {})
         .fits);
+    // The journals an initialization has yet to make are filled whatever the
+    // WAL does, and beside it.
+    const byte_count journals{4 * 128_MiB};
+    for (const auto& [shards, with, needs] :
+         {std::tuple{4U, wal, 4 * each + journals.value()},
+          std::tuple{0U, wal, journals.value()},
+          std::tuple{4U, growing, journals.value()}})
+        for (const std::uint64_t less : {0U, 1U}) {
+            const auto found = broker::first_start_ceiling(
+              shards,
+              with,
+              reserve,
+              byte_count{64_GiB},
+              byte_count{needs + 1_GiB - 1_MiB - less},
+              byte_count{1_MiB},
+              journals);
+            BOOST_CHECK_EQUAL(found.fits, less == 0);
+            BOOST_CHECK_EQUAL(
+              found.needed.value(), shards * each + journals.value() + 1_GiB);
+        }
     co_return;
 }
 

@@ -9,6 +9,7 @@
 #include "src/raft/single_voter.h"
 #include "src/raft/tests/journal_harness.h"
 #include "src/raft/tests/journal_machine.h"
+#include "src/runtime/error.h"
 #include "src/runtime/first_failure.h"
 #include "src/simulation/fake_file.h"
 #include "src/simulation/tests/journal_simulation.h"
@@ -103,9 +104,16 @@ public:
           *shard->log,
           journal_reclaimer::providers{
             .budget = shard->budget.get(),
-            .snapshot = [this](group_log_ptr group) {
-                return snapshots->write(std::move(group));
-            }});
+            .snapshot =
+              [this](group_log_ptr group) {
+                  return snapshots->write(std::move(group));
+              },
+            .unread =
+              [this](
+                const group_log& group,
+                const runtime::operation_error&) noexcept {
+                  unread.push_back(group.id());
+              }});
         if (how_.served) how_.served(*this);
         reclaiming_ = false;
         if (how_.reclaims) reclaim();
@@ -219,6 +227,8 @@ public:
     std::optional<snapshots_of> snapshots;
     std::optional<journal_reclaimer> reclaimer;
     unsigned snapshot_failures{0};
+    // Groups whose records did not read back.
+    std::vector<group_id> unread;
     std::string snapshot_failure;
 };
 

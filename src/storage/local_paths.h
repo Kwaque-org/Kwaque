@@ -102,6 +102,11 @@ struct local_temporary_identity final {
 [[nodiscard]] runtime::result<local_temporary_identity>
 parse_local_temporary_name(std::string_view, const runtime::file_name& target);
 
+// In each control shard's directory: the metadata journal's files, which are
+// the journal's to name and to judge. Storage makes the directory and never
+// enters it, and a store without it is whole.
+inline constexpr std::string_view local_journal_directory{"metadata"};
+
 class local_paths final {
 public:
     [[nodiscard]] static runtime::result<local_paths>
@@ -113,6 +118,9 @@ public:
     [[nodiscard]] runtime::result<runtime::file_path> store() const;
     [[nodiscard]] runtime::result<runtime::file_path>
     control(std::uint32_t shard) const;
+    // The directory of a control shard's metadata journal.
+    [[nodiscard]] runtime::result<runtime::file_path>
+    journal(std::uint32_t shard) const;
     [[nodiscard]] runtime::result<runtime::file_path>
     buckets(std::uint32_t shard, local_bucket_kind) const;
     [[nodiscard]] runtime::result<runtime::file_path>

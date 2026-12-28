@@ -39,6 +39,12 @@ std::unexpected<runtime::operation_error> refused(errc code) noexcept {
     return runtime::failure(
       runtime::operation_error{code, runtime::operation_kind::journal});
 }
+// The groups' histories take more than the journal is given for them.
+std::unexpected<runtime::operation_error> over_budget() noexcept {
+    return runtime::failure(
+      runtime::operation_error{
+        errc::resource_exhausted, runtime::operation_kind::resource});
+}
 // The last index of all leaves none to go on at, and no journal writes it.
 constexpr bool goes_on(log_index index) noexcept {
     return index.value() != std::numeric_limits<std::uint64_t>::max();
@@ -461,6 +467,8 @@ seastar::future<runtime::result<void>> journal_reader::look_at_files() {
         if (!seen) co_return runtime::failure(seen.error());
         seen_.push_back(std::move(*seen));
         const auto& now = seen_.back();
+        if (now.as == begins::named || now.as == begins::elsewhere)
+            report().begun = true;
         // A file of the log keeps the size it was begun with, and the journal
         // would write over all of it again.
         if (
@@ -477,7 +485,7 @@ seastar::future<runtime::result<void>> journal_reader::look_at_files() {
         // Not this journal's to write over, whatever it is doing here.
         if (seen_.back().as == begins::elsewhere) {
             foreign_ = true;
-            note(journal_damage_kind::file_begin, 0, file, 0, unit_);
+            note(journal_damage_kind::foreign_file, 0, file, 0, unit_);
         }
     }
     co_return runtime::result<void>{};
@@ -1053,7 +1061,7 @@ runtime::result<void> journal_reader::restore_groups() {
     }
     views_.reserve(journal_record_entries_max);
     if (into_.state_.history_held > how_.config.history_bytes)
-        return refused(errc::resource_exhausted);
+        return over_budget();
     return {};
 }
 
@@ -1061,6 +1069,7 @@ seastar::future<runtime::result<void>>
 journal_reader::pass_over(std::size_t at) {
     const auto& use = into_.state_.run[at];
     const auto end = use.end.value();
+    report().bytes += end;
     co_return co_await over_file(
       files()[use.file].file,
       budget_,
@@ -1091,6 +1100,7 @@ journal_reader::pass_over(std::size_t at) {
                       if (auto done = co_await take(*read->record, use); !done)
                           co_return done;
                       taken = true;
+                      ++report().records;
                   }
               }
               // A record whose envelope's head holds says where the next one
@@ -1164,6 +1174,7 @@ seastar::future<runtime::result<void>> journal_reader::load_snapshots() {
         const auto damage = co_await load_snapshot(of, *group.log);
         if (!damage) co_return runtime::failure(damage.error());
         group.unloaded = *damage;
+        if (!*damage) ++report().snapshots;
     }
     co_return runtime::result<void>{};
 }
@@ -1417,8 +1428,7 @@ seastar::future<runtime::result<void>> journal_reader::take_entries(
     const auto dropped = log.replay(*change);
     auto& held = into_.state_.history_held;
     held = byte_count{held.value() - dropped.value()};
-    if (held > how_.config.history_bytes)
-        co_return refused(errc::resource_exhausted);
+    if (held > how_.config.history_bytes) co_return over_budget();
     if (replay_ && last > group.applied && !group.differs && !group.unloaded) {
         const auto onward = std::max(from, next(group.applied));
         if (

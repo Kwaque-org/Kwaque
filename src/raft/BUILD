@@ -7,6 +7,9 @@ kwaque_cc_library(
     srcs = ["journal_types.cc"],
     hdrs = ["journal_types.h"],
     visibility = [
+        "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/raft/tests:__pkg__",
         "//src/simulation/tests:__pkg__",
     ],
@@ -24,11 +27,9 @@ kwaque_cc_library(
     deps = [
         ":journal_types",
         "//src/base",
-        "//src/base:error",
         "//src/codec:cooperative",
-        "//src/codec:digest",
         "//src/codec:error",
-        "//src/codec:integer",
+        "//src/codec:wire",
         "//src/model:identity",
         "@seastar",
     ],
@@ -283,6 +284,8 @@ kwaque_cc_library(
     hdrs = ["single_voter.h"],
     visibility = [
         "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/raft/tests:__pkg__",
         "//src/simulation/tests:__pkg__",
     ],
@@ -327,6 +330,8 @@ kwaque_cc_library(
         "//src/storage:page_internal",
     ],
     visibility = [
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/raft/tests:__pkg__",
         "//src/simulation/tests:__pkg__",
     ],
@@ -347,6 +352,8 @@ kwaque_cc_library(
     hdrs = ["snapshot_source.h"],
     visibility = [
         "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/raft/tests:__pkg__",
         "//src/simulation/tests:__pkg__",
     ],
@@ -375,6 +382,7 @@ kwaque_cc_library(
     ],
     visibility = [
         "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
         "//src/raft/tests:__pkg__",
         "//src/simulation/tests:__pkg__",
     ],
@@ -398,6 +406,7 @@ kwaque_cc_library(
     hdrs = ["group_snapshots.h"],
     visibility = [
         "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
         "//src/raft/tests:__pkg__",
         "//src/simulation/tests:__pkg__",
     ],
@@ -431,6 +440,37 @@ kwaque_cc_library(
         "//src/storage:local_types",
         "//src/storage:workload_budget",
         "//src/storage:zeroed_file",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "journal_creation",
+    srcs = ["journal_creation.cc"],
+    hdrs = ["journal_creation.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/simulation/tests:__pkg__",
+    ],
+    deps = [
+        ":group_log",
+        ":journal",
+        ":journal_files",
+        ":journal_format",
+        ":journal_recovery",
+        ":journal_types",
+        "//src/base",
+        "//src/base:error",
+        "//src/base:invariant",
+        "//src/bytes:fragmented_buffer",
+        "//src/codec:cooperative",
+        "//src/codec:digest",
+        "//src/model:identity",
+        "//src/runtime:error",
+        "//src/runtime:file",
+        "//src/runtime:file_position",
+        "//src/runtime:first_failure",
+        "//src/storage:local_paths",
         "@seastar",
     ],
 )

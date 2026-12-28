@@ -7,7 +7,10 @@ package(default_visibility = ["//visibility:private"])
 filegroup(
     name = "journal_fixture_data",
     srcs = glob(["testdata/journal/*.hex"]) + ["testdata/journal/manifest.json"],
-    visibility = ["//tools:__pkg__"],
+    visibility = [
+        "//src/metadata/tests:__pkg__",
+        "//tools:__pkg__",
+    ],
 )
 
 kwaque_cc_library(
@@ -211,6 +214,7 @@ kwaque_cc_library(
         "//src/runtime:error",
         "//src/runtime:file",
         "//src/runtime:file_position",
+        "//src/runtime:time",
         "//src/storage:device_latch",
         "//src/storage:local_paths",
         "//src/storage:local_types",

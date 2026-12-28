@@ -870,6 +870,9 @@ SEASTAR_TEST_CASE(a_record_that_does_not_read_is_snapshotted) {
         while (on.reclaimer->statistics().unread == 0)
             keep_busy(on, 0, 4);
         on.rest();
+        BOOST_REQUIRE_EQUAL(
+          on.unread.size(), on.reclaimer->statistics().unread);
+        BOOST_CHECK(on.unread.front() == vnode(1));
         BOOST_CHECK(on.group(1)->snapshot());
         BOOST_CHECK(!on.shard->log->failure().failed());
         keep_busy(on, 0, 24);

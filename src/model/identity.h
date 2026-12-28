@@ -79,6 +79,7 @@ struct producer_id_tag;
 struct control_transaction_id_tag;
 struct manifest_id_tag;
 struct wal_incarnation_id_tag;
+struct command_id_tag;
 
 } // namespace detail
 
@@ -107,6 +108,8 @@ using manifest_id = detail::object_id<detail::manifest_id_tag>;
 // One broker/shard WAL file lifetime; reopening keeps it, recycling replaces
 // it.
 using wal_incarnation_id = detail::object_id<detail::wal_incarnation_id_tag>;
+// One metadata command; a retry of it retains the same identity.
+using command_id = detail::object_id<detail::command_id_tag>;
 
 // A numeric index into a supplied fixed cluster ring. The caller retains the
 // cluster/ring context; scalar equality does not establish shared ownership.

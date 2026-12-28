@@ -124,6 +124,15 @@ outcome_of(const unresolved_proposal& of) noexcept {
     return std::nullopt;
 }
 
+// Whether the group's only member is its replica on this broker.
+[[nodiscard]] inline bool
+sole_member(const group_log& group, const model::broker_id& broker) noexcept {
+    const auto now = group.configuration_at(group.last_index());
+    return now && (*now)->members().size() == 1 && (*now)->voters().size() == 1
+           && (*now)->voters().front()
+                == voter_key{broker, group.state()->replica};
+}
+
 // Drives a shard's groups whose only voter is this replica: what is durable is
 // committed. Consensus among several takes its place over the same journal.
 //
@@ -213,7 +222,8 @@ public:
         assert_current();
         const auto groups = log_->groups();
         for (const auto& group : groups)
-            if (!alone(*group)) return failed(errc::unsupported_format);
+            if (!sole_member(*group, broker_))
+                return failed(errc::unsupported_format);
         for (const auto& group : groups)
             if (group->applied() != group->last_index())
                 return failed(errc::invalid_argument);
@@ -392,15 +402,6 @@ private:
       sizeof(slot) - sizeof(journal_batch) <= 256
         && sizeof(slot) <= proposal_slot_bytes.value(),
       "a proposal takes more than the journal reserved for it");
-
-    // Whether the group's only member is its replica on this broker.
-    [[nodiscard]] bool alone(const group_log& group) const noexcept {
-        const auto now = group.configuration_at(group.last_index());
-        return now && (*now)->members().size() == 1
-               && (*now)->voters().size() == 1
-               && (*now)->voters().front()
-                    == voter_key{broker_, group.state()->replica};
-    }
 
     static void on_accepted(journal_batch& batch, void* context) noexcept {
         auto& of = *static_cast<slot*>(context);

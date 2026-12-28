@@ -494,11 +494,25 @@ journal::room_wanted journal::wanted_by(const journal_batch& batch) noexcept {
     return {batch.bytes(), batch.places_charge_.value()};
 }
 
-bool journal::has_room(room_wanted wanted, const lane& in) const noexcept {
+journal_needs
+journal::lacks(room_wanted wanted, const lane& in) const noexcept {
     auto placed = room_;
     placed.place(wanted.bytes);
-    return placed.files() + std::uint64_t{in.files_kept} <= free_.size()
-           && history_held_ + wanted.places <= in.history_limit;
+    return {
+      .oldest_file = placed.files() + std::uint64_t{in.files_kept}
+                     > free_.size(),
+      .histories = history_held_ + wanted.places > in.history_limit};
+}
+
+journal_needs journal::short_of() const noexcept {
+    journal_needs both;
+    for (const auto* in : {&freeing_, &ordinary_}) {
+        if (!in->short_of) continue;
+        const auto now = lacks(*in->short_of, *in);
+        both.oldest_file |= now.oldest_file;
+        both.histories |= now.histories;
+    }
+    return both;
 }
 
 void journal::accept(journal_batch& batch) noexcept {
@@ -565,6 +579,13 @@ std::uint64_t journal::carried_most() const noexcept {
                        / config_.groups;
     return std::min(
       {carried_group_bytes, share / 2, share - unit - carried_overhead});
+}
+
+std::size_t journal::waiting() const noexcept {
+    std::size_t count = 0;
+    for (const auto* in : {&freeing_, &ordinary_})
+        count += in->units.waiters() + in->waiting.size();
+    return count;
 }
 
 void journal::end_waiting() noexcept {
@@ -750,11 +771,15 @@ bool journal::out_of_files() const noexcept {
 }
 
 seastar::future<> journal::write_next(codec::cooperative_work& work) {
+    // What was accepted waits for the first write of the file it goes in too.
+    runtime::monotonic_duration cut_took;
     if (!head_takes_next()) {
+        const auto began = providers_.deadlines.now();
         if (const auto begun = co_await cut(work); !begun) {
             fail(begun);
             co_return;
         }
+        cut_took = since(began);
     }
     const auto position = head().end;
     const journal_room here{
@@ -788,6 +813,7 @@ seastar::future<> journal::write_next(codec::cooperative_work& work) {
     head().end = *position.checked_add(size);
     recount_room();
     admit_waiting();
+    const auto began = providers_.deadlines.now();
     // Nothing in a file begun is reported before the one it follows names it.
     const auto [written, sealed] = co_await seastar::coroutine::all(
       [&] { return write_durably(head().file, position, std::move(*data)); },
@@ -806,6 +832,10 @@ seastar::future<> journal::write_next(codec::cooperative_work& work) {
     fail(sealed);
     cutting_ = false;
     if (failure_.failed()) co_return;
+    const auto took = since(began).checked_add(cut_took).value_or(cut_took);
+    statistics_.write_nanoseconds += took.nanoseconds();
+    if (providers_.slow_write && took > runtime::duration_of(slow_write_after))
+        providers_.slow_write(took);
     ++statistics_.writes;
     statistics_.written_bytes += size.value();
     statistics_.records += std::exchange(records_encoded_, 0);

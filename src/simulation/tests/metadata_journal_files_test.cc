@@ -6,7 +6,9 @@
 #include "src/raft/tests/journal_harness.h"
 #include "src/runtime/fault.h"
 #include "src/runtime/testing/allocation_failures.h"
+#include "src/runtime/time.h"
 #include "src/simulation/fake_file.h"
+#include "src/simulation/fault_schedule.h"
 #include "src/simulation/tests/journal_simulation.h"
 #include "src/simulation/tests/local_store_fixture.h"
 
@@ -1030,6 +1032,47 @@ SEASTAR_TEST_CASE(journal_crash_while_its_files_change) {
             idle(with, *shard, 4);
             must(shard->close());
         });
+}
+
+// What was accepted waits for the first write of the file it goes in: a device
+// that is slow with that one is told of, and its time is the commit's.
+SEASTAR_TEST_CASE(journal_slow_cut_is_told) {
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> first;
+    for (const bool slow : {false, true}) {
+        fixture::environment_options options{.long_run = true};
+        if (slow)
+            options.faults.push_back(must(
+              simulation::fault_rule::make(
+                must(simulation::fault_rule_id::make(1)),
+                point::file_write,
+                runtime::fault_object_key::from_u64(first->first),
+                must(runtime::fault_occurrence::make(first->second)),
+                must(runtime::fault_occurrence::make(first->second)),
+                simulation::fault_selector::once(),
+                runtime::fault_decision::make_delay(
+                  runtime::monotonic_duration{2'000'000'000}))));
+        co_await simulate(
+          [&first, slow](const simulated& with) {
+              auto shard = with.journal(short_files(), all_files());
+              if (!slow)
+                  first.emplace(
+                    with.object_of(shard->path(1)).value(),
+                    with.occurrences(point::file_write, shard->path(1)) + 1);
+              filler one{*shard, 0};
+              while (shard->log->files_in_use() == 1)
+                  one.write();
+              BOOST_REQUIRE_EQUAL(shard->slow.size(), slow ? 1U : 0U);
+              const auto spent = shard->log->statistics().write_nanoseconds;
+              if (slow) {
+                  BOOST_CHECK_GE(shard->slow[0].nanoseconds(), 2'000'000'000U);
+                  BOOST_CHECK_GE(spent, 2'000'000'000U);
+              } else {
+                  BOOST_CHECK_LT(spent, 1'000'000'000U);
+              }
+              must(shard->close());
+          },
+          std::move(options));
+    }
 }
 
 // Any one allocation may fail in a start, in the cut behind it and while the

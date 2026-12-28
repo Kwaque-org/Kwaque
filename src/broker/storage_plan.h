@@ -570,12 +570,21 @@ least_planned_descriptors(
 // The space sampler's configuration, which the first start's ceiling shares.
 inline constexpr storage::space_sampler_config storage_space_sampler{};
 
+// The metadata journals that an initialization has yet to make.
+struct unmade_journals final {
+    std::uint32_t shards{0};
+    // What the files left where they go hold.
+    byte_count held;
+};
+
 // What a store's first start needs free on one control device before it
 // fills the WAL of each shard there that has no WAL head yet: each such
 // shard's retained_files files of capacity_bytes and its control reserve,
-// above the floor no segment is ever promised; less what the files found for
-// those shards already hold. A later start never needs it: its files exist,
-// and one it cannot make is owed in the space plan until it is made.
+// above the floor no segment is ever promised; and before that, what an
+// initialization has yet to make of the shards' metadata journals; less what
+// the files found for those shards already hold. A later start never needs it:
+// its files exist, and one it cannot make is owed in the space plan until it is
+// made.
 struct wal_ceiling final {
     byte_count needed;
     bool fits{true};
@@ -586,26 +595,30 @@ struct wal_ceiling final {
   byte_count reserve,
   byte_count capacity,
   byte_count available,
-  byte_count held) noexcept {
+  byte_count held,
+  byte_count journals = {}) noexcept {
     const auto floor = storage::divide_space(
                          capacity, available, {}, 1, storage_space_sampler)
                          .floor;
     const auto each = static_cast<unsigned __int128>(wal.retained_files)
                         * wal.capacity_bytes.value()
                       + reserve.value();
-    const auto total = static_cast<unsigned __int128>(headless) * each
-                       + floor.value();
+    const auto wals = static_cast<unsigned __int128>(headless) * each;
+    const auto rest = static_cast<unsigned __int128>(journals.value())
+                      + floor.value();
     const auto maximum = std::numeric_limits<std::uint64_t>::max();
     wal_ceiling found;
     found.needed = byte_count{
-      total > maximum ? maximum : static_cast<std::uint64_t>(total)};
+      wals + rest > maximum ? maximum
+                            : static_cast<std::uint64_t>(wals + rest)};
     // A WAL that writes its files as it goes holds none to fill.
     const bool holds = wal.preallocation_bytes >= wal.capacity_bytes
                        && wal.preallocation_extension_bytes.value() == 0;
-    found.fits = !holds || headless == 0
+    const auto filled = holds ? wals : 0;
+    found.fits = (filled == 0 && journals == byte_count{})
                  || static_cast<unsigned __int128>(available.value())
                         + held.value()
-                      >= total;
+                      >= filled + rest;
     return found;
 }
 

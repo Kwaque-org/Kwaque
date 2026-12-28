@@ -63,6 +63,11 @@ public:
         seastar::noncopyable_function<void(
           const runtime::first_failure&) noexcept>
           failed{};
+        // Told of a group whose records did not read back, and why: its machine
+        // has what they held, and it is snapshotted instead.
+        seastar::noncopyable_function<void(
+          const group_log&, const runtime::operation_error&) noexcept>
+          unread{};
     };
 
     // The journal outlives it.

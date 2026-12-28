@@ -2,15 +2,21 @@
 
 #include "src/base/logging.h"
 
+#include <new>
+#include <string>
+#include <utility>
+
 namespace kwaque::broker {
 
 journal_pressure::journal_pressure(
   const readiness_hook* readiness,
   runtime::deadlines_handle deadlines,
   std::uint32_t shard,
-  readiness_devices control) noexcept
+  readiness_devices control,
+  holding what) noexcept
   : deadlines_(deadlines)
   , shard_(shard)
+  , what_(std::move(what))
   , episodes_(
       readiness,
       deadlines,
@@ -48,11 +54,18 @@ void journal_pressure::held_back(bool now) noexcept {
 }
 
 void journal_pressure::press() noexcept {
-    if (episodes_.press())
-        log::broker().warn(
-          "metadata journal ceiling shard={}: commands wait until one of its "
-          "files, or the memory of its groups' logs, is given back",
-          shard_);
+    if (!episodes_.press()) return;
+    std::string what;
+    try {
+        what = what_();
+    } catch (const std::bad_alloc&) {
+        // The line says less.
+    }
+    log::broker().warn(
+      "metadata journal ceiling shard={}{}: commands wait until one of its "
+      "files, or the memory of its groups' logs, is given back",
+      shard_,
+      what);
 }
 
 void journal_pressure::stop() noexcept {

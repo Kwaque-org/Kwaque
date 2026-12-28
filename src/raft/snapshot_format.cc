@@ -538,7 +538,7 @@ seastar::future<codec::result<encoded_snapshot_root>> encode_snapshot_root(
         std::array<char, reference_bytes> raw{};
         wire_writer out{raw};
         if (i < members.size()) {
-            out.voter(members[i]);
+            detail::put_voter(out, members[i]);
         } else {
             const auto ordinal = i - members.size();
             const auto& file = root.files[ordinal];
