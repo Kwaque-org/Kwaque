@@ -506,23 +506,21 @@ public:
     }
 
     template<typename T>
-    T done(seastar::future<T>&& pending) {
+    T done(seastar::future<T> pending) {
+        auto ended = drive.lifecycle(std::move(pending));
         if constexpr (std::is_void_v<T>)
-            drive.lifecycle(std::move(pending)).get();
+            ended.get();
         else
-            return drive.lifecycle(std::move(pending)).get();
+            return ended.get();
     }
 
     // Accepted and durable.
     runtime::result<void> write(staged_batch& of) {
-        if (auto taken = done(log->write(of.batch)); !taken) return taken;
-        return done(of.batch.reported());
+        return done(durable(log->write(of.batch), of));
     }
     runtime::result<void>
     propose(staged_batch& of, journal_lane lane = journal_lane::ordinary) {
-        if (auto taken = done(log->propose(of.batch, lane)); !taken)
-            return taken;
-        return done(of.batch.reported());
+        return done(durable(log->propose(of.batch, lane), of));
     }
     // A group of one replica, whose first entry is its configuration.
     group_log_ptr create(std::uint32_t number, std::uint8_t replica = 7) {
@@ -761,6 +759,12 @@ public:
     std::uint32_t unmade{0}, unswept{0};
 
 private:
+    // Once the batch, taken by `accepting`, is durable.
+    static seastar::future<runtime::result<void>> durable(
+      seastar::future<runtime::result<void>> accepting, staged_batch& of) {
+        if (auto taken = co_await std::move(accepting); !taken) co_return taken;
+        co_return co_await of.batch.reported();
+    }
     seastar::future<runtime::result<std::unique_ptr<recovered_journal>>>
     reading_as(
       directory& from,

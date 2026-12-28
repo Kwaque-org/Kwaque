@@ -34,7 +34,6 @@
 namespace kwaque::raft {
 namespace {
 using runtime::file_position;
-using storage::log_scan_stop;
 using storage::scan_reader;
 using storage::scan_slot;
 using storage::scan_slot_kind;
