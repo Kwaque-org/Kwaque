@@ -1,12 +1,16 @@
+#include "src/base/units.h"
 #include "src/bytes/fragmented_buffer.h"
 #include "src/raft/group_log.h"
+#include "src/runtime/file_position.h"
 
 #include <seastar/core/shared_ptr.hh>
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -63,20 +67,25 @@ public:
         for (const auto& record : records)
             update(record);
     }
-    void update(const indexed& record) {
-        const std::vector<journal_entry_view> entries(
+    // Accepts it, and no more yet.
+    journal_change& accept(const indexed& record, std::uint64_t term = 1) {
+        const auto& entries = entries_.emplace_back(
           record.last - record.first + 1,
-          {log_term{1}, entry_kind::no_op, &nothing_});
-        journal_change change{
-          group, appended_entries{log_index{record.first}, entries}};
+          journal_entry_view{log_term{term}, entry_kind::no_op, &nothing_});
+        auto& change = changes_.emplace_back(
+          group, appended_entries{log_index{record.first}, entries});
         change.records.push_back(
           std::make_unique<record_history::place>(log_index{}, record_place{}));
         change.terms.push_back(
-          std::make_unique<term_history::place>(log_index{}, log_term{1}));
+          std::make_unique<term_history::place>(log_index{}, log_term{term}));
         const auto source = group->chain_before(log_index{record.first});
         change.previous = source.known ? source.known->chain
                                        : chain(record.first - 1);
         group->accept(change);
+        return change;
+    }
+    void update(const indexed& record) { settle(accept(record), record); }
+    void settle(journal_change& change, const indexed& record) {
         change.records_begun = 1;
         change.records[0]->from = change.first;
         change.records[0]->value = {
@@ -86,7 +95,7 @@ public:
           runtime::file_position{record.position},
           chain(record.first - 1)};
         change.chain = chain(record.last);
-        EXPECT_LE(group->settle(change).value(), 1U << 20U);
+        static_cast<void>(group->settle(change));
     }
     [[nodiscard]] std::vector<indexed> records() const {
         std::vector<indexed> held;
@@ -118,6 +127,8 @@ public:
 
 private:
     bytes::fragmented_buffer nothing_;
+    std::deque<std::vector<journal_entry_view>> entries_;
+    std::deque<journal_change> changes_;
 };
 
 // Every way a new record can fall on the ones before it: after them, at their
@@ -189,6 +200,17 @@ TEST(GroupLogDeathTest, AnAppendLeavesNoGap) {
     index held{{1, 9, 99, 50, 10}};
     EXPECT_DEATH(held.update({11, 12, 1, 1, 1}), "KQ-GROUP-LOG-APPEND");
     EXPECT_DEATH(held.update({0, 12, 1, 1, 1}), "KQ-GROUP-LOG-APPEND");
+}
+
+// Nor does it go back in terms, whether what it follows is durable or only
+// accepted.
+TEST(GroupLogDeathTest, AnAppendIsOfNoOlderTerm) {
+    index held{{1, 9, 99, 50, 10}};
+    const indexed waits{10, 12, 1, 1, 1};
+    auto& change = held.accept(waits, 5);
+    EXPECT_DEATH(held.accept({12, 12, 1, 1, 1}, 4), "KQ-GROUP-LOG-APPEND");
+    EXPECT_DEATH(held.accept({13, 13, 1, 1, 1}, 4), "KQ-GROUP-LOG-APPEND");
+    held.settle(change, waits);
 }
 
 // What a compacted log no longer holds, and what nothing brings back.

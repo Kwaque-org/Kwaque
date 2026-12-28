@@ -335,6 +335,8 @@ public:
     // happens before any allocation.
     [[nodiscard]] result<fragment_type> linearize(byte_count max_bytes) const;
     [[nodiscard]] result<byte_count> copy_to(std::span<char> destination) const;
+    // As much of the front as `destination` takes.
+    std::size_t copy_prefix_to(std::span<char> destination) const noexcept;
 
     // Produces an independent native packet; the source and all published
     // shares remain immutable.

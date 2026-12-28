@@ -20,6 +20,7 @@ kwaque_cc_library(
         "//src/codec:integer",
         "//src/codec:wire",
         "//src/model:identity",
+        "//src/model:metadata_group",
         "//src/runtime:time",
     ],
 )
@@ -43,6 +44,7 @@ kwaque_cc_library(
         "//src/codec:integer",
         "//src/codec:wire",
         "//src/model:identity",
+        "//src/model:metadata_group",
         "//src/runtime:time",
     ],
 )
@@ -63,10 +65,10 @@ kwaque_cc_library(
     name = "group_machine",
     srcs = ["group_machine.cc"],
     hdrs = ["group_machine.h"],
+    implementation_deps = ["//src/raft:journal_error"],
     visibility = [
         "//src/broker:__pkg__",
         "//src/metadata/tests:__pkg__",
-        "//src/simulation/tests:__pkg__",
     ],
     deps = [
         ":apply",

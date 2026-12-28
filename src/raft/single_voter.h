@@ -9,6 +9,7 @@
 #include "src/raft/group_log.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_batch.h"
+#include "src/raft/journal_error.h"
 #include "src/raft/journal_format.h"
 #include "src/raft/journal_recovery.h"
 #include "src/raft/journal_types.h"
@@ -98,10 +99,6 @@ enum class proposal_end : std::uint8_t {
 struct unresolved_proposal final {
     runtime::operation_error cause;
     proposal_end end{proposal_end::refused};
-
-    [[nodiscard]] constexpr bool accepted() const noexcept {
-        return end != proposal_end::refused;
-    }
 };
 // What the proposer is told. None for a proposal refused for what it is, or
 // for want of memory, which are answers of their own.
@@ -198,11 +195,8 @@ public:
                       continue;
                   auto data = read.data(place);
                   if (!data)
-                      co_return runtime::failure(
-                        runtime::operation_error{
-                          to_errc(data.error())
-                            .value_or(errc::invariant_violation),
-                          runtime::operation_kind::journal});
+                      co_return refused(to_errc(data.error())
+                                          .value_or(errc::invariant_violation));
                   {
                       seastar::memory::scoped_critical_alloc_section whole;
                       static_cast<void>(machine.apply(
@@ -223,10 +217,10 @@ public:
         const auto groups = log_->groups();
         for (const auto& group : groups)
             if (!sole_member(*group, broker_))
-                return failed(errc::unsupported_format);
+                return refused(errc::unsupported_format);
         for (const auto& group : groups)
             if (group->applied() != group->last_index())
-                return failed(errc::invalid_argument);
+                return refused(errc::invalid_argument);
         for (const auto& group : groups) {
             const auto replica = group->state()->replica;
             group->open_with(
@@ -239,40 +233,6 @@ public:
         applier_ = seastar::with_scheduling_group(
           group_, [this] { return apply_accepted(); });
         return {};
-    }
-
-    // Makes a group of which this replica is the only member, and answers it
-    // once it takes commands. Its machine is not told: it has no state yet.
-    [[nodiscard]] seastar::future<runtime::result<group_log_ptr>>
-    create(group_id id, replica_incarnation_id replica) {
-        assert_current();
-        const auto holder = proposals_.try_hold();
-        if (!holder || closing_ || !started_) co_return failed(errc::closed);
-        const voter_key self{broker_, replica};
-        auto group = log_->group(id);
-        if (!group) co_return runtime::failure(group.error());
-        if ((*group)->state() || (*group)->accepted_index() != log_index{})
-            co_return failed(errc::already_exists);
-        const auto members = group_configuration::make({.voters = {self}});
-        if (!members)
-            co_return failed(
-              to_errc(members.error()).value_or(errc::invalid_argument));
-        const auto entry = encode_configuration_entry(*members);
-        if (!entry) co_return failed(entry.error().code());
-        const journal_entry_view first{
-          term(), entry_kind::configuration, &*entry};
-        journal_batch batch;
-        batch.put_hard_state(
-          *group,
-          {.term = term(), .vote = self, .commit = {}, .replica = replica});
-        batch.append(*group, {&first, 1});
-        auto reported = batch.reported();
-        if (auto taken = co_await log_->write(batch); !taken)
-            co_return runtime::failure(taken.error());
-        if (auto durable = co_await std::move(reported); !durable)
-            co_return runtime::failure(durable.error());
-        (*group)->apply((*group)->last_index());
-        co_return std::move(*group);
     }
 
     // Of every entry accepted in this life.
@@ -305,7 +265,7 @@ public:
     take(group_log_ptr group, log_index above, seastar::abort_source& abort) {
         assert_current();
         const auto holder = proposals_.try_hold();
-        if (!holder || closing_ || !started_) co_return failed(errc::closed);
+        if (!holder || closing_ || !started_) co_return refused(errc::closed);
         KWAQUE_INVARIANT(
           invariant_id{"KQ-SINGLE-VOTER-TAKING"},
           !taking_,
@@ -342,7 +302,7 @@ public:
         changed_.signal();
         co_await std::exchange(applier_, seastar::make_ready_future<>());
         if (taking_)
-            static_cast<void>(taking_->waits.tell(failed(errc::closed)));
+            static_cast<void>(taking_->waits.tell(refused(errc::closed)));
         co_await proposals_.close();
         closed_ = true;
         co_return ended;
@@ -425,13 +385,14 @@ private:
       std::optional<runtime::monotonic_time> deadline) {
         assert_current();
         const auto holder = proposals_.try_hold();
-        if (!holder || closing_ || !started_) co_return refused(errc::closed);
+        if (!holder || closing_ || !started_)
+            co_return unaccepted(errc::closed);
         caller self;
         try {
             self.offered = std::make_unique<slot>(
               *this, self, std::move(one), std::move(other));
         } catch (const std::bad_alloc&) {
-            co_return refused(errc::resource_exhausted);
+            co_return unaccepted(errc::resource_exhausted);
         }
         const auto taken = co_await log_->propose(
           self.offered->batch, lane, abort, deadline);
@@ -442,14 +403,15 @@ private:
         auto told = co_await self.waits.enlist(
           waiting_, abort, &log_->deadlines(), deadline);
         if (told) co_return std::move(*told);
+        // Applied as the wait ended.
+        if (self.told) co_return std::move(*self.told);
         if (self.accepted) self.accepted->from = nullptr;
         co_return std::unexpected(
           unresolved_proposal{told.error(), proposal_end::left});
     }
-    [[nodiscard]] static answer refused(errc code) noexcept {
+    [[nodiscard]] static answer unaccepted(errc code) noexcept {
         return std::unexpected(
-          unresolved_proposal{
-            runtime::operation_error{code, runtime::operation_kind::journal}});
+          unresolved_proposal{raft::refused(code).error()});
     }
 
     seastar::future<> apply_accepted() {
@@ -502,13 +464,8 @@ private:
               machine_->walk(group.id()),
               machine_->state_bytes(group.id())};
         } catch (const std::bad_alloc&) {
-            return failed(errc::resource_exhausted);
+            return refused(errc::resource_exhausted);
         }
-    }
-    [[nodiscard]] static std::unexpected<runtime::operation_error>
-    failed(errc code) noexcept {
-        return runtime::failure(
-          runtime::operation_error{code, runtime::operation_kind::journal});
     }
     void finish(slot& of, answer given) noexcept {
         if (auto* asks = std::exchange(of.from, nullptr)) {

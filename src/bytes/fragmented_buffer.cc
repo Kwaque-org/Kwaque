@@ -647,6 +647,20 @@ fragmented_buffer::copy_to(std::span<char> destination) const {
     return byte_count{static_cast<std::uint64_t>(written)};
 }
 
+std::size_t
+fragmented_buffer::copy_prefix_to(std::span<char> destination) const noexcept {
+    std::size_t written = 0;
+    for (const auto& fragment : fragments_) {
+        const auto count = std::min(
+          fragment.storage.size(), destination.size() - written);
+        std::memcpy(
+          destination.data() + written, fragment.storage.get(), count);
+        written += count;
+        if (written == destination.size()) break;
+    }
+    return written;
+}
+
 result<seastar::net::packet> fragmented_buffer::copy_to_packet() const {
     // The transfer type records its total in an unsigned int: refuse rather
     // than silently truncate.

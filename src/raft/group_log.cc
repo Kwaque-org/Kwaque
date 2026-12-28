@@ -2,8 +2,10 @@
 
 #include "src/base/error.h"
 #include "src/base/invariant.h"
+#include "src/raft/journal_error.h"
 
 #include <algorithm>
+#include <concepts>
 #include <limits>
 #include <ranges>
 #include <type_traits>
@@ -11,11 +13,6 @@
 
 namespace kwaque::raft {
 namespace {
-std::unexpected<runtime::operation_error> refused() noexcept {
-    return runtime::failure(
-      runtime::operation_error{
-        errc::invalid_argument, runtime::operation_kind::journal});
-}
 constexpr log_index every_index{std::numeric_limits<std::uint64_t>::max()};
 
 void add(byte_count& to, byte_count more) noexcept {
@@ -25,11 +22,6 @@ void add(byte_count& to, byte_count more) noexcept {
 // What a snapshot holds was committed, whether or not a hard state says so yet.
 void raise_commit(std::optional<hard_state>& state, log_index to) noexcept {
     if (state && state->commit < to) state->commit = to;
-}
-
-bool is_valid(const hard_state& state) noexcept {
-    return state.term.value() != 0 && !state.replica.is_nil()
-           && (!state.vote || (!state.vote->broker.is_nil() && !state.vote->replica.is_nil()));
 }
 } // namespace
 
@@ -105,7 +97,7 @@ group_log::anchor(const accepted& view, log_index index) const noexcept {
 
 runtime::result<void>
 group_log::take(accepted& view, const hard_state& state) noexcept {
-    if (!is_valid(state) || view.left) return refused();
+    if (!is_valid(state) || view.left) return refused(errc::invalid_argument);
     if (view.state) {
         const auto& before = *view.state;
         const bool votes_again = state.term == before.term && before.vote
@@ -113,7 +105,7 @@ group_log::take(accepted& view, const hard_state& state) noexcept {
         if (
           state.replica != before.replica || state.term < before.term
           || votes_again)
-            return refused();
+            return refused(errc::invalid_argument);
     }
     view.state = state;
     return {};
@@ -144,7 +136,7 @@ group_log::take(accepted& view, const appended_entries& append) const noexcept {
     if (
       entries.empty() || entries.back().term > view.state->term
       || first.value() > every_index.value() - entries.size())
-        return refused();
+        return refused(errc::invalid_argument);
     if (append.carried) {
         // It has to be the log it was read from, whole, and with nothing on its
         // way that replaces some of it or goes on past it.
@@ -152,14 +144,15 @@ group_log::take(accepted& view, const appended_entries& append) const noexcept {
           *append.carried != replacements_ || first != view.first
           || first.value() + entries.size() != next(view.last).value()
           || view.kept != view.last)
-            return refused();
+            return refused(errc::invalid_argument);
         return {};
     }
-    // What a snapshot holds was committed.
-    if (first <= view.snapshot.index) return refused();
+    // What is committed is replaced by nothing, and what a snapshot holds is.
+    if (first <= std::max(view.snapshot.index, view.state->commit))
+        return refused(errc::invalid_argument);
     // Its caller cannot tell what was accepted before it.
     if (first > view.last && entries.front().term < view.last_term)
-        return refused();
+        return refused(errc::invalid_argument);
     view.last = log_index{first.value() + entries.size() - 1};
     view.last_term = entries.back().term;
     if (first <= view.kept) view.kept = previous(first);
@@ -170,22 +163,23 @@ runtime::result<void>
 group_log::take(accepted& view, const marked_snapshot& marked) const noexcept {
     const auto& marker = *marked;
     const log_point at{marker.snapshot.last_term, marker.snapshot.last_index};
-    if (at.index <= view.snapshot.index) return refused();
+    if (at.index <= view.snapshot.index) return refused(errc::invalid_argument);
     if (marker.kind == snapshot_marker_kind::installed) {
-        if (at.term > view.state->term) return refused();
+        if (at.term > view.state->term) return refused(errc::invalid_argument);
         view.first = next(at.index);
         view.last = at.index;
         view.last_term = at.term;
         view.kept = log_index{};
     } else {
         // Of entries applied, which are durable and stay.
-        if (at.index > view.kept) return refused();
+        if (at.index > std::min(view.kept, applied_))
+            return refused(errc::invalid_argument);
         const auto held = configuration_at(at.index);
         const auto link = chain_before(next(at.index)).known;
         if (
           term(at.index) != at.term || !held || **held != marker.configuration
           || (link && link->chain != marker.chain))
-            return refused();
+            return refused(errc::invalid_argument);
     }
     view.snapshot = at;
     view.snapshot_chain = marker.chain;
@@ -198,7 +192,7 @@ runtime::result<void> group_log::take(
     if (
       compaction.index < view.first || compaction.index > view.snapshot.index
       || !anchor(view, compaction.index))
-        return refused();
+        return refused(errc::invalid_argument);
     view.first = next(compaction.index);
     return {};
 }
@@ -214,7 +208,7 @@ runtime::result<void> group_log::advance(
   accepted& view, const journal_change& change) const noexcept {
     // Nothing but a hard state makes a group.
     if (!view.state && !std::holds_alternative<hard_state>(change.what))
-        return refused();
+        return refused(errc::invalid_argument);
     return std::visit(
       [&](const auto& what) noexcept { return take(view, what); }, change.what);
 }
@@ -228,7 +222,7 @@ runtime::result<void> group_log::end_check() const noexcept {
       checked_.state
       && std::max(checked_.state->commit, checked_.snapshot.index)
            > checked_.last)
-        return refused();
+        return refused(errc::invalid_argument);
     return {};
 }
 
@@ -236,8 +230,12 @@ chain_source group_log::chain_before(log_index first) const noexcept {
     const auto before = previous(first);
     // An accepted change says it before the log does, the latest first.
     for (const auto& change : std::views::reverse(pending_)) {
-        if (std::holds_alternative<appended_entries>(change.what)) {
-            if (before >= change.first && !change.carries()) return {};
+        if (const auto* append = std::get_if<appended_entries>(&change.what)) {
+            if (before >= change.first && !change.carries())
+                return {
+                  .accepted = append
+                                ->entries[before.value() - change.first.value()]
+                                .term};
         } else if (
           const auto* marker = std::get_if<marked_snapshot>(&change.what);
           marker && (*marker)->kind == snapshot_marker_kind::installed) {
@@ -281,6 +279,7 @@ void group_log::accept(journal_change& change) noexcept {
                         && term >= *this->term(previous(change.first));
             } else {
                 change.previous.reset();
+                sound = term >= source.accepted;
             }
         }
         KWAQUE_INVARIANT(
@@ -304,7 +303,8 @@ void group_log::accept(journal_change& change) noexcept {
       change.replaces || std::holds_alternative<group_clean>(change.what)
       || (marker && (*marker)->kind == snapshot_marker_kind::installed)) {
         change.replaces = true;
-        ++replacing_;
+        // What is carried is the log's own.
+        if (!change.carries()) ++replacing_;
     }
     accepted_.kept = durable().index;
     const auto advanced = advance(accepted_, change);
@@ -369,7 +369,7 @@ byte_count group_log::settle(journal_change& change) noexcept {
       !pending_.empty() && &pending_.front() == &change,
       "a group's changes were reported out of order");
     pending_.pop_front();
-    if (change.replaces) --replacing_;
+    if (change.replaces && !change.carries()) --replacing_;
     if (change.opens) {
         state_ = std::exchange(opening_, std::nullopt);
         if (snapshot_) raise_commit(state_, snapshot_->snapshot.last_index);
@@ -398,7 +398,7 @@ byte_count group_log::settle(journal_change& change) noexcept {
                     change.configurations.front()->value));
                   configurations_.add(std::move(change.configurations.front()));
                   first_ = next(at);
-                  last_ = at;
+                  last_ = applied_ = at;
                   last_term_ = prior_term_ = marker.snapshot.last_term;
                   last_chain_ = prior_chain_ = marker.chain;
               }
@@ -509,7 +509,7 @@ void group_log::restored(log_index applied) noexcept {
 
 void group_log::abandon(journal_change& change) noexcept {
     pending_.erase(pending_.iterator_to(change));
-    if (change.replaces) --replacing_;
+    if (change.replaces && !change.carries()) --replacing_;
 }
 
 bool group_log::trim(std::size_t most, byte_count& freed) noexcept {

@@ -74,7 +74,8 @@ public:
     }
     // Ready once the batch is durable, or with the failure of the journal's
     // that ended it, when nothing says whether a restart will find it. Taken
-    // once, from an accepted batch; reports come in the order of acceptance.
+    // once; reports come in the order of acceptance, and a batch that is not
+    // accepted has none.
     [[nodiscard]] seastar::future<runtime::result<void>> reported() noexcept {
         return reported_.get_future();
     }
@@ -83,6 +84,7 @@ public:
     void release_units() noexcept { units_.return_all(); }
 
 private:
+    void add(group_log_ptr, journal_change::kinds);
     friend class journal;
     enum class state : std::uint8_t { built, accepted, ended };
 

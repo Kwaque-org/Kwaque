@@ -1,5 +1,7 @@
 #include "src/base/error.h"
 #include "src/base/units.h"
+#include "src/codec/cooperative.h"
+#include "src/codec/limits.h"
 #include "src/raft/group_log.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_batch.h"
@@ -13,6 +15,7 @@
 #include "src/simulation/tests/journal_simulation.h"
 #include "src/simulation/tests/local_store_fixture.h"
 
+#include <seastar/core/abort_source.hh>
 #include <seastar/testing/test_case.hh>
 #include <seastar/testing/thread_test_case.hh>
 
@@ -88,7 +91,7 @@ SEASTAR_TEST_CASE(a_carry_in_flight_changes_nothing) {
           *shard->reads,
           work);
         proposal marks;
-        marks.batch.batch.mark_snapshot(log->group, log->model.taken(3));
+        marks.batch.mark(log->group, log->model.taken(3));
         marks.batch.batch.compact(log->group, log_index{3});
         marks.write(*shard);
         auto behind = appended(*log, 5);

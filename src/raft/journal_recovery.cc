@@ -1,14 +1,17 @@
 #include "src/raft/journal_recovery.h"
 
-#include "src/base/allocation.h"
 #include "src/base/error.h"
 #include "src/base/invariant.h"
 #include "src/bytes/allocation_profile.h"
+#include "src/bytes/fragmented_buffer.h"
 #include "src/bytes/fragmented_buffer_builder.h"
 #include "src/bytes/fragmented_buffer_parser.h"
+#include "src/codec/digest.h"
 #include "src/codec/limits.h"
 #include "src/codec/transaction.h"
-#include "src/raft/record_read.h"
+#include "src/raft/journal_error.h"
+#include "src/raft/record_io.h"
+#include "src/runtime/file_error.h"
 #include "src/runtime/first_failure.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/log_tail_scan.h"
@@ -18,9 +21,11 @@
 #include <seastar/core/coroutine.hh>
 
 #include <algorithm>
+#include <concepts>
+#include <cstddef>
+#include <exception>
 #include <limits>
 #include <map>
-#include <new>
 #include <ranges>
 #include <span>
 #include <utility>
@@ -35,10 +40,6 @@ using storage::scan_slot;
 using storage::scan_slot_kind;
 using storage::detail::log_object;
 
-std::unexpected<runtime::operation_error> refused(errc code) noexcept {
-    return runtime::failure(
-      runtime::operation_error{code, runtime::operation_kind::journal});
-}
 // The groups' histories take more than the journal is given for them.
 std::unexpected<runtime::operation_error> over_budget() noexcept {
     return runtime::failure(
@@ -51,6 +52,19 @@ constexpr bool goes_on(log_index index) noexcept {
 }
 constexpr const codec::immutable_object_digest no_digest{
   codec::content_digest{}};
+
+journal_file_context
+context_of(const journal_reading& how, journal_incarnation_id use) noexcept {
+    return {how.owner, use, how.config.alignment, how.config.ring_size};
+}
+
+// Whether the device gave an answer, that it cannot read what it was asked for:
+// as good as damaged there, and nothing says that the rest is.
+bool unreadable(const runtime::operation_error& why) noexcept {
+    return why.code() == errc::io_failure
+           && runtime::file_detail(why)
+                == runtime::file_failure_detail::device_io;
+}
 
 // A device writes a sector whole or not at all.
 constexpr std::uint64_t sector = 512;
@@ -117,10 +131,12 @@ read_object(
         co_return output;
     }
     const auto code = decoded.error().code();
-    if (
-      code == errc::unsupported_format || code == errc::resource_exhausted
-      || code == errc::aborted || code == errc::invalid_argument)
-        co_return refused(code);
+    if (storage::detail::refuses_bytes(code)) {
+        auto why = refused(code);
+        static_cast<void>(why.error().add_context(
+          runtime::operation_context_key::position, slot.position.value()));
+        co_return why;
+    }
     output.cause = decoded.error();
     co_return output;
 }
@@ -179,26 +195,24 @@ public:
                     nonzero_end_ = position
                                    + static_cast<std::uint64_t>(
                                      std::ranges::rend(here) - last);
-                    mark(position, held);
+                    mark(position);
                 }
                 i += count;
             }
             at += part.size();
         }
     }
-    // A record says of itself that it lies in [at, end), with zeros from
-    // `data_end` on.
-    void claim(
-      std::uint64_t at, std::uint64_t data_end, std::uint64_t end, bool ends) {
+    // A record says of itself that it ends at `end`, with zeros from `data_end`
+    // on.
+    void claim(std::uint64_t data_end, std::uint64_t end, bool ends) {
         // More was being written behind one that does not end its write.
         claimed_end_ = std::max(
           claimed_end_,
           ends ? data_end : (end + sector - 1) / sector * sector + sector);
-        static_cast<void>(at);
         for (auto from = (data_end + sector - 1) / sector * sector;
              ends && from + sector <= end;
              from += sector)
-            mark(from, padding);
+            mark(from);
     }
 
     [[nodiscard]] journal_tail shape() const {
@@ -213,10 +227,10 @@ public:
     }
 
 private:
-    static constexpr std::uint8_t held = 1, padding = 2;
-    void mark(std::uint64_t at, std::uint8_t as) {
+    // Holds something, or is a record's padding.
+    void mark(std::uint64_t at) {
         const auto index = static_cast<std::size_t>((at - begin_) / sector);
-        if (index < sectors_.size()) sectors_[index] |= as;
+        if (index < sectors_.size()) sectors_[index] = 1;
     }
     std::uint64_t begin_, nonzero_end_, claimed_end_;
     std::vector<std::uint8_t> sectors_;
@@ -224,14 +238,8 @@ private:
 } // namespace
 
 seastar::future<> recovered_journal::close() noexcept {
-    for (auto& file : state_.files) {
-        try {
-            static_cast<void>(co_await file.file.close());
-        } catch (...) {
-            // Read alone: nothing is lost with it.
-        }
-    }
-    state_.files.clear();
+    // Read alone: nothing is lost with one that fails.
+    static_cast<void>(co_await close_files(state_.files));
 }
 
 // One read of a journal, and what it makes of it.
@@ -332,23 +340,45 @@ private:
       std::uint64_t position,
       std::uint64_t bytes);
 
+    // Everything but the files outside the run.
+    seastar::future<runtime::result<void>> look();
     seastar::future<runtime::result<void>> look_at_files();
     void judge_without_a_head();
     seastar::future<runtime::result<bool>> find_head();
     seastar::future<runtime::result<bool>> read_head(std::uint32_t file);
     seastar::future<runtime::result<void>> read_footers(std::uint32_t file);
     [[nodiscard]] bool learn(const decoded_journal_record&, bool first_write);
-    void join_run();
+    seastar::future<runtime::result<void>> join_run();
+    seastar::future<runtime::result<std::optional<journal_seal>>>
+    seal_at(std::uint32_t file, journal_incarnation_id use, file_position end);
+    seastar::future<runtime::result<std::optional<file_position>>> sealed_end(
+      std::uint32_t file, journal_incarnation_id use, const journal_use& next);
+    [[nodiscard]] file_position
+    after(const scan_slot&, file_position end) const noexcept;
+    [[nodiscard]] static bool
+    names(const journal_seal& seal, const journal_use& next) noexcept {
+        return seal.successor_sequence == next.sequence
+               && seal.successor_header == next.header;
+    }
+    // Whether a read that failed so is gone on without: what did not read is
+    // missed by whatever needs it, and then the read's failure is what ends it.
+    [[nodiscard]] bool spares(const runtime::operation_error& why) {
+        if (!unreadable(why)) return false;
+        if (!unread_) unread_ = why;
+        return true;
+    }
     seastar::future<runtime::result<std::size_t>> choose_start();
     // Whether every group's needed entries were written after the file began.
     seastar::future<runtime::result<bool>> begins_late_enough(std::uint32_t);
     seastar::future<runtime::result<void>> look_at_seals(std::size_t start);
-    [[nodiscard]] runtime::result<void> restore_groups();
+    seastar::future<runtime::result<void>> restore_groups();
     seastar::future<runtime::result<void>> load_snapshots();
     // One group's, or where it is not what the head names.
     seastar::future<runtime::result<std::optional<snapshot_damage>>>
     load_snapshot(facts&, const group_log&);
     seastar::future<runtime::result<void>> pass_over(std::size_t at);
+    seastar::future<runtime::result<void>> pass_over_records(
+      scan_reader&, const journal_use&, std::optional<std::uint64_t>& stopped);
     seastar::future<runtime::result<void>>
     take(decoded_journal_record&, const journal_use&);
     seastar::future<runtime::result<void>> take_entries(
@@ -364,12 +394,16 @@ private:
       model::file_byte_span,
       const journal_use&);
     void cut_back(replayed&, log_index from);
-    void judge(std::size_t start);
+    seastar::future<runtime::result<void>> judge(std::size_t start);
     void judge_group(const group_id&, const facts&, replayed&);
     seastar::future<runtime::result<void>> sort_the_rest();
     void add(byte_count more) noexcept {
         auto& held = into_.state_.history_held;
         held = byte_count{held.value() + more.value()};
+    }
+    void drop(byte_count less) noexcept {
+        auto& held = into_.state_.history_held;
+        held = byte_count{held.value() - less.value()};
     }
 
     recovered_journal& into_;
@@ -391,8 +425,15 @@ private:
     // on it, and nothing tells the number of the last one that did.
     bool contradicts_{false}, sealed_{false}, served_{false},
       footers_lost_{false};
-    // A file is another journal's, or not of the size its header says.
-    bool foreign_{false}, resized_{false};
+    // A file is another journal's; one is not of the size its header says, or
+    // is there twice.
+    bool foreign_{false}, unusable_{false};
+    // The file being read.
+    std::uint32_t at_{0};
+    // The first read that failed for the place it was of.
+    std::optional<runtime::operation_error> unread_;
+    // Of each file by its sequence, the damaged places.
+    std::map<std::uint64_t, std::uint64_t> damages_;
 };
 
 void journal_reader::note(
@@ -416,14 +457,27 @@ void journal_reader::note(
         }
     }
     ++report().damages;
+    ++damages_[sequence];
     if (kept.size() == journal_damage_kept) return;
     kept.push_back(
       {kind, sequence, number, file_position{position}, byte_count{bytes}});
 }
 
 seastar::future<runtime::result<void>> journal_reader::read() {
+    if (auto looked = co_await look(); !looked) {
+        auto why = looked.error();
+        static_cast<void>(why.add_context(
+          runtime::operation_context_key::stable_id, files()[at_].number));
+        co_return runtime::failure(std::move(why));
+    }
+    if (unread_ && report().verdict != journal_verdict::sound)
+        co_return runtime::failure(*unread_);
+    co_return co_await sort_the_rest();
+}
+
+seastar::future<runtime::result<void>> journal_reader::look() {
     if (auto looked = co_await look_at_files(); !looked) co_return looked;
-    if (resized_) {
+    if (unusable_) {
         report().verdict = journal_verdict::lost;
         co_return runtime::result<void>{};
     }
@@ -431,19 +485,19 @@ seastar::future<runtime::result<void>> journal_reader::read() {
     if (!found) co_return runtime::failure(found.error());
     if (!*found) {
         judge_without_a_head();
-        co_return co_await sort_the_rest();
+        co_return runtime::result<void>{};
     }
-    join_run();
+    if (auto joined = co_await join_run(); !joined) co_return joined;
     const auto start = co_await choose_start();
     if (!start) co_return runtime::failure(start.error());
     if (auto looked = co_await look_at_seals(*start); !looked) co_return looked;
-    if (auto restored = restore_groups(); !restored) co_return restored;
+    if (auto restored = co_await restore_groups(); !restored)
+        co_return restored;
     if (replay_)
         if (auto loaded = co_await load_snapshots(); !loaded) co_return loaded;
     for (auto at = *start; at != into_.state_.run.size(); ++at)
         if (auto passed = co_await pass_over(at); !passed) co_return passed;
-    judge(*start);
-    co_return co_await sort_the_rest();
+    co_return co_await judge(*start);
 }
 
 // A header is one sector, so that no crash leaves another one than was written
@@ -467,9 +521,11 @@ void journal_reader::judge_without_a_head() {
 
 seastar::future<runtime::result<void>> journal_reader::look_at_files() {
     for (std::uint32_t file = 0; file != files().size(); ++file) {
+        at_ = file;
         auto seen = co_await first_record(files()[file], how_, budget_, work_);
-        if (!seen) co_return runtime::failure(seen.error());
-        seen_.push_back(std::move(*seen));
+        if (!seen && !spares(seen.error()))
+            co_return runtime::failure(seen.error());
+        seen_.push_back(seen ? std::move(*seen) : seen_file{});
         const auto& now = seen_.back();
         if (now.as == begins::named || now.as == begins::elsewhere)
             report().begun = true;
@@ -478,7 +534,7 @@ seastar::future<runtime::result<void>> journal_reader::look_at_files() {
         if (
           now.as == begins::named
           && now.header.capacity != files()[file].capacity) {
-            resized_ = true;
+            unusable_ = true;
             note(
               journal_damage_kind::file_size,
               now.header.sequence,
@@ -490,6 +546,20 @@ seastar::future<runtime::result<void>> journal_reader::look_at_files() {
         if (seen_.back().as == begins::elsewhere) {
             foreign_ = true;
             note(journal_damage_kind::foreign_file, 0, file, 0, unit_);
+        }
+        // Each use of a file has an incarnation of its own. Which of two is the
+        // journal's, and which was copied, nothing here says.
+        if (
+          now.as == begins::named
+          && std::ranges::count(seen_, now.incarnation, &seen_file::incarnation)
+               > 1) {
+            unusable_ = true;
+            note(
+              journal_damage_kind::copied_file,
+              now.header.sequence,
+              file,
+              0,
+              unit_);
         }
     }
     co_return runtime::result<void>{};
@@ -604,17 +674,6 @@ struct journal_reader::head_format final {
     certified_end(const record& held) noexcept {
         return held.stamps.certified_end;
     }
-    [[nodiscard]] static log_scan_stop
-    stop_of(const codec::error& cause) noexcept {
-        switch (cause.code()) {
-        case errc::corrupt_data:
-            return log_scan_stop::corrupt;
-        case errc::wrong_context:
-            return log_scan_stop::foreign;
-        default:
-            return log_scan_stop::malformed;
-        }
-    }
     seastar::future<runtime::result<void>>
     passed(scan_reader& reader, const scan_slot& slot, file_position next) {
         const auto at = slot.position.value();
@@ -625,10 +684,7 @@ struct journal_reader::head_format final {
         if (slot.kind == scan_slot_kind::object)
             if (const auto claim = claim_of(*bytes, of.how_.config.alignment))
                 sight->claim(
-                  at,
-                  at + claim->data.value(),
-                  next.value(),
-                  claim->ends_write);
+                  at + claim->data.value(), next.value(), claim->ends_write);
         co_return runtime::result<void>{};
     }
 };
@@ -656,6 +712,7 @@ journal_reader::read_head(std::uint32_t file) {
     facts_.clear();
     before_.clear();
     contradicts_ = sealed_ = served_ = footers_lost_ = false;
+    at_ = file;
     auto& seen = seen_[file];
     head_format format{.of = *this, .use = seen.incarnation};
     const file_position end{records_end(file)};
@@ -904,38 +961,126 @@ bool journal_reader::learn(
       record.value);
 }
 
-// The files before the head that each name the next one's predecessor, back to
-// the oldest that joins.
-void journal_reader::join_run() {
+// The files before the head, back to the oldest that joins. Two things join
+// one: the header of the file after it, which says where it ends, and its own
+// seal, which says what follows. Where the header of either file is damaged the
+// seal alone does: all that they hold may be there.
+seastar::future<runtime::result<void>> journal_reader::join_run() {
     auto& run = into_.state_.run;
-    for (;;) {
-        const auto& first = run.front();
-        const auto& named = seen_[first.file].header.predecessor;
-        if (!named) return;
-        const auto before = std::ranges::find_if(
-          seen_, [&](const seen_file& seen) {
-              return seen.as == begins::named
-                     && seen.header.sequence + 1 == first.sequence
-                     && seen.incarnation == named->file
-                     && seen.digest == named->header;
-          });
-        if (before == seen_.end()) return;
-        const auto file = static_cast<std::uint32_t>(before - seen_.begin());
-        if (named->sealed_end.value() > records_end(file)) return;
-        run.insert(
-          run.begin(),
-          {file,
-           before->header.sequence,
-           before->incarnation,
-           before->digest,
-           named->sealed_end});
+    while (run.front().sequence > 1) {
+        const auto first = run.front();
+        std::optional<journal_use> before;
+        if (const auto named = seen_[first.file].header.predecessor) {
+            const auto end = named->sealed_end;
+            const auto joins = [&](std::uint32_t file) {
+                if (end.value() <= records_end(file))
+                    before = journal_use{
+                      file,
+                      first.sequence - 1,
+                      named->file,
+                      named->header,
+                      end};
+            };
+            for (std::uint32_t file = 0; file != seen_.size(); ++file) {
+                const auto& seen = seen_[file];
+                if (
+                  seen.as == begins::named
+                  && seen.header.sequence + 1 == first.sequence
+                  && seen.incarnation == named->file
+                  && seen.digest == named->header)
+                    joins(file);
+            }
+            for (std::uint32_t file = 0; file != seen_.size() && !before;
+                 ++file) {
+                const auto as = seen_[file].as;
+                if (as != begins::other && as != begins::zeros) continue;
+                const auto seal = co_await seal_at(file, named->file, end);
+                if (!seal) co_return runtime::failure(seal.error());
+                if (*seal && names(**seal, first)) joins(file);
+            }
+        } else {
+            for (std::uint32_t file = 0; file != seen_.size() && !before;
+                 ++file) {
+                const auto& seen = seen_[file];
+                if (
+                  seen.as != begins::named
+                  || seen.header.sequence + 1 != first.sequence)
+                    continue;
+                const auto end = co_await sealed_end(
+                  file, seen.incarnation, first);
+                if (!end) co_return runtime::failure(end.error());
+                if (*end)
+                    before = journal_use{
+                      file,
+                      seen.header.sequence,
+                      seen.incarnation,
+                      seen.digest,
+                      **end};
+            }
+        }
+        if (!before) co_return runtime::result<void>{};
+        seen_[before->file].incarnation = before->incarnation;
+        run.insert(run.begin(), *before);
         report().files.insert(
           report().files.begin(),
-          {files()[file].number,
-           before->header.sequence,
-           named->sealed_end,
-           named->sealed_end});
+          {files()[before->file].number,
+           before->sequence,
+           before->end,
+           before->end});
     }
+    co_return runtime::result<void>{};
+}
+
+// Where the file's seal stands that names `next`, if it has one: found from its
+// beginning on, since the file after it does not say.
+seastar::future<runtime::result<std::optional<file_position>>>
+journal_reader::sealed_end(
+  std::uint32_t file, journal_incarnation_id use, const journal_use& next) {
+    std::optional<file_position> found;
+    const auto read = co_await over_file(
+      files()[file].file,
+      budget_,
+      0,
+      records_end(file),
+      windows_of(piece_),
+      [&](this auto, scan_reader& reader)
+        -> seastar::future<runtime::result<void>> {
+          while (!found) {
+              const auto slot = co_await reader.next(work_);
+              if (!slot) co_return runtime::failure(slot.error());
+              if (slot->kind == scan_slot_kind::end) break;
+              const auto at = slot->position;
+              const bool object = slot->kind == scan_slot_kind::object;
+              if (object) {
+                  const auto read = co_await read_object(
+                    reader, *slot, how_, use, work_);
+                  if (!read) co_return runtime::failure(read.error());
+                  const auto* seal = read->record ? std::get_if<journal_seal>(
+                                                      &read->record->value)
+                                                  : nullptr;
+                  if (seal && names(*seal, next)) found = at;
+              }
+              if (
+                auto moved = reader.skip_to(after(*slot, reader.end())); !moved)
+                  co_return moved;
+          }
+          co_return runtime::result<void>{};
+      });
+    if (!read && !spares(read.error()))
+        co_return runtime::failure(read.error());
+    co_return found;
+}
+
+// Where the next record may begin. One whose envelope's head holds says where
+// it ends, whatever is wrong with it; behind anything else the next write
+// begins at a boundary.
+file_position
+journal_reader::after(const scan_slot& slot, file_position end) const noexcept {
+    const auto at = slot.position.value();
+    return file_position{
+      slot.kind == scan_slot_kind::object
+        ? at + slot.prefix->encoded_bytes().value()
+        : std::min(end.value(), (at / unit_ + 1) * unit_)};
 }
 
 seastar::future<runtime::result<std::size_t>> journal_reader::choose_start() {
@@ -988,9 +1133,43 @@ journal_reader::begins_late_enough(std::uint32_t file) {
           }
           co_return runtime::result<void>{};
       });
-    if (!read) co_return runtime::failure(read.error());
-    const bool enough = late && whole;
+    if (!read && !spares(read.error()))
+        co_return runtime::failure(read.error());
+    const bool enough = read && late && whole;
     co_return enough;
+}
+
+// The seal that this use of the file was left with at `end`, if one reads.
+seastar::future<runtime::result<std::optional<journal_seal>>>
+journal_reader::seal_at(
+  std::uint32_t file, journal_incarnation_id use, file_position end) {
+    std::optional<journal_seal> found;
+    if (end.value() + unit_ > records_end(file)) co_return found;
+    const auto read = co_await over_file(
+      files()[file].file,
+      budget_,
+      end.value(),
+      end.value() + unit_,
+      {.window_bytes = byte_count{unit_}, .read_ahead = 0},
+      [&](this auto, scan_reader& reader)
+        -> seastar::future<runtime::result<void>> {
+          const auto slot = co_await reader.next(work_);
+          if (!slot) co_return runtime::failure(slot.error());
+          if (slot->kind != scan_slot_kind::object)
+              co_return runtime::result<void>{};
+          const auto object = co_await read_object(
+            reader, *slot, how_, use, work_);
+          if (!object) co_return runtime::failure(object.error());
+          if (object->record)
+              if (
+                const auto* seal = std::get_if<journal_seal>(
+                  &object->record->value))
+                  found = *seal;
+          co_return runtime::result<void>{};
+      });
+    if (!read && !spares(read.error()))
+        co_return runtime::failure(read.error());
+    co_return found;
 }
 
 // Every file but the head was left with a seal that names the next one. One
@@ -1005,46 +1184,30 @@ journal_reader::look_at_seals(std::size_t start) {
     for (auto at = std::min(start, last); at <= last; ++at) {
         const auto& file = run[at];
         const auto& follows = run[at + 1];
-        const auto end = file.end.value();
-        bool sealed = false;
-        if (end + unit_ <= records_end(file.file)) {
-            const auto read = co_await over_file(
-              files()[file.file].file,
-              budget_,
-              end,
-              end + unit_,
-              {.window_bytes = byte_count{unit_}, .read_ahead = 0},
-              [&](this auto, scan_reader& reader)
-                -> seastar::future<runtime::result<void>> {
-                  const auto slot = co_await reader.next(work_);
-                  if (!slot) co_return runtime::failure(slot.error());
-                  if (slot->kind != scan_slot_kind::object)
-                      co_return runtime::result<void>{};
-                  const auto object = co_await read_object(
-                    reader, *slot, how_, file.incarnation, work_);
-                  if (!object) co_return runtime::failure(object.error());
-                  const auto* seal = object->record ? std::get_if<journal_seal>(
-                                                        &object->record->value)
-                                                    : nullptr;
-                  sealed = seal && seal->successor_sequence == follows.sequence
-                           && seal->successor_header == follows.header;
-                  co_return runtime::result<void>{};
-              });
-            if (!read) co_return read;
-        }
+        const auto seal = co_await seal_at(
+          file.file, file.incarnation, file.end);
+        if (!seal) co_return runtime::failure(seal.error());
+        const bool sealed = *seal && names(**seal, follows);
         if (at == last) into_.seal_missing_ = !sealed;
         const bool durable = at != last || served_
                              || report().files.back().proven_end.value()
                                   > seen_[follows.file].first_end;
         if (!sealed && durable)
             note(
-              journal_damage_kind::seal, file.sequence, file.file, end, unit_);
+              journal_damage_kind::seal,
+              file.sequence,
+              file.file,
+              file.end.value(),
+              unit_);
     }
     co_return runtime::result<void>{};
 }
 
-runtime::result<void> journal_reader::restore_groups() {
+seastar::future<runtime::result<void>> journal_reader::restore_groups() {
     for (auto& [id, of] : facts_) {
+        if (
+          auto ready = co_await storage::detail::path_checkpoint(work_); !ready)
+            co_return ready;
         configuration_history::place_ptr configuration;
         if (of.snapshot) {
             configuration = std::make_unique<configuration_history::place>(
@@ -1065,64 +1228,92 @@ runtime::result<void> journal_reader::restore_groups() {
     }
     views_.reserve(journal_record_entries_max);
     if (into_.state_.history_held > how_.config.history_bytes)
-        return over_budget();
-    return {};
+        co_return over_budget();
+    co_return runtime::result<void>{};
 }
 
 seastar::future<runtime::result<void>>
 journal_reader::pass_over(std::size_t at) {
     const auto& use = into_.state_.run[at];
     const auto end = use.end.value();
+    at_ = use.file;
     report().bytes += end;
-    co_return co_await over_file(
-      files()[use.file].file,
-      budget_,
-      0,
-      end,
-      windows_of(piece_),
-      [&](this auto, scan_reader& reader)
-        -> seastar::future<runtime::result<void>> {
-          for (;;) {
-              const auto slot = co_await reader.next(work_);
-              if (!slot) co_return runtime::failure(slot.error());
-              if (slot->kind == scan_slot_kind::end)
-                  co_return runtime::result<void>{};
-              const auto position = slot->position.value();
-              const bool object = slot->kind == scan_slot_kind::object;
-              const auto after
-                = object ? position + slot->prefix->encoded_bytes().value()
-                         : std::min(end, (position / unit_ + 1) * unit_);
-              bool taken = false;
-              if (object) {
-                  auto read = co_await read_object(
-                    reader, *slot, how_, use.incarnation, work_);
-                  if (!read) co_return runtime::failure(read.error());
-                  if (
-                    read->record
-                    && (begins_file(read->record->value)
-                        || is_content(read->record->value))) {
-                      if (auto done = co_await take(*read->record, use); !done)
-                          co_return done;
-                      taken = true;
-                      ++report().records;
-                  }
-              }
-              // A record whose envelope's head holds says where the next one
-              // is, whatever is wrong with it. Behind anything else the next
-              // write begins at a boundary.
-              if (!taken) {
-                  note(
-                    position == 0 ? journal_damage_kind::file_begin
-                                  : journal_damage_kind::record,
-                    use.sequence,
-                    use.file,
-                    position,
-                    after - position);
-              }
-              if (auto moved = reader.skip_to(file_position{after}); !moved)
-                  co_return moved;
-          }
-      });
+    // A read that fails is of several blocks: from there on it is made of one
+    // at a time, and goes on behind the one that does not read.
+    bool by_blocks = false;
+    for (std::uint64_t from = 0; from != end;) {
+        std::optional<std::uint64_t> stopped;
+        const auto read = co_await over_file(
+          files()[use.file].file,
+          budget_,
+          from,
+          end,
+          by_blocks
+            ? storage::
+                scan_reader_limits{.window_bytes = byte_count{unit_}, .read_ahead = 0}
+            : windows_of(piece_),
+          [&](this auto, scan_reader& reader) {
+              return pass_over_records(reader, use, stopped);
+          });
+        if (!read) co_return read;
+        if (!stopped) break;
+        from = *stopped;
+        if (!std::exchange(by_blocks, true)) continue;
+        const auto next = std::min(end, (from / unit_ + 1) * unit_);
+        note(
+          from == 0 ? journal_damage_kind::file_begin
+                    : journal_damage_kind::record,
+          use.sequence,
+          use.file,
+          from,
+          next - from);
+        from = next;
+    }
+    co_return runtime::result<void>{};
+}
+
+// Up to the reader's end, or to where `stopped` says that it cannot read.
+seastar::future<runtime::result<void>> journal_reader::pass_over_records(
+  scan_reader& reader,
+  const journal_use& use,
+  std::optional<std::uint64_t>& stopped) {
+    for (;;) {
+        const auto began = reader.position().value();
+        const auto slot = co_await reader.next(work_);
+        if (!slot) {
+            if (!spares(slot.error())) co_return runtime::failure(slot.error());
+            stopped = began;
+            co_return runtime::result<void>{};
+        }
+        if (slot->kind == scan_slot_kind::end)
+            co_return runtime::result<void>{};
+        const auto position = slot->position.value();
+        const auto next = after(*slot, reader.end());
+        bool taken = false;
+        if (slot->kind == scan_slot_kind::object) {
+            auto read = co_await read_object(
+              reader, *slot, how_, use.incarnation, work_);
+            if (!read) co_return runtime::failure(read.error());
+            if (
+              read->record
+              && (begins_file(read->record->value) || is_content(read->record->value))) {
+                if (auto done = co_await take(*read->record, use); !done)
+                    co_return done;
+                taken = true;
+                ++report().records;
+            }
+        }
+        if (!taken) {
+            note(
+              position == 0 ? journal_damage_kind::file_begin
+                            : journal_damage_kind::record,
+              use.sequence,
+              use.file,
+              position,
+              next.value() - position);
+        }
+        if (auto moved = reader.skip_to(next); !moved) co_return moved;
+    }
 }
 
 void journal_reader::cut_back(replayed& group, log_index from) {
@@ -1132,8 +1323,7 @@ void journal_reader::cut_back(replayed& group, log_index from) {
     // head says stands before it.
     const auto& of = facts_.at(log.id());
     const auto dropped = log.cut_back(from, of.prior_term, of.prior_chain);
-    auto& held = into_.state_.history_held;
-    held = byte_count{held.value() - dropped.value()};
+    drop(dropped);
 }
 
 seastar::future<runtime::result<void>>
@@ -1238,40 +1428,19 @@ journal_reader::load_snapshot(facts& of, const group_log& log) {
 seastar::future<runtime::result<entry_chain>>
 journal_reader::chain_before(const group_log& log, log_index index) {
     const auto* held = log.records().at_or_before(index);
-    const auto from = held->from;
-    const auto place = held->value;
-    if (from == index) co_return place.before;
+    const auto& place = held->value;
+    if (held->from == index) co_return place.before;
     const auto& run = into_.state_.run;
     const auto& use = run[place_in_run(place, run.front().sequence)];
-    const auto size = record_read_size::of(
-      budget_,
-      place.position.value(),
-      place.bytes,
-      piece_,
-      how_.config.alignment);
-    if (!size) co_return runtime::failure(size.error());
-    const auto memory = budget_.try_reserve(size->bytes());
-    if (!memory) co_return runtime::failure(memory.error());
-    const auto read = co_await read_entries_record(
+    co_return co_await read_chain_before(
       files()[use.file].file,
-      {how_.owner,
-       use.incarnation,
-       how_.config.alignment,
-       how_.config.ring_size},
+      context_of(how_, use.incarnation),
       log.id(),
-      place,
-      *size,
+      *held,
+      index,
+      budget_,
       piece_,
       work_);
-    if (!read) co_return runtime::failure(read.error());
-    const auto chain = co_await fold_journal_entries(
-      *read,
-      static_cast<std::size_t>(from.value() - read->first_index().value()),
-      static_cast<std::size_t>(index.value() - from.value()),
-      place.before,
-      work_);
-    if (!chain) co_return refused(chain.error().code());
-    co_return *chain;
 }
 
 runtime::result<journal_change> journal_reader::change_of(
@@ -1295,13 +1464,12 @@ runtime::result<journal_change> journal_reader::change_of(
     change.records.push_back(
       std::make_unique<record_history::place>(
         from,
-        record_place{
-          .file = sequence_end(use.sequence),
-          .padding = static_cast<std::uint16_t>(
-            extent.size().value() - unpadded),
-          .bytes = static_cast<std::uint32_t>(extent.size().value()),
-          .position = extent.begin(),
-          .before = before}));
+        place_of(
+          use.sequence,
+          extent.begin(),
+          extent.size().value(),
+          unpadded,
+          before)));
     add(record_place_charge);
     log_term term;
     for (std::size_t i = 0; i != held.size(); ++i) {
@@ -1410,8 +1578,7 @@ seastar::future<runtime::result<void>> journal_reader::take_entries(
         if (from <= log.last_index()) {
             const auto told = *log.term(previous(from));
             const auto dropped = log.cut_back(from, told, before);
-            auto& held = into_.state_.history_held;
-            held = byte_count{held.value() - dropped.value()};
+            drop(dropped);
         }
         group.other_past = true;
         co_return co_await goes_behind();
@@ -1430,9 +1597,9 @@ seastar::future<runtime::result<void>> journal_reader::take_entries(
     auto change = change_of(group, entries, from, before, extent, use);
     if (!change) co_return runtime::failure(change.error());
     const auto dropped = log.replay(*change);
-    auto& held = into_.state_.history_held;
-    held = byte_count{held.value() - dropped.value()};
-    if (held > how_.config.history_bytes) co_return over_budget();
+    drop(dropped);
+    if (into_.state_.history_held > how_.config.history_bytes)
+        co_return over_budget();
     if (replay_ && last > group.applied && !group.differs && !group.unloaded) {
         const auto onward = std::max(from, next(group.applied));
         if (
@@ -1491,11 +1658,15 @@ void journal_reader::judge_group(
     into_.state_.groups.emplace(id, group.log);
 }
 
-void journal_reader::judge(std::size_t start) {
+seastar::future<runtime::result<void>>
+journal_reader::judge(std::size_t start) {
     auto& kept = report();
     auto& run = into_.state_.run;
     bool lost = contradicts_ || foreign_ || footers_lost_;
     for (auto& [id, of] : facts_) {
+        if (
+          auto ready = co_await storage::detail::path_checkpoint(work_); !ready)
+            co_return ready;
         judge_group(id, of, groups_.at(id));
         lost = lost || kept.groups.back().lost;
     }
@@ -1560,20 +1731,26 @@ void journal_reader::judge(std::size_t start) {
             return one.sequence < needed;
         };
         const auto [from, to] = std::ranges::remove_if(kept.damage, unneeded);
-        kept.damages -= static_cast<std::uint64_t>(to - from);
         kept.damage.erase(from, to);
+        // More of them than the list has room for.
+        for (const auto& [sequence, count] : damages_)
+            if (sequence < needed) kept.damages -= count;
     }
     kept.verdict = kept.outside_ring ? journal_verdict::other_ring
                    : lost            ? journal_verdict::lost
                                      : journal_verdict::sound;
+    co_return runtime::result<void>{};
 }
 
 // Whether each other file reads as zeros where a first write may go: then the
 // rest of it does too, since it was zeroed before that.
 seastar::future<runtime::result<void>> journal_reader::sort_the_rest() {
     auto& state = into_.state_;
-    const auto span = journal_first_write_max(
-      how_.config.alignment, how_.config.groups);
+    // Of a first write that is not whole, up to the first of its parts: the
+    // next is begun once that one is durable, and the file's header with it.
+    const auto span = std::min(
+      journal_first_write_max(how_.config.alignment, how_.config.groups),
+      journal_payload_bytes_max.value());
     for (std::uint32_t file = 0; file != files().size(); ++file) {
         if (std::ranges::contains(state.run, file, &journal_use::file))
             continue;
@@ -1602,7 +1779,9 @@ seastar::future<runtime::result<void>> journal_reader::sort_the_rest() {
                   }
                   co_return runtime::result<void>{};
               });
-            if (!read) co_return read;
+            // One that does not read is written over before it is used.
+            if (!read && !unreadable(read.error())) co_return read;
+            zeros = zeros && read;
         }
         (zeros ? state.free : state.dirty).push_back(file);
     }
@@ -1654,17 +1833,18 @@ runtime::result<storage::workload_charge> journal_reading_charge(
     const auto piece = storage::largest_chargeable(
       budget, config.alignment.bytes());
     if (!piece) return runtime::failure(piece.error());
-    // One record read again for its chain, wherever it begins.
+    // One record read again for its chain, wherever it begins. It may have been
+    // written in larger cohorts than there are now.
     const auto again = record_read_size::of(
       budget,
       piece->value() - 1,
-      config.cohort_bytes.value(),
+      journal_payload_bytes_max.value(),
       *piece,
       config.alignment);
     if (!again) return runtime::failure(again.error());
     const auto reader = scan_reader::charge(budget, windows_of(*piece));
     const auto object = scan_reader::object_charge(
-      budget, windows_of(*piece), config.cohort_bytes);
+      budget, windows_of(*piece), journal_payload_bytes_max);
     const auto reread = storage::reservation_units(budget, again->bytes());
     const auto bytes = journal_reader::held_bytes(budget, config);
     if (!bytes) return runtime::failure(bytes.error());
@@ -1691,8 +1871,7 @@ read_journal(
         failed.observe(std::current_exception());
     }
     if (!found) {
-        for (auto& file : files)
-            static_cast<void>(co_await file.file.close());
+        static_cast<void>(co_await close_files(files));
         const auto why = storage::detail::settled(failed);
         co_return runtime::failure(why.error());
     }
@@ -1720,35 +1899,6 @@ read_journal(
     const auto why = storage::detail::settled(failed);
     co_return runtime::failure(why.error());
 }
-
-namespace {
-// A record that is a write of its own, durable when it ends.
-seastar::future<runtime::result<void>> write_record(
-  journal_file& file,
-  const journal_reading& how,
-  journal_incarnation_id use,
-  const journal_fixed_record& record,
-  file_position position,
-  file_position certified_end,
-  const storage::device_latch_ptr& latch) {
-    bytes::fragmented_buffer_builder out;
-    const auto put = append_journal_record(
-      out,
-      record,
-      {how.owner, use, how.config.alignment, how.config.ring_size},
-      position,
-      {.ends_write = true, .certified_end = certified_end},
-      codec::limits::defaults());
-    if (!put) co_return refused(put.error().code());
-    auto data = out.finish().value();
-    const auto size = data.size();
-    const auto written = storage::latched(
-      latch, co_await file.file.write(position, std::move(data)));
-    if (!written) co_return runtime::failure(written.error());
-    if (*written != size) co_return refused(errc::io_failure);
-    co_return storage::latch_proof(latch);
-}
-} // namespace
 
 seastar::future<runtime::result<void>> repair_journal(
   recovered_journal& found,
@@ -1787,10 +1937,9 @@ seastar::future<runtime::result<void>> repair_journal(
     if (previous) {
         const auto& left = state.run[state.run.size() - 2];
         if (found.seal_missing()) {
-            const auto sealed = co_await write_record(
-              state.files[left.file],
-              how,
-              left.incarnation,
+            const auto sealed = co_await write_record_alone(
+              state.files[left.file].file,
+              context_of(how, left.incarnation),
               journal_seal{last.sequence, last.header},
               left.end,
               left.end,
@@ -1804,10 +1953,9 @@ seastar::future<runtime::result<void>> repair_journal(
     const auto footers = journal_records_end(
       file.capacity, how.config.alignment.bytes());
     for (const auto place : found.footers_by_age()) {
-        const auto written = co_await write_record(
-          file,
-          how,
-          last.incarnation,
+        const auto written = co_await write_record_alone(
+          file.file,
+          context_of(how, last.incarnation),
           journal_footer{state.start_number},
           file_position{footers + place * how.config.alignment.bytes().value()},
           last.end,
@@ -1822,10 +1970,9 @@ seastar::future<runtime::result<void>> begin_journal(
   const journal_reading& how,
   journal_incarnation_id use,
   storage::device_latch_ptr latch) {
-    co_return co_await write_record(
-      file,
-      how,
-      use,
+    co_return co_await write_record_alone(
+      file.file,
+      context_of(how, use),
       journal_file_header{
         .sequence = 1,
         .capacity = file.capacity,

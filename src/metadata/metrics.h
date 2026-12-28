@@ -13,8 +13,8 @@ namespace kwaque::metadata {
 
 // Of a shard's journal and its groups' snapshots since its start.
 struct journal_metric_values final {
-    // The commit writes: what frees the files and says how far they are durable
-    // is not among them.
+    // The commit writes, with the carries and the markers that give files back;
+    // the zeroing of files, footers and what begins a file are not among them.
     std::uint64_t writes{0}, records{0}, bytes{0}, write_microseconds{0};
     std::uint64_t files{0}, damaged_spans{0};
     std::uint64_t snapshots{0}, snapshot_bytes{0};

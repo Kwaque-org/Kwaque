@@ -1,9 +1,12 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer.h"
 #include "src/bytes/fragmented_buffer_parser.h"
 #include "src/codec/cooperative.h"
+#include "src/codec/digest.h"
+#include "src/codec/error.h"
 #include "src/codec/integer.h"
 #include "src/codec/transaction.h"
 #include "src/raft/journal_types.h"

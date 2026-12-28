@@ -128,7 +128,8 @@ public:
       const journal_config& config = short_files(),
       std::uint32_t groups = 2)
       : with(on)
-      , shard(on.journal(config, all_files())) {
+      , shard(
+          on.journal(config, {.free_files = 3, .terms_are_numbers = true})) {
         create(*shard, groups);
         // What each begins with is applied by a start.
         must(shard->close());
@@ -414,7 +415,8 @@ SEASTAR_THREAD_TEST_CASE(accept_or_nothing) {
                     try {
                         const auto told = on.shard->done(std::move(*asked));
                         BOOST_REQUIRE(!told);
-                        BOOST_CHECK(!told.error().accepted());
+                        BOOST_CHECK(
+                          !(told.error().end != proposal_end::refused));
                         BOOST_CHECK(
                           told.error().cause.code()
                           == errc::resource_exhausted);
@@ -523,10 +525,13 @@ SEASTAR_THREAD_TEST_CASE(failed_write_answers_no_result) {
                       }
                       BOOST_CHECK(
                         outcome(told)
-                        == (told.error().accepted() ? proposer_outcome::closed_after_acceptance : proposer_outcome::closed_before_acceptance));
+                        == ((told.error().end != proposal_end::refused) ? proposer_outcome::closed_after_acceptance : proposer_outcome::closed_before_acceptance));
                       if (i >= accepted + (nth == 2 ? 1 : 0))
-                          BOOST_CHECK(!told.error().accepted());
-                      if (i < accepted) BOOST_CHECK(told.error().accepted());
+                          BOOST_CHECK(
+                            !(told.error().end != proposal_end::refused));
+                      if (i < accepted)
+                          BOOST_CHECK(
+                            (told.error().end != proposal_end::refused));
                   }
                   BOOST_CHECK_EQUAL(answered, nth == 2 ? 2U : 1U);
                   BOOST_CHECK_EQUAL(on.state.applied.size(), answered);
@@ -568,11 +573,12 @@ void lose_the_next_write(const simulated& with) {
 // Two commands proposed together are found together, whatever the crash, and
 // are applied with nothing between them.
 SEASTAR_THREAD_TEST_CASE(pair_all_or_none) {
-    std::uint64_t lost = 0;
+    std::uint64_t lost = 0, cuts = 0;
     // Sizes that leave the forming write, or the file, a record short of room.
     for (const std::size_t size : {40UL, 31'000UL, 60'000UL})
         for (const auto percent : kept_percents)
-            for (std::uint64_t cut = 0; cut != 8; ++cut)
+            // At every change that they make to the device, and once uncut.
+            for (std::uint64_t cut = 0, went = 1; went != 0; ++cut)
                 simulate(
                   [&](const simulated& with) {
                       stage on{with, short_files(), 3};
@@ -598,6 +604,8 @@ SEASTAR_THREAD_TEST_CASE(pair_all_or_none) {
                               BOOST_CHECK_EQUAL(all[i + 1].group, 1U);
                               BOOST_CHECK_EQUAL(all[i + 1].name, all[i].name);
                           }
+                      went = with.drive.supply->down ? 1 : 0;
+                      cuts += went;
                       on.crashed();
                       const auto found = names(on.state, 0);
                       BOOST_CHECK(found == names(on.state, 1));
@@ -611,6 +619,8 @@ SEASTAR_THREAD_TEST_CASE(pair_all_or_none) {
                   },
                   keeping(percent))
                   .get();
+    BOOST_TEST_MESSAGE(cuts << " cuts, " << lost << " lost a pair");
+    BOOST_CHECK_GT(cuts, 30U);
     BOOST_CHECK_GT(lost, 10U);
 }
 
@@ -742,7 +752,7 @@ SEASTAR_THREAD_TEST_CASE(every_caller_is_told_of_a_failure) {
                 else
                     BOOST_CHECK(
                       outcome(told)
-                      == (told.error().accepted() ? proposer_outcome::closed_after_acceptance : proposer_outcome::closed_before_acceptance));
+                      == ((told.error().end != proposal_end::refused) ? proposer_outcome::closed_after_acceptance : proposer_outcome::closed_before_acceptance));
             }
             BOOST_CHECK_EQUAL(on.state.applied.size(), answered);
             failed += answered != asked.size() ? 1 : 0;
@@ -773,7 +783,7 @@ SEASTAR_THREAD_TEST_CASE(a_compacted_log_is_applied_from_its_first_entry) {
         const auto marker = on.shard->laid(
           model.taken(6), std::string(64, 's'));
         staged_batch taken;
-        taken.batch.mark_snapshot(group, marker);
+        taken.mark(group, marker);
         taken.batch.compact(group, marker.snapshot.last_index);
         must(on.shard->write(taken));
         on.restart();

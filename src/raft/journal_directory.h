@@ -21,6 +21,7 @@
 #include <seastar/core/future.hh>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -86,7 +87,7 @@ public:
             failed.observe(std::current_exception());
         }
         if (!failed.failed()) co_return std::move(opened);
-        static_cast<void>(co_await close_all(opened));
+        static_cast<void>(co_await close_files(opened));
         release();
         const auto why = storage::detail::settled(failed);
         co_return runtime::failure(why.error());
@@ -97,6 +98,11 @@ public:
     }
     [[nodiscard]] std::uint32_t least_files() const noexcept {
         return least_files_;
+    }
+
+    // What its files are read and made as.
+    [[nodiscard]] const journal_reading& reading() const noexcept {
+        return how_;
     }
 
     // Opens any of its files to be read, for as long as this is there.
@@ -170,7 +176,7 @@ public:
         } catch (...) {
             failed.observe(std::current_exception());
         }
-        static_cast<void>(co_await close_all(ordinary));
+        static_cast<void>(co_await close_files(ordinary));
         co_return storage::detail::settled(failed);
     }
 
@@ -220,15 +226,6 @@ public:
         if (!summed) co_return runtime::failure(summed.error());
         co_return held;
     }
-    // Closes each of them, whatever another's close answers; the first failure.
-    static seastar::future<runtime::result<void>>
-    close_all(std::vector<journal_file>& files) noexcept {
-        runtime::first_failure failed;
-        for (auto& file : files)
-            failed.observe(co_await close(file.file));
-        files.clear();
-        co_return storage::detail::settled(failed);
-    }
 
     // Unlinks every file here: for a set that open() opened, so that no name
     // here is another's, and that a read found never begun, whose files are
@@ -262,15 +259,12 @@ public:
     void release() noexcept { handles_.reset(); }
 
 private:
-    // Of the head and of the file before it, while a start repairs them.
-    static constexpr std::uint32_t repair_handles = 2;
-
     runtime::result<void> hold_handles(storage::workload_budget& budget) {
-        auto held = budget.try_reserve(byte_count{4_KiB});
+        auto held = budget.try_reserve(journal_handles_bytes);
         if (!held) return runtime::failure(held.error());
         if (
           auto handles = held->try_acquire_handles(
-            how_.config.files + repair_handles);
+            journal_start_handles(how_.config));
           !handles)
             return runtime::failure(handles.error());
         handles_ = std::move(*held);
@@ -284,6 +278,7 @@ private:
         // Nothing is allocated while an open file has no owner.
         state.files.reserve(how_.config.files);
         state.free.reserve(how_.config.files);
+        // Of those there are, resized to no other size.
         std::uint32_t refused = 0;
         for (const auto number : leftover_) {
             if (
@@ -297,25 +292,18 @@ private:
                 co_return runtime::failure(gone.error());
         }
         surplus_.clear();
-        const auto make = [&](std::uint32_t number, bool over)
-          -> seastar::future<runtime::result<bool>> {
-            auto made = co_await make_file(
-              number, over, zeros, write_allocation, work);
-            if (made) co_return true;
-            if (!comes_back(made.error()))
-                co_return runtime::failure(made.error());
-            ++refused;
-            refusal_ = made.error();
-            co_return false;
-        };
         auto others = state.free;
         others.insert(others.end(), state.dirty.begin(), state.dirty.end());
         for (const auto file : others) {
             auto& old = state.files[file];
             if (old.capacity == how_.config.file_bytes) continue;
-            const auto made = co_await make(old.number, true);
+            const auto made = co_await try_to_make(
+              old.number, true, zeros, write_allocation, work);
             if (!made) co_return runtime::failure(made.error());
-            if (!*made) continue;
+            if (!*made) {
+                ++refused;
+                continue;
+            }
             // The repair's handles are free by now.
             auto opened = co_await open_file(old.number, true);
             if (!opened) co_return runtime::failure(opened.error());
@@ -332,7 +320,8 @@ private:
             if (
               std::ranges::contains(state.files, number, &journal_file::number))
                 continue;
-            const auto made = co_await make(number, false);
+            const auto made = co_await try_to_make(
+              number, false, zeros, write_allocation, work);
             if (!made) co_return runtime::failure(made.error());
             if (!*made) break;
             auto opened = co_await open_file(number, true);
@@ -345,7 +334,23 @@ private:
         // what is written under them would be gone with them.
         if (auto durable = co_await sync(); !durable)
             co_return runtime::failure(durable.error());
-        co_return refused;
+        co_return refused + how_.config.files
+          - static_cast<std::uint32_t>(state.files.size());
+    }
+
+    // False where there is no room for it now.
+    seastar::future<runtime::result<bool>> try_to_make(
+      std::uint32_t number,
+      bool over,
+      storage::zero_chunk& zeros,
+      byte_count write_allocation,
+      codec::cooperative_work& work) {
+        const auto made = co_await make_file(
+          number, over, zeros, write_allocation, work);
+        if (made) co_return true;
+        if (!comes_back(made.error())) co_return runtime::failure(made.error());
+        refusal_ = made.error();
+        co_return false;
     }
 
     static bool comes_back(const runtime::operation_error& why) noexcept {

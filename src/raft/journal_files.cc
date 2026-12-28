@@ -1,11 +1,15 @@
 #include "src/raft/journal_files.h"
 
 #include "src/base/invariant.h"
+#include "src/runtime/first_failure.h"
 #include "src/storage/local_paths.h"
+
+#include <seastar/core/coroutine.hh>
 
 #include <array>
 #include <charconv>
 #include <cstddef>
+#include <exception>
 #include <format>
 #include <string>
 #include <utility>
@@ -136,6 +140,26 @@ std::uint64_t journal_first_write_max(
     const auto bytes = journal_file_header_bytes.value()
                        + groups * journal_summary_bytes_max.value();
     return (bytes + unit - 1) / unit * unit;
+}
+
+runtime::result<storage::workload_charge> journal_handles_charge(
+  const storage::workload_budget& budget, const journal_config& config) {
+    return storage::reservation_units(
+      budget, journal_handles_bytes, journal_start_handles(config));
+}
+
+seastar::future<runtime::result<void>>
+close_files(std::vector<journal_file>& files) noexcept {
+    runtime::first_failure failed;
+    for (auto& file : files) {
+        try {
+            failed.observe(co_await file.file.close());
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+    }
+    files.clear();
+    co_return storage::detail::settled(failed);
 }
 
 } // namespace kwaque::raft

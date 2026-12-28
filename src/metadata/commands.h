@@ -5,6 +5,7 @@
 #include "src/codec/error.h"
 #include "src/metadata/objects.h"
 #include "src/model/identity.h"
+#include "src/model/metadata_group.h"
 #include "src/runtime/time.h"
 
 #include <cstdint>
@@ -15,15 +16,6 @@ namespace kwaque::metadata {
 enum class command_kind : std::uint16_t {
     vnode_bootstrap = 1,
     catalog_bootstrap = 2
-};
-// What a command's one sharding key is of.
-enum class key_kind : std::uint16_t {
-    name = 1,
-    topic,
-    range,
-    producer,
-    catalog,
-    group
 };
 
 // Makes the group, before every other command of it.
@@ -48,6 +40,16 @@ struct command final {
     std::variant<vnode_bootstrap, catalog_bootstrap> body;
     bool operator==(const command&) const = default;
 };
+
+// The group that a command of the kind is of.
+[[nodiscard]] constexpr model::group_id
+group_of(const vnode_bootstrap& of) noexcept {
+    return {model::group_kind::vnode, of.vnode};
+}
+[[nodiscard]] constexpr model::group_id
+group_of(const catalog_bootstrap& of) noexcept {
+    return {model::group_kind::shard_catalog, of.shard};
+}
 
 inline constexpr byte_count command_header_bytes{32};
 [[nodiscard]] codec::result<bytes::fragmented_buffer>

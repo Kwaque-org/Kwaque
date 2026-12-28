@@ -1,6 +1,13 @@
+#include "src/base/error.h"
 #include "src/base/invariant.h"
+#include "src/base/units.h"
+#include "src/bytes/fragmented_buffer.h"
+#include "src/codec/cooperative.h"
 #include "src/codec/envelope_decode.h"
+#include "src/codec/error.h"
+#include "src/codec/limits.h"
 #include "src/raft/journal_internal.h"
+#include "src/runtime/file_position.h"
 #include "src/storage/format_internal.h"
 #include "src/storage/page_internal.h"
 
@@ -9,8 +16,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <optional>
+#include <span>
+#include <string>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace kwaque::raft {
 namespace {
@@ -30,6 +44,27 @@ wire_reader reader(
   codec::field_context c,
   journal_field field) noexcept {
     return wire_reader{bytes, c, static_cast<std::uint16_t>(field)};
+}
+
+// The common header as it lies there, whatever it says.
+struct raw_common final {
+    std::uint16_t kind, flags;
+    std::uint32_t shard;
+    std::optional<journal_incarnation_id> file;
+    std::uint64_t position, certified_end;
+    std::uint32_t payload, padding;
+};
+raw_common common_head(wire_reader& in) noexcept {
+    raw_common of{};
+    of.kind = in.number<std::uint16_t>();
+    of.flags = in.number<std::uint16_t>();
+    of.shard = in.number<std::uint32_t>();
+    of.file = in.maybe<journal_incarnation_id>();
+    of.position = in.number<std::uint64_t>();
+    of.certified_end = in.number<std::uint64_t>();
+    of.payload = in.number<std::uint32_t>();
+    of.padding = in.number<std::uint32_t>();
+    return of;
 }
 
 codec::result<detail::common_fields> read_common(
@@ -58,13 +93,12 @@ codec::result<detail::common_fields> read_common(
 // The envelope's body is the record it states, padded as its place asks.
 codec::result<model::file_byte_span> read_extent(
   const detail::common_fields& of,
-  byte_count header,
   byte_count body,
   storage::storage_alignment alignment,
   const codec::limits& policy,
   codec::field_context c) noexcept {
     const auto layout = detail::record_layout(
-      header, of.payload, alignment, of.position, of.ends_write, policy);
+      of.payload, alignment, of.position, of.ends_write, policy);
     if (
       !layout || layout->body_bytes() != body
       || layout->padding_bytes().value() != of.padding)
@@ -84,33 +118,20 @@ std::optional<journal_record_claim> claim_of(
   const bytes::fragmented_buffer& record,
   storage::storage_alignment alignment) noexcept {
     std::array<char, journal_record_overhead.value()> raw{};
-    if (record.size() < journal_record_overhead) return std::nullopt;
-    std::size_t taken = 0;
-    for (const auto part : record) {
-        const auto count = std::min(part.size(), raw.size() - taken);
-        std::copy_n(part.data(), count, raw.begin() + taken);
-        taken += count;
-        if (taken == raw.size()) break;
-    }
-    // After the envelope's own head: a kind, flags, a shard, a file, a position
-    // and a certified end, then the payload and the padding.
-    constexpr std::size_t flags = codec::envelope_prefix_bytes + 2;
-    constexpr std::size_t payload = codec::envelope_prefix_bytes + 40;
-    const auto ends = seastar::read_le<std::uint16_t>(raw.data() + flags);
-    const auto bytes = seastar::read_le<std::uint32_t>(raw.data() + payload);
-    const auto padding = seastar::read_le<std::uint32_t>(
-      raw.data() + payload + 4);
+    if (record.copy_prefix_to(raw) != raw.size()) return std::nullopt;
+    auto in = reader(
+      std::span<const char>{raw}.subspan(codec::envelope_prefix_bytes),
+      journal_context(),
+      journal_field::common);
+    const auto claimed = common_head(in);
+    const std::uint64_t data = raw.size() + claimed.payload;
     if (
-      ends > 1 || padding >= alignment.bytes().value()
-      || journal_record_overhead.value() + bytes + padding
-           != record.size().value()
-      || (ends == 0 && padding != 0))
+      claimed.flags > 1 || claimed.padding >= alignment.bytes().value()
+      || data + claimed.padding != record.size().value()
+      || (claimed.flags == 0 && claimed.padding != 0))
         return std::nullopt;
     return journal_record_claim{
-      seastar::read_le<std::uint16_t>(
-        raw.data() + codec::envelope_prefix_bytes),
-      byte_count{journal_record_overhead.value() + bytes},
-      ends == 1};
+      claimed.kind, byte_count{data}, claimed.flags == 1};
 }
 
 namespace {
@@ -150,10 +171,19 @@ std::optional<voter_key> read_vote(wire_reader& in) noexcept {
     return voter_key{*broker, *replica};
 }
 
+hard_state read_state(wire_reader& in) noexcept {
+    hard_state state{};
+    state.term = log_term{in.number<std::uint64_t>()};
+    state.vote = read_vote(in);
+    state.commit = log_index{in.number<std::uint64_t>()};
+    state.replica = in.id<replica_incarnation_id>();
+    return state;
+}
+
 struct owner_fields final {
-    std::optional<model::cluster_id> cluster;
-    std::optional<model::broker_id> broker;
-    std::optional<storage::device_store_id> device;
+    model::cluster_id cluster;
+    model::broker_id broker;
+    storage::device_store_id device;
 };
 owner_fields read_owner(wire_reader& in) noexcept {
     owner_fields of;
@@ -166,6 +196,13 @@ bool same_store(
   const owner_fields& of, const storage::local_store_context& owner) noexcept {
     return of.cluster == owner.cluster() && of.broker == owner.broker()
            && of.device == owner.device();
+}
+// The group a record is of. A catalog is its own shard's.
+group_id read_group_of(wire_reader& in, std::uint32_t shard) noexcept {
+    const auto group = detail::read_group(in);
+    in.require(
+      group.kind != group_kind::shard_catalog || group.number == shard, 4);
+    return group;
 }
 
 struct fixed_payload final {
@@ -233,9 +270,7 @@ codec::result<fixed_payload> read_payload(
         return finish();
     }
 
-    const auto group = detail::read_group(in);
-    if (group.kind == group_kind::shard_catalog)
-        in.require(group.number == common.shard, 4);
+    const auto group = read_group_of(in, common.shard);
     here = !expected.group || *expected.group == group;
     // Admits the members the head states, and reads them where they lie: after
     // every fixed field.
@@ -259,12 +294,7 @@ codec::result<fixed_payload> read_payload(
         return detail::read_members(in, head, std::move(members));
     };
     if (common.kind == kind::hard_state) {
-        hard_state state{};
-        state.term = log_term{in.number<std::uint64_t>()};
-        state.vote = read_vote(in);
-        state.commit = log_index{in.number<std::uint64_t>()};
-        state.replica = in.id<replica_incarnation_id>();
-        record.emplace(hard_state_record{group, state});
+        record.emplace(hard_state_record{group, read_state(in)});
     } else if (common.kind == kind::compact) {
         const log_index index{in.number<std::uint64_t>()};
         const log_term term{in.number<std::uint64_t>()};
@@ -298,10 +328,7 @@ codec::result<fixed_payload> read_payload(
           .prior_chain = empty_chain,
           .snapshot = std::nullopt,
           .configuration = std::nullopt};
-        summary.state.term = log_term{in.number<std::uint64_t>()};
-        summary.state.vote = read_vote(in);
-        summary.state.replica = in.id<replica_incarnation_id>();
-        summary.state.commit = log_index{in.number<std::uint64_t>()};
+        summary.state = read_state(in);
         summary.first_index = log_index{in.number<std::uint64_t>()};
         summary.last_index = log_index{in.number<std::uint64_t>()};
         summary.last_term = log_term{in.number<std::uint64_t>()};
@@ -350,6 +377,11 @@ struct record_reader final {
       codec::decode_budget memory,
       codec::cooperative_work& work) const {
         const auto anchor = journal_error(errc::success, c);
+        // One value has one encoding: nothing stands between the envelope's own
+        // head and the record.
+        if (c.origin - start != codec::envelope_prefix_bytes)
+            co_return codec::failure(
+              journal_error(errc::unsupported_format, c));
         std::array<char, common_bytes> head{};
         if (
           auto read = co_await storage::detail::read_fixed(
@@ -366,12 +398,7 @@ struct record_reader final {
         const auto common = read_common(head, expected.alignment, c);
         if (!common) co_return codec::failure(common.error());
         const auto extent = read_extent(
-          *common,
-          byte_count{c.origin - start},
-          input.total_bytes(),
-          expected.alignment,
-          work.policy(),
-          c);
+          *common, input.total_bytes(), expected.alignment, work.policy(), c);
         if (!extent) co_return codec::failure(extent.error());
         // No file of a request's kind has a shard.
         if (
@@ -478,13 +505,14 @@ struct record_reader final {
           !read)
             co_return codec::failure(read.error());
         auto in = reader(raw, c, journal_field::payload);
-        const auto group = detail::read_group(in);
-        if (group.kind == group_kind::shard_catalog)
-            in.require(group.number == common.shard, 4);
+        const auto group = read_group_of(in, common.shard);
         const log_index first{in.number<std::uint64_t>()};
         in.require(first.value() != 0, 8);
         const auto count = in.number<std::uint32_t>();
-        in.require(count != 0 && count <= journal_record_entries_max, 4);
+        in.require(
+          count != 0 && count <= journal_record_entries_max
+            && count * entry_head_bytes <= common.payload - raw.size(),
+          4);
         in.require(
           count == 0
             || count - 1
@@ -612,6 +640,11 @@ struct request_reader final {
       codec::decode_budget,
       codec::cooperative_work& work) const {
         const auto anchor = journal_error(errc::success, c);
+        // One value has one encoding: nothing stands between the envelope's own
+        // head and the record.
+        if (c.origin - start != codec::envelope_prefix_bytes)
+            co_return codec::failure(
+              journal_error(errc::unsupported_format, c));
         std::array<char, common_bytes> head{};
         if (
           auto read = co_await storage::detail::read_fixed(

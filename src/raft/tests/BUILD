@@ -158,7 +158,6 @@ kwaque_cc_library(
     testonly = True,
     hdrs = ["journal_machine.h"],
     visibility = [
-        "//src/broker:__pkg__",
         "//src/simulation/tests:__pkg__",
     ],
     deps = [
@@ -202,6 +201,7 @@ kwaque_cc_library(
         "//src/model:identity",
         "//src/raft:group_log",
         "//src/raft:journal",
+        "//src/raft:journal_charge",
         "//src/raft:journal_files",
         "//src/raft:journal_format",
         "//src/raft:journal_recovery",
@@ -214,6 +214,7 @@ kwaque_cc_library(
         "//src/runtime:error",
         "//src/runtime:file",
         "//src/runtime:file_position",
+        "//src/runtime:first_failure",
         "//src/runtime:time",
         "//src/storage:device_latch",
         "//src/storage:local_paths",

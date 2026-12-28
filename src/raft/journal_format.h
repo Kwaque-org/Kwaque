@@ -1,12 +1,17 @@
 #pragma once
 
+#include "src/base/result.h"
 #include "src/base/units.h"
 #include "src/bytes/fragmented_buffer.h"
 #include "src/bytes/fragmented_buffer_builder.h"
 #include "src/bytes/fragmented_buffer_parser.h"
 #include "src/codec/cooperative.h"
+#include "src/codec/digest.h"
+#include "src/codec/error.h"
 #include "src/codec/integer.h"
+#include "src/codec/limits.h"
 #include "src/codec/transaction.h"
+#include "src/model/identity.h"
 #include "src/model/position.h"
 #include "src/raft/journal_types.h"
 #include "src/runtime/file_position.h"
@@ -21,7 +26,7 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -44,6 +49,8 @@ inline constexpr byte_count journal_record_overhead{112};
 // A file header, and the largest group's summary, before padding.
 inline constexpr byte_count journal_file_header_bytes{248};
 inline constexpr byte_count journal_summary_bytes_max{2384};
+// A hard state's record, before padding.
+inline constexpr byte_count journal_hard_state_bytes{184};
 // What an entry takes in its record beside its data and the zeros after that.
 inline constexpr std::uint64_t journal_entry_head_bytes = 16;
 // What a record of entries takes beside them and its padding.
@@ -63,7 +70,7 @@ enum class journal_record_kind : std::uint16_t {
 };
 
 enum class journal_field : std::uint16_t {
-    common = 32,
+    common = 40,
     payload,
     configuration,
     entry_head,
@@ -237,6 +244,15 @@ using journal_record = std::variant<
   journal_seal,
   journal_footer,
   journal_entries>;
+
+// Whether the group can be one of this shard's, in a ring of `ring_size`.
+[[nodiscard]] inline bool belongs(
+  const group_id& group,
+  const storage::local_store_context& owner,
+  std::uint32_t ring_size) noexcept {
+    return is_valid(group)
+           && (group.kind == group_kind::vnode ? group.number < ring_size : group.number == owner.shard());
+}
 
 // The file a record is written to. A group outside it, or outside the ring, is
 // refused.

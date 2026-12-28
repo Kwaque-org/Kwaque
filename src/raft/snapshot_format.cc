@@ -1,7 +1,9 @@
 #include "src/raft/snapshot_format.h"
 
+#include "src/base/error.h"
 #include "src/base/invariant.h"
 #include "src/codec/envelope_decode.h"
+#include "src/codec/limits.h"
 #include "src/raft/journal_wire.h"
 #include "src/storage/format_internal.h"
 #include "src/storage/format_size.h"
@@ -11,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <limits>
 #include <optional>
 #include <span>
@@ -113,12 +116,14 @@ std::optional<snapshot_reference> reference_of(
       .state_bytes = byte_count{state}};
 }
 
-result<storage::aligned_envelope_layout> page_layout(
-  byte_count header, std::uint64_t objects, const codec::limits& policy) {
+result<storage::aligned_envelope_layout>
+page_layout(std::uint64_t objects, const codec::limits& policy) {
     const auto unit = storage::storage_alignment::make(snapshot_page_unit);
     if (!unit) return failure(unit.error());
     return storage::aligned_envelope_layout::make(
-      {header, byte_count{head_bytes}, byte_count{objects}},
+      {byte_count{codec::envelope_prefix_bytes},
+       byte_count{head_bytes},
+       byte_count{objects}},
       *unit,
       policy,
       storage::detail::page_limits);
@@ -150,7 +155,6 @@ struct read_page final {
 };
 codec::result<read_page> read_head(
   std::span<const char> bytes,
-  byte_count header,
   byte_count body,
   const codec::limits& policy,
   codec::field_context c) {
@@ -181,7 +185,7 @@ codec::result<read_page> read_head(
       head_bytes);
     if (auto sound = in.outcome(); !sound) return codec::failure(sound.error());
     page.objects = byte_count{body.value() - head_bytes - page.padding.value()};
-    const auto layout = page_layout(header, page.objects.value(), policy);
+    const auto layout = page_layout(page.objects.value(), policy);
     if (!layout || layout->padding_bytes() != page.padding)
         return codec::failure(
           at(errc::malformed_data, c, snapshot_field::padding));
@@ -200,17 +204,16 @@ struct page_reader final {
       codec::input_boundary,
       codec::decode_budget memory,
       codec::cooperative_work& work) const {
+        // One value has one encoding: nothing stands between the envelope's own
+        // head and the page's.
+        if (c.origin - start != codec::envelope_prefix_bytes)
+            co_return codec::failure(at(errc::unsupported_format, c));
         std::array<char, head_bytes> raw{};
         if (
           auto read = co_await storage::detail::read_fixed(input, raw, work, c);
           !read)
             co_return codec::failure(read.error());
-        const auto page = read_head(
-          raw,
-          byte_count{c.origin - start},
-          input.total_bytes(),
-          work.policy(),
-          c);
+        const auto page = read_head(raw, input.total_bytes(), work.policy(), c);
         if (!page) co_return codec::failure(page.error());
         const bool root = page->head.objects == snapshot_class::root;
         if (!root && !holds(page->head, page->objects.value()))
@@ -269,17 +272,16 @@ struct root_reader final {
       codec::decode_budget memory,
       codec::cooperative_work& work) const {
         const auto anchor = at(errc::success, c);
+        // One value has one encoding: nothing stands between the envelope's own
+        // head and the page's.
+        if (c.origin - start != codec::envelope_prefix_bytes)
+            co_return codec::failure(at(errc::unsupported_format, c));
         std::array<char, head_bytes> raw{};
         if (
           auto read = co_await storage::detail::read_fixed(input, raw, work, c);
           !read)
             co_return codec::failure(read.error());
-        const auto page = read_head(
-          raw,
-          byte_count{c.origin - start},
-          input.total_bytes(),
-          work.policy(),
-          c);
+        const auto page = read_head(raw, input.total_bytes(), work.policy(), c);
         if (!page) co_return codec::failure(page.error());
         const auto files = page->head.count;
         if (
@@ -423,8 +425,7 @@ seastar::future<codec::result<bytes::fragmented_buffer>> encode_snapshot_page(
       !holds(snapshot) || size > snapshot_page_entries_max
       || !holds(head, size.value()))
         co_return codec::failure(at(errc::invalid_argument, c));
-    const auto layout = page_layout(
-      byte_count{codec::envelope_prefix_bytes}, size.value(), work.policy());
+    const auto layout = page_layout(size.value(), work.policy());
     if (!layout)
         co_return codec::failure(
           codec::detail::allocation_cost_error(layout.error(), c, c.origin));
@@ -470,7 +471,6 @@ codec::result<byte_count> snapshot_root_bytes(
     if (files == 0 || files > snapshot_files_max)
         return codec::failure(at(errc::invalid_argument, c));
     const auto layout = page_layout(
-      byte_count{codec::envelope_prefix_bytes},
       configuration_head_bytes + configuration.members().size() * voter_bytes
         + std::uint64_t{files} * reference_bytes,
       codec::limits::defaults());
@@ -504,9 +504,7 @@ seastar::future<codec::result<encoded_snapshot_root>> encode_snapshot_root(
     const byte_count tail_bytes{
       members.size() * voter_bytes + std::uint64_t{files} * reference_bytes};
     const auto layout = page_layout(
-      byte_count{codec::envelope_prefix_bytes},
-      configuration_head_bytes + tail_bytes.value(),
-      work.policy());
+      configuration_head_bytes + tail_bytes.value(), work.policy());
     if (!layout)
         co_return codec::failure(
           codec::detail::allocation_cost_error(layout.error(), c, c.origin));

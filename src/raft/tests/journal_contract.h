@@ -1,14 +1,21 @@
 #pragma once
 
+#include "src/base/error.h"
+#include "src/base/units.h"
+#include "src/codec/cooperative.h"
+#include "src/codec/limits.h"
 #include "src/raft/tests/journal_harness.h"
 #include "src/raft/tests/log_model.h"
 
+#include <seastar/core/abort_source.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/thread.hh>
 
 #include <boost/test/unit_test.hpp>
 
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -29,9 +36,12 @@ public:
       , model(vnode(number)) {}
 
     // The group's first write: its hard state in `term` and the entries.
-    void create(std::uint64_t term, const std::vector<stated_entry>& entries) {
+    void create(
+      std::uint64_t term,
+      const std::vector<stated_entry>& entries,
+      std::uint8_t replica = 7) {
         const hard_state state{
-          log_term{term}, voter(7), log_index{}, voter(7).replica};
+          log_term{term}, voter(replica), log_index{}, voter(replica).replica};
         staged_batch batch;
         batch.batch.put_hard_state(group, state);
         batch.append(group, log_index{1}, entries);
@@ -73,7 +83,7 @@ public:
     }
     void mark(const snapshot_marker& marker) {
         staged_batch batch;
-        batch.batch.mark_snapshot(group, marker);
+        batch.mark(group, marker);
         must(shard_.write(batch));
         model.mark(marker);
         check();
@@ -113,9 +123,7 @@ public:
         });
     }
     void not_marked(const snapshot_marker& marker) {
-        refused([&](staged_batch& batch) {
-            batch.batch.mark_snapshot(group, marker);
-        });
+        refused([&](staged_batch& batch) { batch.mark(group, marker); });
     }
     void check() {
         const auto found = difference(shard_, group, model, reading_);
@@ -356,6 +364,9 @@ void installed_snapshots(Shard& shard) {
     BOOST_CHECK(
       **log.group->configuration_at(log_index{20}) == voters({4, 5, 6}));
     log.append(21, {configured(2, voters({4, 5, 6, 7})), command(2, 1)});
+    // Its machine was given all of that, and goes on from there.
+    log.group->apply(log_index{21});
+    BOOST_CHECK_EQUAL(log.group->applied().value(), 21U);
     BOOST_CHECK(
       **log.group->configuration_at(log_index{22}) == voters({4, 5, 6, 7}));
     BOOST_CHECK(
@@ -377,12 +388,37 @@ void installed_snapshots(Shard& shard) {
     const auto marker = installed(5, 1000, 4, voters({7, 9}));
     staged_batch batch;
     batch.batch.put_hard_state(made.group, state);
-    batch.batch.mark_snapshot(made.group, marker);
+    batch.mark(made.group, marker);
     must(shard.write(batch));
     made.model.put(state);
     made.model.mark(marker);
     made.check();
     made.append_in(1001, {4, 4});
+}
+
+// What is committed is replaced by nothing, and a snapshot is of what its
+// machine was given.
+template<typename Shard>
+void entries_that_stay(Shard& shard) {
+    twin log{shard, 6};
+    log.create_in({1, 1, 1, 1, 1, 1, 1, 1, 1, 1});
+    auto state = *log.model.state();
+    state.commit = log_index{8};
+    log.put(state);
+    for (const std::uint64_t first : {1U, 5U, 8U})
+        log.refused([&](staged_batch& batch) {
+            batch.append(
+              log.group, log_index{first}, {command(2, 1), command(2, 2)});
+        });
+    log.append_in(9, {2, 2});
+    const auto marker = log.model.taken(8);
+    for (std::uint64_t index = 1; index != 8; ++index)
+        if (log.group->applied().value() < index)
+            log.group->apply(log_index{index});
+    log.refused([&](staged_batch& batch) {
+        batch.batch.mark_snapshot(log.group, marker);
+    });
+    log.mark(marker);
 }
 
 // A log carried forward is the same log in one place: whatever its records were
@@ -495,7 +531,7 @@ void refused_changes(Shard& shard) {
     // One of entries that the same batch replaces.
     log.refused([&](staged_batch& batch) {
         batch.append(log.group, log_index{5}, {command(2, 9)});
-        batch.batch.mark_snapshot(log.group, log.model.taken(5));
+        batch.mark(log.group, log.model.taken(5));
     });
     log.snapshot(4);
     log.not_marked(log.model.taken(3));
@@ -523,7 +559,7 @@ void refused_changes(Shard& shard) {
     });
     // A marker and the compaction to it are one write, or not at all.
     staged_batch batch;
-    batch.batch.mark_snapshot(log.group, log.model.taken(5));
+    batch.mark(log.group, log.model.taken(5));
     batch.batch.compact(log.group, log_index{5});
     must(shard.write(batch));
     log.model.mark(log.model.taken(5));
@@ -557,7 +593,7 @@ void clean_then_create(Shard& shard) {
       == errc::invalid_argument);
     twin again{shard, 7};
     BOOST_CHECK(again.group != log.group);
-    again.create_in({1});
+    again.create(1, {configured(1, voters({8}))}, 8);
     again.append_in(2, {1});
 }
 
@@ -571,7 +607,9 @@ void many_entries(Shard& shard) {
           1 + entries.size() / 900, entries.size(), 32 + entries.size() % 40));
     log.create(20, entries);
     std::size_t records = 0;
-    for (const auto* at = log.group->records().last(); at;
+    for (const auto* at = log.group->records().at_or_before(
+           log.group->last_index());
+         at;
          at = log.group->records().at_or_before(
            log_index{at->from.value() - 1}))
         ++records;

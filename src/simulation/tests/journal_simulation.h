@@ -8,6 +8,7 @@
 #include "src/runtime/deadlines.h"
 #include "src/runtime/fault.h"
 #include "src/runtime/file.h"
+#include "src/runtime/file_position.h"
 #include "src/runtime/testing/reactor_tasks.h"
 #include "src/runtime/time.h"
 #include "src/simulation/fake_file.h"
@@ -24,6 +25,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -53,12 +57,15 @@ inline std::uint64_t device_changes(const fake_file_system& files) {
 }
 struct power final {
     fake_file_system* files;
-    // The device change that is in flight when the power goes.
+    // The power goes once the device was asked for this many changes: what was
+    // asked by then ends first, and what is asked on its end is in flight.
     std::optional<std::uint64_t> cut;
     // Or how many events of the device go by before it does, whatever they are:
     // an end of a write, a new name, a name gone.
     std::optional<std::uint64_t> events;
     bool down{false};
+    // The crashes that found a write on its way.
+    std::uint32_t torn{0};
 
     [[nodiscard]] bool due() const {
         return !down
@@ -98,6 +105,7 @@ struct power_driver final {
         co_await runtime::testing::drain_reactor_tasks();
         if (supply->due()) {
             supply->down = true;
+            if (supply->files->pending_writes() != 0) ++supply->torn;
             must(co_await drive.lifecycle(supply->files->crash()));
             co_return true;
         }
@@ -125,12 +133,12 @@ using fake_shard = shard_journal<fake_file_system, power_driver>;
 // Everything that can run without the device, whose operations stay in flight.
 inline void settle() { runtime::testing::drain_reactor_tasks().get(); }
 
-// Files that a few writes fill, for few groups.
 // What one request to a device carries at most.
 inline constexpr std::uint64_t request_bytes = bytes::native_charge_profile
                                                  ? 128_KiB
                                                  : 64_KiB;
 
+// Files that a few writes fill, for few groups.
 inline journal_config short_files(std::uint32_t files = 4) {
     auto config = small_journal();
     config.groups = 4;
@@ -396,6 +404,70 @@ inline const recovered_group* lost_group(const journal_report& of) {
     for (const auto& group : of.groups)
         if (group.lost) return &group;
     return nullptr;
+}
+// One thing of a random run that does not hold.
+class broken final : public std::runtime_error {
+public:
+    broken(std::string word, const std::string& about)
+      : std::runtime_error(about)
+      , word_(std::move(word)) {}
+    [[nodiscard]] const std::string& word() const noexcept { return word_; }
+
+private:
+    std::string word_;
+};
+// Changes a byte of a file for good, with no operation of the device's.
+inline void
+flip(const simulated& with, const runtime::file_path& of, std::uint64_t at) {
+    const auto held = must(
+      fake_file_test_access::resolve(with.files, of.value()));
+    const std::array byte{
+      std::byte{static_cast<unsigned char>(with.visible(of)[at] ^ 0x10)}};
+    static_cast<void>(
+      must(fake_file_test_access::write(with.files, held, at, byte)));
+    must(fake_file_test_access::flush(with.files, held));
+}
+// A file beside the journal that takes the device's room but for `free` bytes,
+// or less than a block more.
+class ballast final {
+public:
+    ballast(const simulated& with, std::uint64_t free)
+      : with_(with)
+      , path_(runtime::file_path::make(with.root.value() + "/other").value()) {
+        auto file = must(done(with_.files.open(
+          path_,
+          {.access = runtime::file_access::read_write,
+           .create = true,
+           .exclusive = true})));
+        std::uint64_t at = 0;
+        for (auto held = left(); held >= free + unit; held = left()) {
+            const auto part = std::min(16 * unit, (held - free) / unit * unit);
+            must(done(file.write(
+              runtime::file_position{at}, bytes_of(std::string(part, 'x')))));
+            at += part;
+        }
+        must(done(file.close()));
+    }
+    [[nodiscard]] std::uint64_t left() const {
+        return must(done(with_.files.space(with_.root))).available().value();
+    }
+    void drop() { must(done(with_.files.remove_file(path_))); }
+
+private:
+    template<typename T>
+    [[nodiscard]] T done(seastar::future<T> pending) const {
+        return with_.drive.lifecycle(std::move(pending)).get();
+    }
+    const simulated& with_;
+    runtime::file_path path_;
+};
+// Whether damage lies behind the content's end that a start found: only there
+// does it take what was answered and nothing certified.
+inline bool takes_the_end(
+  const journal_report& told, std::uint32_t file, std::uint64_t at) {
+    const auto& head = told.files.back();
+    return file == head.number && at / unit >= head.content_end.value() / unit
+           && at < told.tail_end.value();
 }
 // Where a record is: the n-th for which `is` holds, in a file.
 template<typename Is>

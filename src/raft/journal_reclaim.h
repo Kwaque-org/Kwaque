@@ -1,7 +1,6 @@
 #pragma once
 
 #include "src/bytes/fragmented_buffer.h"
-#include "src/codec/cooperative.h"
 #include "src/raft/group_log.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_batch.h"
@@ -10,8 +9,8 @@
 #include "src/raft/journal_types.h"
 #include "src/raft/snapshot_source.h"
 #include "src/runtime/deadline_wheel.h"
-#include "src/runtime/deadlines.h"
 #include "src/runtime/error.h"
+#include "src/runtime/first_failure.h"
 #include "src/runtime/shard_affinity.h"
 #include "src/storage/workload_budget.h"
 
@@ -62,12 +61,12 @@ public:
         // back after that.
         seastar::noncopyable_function<void(
           const runtime::first_failure&) noexcept>
-          failed{};
+          failed;
         // Told of a group whose records did not read back, and why: its machine
         // has what they held, and it is snapshotted instead.
         seastar::noncopyable_function<void(
           const group_log&, const runtime::operation_error&) noexcept>
-          unread{};
+          unread;
     };
 
     // The journal outlives it.
@@ -153,8 +152,7 @@ private:
     // Writes what was read, and adds the groups that did not take it to
     // `moved`.
     seastar::future<> write(carries, std::vector<group_log_ptr>& moved);
-    // False where it gave nothing up.
-    seastar::future<bool> snapshot(group_log_ptr);
+    seastar::future<snapshot_end> snapshot(group_log_ptr);
     [[nodiscard]] bool is_light(const group_log& group) const noexcept {
         const auto most = log_.carried_most();
         return group.retained(most) <= most;
@@ -173,6 +171,8 @@ private:
     reclaim_statistics statistics_;
     // Groups carried or snapshotted.
     std::uint64_t given_up_{0};
+    // Nothing helped but the snapshot that was refused.
+    bool waits_for_it_{false};
     bool started_{false}, stopping_{false}, stopped_{false};
 };
 

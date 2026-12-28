@@ -12,6 +12,7 @@
 #include "src/raft/group_log.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_batch.h"
+#include "src/raft/journal_error.h"
 #include "src/raft/journal_files.h"
 #include "src/raft/journal_format.h"
 #include "src/raft/journal_types.h"
@@ -20,6 +21,7 @@
 #include "src/raft/snapshot_source.h"
 #include "src/runtime/error.h"
 #include "src/runtime/file.h"
+#include "src/runtime/file_error.h"
 #include "src/runtime/first_failure.h"
 #include "src/runtime/shard_affinity.h"
 #include "src/storage/device_latch.h"
@@ -101,7 +103,7 @@ public:
         // a file that reads back as something else.
         seastar::noncopyable_function<void(
           const runtime::first_failure&) noexcept>
-          failed{};
+          failed;
     };
 
     // A group's newest snapshot, whose files stay while it is held.
@@ -192,11 +194,12 @@ public:
         if (group->last_index() <= above) co_return snapshot_end::unneeded;
         // It may be another's by the time that the point is there.
         const auto of = group->replica();
-        auto point = co_await settled(
+        auto point = co_await storage::detail::settled(
           [&] { return providers_.take(group, above, stop_); });
         if (!point) co_return judge(of.group, point.error());
         attempt made{.of = of, .point = std::move(*point)};
-        const auto ended = co_await settled([&] { return write(group, made); });
+        const auto ended = co_await storage::detail::settled(
+          [&] { return write(group, made); });
         // The walk ends before anything else is done.
         made.point.state.reset();
         if (ended && *ended) {
@@ -254,7 +257,7 @@ private:
     struct attempt final {
         group_replica of;
         snapshot_point point;
-        snapshot_root root{point.configuration, {}};
+        snapshot_root root{std::move(point.configuration), {}};
         // The files begun, of which any may be there.
         std::uint32_t begun{0};
         std::optional<snapshot_reference> reference{};
@@ -281,28 +284,9 @@ private:
             return one.of == of && one.reference.last_index == last_index;
         });
     }
-    [[nodiscard]] static std::unexpected<runtime::operation_error>
-    refused(errc code) noexcept {
-        return runtime::failure(
-          runtime::operation_error{code, runtime::operation_kind::journal});
-    }
     [[nodiscard]] runtime::file_path
     path_of(const runtime::file_name& name) const {
         return storage::local_child_path(directory_, name).value();
-    }
-
-    // Of a call that may throw what an allocation does. It is made in here: one
-    // that was begun before would go on with nobody there.
-    template<typename Call>
-    static std::invoke_result_t<Call> settled(Call call) {
-        runtime::first_failure thrown;
-        try {
-            co_return co_await call();
-        } catch (...) {
-            thrown.observe(std::current_exception());
-        }
-        const auto why = storage::detail::settled(thrown);
-        co_return runtime::failure(why.error());
     }
 
     // Whether its marker is durable; false where the group did not take it.
@@ -319,6 +303,10 @@ private:
                 errc::resource_exhausted,
                 runtime::file_failure_detail::no_space));
         auto ahead = made.point.state->next();
+        KWAQUE_INVARIANT(
+          invariant_id{"KQ-SNAPSHOT-STATE"},
+          ahead.has_value(),
+          "a group that has a log has no state");
         while (!made.reference) {
             KWAQUE_INVARIANT(
               invariant_id{"KQ-SNAPSHOT-FILES"},
@@ -385,13 +373,13 @@ private:
         attempt* made;
         std::optional<snapshot_objects>* ahead;
         std::uint32_t ordinal;
-        seastar::future<runtime::result<byte_count>> operator()(
+        seastar::future<runtime::result<void>> operator()(
           storage::local_publication_stream& out,
           codec::cooperative_work& work) {
             return of->fill(out, *made, *ahead, ordinal, work);
         }
     };
-    seastar::future<runtime::result<byte_count>> fill(
+    seastar::future<runtime::result<void>> fill(
       storage::local_publication_stream& out,
       attempt& made,
       std::optional<snapshot_objects>& ahead,
@@ -425,7 +413,7 @@ private:
         const codec::immutable_object_digest held{std::move(digest).final()};
         if (ahead || pages == snapshot_file_pages_max) {
             files.push_back({pages, before, held});
-            co_return before;
+            co_return runtime::result<void>{};
         }
         const auto size = snapshot_root_bytes(
           made.root.configuration, ordinal + 1);
@@ -438,7 +426,7 @@ private:
         if (auto put = co_await out.append(std::move(root->bytes)); !put)
             co_return runtime::failure(put.error());
         made.reference = root->reference;
-        co_return out.written();
+        co_return runtime::result<void>{};
     }
 
     // What a start would make of it, from the device.
@@ -509,7 +497,7 @@ private:
         if (std::exchange(failed_, true)) return;
         runtime::first_failure told;
         told.observe(why);
-        if (providers_.failed) providers_.failed(told);
+        providers_.failed(told);
     }
 
     // Files that stay are the next start's to remove, unless their device

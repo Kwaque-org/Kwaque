@@ -2,6 +2,7 @@
 
 #include "src/base/error.h"
 #include "src/base/units.h"
+#include "src/bytes/fragmented_buffer.h"
 #include "src/bytes/fragmented_buffer_builder.h"
 #include "src/bytes/fragmented_buffer_parser.h"
 #include "src/codec/cooperative.h"
@@ -11,6 +12,7 @@
 #include "src/raft/journal_format.h"
 #include "src/raft/snapshot_format.h"
 #include "src/raft/tests/journal_fixture.h"
+#include "src/runtime/file_position.h"
 #include "src/runtime/testing/fuzz_verdict.h"
 #include "src/storage/tests/segment_test_support.h"
 
@@ -86,7 +88,7 @@ void encode_again(
   decoded_journal_record decoded,
   codec::cooperative_work& work) {
     auto file = file_context(decoded.file);
-    file.ring_size = vnode_groups_max;
+    file.ring_size = model::ring_size_max;
     const runtime::file_position position{of.position};
     bytes::fragmented_buffer_builder out;
     if (auto* entries = std::get_if<journal_entries>(&decoded.value)) {
@@ -288,6 +290,8 @@ std::string_view check_journal_case(
 
     constexpr std::array<std::size_t, 4> widths{1, 7, 67, 4096};
     const auto width = widths[control.layout % widths.size()];
+    // A tail is looked at with no sum to vouch for it.
+    static_cast<void>(claim_of(buffer(wire, 4096), alignment(4096)));
     const auto observed = observe(of, reference, wire, width);
     const auto other = width == widths.back()
                          ? observed
@@ -306,14 +310,8 @@ std::string_view check_journal_case(
         return mutation == journal_mutation::none ? "listed"
                                                   : std::string_view{};
     }
-    // Whatever the decoder reads the encoder writes, but that a root under a
-    // longer header may end a file that the shorter one would not.
-    if (observed.refused) {
-        const bool extended = storage::testing::get(wire, 10, 2)
-                              != codec::envelope_prefix_bytes;
-        return of.as == shape::root && extended ? std::string_view{}
-                                                : "asymmetric";
-    }
+    // Whatever the decoder reads the encoder writes.
+    if (observed.refused) return "asymmetric";
     const auto again = observe(
       of, naming(observed.canonical), observed.canonical, 4096);
     if (again.error || again.canonical != observed.canonical) return "fixpoint";
@@ -329,6 +327,16 @@ std::string_view check_journal_case(
     case journal_mutation::flipped_sealed:
     case journal_mutation::edited:
     case journal_mutation::raw:
+        // Every byte that was read is in the value: written again they are the
+        // same, but for the version of the writer, and for the chain of
+        // entries, which the bytes alone do not vouch for.
+        auto same = observed.canonical;
+        if (same.size() != observed.consumed) return "size";
+        same.replace(6, 2, wire, 6, 2);
+        if (of.as == shape::record && same[32] == 3)
+            same.replace(80, 16, wire, 80, 16);
+        repair(same);
+        if (same != wire.substr(0, same.size())) return "ignored";
         break;
     }
     return {};

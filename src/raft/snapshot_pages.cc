@@ -3,18 +3,20 @@
 #include "src/base/error.h"
 #include "src/base/invariant.h"
 #include "src/bytes/allocation_profile.h"
+#include "src/bytes/fragmented_buffer.h"
 #include "src/bytes/fragmented_buffer_parser.h"
 #include "src/codec/error.h"
 #include "src/codec/integer.h"
 #include "src/codec/limits.h"
+#include "src/raft/journal_error.h"
 #include "src/raft/journal_files.h"
 #include "src/runtime/first_failure.h"
 #include "src/storage/local_paths.h"
+#include "src/storage/log_tail_scan.h"
 
 #include <seastar/core/coroutine.hh>
 
 #include <exception>
-#include <new>
 #include <utility>
 
 namespace kwaque::raft {
@@ -30,10 +32,6 @@ constexpr storage::scan_reader_limits windows{
   .read_ahead = 1,
   .maximum_object_bytes = snapshot_page_bytes_max};
 
-std::unexpected<runtime::operation_error> failed(errc code) noexcept {
-    return runtime::failure(
-      runtime::operation_error{code, runtime::operation_kind::journal});
-}
 runtime::result<codec::decode_budget> budget_of(
   const bytes::fragmented_buffer_parser& input,
   const codec::limits& policy) noexcept {
@@ -47,7 +45,7 @@ runtime::result<codec::decode_budget> budget_of(
        bytes::charge},
       {},
       codec::input_boundary::complete);
-    if (!memory) return failed(memory.error().code());
+    if (!memory) return refused(memory.error().code());
     return *memory;
 }
 } // namespace
@@ -70,19 +68,12 @@ snapshot_pages::charge(const storage::workload_budget& budget) {
 
 std::unexpected<runtime::operation_error> snapshot_pages::damaged() noexcept {
     damage_ = at_;
-    return failed(errc::corrupt_data);
+    return refused(errc::corrupt_data);
 }
 std::unexpected<runtime::operation_error>
-snapshot_pages::refused(const codec::error& why) noexcept {
-    switch (why.code()) {
-    case errc::unsupported_format:
-    case errc::resource_exhausted:
-    case errc::aborted:
-    case errc::invalid_argument:
-        return failed(why.code());
-    default:
-        return damaged();
-    }
+snapshot_pages::undecoded(const codec::error& why) noexcept {
+    if (storage::detail::refuses_bytes(why.code())) return refused(why.code());
+    return damaged();
 }
 
 seastar::future<runtime::result<void>> snapshot_pages::begin(
@@ -163,7 +154,7 @@ snapshot_pages::open(std::optional<entry_chain> chain) {
           work_,
           {.origin = reference_.root_position},
           codec::input_boundary::complete);
-        if (!root) co_return refused(root.error());
+        if (!root) co_return undecoded(root.error());
         root_.emplace(std::move(root->value));
         identity_ = snapshot_identity{
           of_.group, reference_.last_index, reference_.last_term, root->chain};
@@ -226,7 +217,7 @@ snapshot_pages::next() {
           work_,
           {.origin = at_.position.value()},
           codec::input_boundary::complete);
-        if (!page) co_return refused(page.error());
+        if (!page) co_return undecoded(page.error());
         if (auto moved = reader_->advance(); !moved)
             co_return runtime::failure(moved.error());
         ++place_.page;

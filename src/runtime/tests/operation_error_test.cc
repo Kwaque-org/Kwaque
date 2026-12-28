@@ -132,6 +132,8 @@ TEST(OperationErrorTest, SchedulerBudgetVocabularyIsStableAndBounded) {
       static_cast<std::uint8_t>(operation_context_key::actual) == 11);
     static_assert(
       static_cast<std::uint8_t>(operation_context_key::detail) == 12);
+    static_assert(
+      static_cast<std::uint8_t>(operation_context_key::position) == 13);
     EXPECT_EQ(kwaque::runtime::to_string(operation_kind::clock), "clock");
     EXPECT_EQ(kwaque::runtime::to_string(operation_kind::trace), "trace");
     EXPECT_EQ(

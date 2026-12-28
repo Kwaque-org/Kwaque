@@ -3,7 +3,9 @@
 #include "src/base/error.h"
 #include "src/base/invariant.h"
 #include "src/base/units.h"
+#include "src/codec/cooperative.h"
 #include "src/codec/limits.h"
+#include "src/runtime/file_position.h"
 #include "src/runtime/first_failure.h"
 
 #include <seastar/core/coroutine.hh>
@@ -12,6 +14,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <exception>
 #include <new>
 #include <utility>
@@ -22,10 +25,12 @@ namespace {
 // Entries gathered for one write, as they lie in a record: one group with the
 // most that is carried, or many with little.
 constexpr std::uint64_t gathered_most = 64_KiB;
+// What each group counts for beside its entries.
+constexpr std::uint64_t gathered_group = 256;
 // An entry of no data takes sixteen bytes in a record and its view and its
 // empty buffer here; one of eight, the least that takes an allocation, less
-// than six times what it takes there.
-constexpr byte_count gathered_bytes{6 * gathered_most};
+// than six times what it takes there. So does a group what it counts for.
+constexpr byte_count gathered_bytes{6 * (gathered_most + gathered_group)};
 // How often a group that moved on is read again before it is snapshotted, which
 // may cost far more than these reads.
 constexpr unsigned carry_tries = 4;
@@ -46,6 +51,10 @@ runtime::result<storage::workload_charge> journal_reclaimer::charge(
       sizeof(carry::head) + sizeof(bytes::fragmented_buffer)
         + sizeof(journal_entry_view)
       <= 96);
+    // With its places, the first piece of each of its lists, its report and
+    // what the lists of all of them take for it.
+    static_assert(
+      sizeof(carry) + sizeof(journal_change) + 512 <= 6 * gathered_group);
     const auto gathered = storage::reservation_units(budget, gathered_bytes);
     if (!gathered) return runtime::failure(gathered.error());
     const auto read = journal::read_charge(
@@ -80,7 +89,14 @@ seastar::future<> journal_reclaimer::stop() {
 seastar::future<> journal_reclaimer::run() {
     bool files_first = false;
     while (!stopping_) {
+        // What a carry could do was looked for. Every write the journal
+        // reports comes by here, and each look is at every group.
+        if (waits_for_it_ && again_.linked()) {
+            co_await changed_.when();
+            continue;
+        }
         const auto before = given_up_;
+        const bool refused = again_.linked();
         try {
             for (const bool files : {files_first, !files_first}) {
                 const auto needs = log_.needs();
@@ -97,8 +113,9 @@ seastar::future<> journal_reclaimer::run() {
             stopping_ = true;
             runtime::first_failure why;
             why.observe(std::current_exception());
-            if (providers_.failed) providers_.failed(why);
+            providers_.failed(why);
         }
+        waits_for_it_ = refused && given_up_ == before;
         // What helped may have to be done again; what did not waits until
         // something is another.
         if (given_up_ == before && !stopping_) co_await changed_.when();
@@ -129,15 +146,16 @@ bool journal_reclaimer::shrinks(const group_log& group) noexcept {
 }
 
 seastar::future<> journal_reclaimer::free_oldest() {
-    std::vector<group_log_ptr> holders;
+    std::vector<std::pair<runtime::file_position, group_log_ptr>> holders;
     log_.each_group([&](const group_log_ptr& group) {
-        if (log_.holds_oldest(*group)) holders.push_back(group);
+        if (log_.holds_oldest(*group))
+            holders.emplace_back(group->first_record()->value.position, group);
     });
-    std::ranges::sort(holders, {}, [](const group_log_ptr& group) {
-        return group->first_record()->value.position;
-    });
+    co_await seastar::coroutine::maybe_yield();
+    std::ranges::sort(
+      holders, {}, &std::pair<runtime::file_position, group_log_ptr>::first);
     std::vector<group_log_ptr> light, heavy;
-    for (auto& group : holders) {
+    for (auto& [position, group] : holders) {
         const bool few = is_light(*group);
         (few ? light : heavy).push_back(std::move(group));
         co_await seastar::coroutine::maybe_yield();
@@ -148,7 +166,10 @@ seastar::future<> journal_reclaimer::free_oldest() {
     for (auto& group : heavy) {
         // Which file is the oldest changes with the last of them.
         if (!log_.needs().oldest_file) co_return;
-        if (!co_await snapshot(std::move(group))) co_return;
+        // One that moved on, or left, holds nothing back.
+        const auto ended = co_await snapshot(std::move(group));
+        if (ended != snapshot_end::marked && ended != snapshot_end::unneeded)
+            co_return;
     }
 }
 
@@ -189,12 +210,14 @@ seastar::future<> journal_reclaimer::relieve_by_carries() {
     }
 }
 
-seastar::future<bool> journal_reclaimer::snapshot(group_log_ptr group) {
-    if (again_.linked() || stopping_) co_return false;
-    switch (co_await providers_.snapshot(std::move(group))) {
+seastar::future<snapshot_end> journal_reclaimer::snapshot(group_log_ptr group) {
+    if (stopping_) co_return snapshot_end::stopped;
+    if (again_.linked()) co_return snapshot_end::refused;
+    const auto ended = co_await providers_.snapshot(std::move(group));
+    switch (ended) {
     case snapshot_end::marked:
         ++given_up_;
-        co_return true;
+        break;
     case snapshot_end::unneeded:
         break;
     case snapshot_end::refused:
@@ -206,7 +229,7 @@ seastar::future<bool> journal_reclaimer::snapshot(group_log_ptr group) {
         stopping_ = true;
         break;
     }
-    co_return false;
+    co_return ended;
 }
 
 seastar::future<std::vector<group_log_ptr>> journal_reclaimer::carry_all(
@@ -226,7 +249,7 @@ seastar::future<std::vector<group_log_ptr>> journal_reclaimer::carry_all(
     moved.reserve(groups.size());
     const auto most = log_.carried_most();
     for (auto& group : groups) {
-        if (bytes + group->retained(most) > gathered_most) {
+        if (bytes + group->retained(most) + gathered_group > gathered_most) {
             co_await write(std::exchange(gathered, {}), moved);
             bytes = 0;
         }
@@ -247,7 +270,7 @@ seastar::future<std::vector<group_log_ptr>> journal_reclaimer::carry_all(
             moved.push_back(std::move(group));
         } else if (made.how == came::whole) {
             gathered.push_back(std::move(made.entries));
-            bytes += more;
+            bytes += more + gathered_group;
         } else {
             break;
         }
@@ -331,7 +354,7 @@ journal_reclaimer::read(group_log_ptr group) {
                 hold_back();
                 co_return read_group{came::refused, nullptr};
             }
-            if (providers_.unread) providers_.unread(*group, part.error());
+            providers_.unread(*group, part.error());
             co_return read_group{came::unread, nullptr};
         }
         if (part->end != journal_read_end::read)

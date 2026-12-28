@@ -1,3 +1,4 @@
+#include "src/base/error.h"
 #include "src/base/units.h"
 #include "src/raft/group_log.h"
 #include "src/raft/journal.h"
@@ -5,6 +6,7 @@
 #include "src/raft/journal_format.h"
 #include "src/raft/tests/journal_harness.h"
 #include "src/raft/tests/log_model.h"
+#include "src/runtime/file_position.h"
 #include "src/simulation/fake_file.h"
 #include "src/simulation/tests/journal_simulation.h"
 #include "src/simulation/tests/journal_trace.h"
@@ -15,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -405,7 +408,7 @@ private:
         opens_[group] = false;
         const auto marker = model.taken(model.last());
         auto made = std::make_unique<call>();
-        made->staged.batch.mark_snapshot(handle(group), marker);
+        made->staged.mark(handle(group), marker);
         made->staged.batch.compact(handle(group), marker.snapshot.last_index);
         made->batch = trace_.marked(group + 1, model.last());
         write(std::move(made));

@@ -1,4 +1,7 @@
+#include "src/base/error.h"
 #include "src/base/units.h"
+#include "src/codec/cooperative.h"
+#include "src/codec/limits.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_files.h"
 #include "src/raft/journal_recovery.h"
@@ -8,10 +11,12 @@
 #include "src/runtime/testing/allocation_failures.h"
 #include "src/runtime/time.h"
 #include "src/simulation/fake_file.h"
+#include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/fault_schedule.h"
 #include "src/simulation/tests/journal_simulation.h"
 #include "src/simulation/tests/local_store_fixture.h"
 
+#include <seastar/core/abort_source.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/thread.hh>
 #include <seastar/testing/test_case.hh>
@@ -19,6 +24,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -26,6 +32,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 // The journal's files: begun, left, given back and zeroed in place, at any
@@ -56,7 +63,7 @@ public:
         const auto last = log.model.last();
         const auto marker = log.model.taken(last - 1);
         staged_batch batch;
-        batch.batch.mark_snapshot(log.group, marker);
+        batch.mark(log.group, marker);
         batch.batch.compact(log.group, log_index{last - 1});
         must(shard_.write(batch));
         log.model.mark(marker);
@@ -85,6 +92,59 @@ bool zeros(fake_shard& shard, std::uint32_t number) {
            == std::string::npos;
 }
 } // namespace
+
+// What the journal says its commits wrote is what is on the device, over cuts
+// and snapshots: all but what a file begins with and its seal.
+SEASTAR_TEST_CASE(journal_counts_what_it_wrote) {
+    return simulate([](const simulated& with) {
+        auto shard = with.journal(short_files(6), all_files(5));
+        auto rests = made(*shard, 1);
+        rests->append_in(2, {1, 1});
+        auto log = made(*shard, 0);
+        const auto on_device = [&] {
+            journal_statistics found;
+            for (std::uint32_t file = 0; file != 6; ++file)
+                for (const auto& write : shard->scan(file)) {
+                    if (
+                      write.front().position == 0
+                      || of_kind<journal_seal>()(write.front()))
+                        continue;
+                    ++found.writes;
+                    for (const auto& record : write) {
+                        ++found.records;
+                        found.written_bytes += record.bytes.value();
+                        if (
+                          const auto* held = std::get_if<journal_entries>(
+                            &record.value))
+                            found.entries += held->last_index().value()
+                                             - held->first_index().value() + 1;
+                    }
+                }
+            return found;
+        };
+        const auto before = on_device();
+        const auto start = shard->log->statistics();
+        for (unsigned cut = 0; cut != 3; ++cut) {
+            fill_file(*shard, *log);
+            log->append(
+              log->model.last() + 1, {command(1, cut), command(1, cut)});
+            log->snapshot(log->model.last() - 1);
+        }
+        const auto end = shard->log->statistics();
+        const auto after = on_device();
+        BOOST_CHECK_EQUAL(end.cuts - start.cuts, 3U);
+        BOOST_CHECK_EQUAL(
+          end.writes - start.writes, after.writes - before.writes);
+        BOOST_CHECK_EQUAL(
+          end.entries - start.entries, after.entries - before.entries);
+        BOOST_CHECK_EQUAL(
+          end.records - start.records, after.records - before.records);
+        BOOST_CHECK_EQUAL(
+          end.written_bytes - start.written_bytes,
+          after.written_bytes - before.written_bytes);
+        must(shard->close());
+    });
+}
 
 // Files are begun, left and zeroed a hundred times and no name, block or flush
 // comes of it: a file takes one write more than the batches it holds, a seal,
@@ -139,20 +199,7 @@ SEASTAR_TEST_CASE(journal_cuts_on_a_full_device) {
       [](const simulated& with) {
           auto shard = with.journal(short_files(), all_files());
           // What is left goes to a file that is not the journal's.
-          const auto other
-            = runtime::file_path::make(with.root.value() + "/other").value();
-          auto file = must(shard->done(with.files.open(
-            other,
-            {.access = runtime::file_access::read_write,
-             .create = true,
-             .exclusive = true})));
-          std::uint64_t taken = 0;
-          while (shard->done(file.write(
-            runtime::file_position{taken}, bytes_of(std::string(4096, 'x')))))
-              taken += 4096;
-          BOOST_CHECK_LE(taken, 256_KiB);
-          static_cast<void>(shard->done(file.close()));
-
+          const ballast other{with, 0};
           filler one{*shard, 0};
           one.cut(95);
           idle(with, *shard, 3);
@@ -258,7 +305,7 @@ SEASTAR_TEST_CASE(journal_gives_a_file_back_when_nothing_needs_it) {
         const auto last = one.log.model.last();
         proposal release;
         const auto marker = one.log.model.taken(last - 1);
-        release.batch.batch.mark_snapshot(one.log.group, marker);
+        release.batch.mark(one.log.group, marker);
         release.batch.batch.compact(one.log.group, log_index{last - 1});
         release.write(*shard);
         settle();
@@ -344,7 +391,7 @@ bool crash_and_start(const simulated& with, const crash_plan& plan) {
         const auto marker = answered.taken(last - 1);
         alive = step(
           [&](staged_batch& batch) {
-              batch.batch.mark_snapshot(one.log.group, marker);
+              batch.mark(one.log.group, marker);
               batch.batch.compact(one.log.group, log_index{last - 1});
           },
           [&](log_model& model) {
@@ -694,6 +741,7 @@ SEASTAR_TEST_CASE(journal_ends_at_a_failed_seal) {
           // The new file is whole, and the next start seals the old one.
           shard->open();
           BOOST_CHECK_EQUAL(shard->report.files.size(), 2U);
+          BOOST_CHECK(of_kind<journal_seal>()(shard->scan(0).back().front()));
           const auto group = must(shard->log->group(vnode(0)));
           BOOST_CHECK_GE(group->last_index().value(), answered.last());
           must(shard->close());
@@ -701,8 +749,7 @@ SEASTAR_TEST_CASE(journal_ends_at_a_failed_seal) {
       std::move(options));
 }
 
-// A file is left when the next batch does not fit, not when a whole write does
-// not: room was counted for its first batches.
+// A file is left when the next batch does not fit, and not before.
 SEASTAR_TEST_CASE(journal_fills_a_file_before_it_leaves_it) {
     return simulate([](const simulated& with) {
         auto shard = with.journal(short_files(), all_files());
@@ -731,7 +778,7 @@ SEASTAR_TEST_CASE(journal_holds_a_file_until_it_is_sealed) {
         const auto last = one.log.model.last();
         const auto marker = one.log.model.taken(last);
         proposal release, next;
-        release.batch.batch.mark_snapshot(one.log.group, marker);
+        release.batch.mark(one.log.group, marker);
         release.batch.batch.compact(one.log.group, log_index{last});
         release.write(*shard);
         next.batch.append(
@@ -788,7 +835,7 @@ SEASTAR_TEST_CASE(journal_waits_for_a_file_that_is_being_zeroed) {
         const auto last = one.log.model.last();
         proposal release, next;
         const auto marker = one.log.model.taken(last);
-        release.batch.batch.mark_snapshot(one.log.group, marker);
+        release.batch.mark(one.log.group, marker);
         release.batch.batch.compact(one.log.group, log_index{last});
         release.write(*shard);
         next.batch.append(
@@ -1132,8 +1179,7 @@ SEASTAR_TEST_CASE(journal_allocation_failures_over_its_files) {
                       if (cut) reported = held + 1;
                       const bool released
                         = cut && wrote([&](staged_batch& batch) {
-                              batch.batch.mark_snapshot(
-                                group, one.log.model.taken(held));
+                              batch.mark(group, one.log.model.taken(held));
                               batch.batch.compact(group, log_index{held});
                           });
                       while (released && !shard->log->failure().failed()

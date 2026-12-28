@@ -6,6 +6,7 @@
 #include "src/metadata/apply.h"
 #include "src/metadata/commands.h"
 #include "src/metadata/objects.h"
+#include "src/raft/journal_error.h"
 #include "src/raft/journal_types.h"
 #include "src/raft/single_voter.h"
 #include "src/raft/snapshot_format.h"
@@ -27,28 +28,14 @@
 
 namespace kwaque::metadata {
 namespace {
-static_assert(ring_size_max == raft::vnode_groups_max);
-
-group_key key_of(raft::group_id group) noexcept {
-    return {
-      group.kind == raft::group_kind::vnode ? group_kind::vnode
-                                            : group_kind::catalog,
-      group.number};
-}
-
 // A page of its own and the snapshot's root.
 constexpr byte_count snapshot_bytes{8_KiB};
-
-std::unexpected<runtime::operation_error> other(errc reason) noexcept {
-    return runtime::failure(
-      runtime::operation_error{reason, runtime::operation_kind::journal});
-}
 
 // A group's own state fits one page. One that had no command has none.
 class group_walk final : public raft::snapshot_source {
 public:
     group_walk(
-      group_key group, const std::optional<group_state>& state) noexcept
+      raft::group_id group, const std::optional<group_state>& state) noexcept
       : group_(group)
       , state_(state) {}
 
@@ -72,7 +59,7 @@ public:
     }
 
 private:
-    group_key group_;
+    raft::group_id group_;
     std::optional<group_state> state_;
 };
 } // namespace
@@ -106,8 +93,7 @@ group_machine::apply(const raft::log_command& of) noexcept {
     const auto what = decode_command(of.data);
     if (!what) return refuse(what.error().code());
     if (
-      auto done = metadata::apply(
-        key_of(of.group), groups_[of.group].objects, *what);
+      auto done = metadata::apply(of.group, groups_[of.group].objects, *what);
       !done)
         return refuse(done.error());
     return {};
@@ -117,7 +103,7 @@ std::unique_ptr<raft::snapshot_source>
 group_machine::walk(raft::group_id group) {
     const auto* state = find(group);
     return std::make_unique<group_walk>(
-      key_of(group), state ? std::optional{*state} : std::nullopt);
+      group, state ? std::optional{*state} : std::nullopt);
 }
 
 byte_count group_machine::state_bytes(raft::group_id) const noexcept {
@@ -133,9 +119,12 @@ group_machine::restore(raft::group_id group, raft::snapshot_pages& pages) {
         if (!*page) break;
         // Any other class is of what this build has no objects for.
         if ((*page)->head.objects != raft::snapshot_class::group_state)
-            co_return other(errc::unsupported_format);
-        const auto state = decode_group_state(key_of(group), (*page)->objects);
-        if (!state) co_return other(state.error().code());
+            co_return raft::refused(errc::unsupported_format);
+        // One state has one encoding: its width is stated.
+        if ((*page)->head.width != group_state_bytes.value())
+            co_return raft::refused(errc::malformed_data);
+        const auto state = decode_group_state(group, (*page)->objects);
+        if (!state) co_return raft::refused(state.error().code());
         read = *state;
     }
     groups_[group].objects.self = read;

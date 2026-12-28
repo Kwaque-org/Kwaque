@@ -102,8 +102,7 @@ TEST_F(GroupMachineTest, AWalkIsOverTheStateItBeganWith) {
     ASSERT_TRUE(page);
     EXPECT_EQ(page->objects, raft::snapshot_class::group_state);
     EXPECT_EQ(page->count, 1U);
-    EXPECT_EQ(
-      decode_group_state({group_kind::vnode, 1}, page->encoded).value(), state);
+    EXPECT_EQ(decode_group_state(vnode(1), page->encoded).value(), state);
     EXPECT_FALSE(walk->next());
     EXPECT_EQ(machine.find(vnode(1)), nullptr);
     EXPECT_FALSE(machine.walk(vnode(1))->next());

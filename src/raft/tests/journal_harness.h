@@ -1,5 +1,6 @@
 #pragma once
 
+#include "src/base/error.h"
 #include "src/base/units.h"
 #include "src/bytes/allocation_profile.h"
 #include "src/bytes/fragmented_buffer.h"
@@ -11,6 +12,7 @@
 #include "src/raft/group_log.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_batch.h"
+#include "src/raft/journal_charge.h"
 #include "src/raft/journal_directory.h"
 #include "src/raft/journal_files.h"
 #include "src/raft/journal_format.h"
@@ -22,26 +24,35 @@
 #include "src/resource/workload_class.h"
 #include "src/runtime/deadlines.h"
 #include "src/runtime/file.h"
+#include "src/runtime/file_position.h"
+#include "src/runtime/first_failure.h"
 #include "src/runtime/time.h"
 #include "src/storage/device_latch.h"
+#include "src/storage/local_paths.h"
 #include "src/storage/local_types.h"
 #include "src/storage/workload_budget.h"
 #include "src/storage/zero_fill.h"
 
 #include <seastar/core/abort_source.hh>
+#include <seastar/core/coroutine.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/scheduling.hh>
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/thread.hh>
+#include <seastar/util/noncopyable_function.hh>
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <initializer_list>
 #include <memory>
+#include <new>
 #include <optional>
 #include <source_location>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -179,6 +190,15 @@ public:
       const std::vector<stated_entry>& entries) {
         batch.carry(group, first, viewed(entries), group->replacements());
     }
+    // A machine was given what a snapshot of it holds.
+    void mark(const group_log_ptr& group, snapshot_marker marker) {
+        const auto held = std::min(
+          marker.snapshot.last_index, group->last_index());
+        while (marker.kind == snapshot_marker_kind::taken
+               && group->applied() < held)
+            group->apply(next(group->applied()));
+        batch.mark_snapshot(group, std::move(marker));
+    }
 
     journal_batch batch;
 
@@ -260,6 +280,8 @@ struct journal_options final {
     bool existing{false};
     // Whether its first start is the case's to make.
     bool rests{false};
+    // Whether its entries are of the terms that its starts' numbers are.
+    bool terms_are_numbers{false};
 };
 
 template<typename Files, typename Driver>
@@ -309,7 +331,10 @@ public:
     [[nodiscard]] journal_reading reading() const {
         auto with = config;
         with.files = 1 + options.free_files;
-        return {.owner = owner_, .config = with};
+        return {
+          .owner = owner_,
+          .config = with,
+          .terms_are_numbers = options.terms_are_numbers};
     }
     [[nodiscard]] directory names() {
         return directory{files_, root_, path_, latch, reading()};
@@ -481,12 +506,11 @@ public:
     }
 
     template<typename T>
-    T done(seastar::future<T> pending) {
-        auto ended = drive.lifecycle(std::move(pending));
+    T done(seastar::future<T>&& pending) {
         if constexpr (std::is_void_v<T>)
-            ended.get();
+            drive.lifecycle(std::move(pending)).get();
         else
-            return ended.get();
+            return drive.lifecycle(std::move(pending)).get();
     }
 
     // Accepted and durable.
@@ -758,7 +782,7 @@ private:
         };
         const auto whole = cut(
           {64, manager_.hard_budget(resource::workload_class::metadata), 64});
-        const auto held = must(journal::charge(*whole, config));
+        const auto held = must(journal_charge(*whole, config));
         budget = cut(
           {static_cast<std::uint32_t>(held.tasks),
            held.bytes,

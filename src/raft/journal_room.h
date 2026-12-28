@@ -1,7 +1,5 @@
 #pragma once
 
-#include "src/base/units.h"
-
 #include <cstdint>
 
 namespace kwaque::raft {
@@ -55,9 +53,6 @@ public:
     // The files begun for the batches placed.
     [[nodiscard]] constexpr std::uint32_t files() const noexcept {
         return files_;
-    }
-    [[nodiscard]] constexpr std::uint64_t position() const noexcept {
-        return position_;
     }
 
 private:

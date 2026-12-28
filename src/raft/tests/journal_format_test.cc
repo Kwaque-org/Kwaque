@@ -1,15 +1,27 @@
+#include "src/base/error.h"
+#include "src/base/units.h"
+#include "src/bytes/fragmented_buffer.h"
+#include "src/codec/cooperative.h"
+#include "src/codec/limits.h"
 #include "src/raft/journal_format.h"
 #include "src/raft/tests/journal_fixture.h"
+#include "src/runtime/file_position.h"
 
 #include <seastar/core/abort_source.hh>
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace kwaque::raft {
@@ -490,8 +502,8 @@ TEST(JournalFormatTest, PayloadBoundsAreRefused) {
       {"journal_snapshot_marker", header + 103, 1, 1, malformed},
       // group_summary
       {"journal_group_summary", header + 8, 0, 8, malformed},
-      {"journal_group_summary", header + 64, 7, 8, malformed},
-      {"journal_group_summary", header + 64, 5, 8, malformed},
+      {"journal_group_summary", header + 48, 7, 8, malformed},
+      {"journal_group_summary", header + 48, 5, 8, malformed},
       {"journal_group_summary", header + 72, 0, 8, malformed},
       {"journal_group_summary", header + 72, 8, 8, malformed},
       {"journal_group_summary", header + 80, 5, 8, malformed},
@@ -626,7 +638,7 @@ TEST(JournalFormatTest, APayloadOfAnotherLengthIsRefused) {
         std::string payload(224, '\0');
         storage::testing::put(payload, 0, 1, 2);
         storage::testing::put(payload, 8, 1, 8);
-        payload[48] = '\7';
+        payload[56] = '\7';
         storage::testing::put(payload, 72, 1, 8);
         storage::testing::put(payload, 216, leaves, 1);
         payload.resize(bytes, '\0');
@@ -1197,9 +1209,9 @@ TEST(JournalFormatTest, EveryRemainingKindAndUnitRoundTrips) {
     }
 }
 
-// A later writer may lengthen the envelope's header with what this reader can
-// pass over.
-TEST(JournalFormatTest, AnExtendedHeaderIsPassedOver) {
+// What the common envelope lets a later writer put before its body, a record
+// does not have: one value has one encoding.
+TEST(JournalFormatTest, AnExtendedHeaderIsRefused) {
     for (const auto& test : placed_records()) {
         SCOPED_TRACE(test.name);
         const auto plain = fixture(test.name);
@@ -1211,10 +1223,42 @@ TEST(JournalFormatTest, AnExtendedHeaderIsPassedOver) {
         }
         const auto wire = storage::testing::frame(std::move(body), 12, 48);
         const auto decoded = decode(wire, expect(test.file, test.position));
-        ASSERT_TRUE(decoded.has_value());
-        EXPECT_EQ(decoded->stamps, test.stamps);
-        EXPECT_EQ(decoded->extent.end().value(), test.position + wire.size());
+        ASSERT_FALSE(decoded.has_value());
+        EXPECT_EQ(decoded.error().code(), errc::unsupported_format);
     }
+}
+
+// Each list of members stands where the format says, in the order it was given.
+TEST(JournalFormatTest, AJointConfigurationIsItsStatedBytes) {
+    const auto member = [](std::uint8_t of) {
+        return voter_key{
+          storage::testing::id<model::broker_id>(of),
+          storage::testing::id<replica_incarnation_id>(of)};
+    };
+    const auto joint = group_configuration::make(
+                         {.voters = {member(1), member(2)},
+                          .outgoing = {member(3)},
+                          .learners = {member(4)},
+                          .learners_next = {member(3)},
+                          .auto_leave = true})
+                         .value();
+    std::string stated(16, '\0');
+    storage::testing::put(stated, 0, 2, 2);
+    storage::testing::put(stated, 2, 1, 2);
+    storage::testing::put(stated, 4, 1, 2);
+    storage::testing::put(stated, 6, 1, 2);
+    storage::testing::put(stated, 8, 1, 1);
+    for (const std::uint8_t of : {1, 2, 3, 4, 3}) {
+        const auto key = member(of);
+        for (const auto byte : key.broker.bytes())
+            stated.push_back(static_cast<char>(byte));
+        for (const auto byte : key.replica.bytes())
+            stated.push_back(static_cast<char>(byte));
+    }
+    const auto encoded = encode_configuration_entry(joint);
+    ASSERT_TRUE(encoded.has_value());
+    EXPECT_EQ(flat(*encoded), stated);
+    EXPECT_EQ(decode_configuration_entry(*encoded).value(), joint);
 }
 
 TEST(JournalFormatTest, ARefusalOfRoomOrAnAbortRestoresTheInput) {

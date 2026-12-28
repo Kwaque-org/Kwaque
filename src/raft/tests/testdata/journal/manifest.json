@@ -3492,13 +3492,13 @@
        "name": "body_crc32c",
        "offset": 24,
        "width": 4,
-       "le": 3153025085
+       "le": 3623762551
       },
       {
        "name": "header_crc32c",
        "offset": 28,
        "width": 4,
-       "le": 331082934
+       "le": 1760900536
       }
      ]
     },
@@ -3611,16 +3611,16 @@
        "hex": "851635ec4bff4a8f881c3a30208b3309"
       },
       {
-       "name": "replica_incarnation",
-       "offset": 48,
-       "width": 16,
-       "hex": "851635ec4bff4a8f881c3a30208b3309"
-      },
-      {
        "name": "hard_commit",
-       "offset": 64,
+       "offset": 48,
        "width": 8,
        "le": 6
+      },
+      {
+       "name": "replica_incarnation",
+       "offset": 56,
+       "width": 16,
+       "hex": "851635ec4bff4a8f881c3a30208b3309"
       },
       {
        "name": "first_index",
@@ -5185,7 +5185,7 @@
      ]
     }
    ],
-   "expected": "3d58efbb",
+   "expected": "773afed7",
    "stored": {
     "fixture": "journal_group_summary",
     "offset": 24
@@ -5209,7 +5209,7 @@
      ]
     }
    ],
-   "expected": "b6ecbb13",
+   "expected": "b835f568",
    "stored": {
     "fixture": "journal_group_summary",
     "offset": 28

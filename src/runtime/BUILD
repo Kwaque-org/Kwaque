@@ -80,6 +80,7 @@ kwaque_cc_library(
         "//src/raft:__pkg__",
         "//src/raft/tests:__pkg__",
         "//src/runtime/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
         "//src/storage:__pkg__",
         "//src/storage/tests:__pkg__",
     ],

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <iterator>
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 namespace kwaque::raft {
@@ -61,9 +62,6 @@ public:
 
     [[nodiscard]] bool empty() const noexcept { return places_.empty(); }
     [[nodiscard]] std::size_t size() const noexcept { return places_.size(); }
-    [[nodiscard]] const place* last() const noexcept {
-        return places_.empty() ? nullptr : &*places_.rbegin();
-    }
     // The value in force at `index`, or none before the first.
     [[nodiscard]] const place* at_or_before(log_index index) const noexcept {
         const auto after = places_.upper_bound(index, order{});

@@ -214,7 +214,7 @@ TEST(MetadataObjectsTest, AGroupsStateIsItsStatedBytes) {
     const group_state state{
       std::get<vnode_bootstrap>(vnode_command().body).identity,
       runtime::wall_time{1767225600000000005}};
-    const group_key group{group_kind::vnode, 0};
+    const model::group_id group{model::group_kind::vnode, 0};
     const auto encoded = encode_group_state(group, state);
     ASSERT_TRUE(encoded);
     EXPECT_EQ(flat(*encoded), wire);
@@ -238,8 +238,9 @@ TEST(MetadataObjectsTest, AGroupsStateIsItsStatedBytes) {
       code_of(decode_group_state(group, buffer(wire + '\0'))),
       errc::malformed_data);
     // Another group's.
-    for (const group_key other :
-         {group_key{group_kind::vnode, 1}, group_key{group_kind::catalog, 0}}) {
+    for (const model::group_id other :
+         {model::group_id{model::group_kind::vnode, 1},
+          model::group_id{model::group_kind::shard_catalog, 0}}) {
         EXPECT_EQ(
           code_of(decode_group_state(other, buffer(wire))),
           errc::malformed_data);
@@ -247,23 +248,76 @@ TEST(MetadataObjectsTest, AGroupsStateIsItsStatedBytes) {
           code_of(encode_group_state(other, state)), errc::invalid_argument);
     }
 }
-TEST(MetadataObjectsTest, ACatalogsStateIsReadBack) {
+TEST(MetadataObjectsTest, ACatalogsStateIsItsStatedBytes) {
     const group_state state{
       std::get<catalog_bootstrap>(catalog_command().body).identity, first_time};
-    const group_key group{group_kind::catalog, 0};
+    const model::group_id group{model::group_kind::shard_catalog, 0};
     const auto encoded = encode_group_state(group, state);
     ASSERT_TRUE(encoded);
     EXPECT_EQ(decode_group_state(group, *encoded).value(), state);
+    const auto& identity = std::get<catalog_identity>(state.identity);
+    std::string stated;
+    for (const auto byte : identity.cluster.bytes())
+        stated.push_back(static_cast<char>(byte));
+    for (const auto byte : identity.broker.bytes())
+        stated.push_back(static_cast<char>(byte));
+    // No tenant and no ring.
+    stated.resize(52);
+    const auto number = [&stated](std::uint64_t value, unsigned bytes) {
+        for (unsigned i = 0; i != bytes; ++i)
+            stated.push_back(static_cast<char>(value >> (8 * i)));
+    };
+    number(identity.shard_count, 4);
+    number(
+      static_cast<std::uint64_t>(state.last_proposed_at.unix_nanoseconds()), 8);
+    EXPECT_EQ(flat(*encoded), stated);
     auto tenant = flat(*encoded);
     tenant[32] = 1;
     EXPECT_EQ(
       code_of(decode_group_state(group, buffer(tenant))), errc::malformed_data);
 }
 
+// Of every bit the decoder either finds the value wrong or gives it back.
+TEST(MetadataObjectsTest, EveryFlippedBitIsRefusedOrCarried) {
+    const auto flips = [](const std::string& wire, auto written_again) {
+        for (std::size_t bit = 0; bit != 8 * wire.size(); ++bit) {
+            auto other = wire;
+            other[bit / 8] ^= static_cast<char>(1U << (bit % 8));
+            const auto again = written_again(buffer(other));
+            if (again) EXPECT_EQ(*again, other) << "bit " << bit;
+        }
+    };
+    using written = std::optional<std::string>;
+    for (const auto& what : {vnode_command(), catalog_command()}) {
+        flips(flat(encode_command(what).value()), [](const auto& encoded) {
+            const auto read = decode_command(encoded);
+            return read ? written{flat(encode_command(*read).value())}
+                        : written{};
+        });
+        std::visit(
+          [&](const auto& body) {
+              const auto group = group_of(body);
+              flips(
+                flat(encode_group_state(group, {body.identity, first_time})
+                       .value()),
+                [&](const auto& encoded) {
+                    const auto read = decode_group_state(group, encoded);
+                    return read ? written{flat(
+                                    encode_group_state(group, *read).value())}
+                                : written{};
+                });
+          },
+          what.body);
+    }
+}
+
 TEST(MetadataApplyTest, AGroupsFirstCommandMakesItOnce) {
     for (const auto& [group, what] :
-         {std::pair{group_key{group_kind::vnode, 0}, vnode_command()},
-          std::pair{group_key{group_kind::catalog, 0}, catalog_command()}}) {
+         {std::pair{
+            model::group_id{model::group_kind::vnode, 0}, vnode_command()},
+          std::pair{
+            model::group_id{model::group_kind::shard_catalog, 0},
+            catalog_command()}}) {
         group_objects objects;
         ASSERT_TRUE(apply(group, objects, what));
         ASSERT_TRUE(objects.self);
@@ -283,8 +337,9 @@ TEST(MetadataApplyTest, AGroupsFirstCommandMakesItOnce) {
     }
 }
 TEST(MetadataApplyTest, AnotherGroupsCommandIsRefused) {
-    for (const group_key group :
-         {group_key{group_kind::vnode, 1}, group_key{group_kind::catalog, 1}})
+    for (const model::group_id group :
+         {model::group_id{model::group_kind::vnode, 1},
+          model::group_id{model::group_kind::shard_catalog, 1}})
         for (const auto& what : {vnode_command(), catalog_command()}) {
             group_objects objects;
             EXPECT_EQ(
@@ -299,9 +354,9 @@ TEST(MetadataApplyTest, AnotherGroupsCommandIsRefused) {
       {std::get<vnode_bootstrap>(what.body).identity.cluster, 4, std::nullopt}};
     group_objects objects;
     EXPECT_EQ(
-      apply({group_kind::vnode, 3}, objects, what),
+      apply({model::group_kind::vnode, 3}, objects, what),
       std::unexpected(errc::malformed_data));
-    EXPECT_TRUE(apply({group_kind::vnode, 2}, objects, what));
+    EXPECT_TRUE(apply({model::group_kind::vnode, 2}, objects, what));
 }
 } // namespace
 } // namespace kwaque::metadata

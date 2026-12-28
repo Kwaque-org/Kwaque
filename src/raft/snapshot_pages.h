@@ -2,6 +2,7 @@
 
 #include "src/base/units.h"
 #include "src/codec/cooperative.h"
+#include "src/codec/error.h"
 #include "src/codec/xxh3.h"
 #include "src/raft/journal_types.h"
 #include "src/raft/snapshot_format.h"
@@ -97,7 +98,7 @@ private:
     [[nodiscard]] std::unexpected<runtime::operation_error> damaged() noexcept;
     // An error of a decode: of the bytes, or of the reader's own.
     [[nodiscard]] std::unexpected<runtime::operation_error>
-    refused(const codec::error&) noexcept;
+    undecoded(const codec::error&) noexcept;
     // Opens the file of that ordinal and reads its [begin, end).
     seastar::future<runtime::result<void>>
     begin(std::uint32_t file, std::uint64_t begin, std::uint64_t end);

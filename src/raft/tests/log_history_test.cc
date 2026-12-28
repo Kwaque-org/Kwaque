@@ -3,12 +3,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace kwaque::raft {
@@ -46,7 +49,6 @@ TEST(LogHistoryTest, AnEmptyHistoryHoldsNothing) {
     const history empty;
     EXPECT_TRUE(empty.empty());
     EXPECT_EQ(at(empty, 100), std::nullopt);
-    EXPECT_EQ(empty.last(), nullptr);
     EXPECT_EQ(empty.after(log_index{0}), nullptr);
 }
 
@@ -67,7 +69,6 @@ TEST(LogHistoryTest, AValueHoldsUntilTheNextOne) {
     EXPECT_EQ(at(of, 199), "100");
     EXPECT_EQ(at(of, 200), "200");
     EXPECT_EQ(at(of, 201), "200");
-    EXPECT_EQ(of.last()->from, log_index{200});
     EXPECT_EQ(of.after(log_index{0})->value, "1");
     EXPECT_EQ(of.after(log_index{1})->value, "100");
     EXPECT_EQ(of.after(log_index{200}), nullptr);
@@ -86,13 +87,13 @@ TEST(LogHistoryTest, NewValuesAreDroppedFromAnIndexOn) {
     add(of, 100, "100");
     add(of, 200, "200");
     EXPECT_EQ(truncate_new(of, 201), values{});
-    EXPECT_EQ(of.last()->value, "200");
+    EXPECT_EQ(at(of, 1000), "200");
     EXPECT_EQ(truncate_new(of, 200), values{"200"});
-    EXPECT_EQ(of.last()->value, "100");
+    EXPECT_EQ(at(of, 1000), "100");
     EXPECT_EQ(truncate_new(of, 101), values{});
-    EXPECT_EQ(of.last()->value, "100");
+    EXPECT_EQ(at(of, 1000), "100");
     EXPECT_EQ(truncate_new(of, 100), values{"100"});
-    EXPECT_EQ(of.last(), nullptr);
+    EXPECT_TRUE(of.empty());
 }
 
 TEST(LogHistoryTest, TheOldValueInForceAtTheStartStays) {
@@ -236,7 +237,7 @@ TEST(JournalRoomTest, CountsTheFilesThatAWriterMayTake) {
         }
         ASSERT_LE(files, room.files());
         if (files == room.files()) {
-            ASSERT_LE(position * unit, room.position());
+            ASSERT_GE((end - 1 - position) * unit, room.left());
         }
     }
 }

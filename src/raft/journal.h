@@ -10,11 +10,12 @@
 #include "src/raft/journal_format.h"
 #include "src/raft/journal_room.h"
 #include "src/raft/journal_types.h"
-#include "src/raft/record_read.h"
+#include "src/raft/record_io.h"
 #include "src/runtime/deadline_wheel.h"
 #include "src/runtime/deadlines.h"
 #include "src/runtime/error.h"
 #include "src/runtime/file.h"
+#include "src/runtime/file_position.h"
 #include "src/runtime/first_failure.h"
 #include "src/runtime/shard_affinity.h"
 #include "src/runtime/time.h"
@@ -40,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace kwaque::raft {
@@ -52,7 +54,6 @@ enum class journal_lane : std::uint8_t {
     // wait: a journal, or a device, that is full needs them.
     freeing
 };
-inline constexpr std::size_t journal_lanes = 2;
 
 // What a journal needs given back before its proposals would wait for it.
 struct journal_needs final {
@@ -77,7 +78,7 @@ inline constexpr byte_count proposal_slot_bytes{1_KiB};
 // Of what became durable.
 struct journal_statistics final {
     std::uint64_t writes{0}, written_bytes{0};
-    std::uint64_t batches{0}, records{0}, entries{0};
+    std::uint64_t records{0}, entries{0};
     // Files begun, and files given back that are zeros again.
     std::uint64_t cuts{0}, zeroed{0};
     // Quiet seconds, and closes, that a footer certified.
@@ -154,7 +155,8 @@ public:
         // Told the first failure once, when nothing more is accepted or
         // written and before anybody who waits is answered. The log is then of
         // no more use to its process: what a failed write left on the device
-        // is for a start to find out. It may close the journal, not destroy it.
+        // is for a start to find out. It neither closes nor destroys the
+        // journal.
         seastar::noncopyable_function<void(
           const runtime::first_failure&) noexcept>
           failed{};
@@ -170,12 +172,6 @@ public:
     // What make() reserves for the journal's life.
     [[nodiscard]] static runtime::result<storage::workload_charge>
     standing_charge(const storage::workload_budget&, const journal_config&);
-    // What a journal's budget holds, for all that is charged to it: make()'s
-    // reservation, a read of the largest record, the zeros its files are
-    // written over with, a slot for every proposal, a handle for every file and
-    // the two more that a start repairs the head with, and one publication.
-    [[nodiscard]] static runtime::result<storage::workload_charge>
-    charge(const storage::workload_budget&, const journal_config&);
     // What entries() holds of a budget for a record of that many bytes,
     // wherever it begins.
     [[nodiscard]] static runtime::result<storage::workload_charge> read_charge(
@@ -425,6 +421,7 @@ private:
         for (auto& file : files_)
             file.file.request_abort();
         given_back_.signal();
+        changed_.signal();
         if (providers_.failed) providers_.failed(failure_);
     }
 
@@ -446,6 +443,8 @@ private:
         if (need_changed_ && (needs().any() || !admits())) need_changed_();
     }
     void end_waiting() noexcept;
+    // Of what the head takes from its end on.
+    [[nodiscard]] journal_room room_at_head() const noexcept;
     void recount_room() noexcept;
 
     // A change whose chain a read must tell first, if there is one.

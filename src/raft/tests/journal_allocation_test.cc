@@ -1,13 +1,18 @@
 #include "src/base/allocation.h"
 #include "src/base/units.h"
+#include "src/bytes/fragmented_buffer.h"
 #include "src/bytes/fragmented_buffer_builder.h"
+#include "src/codec/cooperative.h"
+#include "src/codec/limits.h"
 #include "src/codec/tests/allocation_observer.h"
 #include "src/raft/tests/journal_fixture.h"
+#include "src/runtime/file_position.h"
 
 #include <seastar/core/abort_source.hh>
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -66,6 +71,8 @@ TEST(JournalAllocationTest, ALargestRecordIsCopiedOnceIntoItsWrite) {
         // The write's own fragments, with less room in the last than one of
         // them, and the frames of the calls that ran.
         EXPECT_LT(seen.peak_upper_bound, encoded.value() + (256_KiB));
+        // Nothing is made for an entry.
+        EXPECT_LT(seen.allocations, count / 4);
     }
 
     // Read back in pieces that every allocation profile serves whole.

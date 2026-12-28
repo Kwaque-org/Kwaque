@@ -30,24 +30,27 @@ constexpr codec::error at(errc reason) noexcept {
 }
 } // namespace
 
-bool is_valid(const group_key& group, const group_identity& identity) noexcept {
+bool is_valid(
+  const model::group_id& group, const group_identity& identity) noexcept {
     return std::visit(
       [&]<typename T>(const T& of) {
           if constexpr (std::is_same_v<T, vnode_identity>)
-              return group.kind == group_kind::vnode && !of.cluster.is_nil()
-                     && of.ring_size <= ring_size_max
+              return group.kind == model::group_kind::vnode
+                     && !of.cluster.is_nil()
+                     && of.ring_size <= model::ring_size_max
                      && std::has_single_bit(of.ring_size)
                      && group.number < of.ring_size
                      && of.default_tenant.has_value() == (group.number == 0);
           else
-              return group.kind == group_kind::catalog && !of.cluster.is_nil()
-                     && !of.broker.is_nil() && group.number < of.shard_count;
+              return group.kind == model::group_kind::shard_catalog
+                     && !of.cluster.is_nil() && !of.broker.is_nil()
+                     && group.number < of.shard_count;
       },
       identity);
 }
 
 codec::result<bytes::fragmented_buffer>
-encode_group_state(const group_key& group, const group_state& state) {
+encode_group_state(const model::group_id& group, const group_state& state) {
     if (
       !is_valid(group, state.identity)
       || state.last_proposed_at.unix_nanoseconds() < 1)
@@ -79,7 +82,8 @@ encode_group_state(const group_key& group, const group_state& state) {
 }
 
 codec::result<group_state> decode_group_state(
-  const group_key& group, const bytes::fragmented_buffer& encoded) noexcept {
+  const model::group_id& group,
+  const bytes::fragmented_buffer& encoded) noexcept {
     std::array<char, group_state_bytes.value()> raw{};
     if (encoded.size() != group_state_bytes || !encoded.copy_to(raw))
         return codec::failure(at(errc::malformed_data));
@@ -91,7 +95,7 @@ codec::result<group_state> decode_group_state(
     const auto shard_count = in.number<std::uint32_t>();
     const runtime::wall_time proposed{in.number<std::int64_t>()};
     in.require(proposed.unix_nanoseconds() >= 1, sizeof(std::int64_t));
-    const bool vnode = group.kind == group_kind::vnode;
+    const bool vnode = group.kind == model::group_kind::vnode;
     in.require(
       vnode ? !broker && shard_count == 0 : !tenant && ring_size == 0,
       group_state_bytes.value());

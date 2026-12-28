@@ -6,6 +6,7 @@
 #include "src/raft/group_log.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_batch.h"
+#include "src/raft/journal_error.h"
 #include "src/raft/journal_format.h"
 #include "src/raft/journal_types.h"
 #include "src/runtime/error.h"
@@ -42,10 +43,6 @@ runtime::result<void> begin_group(
   journal_groups& with,
   group_id id,
   beginning& into) {
-    const auto refused = [](errc reason) {
-        return runtime::failure(
-          runtime::operation_error{reason, runtime::operation_kind::journal});
-    };
     auto group = log.group(id);
     if (!group) return runtime::failure(group.error());
     const voter_key self{broker, with.mint()};

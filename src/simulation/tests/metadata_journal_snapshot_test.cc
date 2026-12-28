@@ -1,6 +1,8 @@
 #include "src/base/error.h"
 #include "src/base/units.h"
 #include "src/bytes/allocation_profile.h"
+#include "src/codec/cooperative.h"
+#include "src/codec/limits.h"
 #include "src/raft/group_log.h"
 #include "src/raft/group_snapshots.h"
 #include "src/raft/journal.h"
@@ -10,12 +12,15 @@
 #include "src/raft/snapshot_source.h"
 #include "src/raft/tests/journal_harness.h"
 #include "src/raft/tests/journal_machine.h"
+#include "src/runtime/file_position.h"
 #include "src/runtime/testing/allocation_failures.h"
 #include "src/simulation/fake_file.h"
+#include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/tests/journal_simulation.h"
 #include "src/simulation/tests/journal_stage.h"
 #include "src/simulation/tests/local_store_fixture.h"
 
+#include <seastar/core/abort_source.hh>
 #include <seastar/testing/test_case.hh>
 #include <seastar/testing/thread_test_case.hh>
 
@@ -23,11 +28,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
+#include <new>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -61,17 +70,6 @@ runtime::file_path beside(const journal_stage& on, const std::string& name) {
     return runtime::file_path::make(
              on.shard->directory_path().value() + "/" + name)
       .value();
-}
-// A bit of a file's as it is on the device, and nothing of the device's work.
-void flip(
-  const simulated& with, const runtime::file_path& of, std::uint64_t at) {
-    const auto held = must(
-      fake_file_test_access::resolve(with.files, of.value()));
-    const std::array byte{
-      std::byte{static_cast<unsigned char>(with.visible(of)[at] ^ 0x10)}};
-    static_cast<void>(
-      must(fake_file_test_access::write(with.files, held, at, byte)));
-    must(fake_file_test_access::flush(with.files, held));
 }
 void make(journal_stage& on, const std::string& name) {
     auto file = must(on.shard->done(on.with.files.open(
@@ -111,7 +109,7 @@ SEASTAR_TEST_CASE(a_snapshot_holds_what_its_log_gives_up) {
         on.restart();
         BOOST_CHECK(on.state.tables == before);
         BOOST_CHECK_EQUAL(on.state.restored, 1U);
-        BOOST_CHECK_EQUAL(on.state.applied, 2U);
+        BOOST_CHECK_EQUAL(on.state.applied, 3U);
         // None twice at one index, and none of what was not applied.
         BOOST_CHECK(snapshot(on) == snapshot_end::marked);
         const auto files = on.others();
@@ -141,8 +139,8 @@ SEASTAR_TEST_CASE(a_snapshot_is_taken_where_a_record_ends) {
                 applied_there = on.group(0)->applied().value();
         }
         BOOST_CHECK(written.get() == snapshot_end::marked);
-        // The configuration, and one alone; or the whole second record.
-        BOOST_CHECK(applied_there == 2 || applied_there == 41);
+        // What the group began with, and one alone; or the whole second record.
+        BOOST_CHECK(applied_there == 3 || applied_there == 42);
         all_applied(on, std::move(told));
         // While commands go on, those that come are in no snapshot.
         const auto before = on.state.tables;
@@ -291,25 +289,7 @@ SEASTAR_TEST_CASE(a_snapshot_refused_for_space_is_written_later) {
           set_keys(on, 0, 600);
           const auto before = on.state.tables;
           // Room for two files of the three.
-          const auto other
-            = runtime::file_path::make(with.root.value() + "/other").value();
-          auto file = must(on.shard->done(with.files.open(
-            other,
-            {.access = runtime::file_access::read_write,
-             .create = true,
-             .exclusive = true})));
-          std::uint64_t taken = 0;
-          const auto free = [&] {
-              return must(on.shard->done(with.files.space(with.root)))
-                .available()
-                .value();
-          };
-          while (free() > 2_MiB + 32 * unit) {
-              must(on.shard->done(file.write(
-                runtime::file_position{taken},
-                bytes_of(std::string(16 * unit, 'x')))));
-              taken += 16 * unit;
-          }
+          ballast other{with, 2_MiB + 32 * unit};
           const auto last = on.group(0)->last_index();
           for (unsigned again = 0; again != 3; ++again) {
               BOOST_CHECK(snapshot(on) == snapshot_end::refused);
@@ -320,8 +300,7 @@ SEASTAR_TEST_CASE(a_snapshot_refused_for_space_is_written_later) {
           BOOST_CHECK_EQUAL(on.snapshots->statistics().refused, 3U);
           BOOST_CHECK_EQUAL(on.snapshot_failures, 0U);
           BOOST_CHECK(!on.shard->latch->failure());
-          must(on.shard->done(file.close()));
-          must(on.shard->done(with.files.remove_file(other)));
+          other.drop();
           BOOST_CHECK(snapshot(on) == snapshot_end::marked);
           BOOST_CHECK(on.group(0)->snapshot()->snapshot.last_index == last);
           BOOST_CHECK_EQUAL(on.others().size(), 3U);
@@ -475,6 +454,122 @@ SEASTAR_THREAD_TEST_CASE(a_device_that_fails_under_a_snapshot_is_told) {
     }).get();
 }
 
+// Whatever fails of its making but for want of room ends the journal, told
+// once: nothing asks again for what the device may have forgotten. A start has
+// the snapshot that was there before, or the new one whole.
+SEASTAR_THREAD_TEST_CASE(a_snapshot_that_fails_anywhere_is_told) {
+    using point = runtime::builtin_fault_point;
+    struct place final {
+        point at;
+        std::uint64_t object, nth;
+    };
+    std::vector<place> places;
+    const auto run = [&places](const simulated& with, const place* fails) {
+        journal_stage on{with, short_files(), by_hand(8)};
+        set_keys(on, 0, 24);
+        BOOST_REQUIRE(snapshot(on) == snapshot_end::marked);
+        const auto older = on.others();
+        set_keys(on, 0, 24);
+        const auto before = on.state.tables;
+        const auto directory = on.shard->directory_path();
+        constexpr std::array points{
+          point::file_write,
+          point::file_read,
+          point::file_flush,
+          point::file_rename,
+          point::file_size,
+          point::file_close,
+          point::file_remove,
+          point::directory_sync};
+        const std::array known{directory, beside(on, *older.begin())};
+        std::map<std::pair<point, std::uint64_t>, std::uint64_t> counts;
+        for (const auto at : points)
+            for (const auto& of : known)
+                counts[{at, with.object_of(of).value()}] = with.occurrences(
+                  at, of);
+        const auto gone = with.object_of(known[1]);
+        const auto ended = snapshot(on);
+        if (!fails) {
+            BOOST_REQUIRE(ended == snapshot_end::marked);
+            std::vector<simulation::fake_object_id> objects{
+              with.object_of(directory), gone};
+            for (const auto& name : on.others())
+                objects.push_back(with.object_of(beside(on, name)));
+            for (const auto at : points)
+                for (const auto object : objects)
+                    for (auto nth = counts[{at, object.value()}];
+                         nth
+                         != fake_file_test_access::occurrences(
+                           with.files, at, object);
+                         ++nth)
+                        places.push_back({at, object.value(), nth + 1});
+        } else {
+            BOOST_CHECK(ended == snapshot_end::stopped);
+            BOOST_CHECK_EQUAL(on.snapshot_failures, 1U);
+            BOOST_CHECK(snapshot(on) == snapshot_end::stopped);
+            BOOST_CHECK_EQUAL(on.snapshot_failures, 1U);
+        }
+        on.lose_power();
+        must(on.start());
+        BOOST_CHECK(on.state.tables == before);
+        BOOST_CHECK(on.others() == on.named());
+        must(on.close());
+    };
+    simulate([&](const simulated& with) { run(with, nullptr); }).get();
+    std::set<point> met;
+    for (const auto& one : places) {
+        met.insert(one.at);
+        BOOST_TEST_CONTEXT(
+          "point " << static_cast<int>(one.at) << " of object " << one.object
+                   << ", " << one.nth) {
+            simulate(
+              [&](const simulated& with) { run(with, &one); },
+              {.faults = {fixture::fault_at(
+                 1,
+                 one.at,
+                 runtime::fault_object_key::from_u64(one.object),
+                 one.nth,
+                 runtime::fault_action::file_failure_before_effect)},
+               .long_run = true})
+              .get();
+        }
+    }
+    BOOST_TEST_MESSAGE(places.size() << " places at " << met.size());
+    BOOST_CHECK_GE(met.size(), 6U);
+}
+
+// One group at one index has one snapshot, byte for byte: its neighbours, the
+// files of its journal and the time that went by say nothing in it.
+SEASTAR_TEST_CASE(a_snapshot_is_the_same_wherever_it_is_made) {
+    std::vector<std::string> made;
+    for (const bool alone : {true, false})
+        co_await simulate([&made, alone](const simulated& with) {
+            journal_stage on{
+              with,
+              short_files(alone ? 4 : 6),
+              {.groups = alone ? 1U : 4U,
+               .reclaims = false,
+               .objects_a_page = 8}};
+            for (std::uint64_t key = 0; key != 40; ++key) {
+                BOOST_REQUIRE(on.shard->done(on.now->propose(
+                  {on.group(0),
+                   bytes_of(table_machine::setting(key % 30, key, 200))},
+                  journal_lane::ordinary)));
+                if (alone) continue;
+                on.set(1 + key % 3, key, 9'000);
+                if (key % 10 == 0) pass(with, std::chrono::seconds{2});
+            }
+            BOOST_REQUIRE(snapshot(on) == snapshot_end::marked);
+            std::string whole;
+            for (const auto& name : on.others())
+                whole += with.visible(beside(on, name));
+            made.push_back(std::move(whole));
+            must(on.close());
+        });
+    BOOST_REQUIRE(!made[0].empty());
+    BOOST_CHECK(made[0] == made[1]);
+}
+
 // Memory refused at any allocation ends the attempt and nothing else.
 SEASTAR_THREAD_TEST_CASE(a_snapshot_refused_memory_leaves_nothing) {
     if (!runtime::testing::allocation_failures_available) return;
@@ -606,12 +701,7 @@ SEASTAR_TEST_CASE(another_replica_has_files_of_its_own) {
             must(on.shard->write(leaves));
         }
         on.state.tables.erase(vnode(0));
-        const auto refused = on.shard->done(
-          on.now->create(vnode(1), voter(8).replica));
-        BOOST_REQUIRE(!refused);
-        BOOST_CHECK(refused.error().code() == errc::already_exists);
-        const auto again = must(
-          on.shard->done(on.now->create(vnode(0), voter(8).replica)));
+        const auto again = on.begin(vnode(0), voter(8).replica);
         on.set(0, 3);
         BOOST_REQUIRE(again->last_index() == at);
         BOOST_REQUIRE(snapshot(on) == snapshot_end::marked);
@@ -633,7 +723,7 @@ SEASTAR_TEST_CASE(another_replica_has_files_of_its_own) {
         // What the replica that left has there still is a start's to remove.
         on.restart();
         BOOST_CHECK(on.others() == second);
-        BOOST_CHECK_EQUAL(on.state.tables[vnode(0)].commands, 1U);
+        BOOST_CHECK_EQUAL(on.state.tables[vnode(0)].commands, 2U);
         must(on.close());
     });
 }

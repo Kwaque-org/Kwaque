@@ -19,6 +19,6 @@ struct group_objects final {
 // at a replay as when it was committed. It changes nothing if it is refused: no
 // proposer makes such a command, so the log that holds it is not sound.
 [[nodiscard]] std::expected<void, errc>
-apply(const group_key&, group_objects&, const command& what) noexcept;
+apply(const model::group_id&, group_objects&, const command& what) noexcept;
 
 } // namespace kwaque::metadata

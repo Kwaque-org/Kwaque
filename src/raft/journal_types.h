@@ -4,12 +4,14 @@
 #include "src/base/units.h"
 #include "src/codec/digest.h"
 #include "src/model/identity.h"
+#include "src/model/metadata_group.h"
 
 #include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace kwaque::raft {
@@ -48,20 +50,8 @@ using log_term = kwaque::detail::strong_count<detail::log_term_tag>;
 using entry_chain = codec::detail::digest_value<detail::entry_chain_tag>;
 inline constexpr entry_chain empty_chain{codec::content_digest{}};
 
-// The most vnodes a cluster's ring has.
-inline constexpr std::uint32_t vnode_groups_max = 4096;
-enum class group_kind : std::uint16_t { vnode = 1, shard_catalog = 2 };
-struct group_id final {
-    group_kind kind;
-    // A vnode's place in the ring, or the shard whose catalog it is.
-    std::uint32_t number;
-    auto operator<=>(const group_id&) const = default;
-};
-[[nodiscard]] constexpr bool is_valid(const group_id& group) noexcept {
-    return group.kind == group_kind::vnode
-             ? group.number < vnode_groups_max
-             : group.kind == group_kind::shard_catalog;
-}
+using model::group_id;
+using model::group_kind;
 
 // One replica of a group on its store. A group's number may be another
 // replica's once this one left.
@@ -89,6 +79,13 @@ struct hard_state final {
     replica_incarnation_id replica;
     bool operator==(const hard_state&) const = default;
 };
+[[nodiscard]] constexpr bool is_valid(const voter_key& key) noexcept {
+    return !key.broker.is_nil() && !key.replica.is_nil();
+}
+[[nodiscard]] constexpr bool is_valid(const hard_state& state) noexcept {
+    return state.term.value() != 0 && !state.replica.is_nil()
+           && (!state.vote || is_valid(*state.vote));
+}
 
 inline constexpr std::size_t maximum_configuration_voters = 16;
 

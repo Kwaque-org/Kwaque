@@ -170,8 +170,9 @@ struct chain_source final {
     std::optional<link> known;
     // Else the durable record that the entry before it lies in, whose entries
     // up to there must be read. With neither, that entry is accepted and not
-    // durable, and its chain comes with its encoding.
+    // durable: its chain comes with its encoding, and this is its term.
     const record_history::place* inside{nullptr};
+    log_term accepted{};
 };
 
 // One replica of one group, as its shard's journal holds it: pure and

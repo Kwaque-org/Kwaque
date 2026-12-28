@@ -1,5 +1,7 @@
 #include "src/raft/journal_types.h"
 
+#include "src/base/error.h"
+
 #include <algorithm>
 #include <utility>
 
@@ -33,7 +35,7 @@ bool group_configuration::valid(
       || (auto_leave && outgoing == 0))
         return false;
     for (const auto& key : members)
-        if (key.broker.is_nil() || key.replica.is_nil()) return false;
+        if (!is_valid(key)) return false;
     const auto incoming = members.first(voters);
     const auto leaving = members.subspan(voters, outgoing);
     const auto learning = members.subspan(voters + outgoing, learners);
@@ -84,6 +86,8 @@ validate_snapshot_reference(const snapshot_reference& value) noexcept {
                           * snapshot_page_bytes_max.value();
     if (
       value.last_index.value() == 0 || value.last_term.value() == 0
+      || value.root_digest
+           == codec::immutable_object_digest{codec::content_digest{}}
       || value.file_count == 0 || value.file_count > snapshot_files_max
       || value.root_bytes.value() == 0
       || value.root_bytes > snapshot_page_bytes_max

@@ -1,3 +1,4 @@
+#include "src/base/error.h"
 #include "src/base/units.h"
 #include "src/bytes/fragmented_buffer.h"
 #include "src/codec/limits.h"
@@ -9,6 +10,7 @@
 #include "src/raft/tests/journal_contract.h"
 #include "src/raft/tests/journal_harness.h"
 #include "src/runtime/fault.h"
+#include "src/runtime/file_position.h"
 #include "src/simulation/fake_file.h"
 #include "src/simulation/fault_schedule.h"
 #include "src/simulation/tests/journal_simulation.h"
@@ -17,14 +19,17 @@
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/thread.hh>
 #include <seastar/testing/test_case.hh>
+#include <seastar/testing/thread_test_case.hh>
 
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
@@ -85,7 +90,7 @@ SEASTAR_TEST_CASE(journal_damage_in_each_structure) {
         const auto last = head.back().front().position;
         const auto sound = journal_verdict::sound, lost = journal_verdict::lost;
         const std::array cases{
-          damage_case{"the oldest file's header", 0, 0, 200, lost, 0},
+          damage_case{"the oldest file's header", 0, 0, 200, sound, 1},
           damage_case{
             "entries of the oldest file that a group needs",
             0,
@@ -116,7 +121,7 @@ SEASTAR_TEST_CASE(journal_damage_in_each_structure) {
             120,
             sound,
             1},
-          damage_case{"the middle file's header", 1, 0, 200, lost, 0},
+          damage_case{"the middle file's header", 1, 0, 200, sound, 1},
           damage_case{
             "a summary of the middle file",
             1,
@@ -224,7 +229,7 @@ SEASTAR_TEST_CASE(journal_damage_in_each_structure) {
                     };
                     if (one.damages != 0 || one.verdict == lost)
                         BOOST_CHECK_MESSAGE(
-                          one.at == 0
+                          one.at == 0 && one.verdict == lost
                             ? std::ranges::any_of(told.damage, missing)
                             : std::ranges::any_of(told.damage, there)
                                 && !std::ranges::contains(
@@ -248,8 +253,7 @@ SEASTAR_TEST_CASE(journal_damage_in_each_structure) {
                 }
                 shard->put(one.file, at / unit * unit, was);
             }
-        // Whole files. Two groups are found lost where the oldest or the middle
-        // one is gone.
+        // Whole files.
         for (const std::uint32_t file : {0U, 1U, 2U}) {
             const auto was = shard->bytes(file, 0, 1_MiB);
             must(shard->done(with.files.remove_file(shard->path(file))));
@@ -622,86 +626,217 @@ SEASTAR_TEST_CASE(journal_shapes_of_a_tail) {
     });
 }
 
-// One read of a start comes back with a bit changed, each in turn: the start
-// serves the logs as they are, or none. What was reported last is no exception,
-// although nothing written since vouches for it.
-SEASTAR_TEST_CASE(journal_reads_that_lie) {
-    for (const bool vouched : {true, false}) {
+// One read of a start comes back with a bit changed or fails, each in turn: the
+// start serves the logs as they are, or none, and takes no read that failed for
+// the end of a log. What was reported last is no exception, although nothing
+// written since vouches for it.
+SEASTAR_TEST_CASE(journal_reads_that_lie_or_fail) {
+    for (const auto& [vouched, decision] :
+         {std::pair{true, runtime::fault_decision::make_corrupt()},
+          std::pair{false, runtime::fault_decision::make_corrupt()},
+          std::pair{
+            true,
+            fixture::take(
+              runtime::fault_decision::make_file_failure(
+                runtime::fault_action::file_failure_before_effect,
+                runtime::file_failure_detail::device_io,
+                byte_count{}))}}) {
         struct one_read final {
             simulation::fake_object_id file;
             std::uint64_t nth;
         };
         std::vector<one_read> reads;
-        const auto start_with = [&reads, vouched](std::optional<one_read> lie) {
-            fixture::environment_options options{.long_run = true};
-            if (lie) {
-                const auto at = fixture::take(
-                  runtime::fault_occurrence::make(lie->nth));
-                options.faults.push_back(
-                  fixture::take(
-                    simulation::fault_rule::make(
-                      fixture::take(simulation::fault_rule_id::make(1)),
-                      point::file_read,
-                      runtime::fault_object_key::from_u64(lie->file.value()),
-                      at,
-                      at,
-                      simulation::fault_selector::once(),
-                      runtime::fault_decision::make_corrupt())));
-            }
-            return simulate(
-              [&reads, lie, vouched](const simulated& with) {
-                  auto shard = with.journal(short_files(), all_files());
-                  auto rests = made(*shard, 1);
-                  auto log = made(*shard, 0);
-                  rests->append_in(2, {1, 1});
-                  fill_file(*shard, *log);
-                  fill_file(*shard, *log);
-                  // Its footers say that it is all durable.
-                  if (vouched) shard->restart();
-                  end(*shard);
-                  const auto count = [&](std::uint32_t file) {
-                      return with.occurrences(
-                        point::file_read, shard->path(file));
-                  };
-                  const std::array before{count(0), count(1), count(2)};
-                  auto read = shard->read();
-                  if (!read) {
-                      BOOST_CHECK(read.error().code() == errc::io_failure);
-                      return;
-                  }
-                  const auto found = std::move(*read);
-                  const bool sound = found->report().verdict
-                                     == journal_verdict::sound;
-                  if (!lie) {
-                      BOOST_REQUIRE(sound);
-                      for (std::uint32_t file = 0; file != 3; ++file)
-                          for (auto nth = before[file]; nth != count(file);
-                               ++nth)
-                              reads.push_back(
-                                {with.object_of(shard->path(file)), nth + 1});
-                  }
-                  if (sound)
-                      for (const auto* one : {rests.get(), log.get()}) {
-                          const auto held = found->state().groups.find(
-                            one->group->id());
-                          BOOST_REQUIRE(held != found->state().groups.end());
-                          BOOST_CHECK_EQUAL(
-                            held->second->last_index().value(),
-                            one->model.last());
-                          BOOST_CHECK(
-                            held->second->last_chain()
-                            == one->model.chain(one->model.last()));
-                      }
-                  shard->done(found->close());
-                  found->release();
-              },
-              std::move(options));
-        };
+        const auto start_with =
+          [&reads, vouched, &decision](std::optional<one_read> lie) {
+              fixture::environment_options options{.long_run = true};
+              if (lie) {
+                  const auto at = fixture::take(
+                    runtime::fault_occurrence::make(lie->nth));
+                  options.faults.push_back(
+                    fixture::take(
+                      simulation::fault_rule::make(
+                        fixture::take(simulation::fault_rule_id::make(1)),
+                        point::file_read,
+                        runtime::fault_object_key::from_u64(lie->file.value()),
+                        at,
+                        at,
+                        simulation::fault_selector::once(),
+                        decision)));
+              }
+              return simulate(
+                [&reads, lie, vouched](const simulated& with) {
+                    auto shard = with.journal(short_files(), all_files());
+                    auto rests = made(*shard, 1);
+                    auto log = made(*shard, 0);
+                    rests->append_in(2, {1, 1});
+                    fill_file(*shard, *log);
+                    fill_file(*shard, *log);
+                    // Its footers say that it is all durable.
+                    if (vouched) shard->restart();
+                    end(*shard);
+                    const auto count = [&](std::uint32_t file) {
+                        return with.occurrences(
+                          point::file_read, shard->path(file));
+                    };
+                    const std::array before{count(0), count(1), count(2)};
+                    auto read = shard->read();
+                    if (!read) {
+                        BOOST_CHECK(read.error().code() == errc::io_failure);
+                        return;
+                    }
+                    const auto found = std::move(*read);
+                    const bool sound = found->report().verdict
+                                       == journal_verdict::sound;
+                    if (!lie) {
+                        BOOST_REQUIRE(sound);
+                        for (std::uint32_t file = 0; file != 3; ++file)
+                            for (auto nth = before[file]; nth != count(file);
+                                 ++nth)
+                                reads.push_back(
+                                  {with.object_of(shard->path(file)), nth + 1});
+                    }
+                    if (sound)
+                        for (const auto* one : {rests.get(), log.get()}) {
+                            const auto held = found->state().groups.find(
+                              one->group->id());
+                            BOOST_REQUIRE(held != found->state().groups.end());
+                            BOOST_CHECK_EQUAL(
+                              held->second->last_index().value(),
+                              one->model.last());
+                            BOOST_CHECK(
+                              held->second->last_chain()
+                              == one->model.chain(one->model.last()));
+                        }
+                    shard->done(found->close());
+                    found->release();
+                },
+                std::move(options));
+          };
         co_await start_with(std::nullopt);
         BOOST_CHECK_GT(reads.size(), 20U);
         for (const auto lie : reads)
             co_await start_with(lie);
     }
+}
+
+// A file that does not read at all: one that is free is written over before it
+// is used, and any other ends the start with the device's error, not with what
+// the rest says.
+SEASTAR_THREAD_TEST_CASE(journal_files_that_do_not_read) {
+    std::array<std::uint64_t, 4> objects{}, before{};
+    std::optional<errc> refused;
+    const auto run = [&](const simulated& with, bool counts) {
+        refused.reset();
+        auto shard = with.journal(short_files(), all_files());
+        auto rests = made(*shard, 1);
+        auto log = made(*shard, 0);
+        rests->append_in(2, {1, 1});
+        fill_file(*shard, *log);
+        fill_file(*shard, *log);
+        end(*shard);
+        if (counts) {
+            for (std::uint32_t file = 0; file != 4; ++file) {
+                const auto path = shard->path(file);
+                objects[file] = with.object_of(path).value();
+                before[file] = with.occurrences(point::file_read, path);
+            }
+            return;
+        }
+        const auto changes = device_changes(with.files);
+        auto read = shard->read();
+        BOOST_CHECK_EQUAL(device_changes(with.files), changes);
+        if (!read) {
+            refused = read.error().code();
+            return;
+        }
+        const auto found = std::move(*read);
+        BOOST_CHECK(found->report().verdict == journal_verdict::sound);
+        BOOST_CHECK(
+          std::ranges::equal(
+            found->state().dirty, std::array{std::uint32_t{3}}));
+        shard->done(found->close());
+        found->release();
+    };
+    simulate([&](const simulated& with) { run(with, true); }).get();
+    for (std::uint32_t file = 0; file != 4; ++file) {
+        fixture::environment_options options{.long_run = true};
+        options.faults.push_back(
+          fixture::take(
+            simulation::fault_rule::make(
+              fixture::take(simulation::fault_rule_id::make(1)),
+              point::file_read,
+              runtime::fault_object_key::from_u64(objects[file]),
+              fixture::take(runtime::fault_occurrence::make(before[file] + 1)),
+              fixture::take(
+                runtime::fault_occurrence::make(before[file] + 1'000'000)),
+              simulation::fault_selector::bounded_range(),
+              fixture::take(
+                runtime::fault_decision::make_file_failure(
+                  runtime::fault_action::file_failure_before_effect,
+                  runtime::file_failure_detail::device_io,
+                  byte_count{})))));
+        simulate(
+          [&](const simulated& with) { run(with, false); }, std::move(options))
+          .get();
+        BOOST_CHECK(
+          refused
+          == (file == 3 ? std::nullopt : std::optional{errc::io_failure}));
+    }
+}
+
+// Two files of one incarnation: a file was copied beside the journal, and which
+// of them it wrote last nothing says.
+SEASTAR_TEST_CASE(journal_beside_a_copy_of_its_own_file) {
+    return simulate([](const simulated& with) {
+        auto shard = with.journal(short_files(), all_files());
+        auto log = made(*shard, 0);
+        fill(*log);
+        const auto older = shard->bytes(0, 0, 1_MiB);
+        fill(*log);
+        end(*shard);
+        shard->lay(2, older);
+        const auto told = judged(with, *shard);
+        BOOST_CHECK_MESSAGE(
+          told.verdict == journal_verdict::lost, rendered(told));
+        BOOST_REQUIRE_EQUAL(told.damage.size(), 1U);
+        BOOST_CHECK(told.damage[0].kind == journal_damage_kind::copied_file);
+        BOOST_CHECK(told.damage[0].file == 2U);
+    });
+}
+
+// More places are damaged than a report lists, in a file whose entries a
+// snapshot holds: they are counted, and the journal is sound.
+SEASTAR_TEST_CASE(journal_with_more_damage_than_is_listed) {
+    return simulate([](const simulated& with) {
+        auto config = short_files();
+        config.file_bytes = byte_count{10_MiB};
+        auto shard = with.journal(config, all_files());
+        auto rests = made(*shard, 1);
+        rests->append_in(2, {1});
+        auto log = made(*shard, 0);
+        std::vector<std::uint64_t> places;
+        for (unsigned i = 0; i != 2200; ++i)
+            fill(*log, 100);
+        // One write in two, or they were one damaged place.
+        for (const auto& write : shard->scan(0))
+            if (
+              entries_of_group(0)(write.front())
+              && write.front().position / unit % 2 == 0)
+                places.push_back(write.front().position);
+        fill_file(*shard, *log);
+        log->snapshot(log->model.last() - 1);
+        log->compact(log->model.last() - 1);
+        cut_off(*shard);
+        BOOST_REQUIRE_GT(places.size(), 1050U);
+        for (const auto at : places)
+            flip(with, shard->path(0), at + 150);
+        const auto told = judged(with, *shard);
+        BOOST_CHECK_MESSAGE(
+          told.verdict == journal_verdict::sound, rendered(told));
+        BOOST_CHECK_EQUAL(told.damages, places.size());
+        BOOST_CHECK(!told.damage.empty());
+        BOOST_CHECK_LT(told.damage.size(), places.size());
+    });
 }
 
 // What is no journal of this shard's, or not one that this build reads, is

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "src/base/units.h"
 #include "src/bytes/fragmented_buffer.h"
 #include "src/raft/journal_types.h"
 #include "src/raft/snapshot_format.h"

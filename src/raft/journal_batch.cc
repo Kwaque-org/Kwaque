@@ -2,19 +2,19 @@
 
 #include "src/base/error.h"
 #include "src/base/invariant.h"
+#include "src/raft/journal_error.h"
+#include "src/runtime/file_position.h"
 
 #include <algorithm>
+#include <concepts>
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <variant>
 
 namespace kwaque::raft {
 namespace {
-std::unexpected<runtime::operation_error> refused(errc code) noexcept {
-    return runtime::failure(
-      runtime::operation_error{code, runtime::operation_kind::journal});
-}
-constexpr std::uint64_t hard_state_bytes = journal_record_overhead.value() + 72;
 
 runtime::result<std::uint64_t>
 size_of(const journal_fixed_record& record, const journal_file_context& file) {
@@ -99,40 +99,44 @@ journal_batch::~journal_batch() {
       "a batch was destroyed after it was accepted and before its report");
 }
 
+void journal_batch::add(group_log_ptr group, journal_change::kinds what) {
+    // An accepted change is linked where it stands.
+    KWAQUE_INVARIANT(
+      invariant_id{"KQ-JOURNAL-BATCH-BUILT"},
+      state_ == state::built,
+      "a change was added to a batch that was accepted");
+    changes_.emplace_back(std::move(group), std::move(what));
+}
 void journal_batch::append(
   group_log_ptr group, std::span<const journal_entry_view> entries) {
-    changes_.emplace_back(
-      std::move(group), appended_entries{std::nullopt, entries});
+    add(std::move(group), appended_entries{std::nullopt, entries});
 }
 void journal_batch::append_at(
   group_log_ptr group,
   log_index first,
   std::span<const journal_entry_view> entries) {
-    changes_.emplace_back(std::move(group), appended_entries{first, entries});
+    add(std::move(group), appended_entries{first, entries});
 }
 void journal_batch::carry(
   group_log_ptr group,
   log_index first,
   std::span<const journal_entry_view> entries,
   std::uint64_t replacements) {
-    changes_.emplace_back(
-      std::move(group), appended_entries{first, entries, replacements});
+    add(std::move(group), appended_entries{first, entries, replacements});
 }
 void journal_batch::put_hard_state(group_log_ptr group, hard_state state) {
-    changes_.emplace_back(std::move(group), state);
+    add(std::move(group), state);
 }
 void journal_batch::mark_snapshot(group_log_ptr group, snapshot_marker marker) {
-    changes_.emplace_back(
-      std::move(group), std::make_unique<snapshot_marker>(std::move(marker)));
+    add(std::move(group), std::make_unique<snapshot_marker>(std::move(marker)));
 }
 void journal_batch::compact(group_log_ptr group, log_index index) {
     const auto id = group->id();
-    changes_.emplace_back(
-      std::move(group), group_compaction{id, index, log_term{}, empty_chain});
+    add(std::move(group), group_compaction{id, index, log_term{}, empty_chain});
 }
 void journal_batch::clean(group_log_ptr group) {
     const auto id = group->id();
-    changes_.emplace_back(std::move(group), group_clean{id});
+    add(std::move(group), group_clean{id});
 }
 
 runtime::result<void> journal_batch::prepare(const journal_file_context& file) {
@@ -161,7 +165,8 @@ runtime::result<void> journal_batch::prepare(const journal_file_context& file) {
           change.what);
         if (!bytes) return runtime::failure(bytes.error());
         record_bytes_ += *bytes;
-        if (change.group.get() != before) opening_bytes_ += hard_state_bytes;
+        if (change.group.get() != before)
+            opening_bytes_ += journal_hard_state_bytes.value();
         before = change.group.get();
         charged += change.records.size() * record_place_charge.value()
                    + change.terms.size() * term_place_charge.value();
@@ -177,7 +182,7 @@ std::uint64_t journal_batch::bytes() const noexcept {
     const group_log* before = nullptr;
     for (const auto& change : changes_) {
         if (change.group.get() != before && change.group->opens())
-            total += hard_state_bytes;
+            total += journal_hard_state_bytes.value();
         before = change.group.get();
     }
     return total;

@@ -19,6 +19,7 @@
 #include <seastar/util/noncopyable_function.hh>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -65,7 +66,9 @@ enum class journal_damage_kind : std::uint8_t {
     // A file that is not there, or not the one that another names.
     missing_file,
     // A file whose size is not the one it had when it was begun.
-    file_size
+    file_size,
+    // The same use of a file as another one's: one of them is a copy.
+    copied_file
 };
 struct journal_damage final {
     journal_damage_kind kind;

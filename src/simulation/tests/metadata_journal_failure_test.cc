@@ -1,3 +1,4 @@
+#include "src/base/error.h"
 #include "src/base/units.h"
 #include "src/raft/group_log.h"
 #include "src/raft/journal.h"
@@ -6,6 +7,7 @@
 #include "src/raft/tests/journal_harness.h"
 #include "src/runtime/error.h"
 #include "src/runtime/fault.h"
+#include "src/runtime/first_failure.h"
 #include "src/runtime/testing/allocation_failures.h"
 #include "src/simulation/fake_file.h"
 #include "src/simulation/tests/journal_simulation.h"
@@ -229,7 +231,7 @@ SEASTAR_THREAD_TEST_CASE(a_failed_zeroing_is_told) {
         if (!fails) before = writes();
         const auto marker = log->model.taken(log->model.last() - 1);
         staged_batch gives_back;
-        gives_back.batch.mark_snapshot(log->group, marker);
+        gives_back.mark(log->group, marker);
         gives_back.batch.compact(log->group, marker.snapshot.last_index);
         must(shard->write(gives_back));
         while (with.drive.step().get()) {
@@ -290,7 +292,7 @@ SEASTAR_THREAD_TEST_CASE(a_failed_zeroing_stops_the_writer) {
             };
             staged_batch gives_back;
             const auto marker = log->model.taken(log->model.last() - 1);
-            gives_back.batch.mark_snapshot(log->group, marker);
+            gives_back.mark(log->group, marker);
             gives_back.batch.compact(log->group, marker.snapshot.last_index);
             auto taken = shard->log->write(gives_back.batch);
             auto told = gives_back.batch.reported();
@@ -335,7 +337,7 @@ SEASTAR_THREAD_TEST_CASE(a_failed_write_stops_the_zeros) {
         const auto zeroed = shard->log->statistics().zeroed;
         staged_batch gives_back;
         const auto marker = log->model.taken(log->model.last() - 1);
-        gives_back.batch.mark_snapshot(log->group, marker);
+        gives_back.mark(log->group, marker);
         gives_back.batch.compact(log->group, marker.snapshot.last_index);
         must(shard->write(gives_back));
         if (!fails) {
@@ -424,7 +426,7 @@ SEASTAR_THREAD_TEST_CASE(a_failed_zeroing_stops_a_file_begun_in_parts) {
         BOOST_REQUIRE_EQUAL(shard->log->statistics().cuts, cuts);
         staged_batch gives_back;
         const auto marker = log->model.taken(log->model.last() - 1);
-        gives_back.batch.mark_snapshot(log->group, marker);
+        gives_back.mark(log->group, marker);
         gives_back.batch.compact(log->group, marker.snapshot.last_index);
         const auto count = [&] {
             return with.occurrences(
@@ -489,7 +491,7 @@ SEASTAR_THREAD_TEST_CASE(a_close_is_not_told) {
         fill_file(*shard, *log);
         const auto marker = log->model.taken(log->model.last() - 1);
         staged_batch gives_back;
-        gives_back.batch.mark_snapshot(log->group, marker);
+        gives_back.mark(log->group, marker);
         gives_back.batch.compact(log->group, marker.snapshot.last_index);
         must(shard->write(gives_back));
         BOOST_CHECK_LT(shard->log->files_free(), 3U);

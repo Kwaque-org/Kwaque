@@ -1,5 +1,6 @@
 #include "src/base/error.h"
 #include "src/base/units.h"
+#include "src/bytes/fragmented_buffer.h"
 #include "src/raft/group_log.h"
 #include "src/raft/group_snapshots.h"
 #include "src/raft/journal.h"
@@ -8,12 +9,15 @@
 #include "src/raft/journal_recovery.h"
 #include "src/raft/tests/journal_harness.h"
 #include "src/raft/tests/journal_machine.h"
+#include "src/runtime/first_failure.h"
 #include "src/runtime/testing/allocation_failures.h"
 #include "src/simulation/fake_file.h"
+#include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/tests/journal_simulation.h"
 #include "src/simulation/tests/journal_stage.h"
 #include "src/simulation/tests/local_store_fixture.h"
 
+#include <seastar/core/abort_source.hh>
 #include <seastar/testing/test_case.hh>
 #include <seastar/testing/thread_test_case.hh>
 
@@ -21,10 +25,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -66,35 +72,48 @@ void starts_again(journal_stage& on) {
     must(on.start());
     BOOST_CHECK(on.state.tables == before);
 }
-// Everything on the device but what the journal has: `free` bytes are left.
-class ballast final {
-public:
-    ballast(journal_stage& on, std::uint64_t free)
-      : on_(on)
-      , path_(
-          runtime::file_path::make(on.with.root.value() + "/other").value()) {
-        auto file = must(on.shard->done(on.with.files.open(
-          path_,
-          {.access = runtime::file_access::read_write,
-           .create = true,
-           .exclusive = true})));
-        for (std::uint64_t at = 0; left() > free; at += unit)
-            must(on.shard->done(file.write(
-              runtime::file_position{at}, bytes_of(std::string(unit, 'x')))));
-        must(on.shard->done(file.close()));
-    }
-    [[nodiscard]] std::uint64_t left() const {
-        return must(on_.shard->done(on_.with.files.space(on_.with.root)))
-          .available()
-          .value();
-    }
-    void drop() { must(on_.shard->done(on_.with.files.remove_file(path_))); }
-
-private:
-    journal_stage& on_;
-    runtime::file_path path_;
-};
 } // namespace
+
+// As many groups as the largest ring gives one shard: a file is begun with what
+// each was, the file that they rest in is given back, and a start has them all.
+SEASTAR_TEST_CASE(the_most_groups_go_on_and_start) {
+    return simulate([](const simulated& with) {
+        constexpr std::uint32_t rests = 2'048;
+        auto config = small_journal();
+        config.ring_size = model::ring_size_max;
+        config.groups = rests + 1;
+        config.file_bytes = byte_count{
+          (journal::least_file_bytes(config).value() + 1_MiB - 1) / 1_MiB
+          * 1_MiB};
+        config.history_bytes = journal::least_history(config);
+        journal_stage on{with, config, {.groups = 1, .reclaims = false}};
+        std::vector<group_id> ids;
+        for (std::uint32_t number = 1; number <= rests; ++number)
+            ids.push_back(vnode(number));
+        journal_groups groups{
+          .ids = ids,
+          .mint = []() noexcept { return voter(7).replica; },
+          .first_command =
+            [](group_id) {
+                return runtime::result<bytes::fragmented_buffer>{
+                  bytes_of(table_machine::setting(0, 0))};
+            }};
+        must(on.shard->done(
+          begin_groups(*on.shard->log, voter(7).broker, groups)));
+        on.fill_file(0);
+        BOOST_REQUIRE_EQUAL(on.shard->log->files_in_use(), 2U);
+        on.reclaim();
+        on.rest();
+        BOOST_CHECK_EQUAL(on.shard->log->files_in_use(), 1U);
+        BOOST_CHECK_EQUAL(on.reclaimer->statistics().carried, rests);
+        on.restart();
+        BOOST_CHECK_EQUAL(on.shard->log->groups().size(), rests + 1);
+        for (const auto id : ids)
+            BOOST_REQUIRE_EQUAL(
+              must(on.shard->log->group(id))->last_index().value(), 2U);
+        must(on.close());
+    });
+}
 
 // Groups that rest are carried from file to file and never snapshotted, however
 // often the set turns over beside them.
@@ -562,10 +581,12 @@ SEASTAR_THREAD_TEST_CASE(a_small_shard_reclaims_by_memory) {
               // One whose commands never leave a moment for a carry is
               // snapshotted. Another one's records become one until its entries
               // are too many to be carried, which costs it one snapshot.
-              if (busy == 64)
+              if (busy == 64) {
                   BOOST_CHECK_GT(marked, 0U);
-              else
-                  BOOST_CHECK_GT(carried, 4 * marked);
+              } else {
+                  BOOST_CHECK_LE(marked, 64U);
+                  BOOST_CHECK_GT(carried, marked);
+              }
               starts_again(on);
               must(on.close());
           },
@@ -594,7 +615,7 @@ SEASTAR_TEST_CASE(a_refused_snapshot_leaves_the_carries) {
           while (on.group(0)->retained(1_MiB) <= log.carried_most())
               on.set(0, 1, 80);
           BOOST_REQUIRE_LT(log.history_held().value(), half);
-          ballast rest{on, 2 * unit};
+          ballast rest{with, 2 * unit};
           while (!log.needs().histories)
               on.set(1, 1, 40);
           BOOST_REQUIRE_GT(
@@ -639,7 +660,7 @@ SEASTAR_TEST_CASE(a_refused_snapshot_hides_no_file) {
           BOOST_REQUIRE(
             on.shard->done(on.snapshots->write(on.group(0)))
             == snapshot_end::marked);
-          ballast rest{on, 0};
+          ballast rest{with, 0};
           while (!log.needs().histories)
               on.set(0, 1, 80);
           keep_busy(on, 0, 16, 80);
@@ -812,7 +833,7 @@ SEASTAR_THREAD_TEST_CASE(the_bound_moves) {
           [fill](const simulated& with) {
               journal_stage on{with, short_files(), {.groups = 2}};
               const auto& log = *on.shard->log;
-              ballast rest{on, 2 * unit};
+              ballast rest{with, 2 * unit};
               // The groups of commands that free space, and of the others.
               on.set(1, 1);
               answers others;

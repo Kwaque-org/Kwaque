@@ -1,10 +1,15 @@
 #include "src/base/allocation.h"
+#include "src/base/error.h"
 #include "src/base/units.h"
+#include "src/codec/cooperative.h"
+#include "src/codec/limits.h"
+#include "src/raft/journal_charge.h"
 #include "src/raft/tests/journal_contract.h"
 #include "src/raft/tests/journal_harness.h"
 #include "src/resource/workload_class.h"
 #include "src/runtime/deadlines.h"
 #include "src/runtime/fault.h"
+#include "src/runtime/file_position.h"
 #include "src/runtime/testing/allocation_failures.h"
 #include "src/runtime/testing/reactor_tasks.h"
 #include "src/runtime/time.h"
@@ -22,15 +27,19 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -89,6 +98,10 @@ SEASTAR_TEST_CASE(journal_configurations_by_index) {
 SEASTAR_TEST_CASE(journal_installed_snapshots) {
     return on_journal(
       [](fake_shard& shard) { contract::installed_snapshots(shard); });
+}
+SEASTAR_TEST_CASE(journal_entries_that_stay) {
+    return on_journal(
+      [](fake_shard& shard) { contract::entries_that_stay(shard); });
 }
 SEASTAR_TEST_CASE(journal_refused_changes) {
     return on_journal(
@@ -703,7 +716,7 @@ SEASTAR_TEST_CASE(journal_waits_for_its_histories) {
         BOOST_CHECK_LE(shard->log->history_held().value(), limit);
         BOOST_CHECK(waits->is_waiting());
         staged_batch done;
-        done.batch.mark_snapshot(
+        done.mark(
           group,
           {vnode(0),
            snapshot_marker_kind::taken,
@@ -760,7 +773,7 @@ SEASTAR_TEST_CASE(journal_waits_for_its_histories) {
         // With less, nothing would free it in time.
         config.history_bytes = byte_count{config.history_bytes.value() - 1};
         BOOST_CHECK(
-          raft::journal::charge(*shard->budget, config).error().code()
+          raft::journal_charge(*shard->budget, config).error().code()
           == errc::invalid_argument);
     });
 }
@@ -778,14 +791,14 @@ SEASTAR_TEST_CASE(journal_priced_with_the_overhead_of_allocations) {
                            size.value() + maximum_allocation_overhead_bytes)};
           }};
         auto config = small_journal();
-        BOOST_CHECK(raft::journal::charge(budget, config).has_value());
+        BOOST_CHECK(raft::journal_charge(budget, config).has_value());
         config.files = raft::journal_files_max;
         config.groups = 2049;
         config.cohort_bytes = raft::journal_payload_bytes_max;
         config.pending_proposal_bytes = byte_count{16_MiB};
         config.history_bytes = byte_count{64_MiB};
         config.file_bytes = byte_count{256_MiB};
-        BOOST_CHECK(raft::journal::charge(budget, config).has_value());
+        BOOST_CHECK(raft::journal_charge(budget, config).has_value());
     });
 }
 // One that leaves the head of its lane lets the one behind it by.
@@ -919,7 +932,7 @@ SEASTAR_TEST_CASE(journal_overwrites_in_flight) {
         const auto held_there = log.group->configuration_at(log_index{12});
         BOOST_REQUIRE(held_there.has_value());
         staged_batch early;
-        early.batch.mark_snapshot(
+        early.mark(
           log.group,
           {vnode(0),
            snapshot_marker_kind::taken,
@@ -1012,8 +1025,7 @@ SEASTAR_TEST_CASE(journal_goes_on_from_a_snapshot_in_flight) {
             settle();
             BOOST_CHECK(batches.back()->is_accepted());
         };
-        stage(
-          [&](staged_batch& of) { of.batch.mark_snapshot(log.group, marker); });
+        stage([&](staged_batch& of) { of.mark(log.group, marker); });
         stage([&](staged_batch& of) {
             of.append(log.group, log_index{4}, {command(3, 1)});
         });
@@ -1089,7 +1101,7 @@ SEASTAR_TEST_CASE(journal_reads_beside_changes) {
         log.append_in(6, {2, 2});
         log.append_in(8, {2, 2});
         proposal compaction;
-        compaction.batch.batch.mark_snapshot(log.group, log.model.taken(9));
+        compaction.batch.mark(log.group, log.model.taken(9));
         compaction.batch.batch.compact(log.group, log_index{9});
         during(compaction);
         pending = read(1, 10);
@@ -1374,7 +1386,8 @@ SEASTAR_TEST_CASE(journal_refused_leaves_the_files_open) {
         BOOST_CHECK(refusal(need.bytes, other) == errc::invalid_argument);
         // Smaller than four writes, or than what its groups may need.
         other = config;
-        other.cohort_bytes = byte_count{2_MiB};
+        other.cohort_bytes = byte_count{1_MiB};
+        other.file_bytes = byte_count{3_MiB};
         BOOST_CHECK(refusal(need.bytes, other) == errc::invalid_argument);
         other = config;
         other.groups = 512;
@@ -1416,7 +1429,10 @@ SEASTAR_TEST_CASE(journal_records_shared_by_batches) {
         must(report(*shard, *held));
         BOOST_CHECK_EQUAL(shard->log->statistics().records, records + 1 + 2);
         BOOST_CHECK_EQUAL(
-          log.group->records().last()->from.value(), 2U + 1 + 1024);
+          log.group->records()
+            .at_or_before(log.group->last_index())
+            ->from.value(),
+          2U + 1 + 1024);
         log.model.append(2, {command(1, 0)});
         for (std::uint64_t part = 0; part != 3; ++part)
             log.model.append(3 + 600 * part, parts[part]);
@@ -1509,7 +1525,7 @@ void random_flight(const simulated& with, std::uint64_t seed, unsigned steps) {
             const auto index = kept + 1 + draw(durable - kept);
             flying next{std::make_unique<proposal>(), which, last, 0, false};
             const auto marker = log.model.taken(index);
-            next.batch->batch.batch.mark_snapshot(log.group, marker);
+            next.batch->batch.mark(log.group, marker);
             next.batch->batch.batch.compact(log.group, log_index{index});
             log.model.mark(marker);
             log.model.compact(index);
@@ -1620,7 +1636,7 @@ SEASTAR_TEST_CASE(journal_opens_a_group_with_its_first_change) {
         BOOST_CHECK(groups[0]->state() == opening);
         // A snapshot's marker opens too.
         staged_batch marker;
-        marker.batch.mark_snapshot(
+        marker.mark(
           groups[1],
           {vnode(1),
            snapshot_marker_kind::taken,
@@ -1758,7 +1774,7 @@ SEASTAR_TEST_CASE(journal_accepted_batches_charge_nothing) {
           rest.value() + 2 * 2 * record_place_charge.value());
         for (const auto& group : groups) {
             staged_batch done;
-            done.batch.mark_snapshot(
+            done.mark(
               group,
               {group->id(),
                snapshot_marker_kind::taken,

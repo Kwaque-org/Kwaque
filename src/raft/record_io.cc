@@ -1,22 +1,21 @@
-#include "src/raft/record_read.h"
+#include "src/raft/record_io.h"
 
 #include "src/base/error.h"
 #include "src/bytes/fragmented_buffer_builder.h"
 #include "src/bytes/fragmented_buffer_parser.h"
+#include "src/codec/limits.h"
 #include "src/codec/transaction.h"
+#include "src/raft/journal_error.h"
 
 #include <seastar/core/coroutine.hh>
 
 #include <algorithm>
+#include <cstddef>
 #include <utility>
 #include <variant>
 
 namespace kwaque::raft {
 namespace {
-std::unexpected<runtime::operation_error> refused(errc code) noexcept {
-    return runtime::failure(
-      runtime::operation_error{code, runtime::operation_kind::journal});
-}
 
 // What reading a record holds beside its bytes and its entries' places: the
 // lists of its pieces and the counts their shares keep.
@@ -101,6 +100,76 @@ seastar::future<runtime::result<journal_entries>> read_entries_record(
     auto* entries = std::get_if<journal_entries>(&decoded->value);
     if (!entries) co_return refused(errc::corrupt_data);
     co_return std::move(*entries);
+}
+
+seastar::future<runtime::result<entry_chain>> read_chain_before(
+  runtime::file& file,
+  journal_file_context from,
+  group_id group,
+  const record_history::place& record,
+  log_index index,
+  storage::workload_budget& budget,
+  byte_count piece,
+  codec::cooperative_work& work) {
+    const auto first = record.from;
+    const auto place = record.value;
+    const auto size = record_read_size::of(
+      budget, place.position.value(), place.bytes, piece, from.alignment);
+    if (!size) co_return runtime::failure(size.error());
+    const auto held = budget.try_reserve(size->bytes());
+    if (!held) co_return runtime::failure(held.error());
+    const auto read = co_await read_entries_record(
+      file, from, group, place, *size, piece, work);
+    if (!read) co_return runtime::failure(read.error());
+    if (read->first_index() > first || index > next(read->last_index()))
+        co_return refused(errc::corrupt_data);
+    const auto chain = co_await fold_journal_entries(
+      *read,
+      static_cast<std::size_t>(first.value() - read->first_index().value()),
+      static_cast<std::size_t>(index.value() - first.value()),
+      place.before,
+      work);
+    if (!chain) co_return refused(chain.error().code());
+    co_return *chain;
+}
+
+seastar::future<runtime::result<void>> write_durably(
+  runtime::file& file,
+  runtime::file_position position,
+  bytes::fragmented_buffer data,
+  const storage::device_latch_ptr& latch) {
+    const auto size = data.size();
+    const auto written = storage::latched(
+      latch, co_await file.write(position, std::move(data)));
+    if (!written) co_return runtime::failure(written.error());
+    if (*written != size) co_return refused(errc::io_failure);
+    co_return storage::latch_proof(latch);
+}
+
+seastar::future<runtime::result<void>> write_record_alone(
+  runtime::file& file,
+  journal_file_context as,
+  const journal_fixed_record& record,
+  runtime::file_position position,
+  runtime::file_position certified_end,
+  const storage::device_latch_ptr& latch) {
+    const auto unit = as.alignment.bytes();
+    bytes::fragmented_buffer_builder out{
+      {.initial_fragment_bytes = unit,
+       .max_fragment_bytes = unit,
+       .max_total_bytes = unit,
+       .max_retained_bytes = unit,
+       .max_fragments = 1}};
+    const auto put = append_journal_record(
+      out,
+      record,
+      as,
+      position,
+      {.ends_write = true, .certified_end = certified_end},
+      codec::limits::defaults());
+    if (!put) co_return refused(put.error().code());
+    co_return co_await write_durably(
+      file, position, out.finish().value(), latch);
 }
 
 } // namespace kwaque::raft

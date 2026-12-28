@@ -9,6 +9,9 @@
 #include "src/runtime/file.h"
 #include "src/runtime/file_position.h"
 #include "src/storage/local_types.h"
+#include "src/storage/workload_budget.h"
+
+#include <seastar/core/future.hh>
 
 #include <cstdint>
 #include <map>
@@ -129,5 +132,20 @@ struct journal_state final {
     // What the groups' histories are charged.
     byte_count history_held;
 };
+
+// The handles of a start: of every file, and the ordinary ones that it repairs
+// the head and closes the file before it through.
+[[nodiscard]] constexpr std::uint32_t
+journal_start_handles(const journal_config& config) noexcept {
+    return config.files + 2;
+}
+// What their owner is charged beside them.
+inline constexpr byte_count journal_handles_bytes{4_KiB};
+[[nodiscard]] runtime::result<storage::workload_charge>
+journal_handles_charge(const storage::workload_budget&, const journal_config&);
+
+// Closes each of them, whatever another's close answers; the first failure.
+[[nodiscard]] seastar::future<runtime::result<void>>
+close_files(std::vector<journal_file>&) noexcept;
 
 } // namespace kwaque::raft

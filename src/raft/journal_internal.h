@@ -1,8 +1,13 @@
 #pragma once
 
+#include "src/base/units.h"
+#include "src/bytes/fragmented_buffer.h"
 #include "src/codec/envelope.h"
+#include "src/codec/error.h"
+#include "src/codec/limits.h"
 #include "src/raft/journal_format.h"
 #include "src/raft/journal_wire.h"
+#include "src/runtime/file_position.h"
 #include "src/storage/format_size.h"
 
 #include <cstddef>
@@ -123,20 +128,10 @@ inline constexpr std::size_t configuration_entry_bytes_max
   std::span<const char> data, codec::field_context) noexcept;
 
 [[nodiscard]] result<storage::aligned_envelope_layout> record_layout(
-  byte_count header,
   std::uint64_t payload,
   storage::storage_alignment alignment,
   runtime::file_position position,
   bool ends_write,
   const codec::limits& policy) noexcept;
-
-// Whether the group can be one of this shard's, in a ring of `ring_size`.
-[[nodiscard]] inline bool belongs(
-  const group_id& group,
-  const storage::local_store_context& owner,
-  std::uint32_t ring_size) noexcept {
-    return is_valid(group)
-           && (group.kind == group_kind::vnode ? group.number < ring_size : group.number == owner.shard());
-}
 
 } // namespace kwaque::raft::detail

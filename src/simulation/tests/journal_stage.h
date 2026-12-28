@@ -1,9 +1,11 @@
 #pragma once
 
 #include "src/base/units.h"
+#include "src/bytes/fragmented_buffer.h"
 #include "src/raft/group_log.h"
 #include "src/raft/group_snapshots.h"
 #include "src/raft/journal.h"
+#include "src/raft/journal_creation.h"
 #include "src/raft/journal_files.h"
 #include "src/raft/journal_reclaim.h"
 #include "src/raft/single_voter.h"
@@ -14,12 +16,14 @@
 #include "src/simulation/fake_file.h"
 #include "src/simulation/tests/journal_simulation.h"
 
+#include <seastar/core/abort_source.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/scheduling.hh>
 
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -52,12 +56,14 @@ public:
       const simulated& on, const journal_config& config, options how)
       : with(on)
       , how_(std::move(how))
-      , shard(on.journal(config, all_files(config.files - 1))) {
+      , shard(on.journal(
+          config,
+          {.free_files = config.files - 1, .terms_are_numbers = true})) {
         must(shard->close());
         shard->log.reset();
         must(start());
         for (std::uint32_t number = 0; number != how_.groups; ++number)
-            must(shard->done(now->create(vnode(number), voter(7).replica)));
+            begin(vnode(number), voter(7).replica);
     }
     ~journal_stage() {
         if (now) static_cast<void>(close());
@@ -65,12 +71,35 @@ public:
     journal_stage(const journal_stage&) = delete;
     journal_stage& operator=(const journal_stage&) = delete;
 
+    // A group as a journal is made with it: its first command sets key 0 to 0.
+    group_log_ptr begin(group_id id, replica_incarnation_id replica) {
+        const auto first = [] {
+            return bytes_of(table_machine::setting(0, 0));
+        };
+        journal_groups groups{
+          .ids = {&id, 1},
+          .mint = [replica]() noexcept { return replica; },
+          .first_command =
+            [&first](group_id) {
+                return runtime::result<bytes::fragmented_buffer>{first()};
+            }};
+        must(shard->done(begin_groups(*shard->log, voter(7).broker, groups)));
+        const auto group = must(shard->log->group(id));
+        auto data = first();
+        const log_command command{id, {now->term(), log_index{2}}, data};
+        group->apply(log_index{1});
+        state.stamp(command);
+        state.apply(command);
+        group->apply(log_index{2});
+        return group;
+    }
+
     // A new life: its machine has what its start gave it back.
     runtime::result<void> start() {
         state = table_machine{};
         state.objects_a_page = how_.objects_a_page;
         state.placed = how_.placed;
-        snapshot_failures = 0;
+        snapshot_failures = reclaimer_failures = 0;
         auto replay = driver::replaying(state, shard->opener());
         if (auto started = shard->start(&replay); !started) return started;
         now.emplace(
@@ -107,6 +136,10 @@ public:
             .snapshot =
               [this](group_log_ptr group) {
                   return snapshots->write(std::move(group));
+              },
+            .failed =
+              [this](const runtime::first_failure&) noexcept {
+                  ++reclaimer_failures;
               },
             .unread =
               [this](
@@ -226,7 +259,7 @@ public:
     std::optional<driver> now;
     std::optional<snapshots_of> snapshots;
     std::optional<journal_reclaimer> reclaimer;
-    unsigned snapshot_failures{0};
+    unsigned snapshot_failures{0}, reclaimer_failures{0};
     // Groups whose records did not read back.
     std::vector<group_id> unread;
     std::string snapshot_failure;

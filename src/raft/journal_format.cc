@@ -1,18 +1,19 @@
 #include "src/raft/journal_format.h"
 
+#include "src/base/error.h"
 #include "src/base/invariant.h"
 #include "src/codec/crc32c.h"
 #include "src/codec/envelope.h"
 #include "src/codec/xxh3.h"
 #include "src/raft/journal_internal.h"
 
+#include <seastar/core/byteorder.hh>
 #include <seastar/core/coroutine.hh>
 
 #include <algorithm>
 #include <array>
-#include <exception>
+#include <concepts>
 #include <limits>
-#include <type_traits>
 #include <utf8_range.h>
 #include <utility>
 
@@ -83,13 +84,6 @@ const group_id* group_of(const journal_fixed_record& record) noexcept {
 }
 
 // What a value must be whatever file holds it.
-bool valid(const voter_key& key) noexcept {
-    return !key.broker.is_nil() && !key.replica.is_nil();
-}
-bool valid(const hard_state& state) noexcept {
-    return state.term.value() != 0 && !state.replica.is_nil()
-           && (!state.vote || valid(*state.vote));
-}
 bool valid(
   const journal_file_header& header,
   storage::storage_alignment alignment) noexcept {
@@ -107,7 +101,7 @@ bool valid(const group_summary& value) noexcept {
     const auto first = value.first_index.value();
     const auto last = value.last_index.value();
     if (
-      !valid(value.state) || first == 0 || last < first - 1
+      !is_valid(value.state) || first == 0 || last < first - 1
       || value.state.commit > value.last_index
       || value.last_term > value.state.term
 
@@ -147,6 +141,11 @@ void put_vote(wire_writer& out, const std::optional<voter_key>& vote) noexcept {
         detail::put_voter(out, *vote);
     else
         out.zeros(voter_bytes);
+}
+void put_state(wire_writer& out, const hard_state& state) noexcept {
+    out.number(state.term.value());
+    put_vote(out, state.vote);
+    out.number(state.commit.value()).id(state.replica);
 }
 void put_snapshot(
   wire_writer& out, const std::optional<snapshot_reference>& of) noexcept {
@@ -189,11 +188,8 @@ void put_payload(
                   out.zeros(codec::digest_slot_bytes);
           } else if constexpr (std::same_as<T, group_summary>) {
               detail::put_group(out, value.group);
-              out.number(value.state.term.value());
-              put_vote(out, value.state.vote);
-              out.id(value.state.replica)
-                .number(value.state.commit.value())
-                .number(value.first_index.value())
+              put_state(out, value.state);
+              out.number(value.first_index.value())
                 .number(value.last_index.value())
                 .number(value.last_term.value())
                 .number(value.prior_term.value())
@@ -201,9 +197,7 @@ void put_payload(
               put_snapshot(out, value.snapshot);
           } else if constexpr (std::same_as<T, hard_state_record>) {
               detail::put_group(out, value.group);
-              out.number(value.state.term.value());
-              put_vote(out, value.state.vote);
-              out.number(value.state.commit.value()).id(value.state.replica);
+              put_state(out, value.state);
           } else if constexpr (std::same_as<T, snapshot_marker>) {
               detail::put_group(out, value.group);
               put_snapshot(out, value.snapshot);
@@ -328,12 +322,7 @@ codec::result<std::optional<codec::immutable_object_digest>> append_fixed(
     const auto payload = payload_bytes(record);
     const auto* group = group_of(record);
     const auto layout = detail::record_layout(
-      byte_count{codec::envelope_prefix_bytes},
-      payload,
-      file.alignment,
-      position,
-      stamps.ends_write,
-      policy);
+      payload, file.alignment, position, stamps.ends_write, policy);
     if (!layout) return codec::failure(refused(layout.error(), c));
     const detail::common_fields common{
       .kind = kind_of(record),
@@ -348,7 +337,7 @@ codec::result<std::optional<codec::immutable_object_digest>> append_fixed(
     if (
       file.owner.store_wide() || !holds(common, file.alignment)
       || !holds(record, file.alignment)
-      || (group && !detail::belongs(*group, file.owner, file.ring_size)))
+      || (group && !belongs(*group, file.owner, file.ring_size)))
         return codec::failure(at(errc::invalid_argument, c));
     if (auto room = admits(out, layout->encoded_bytes(), c); !room)
         return codec::failure(room.error());
@@ -507,27 +496,17 @@ struct decoded_source final {
 };
 
 // A configuration entry's data in one piece; empty when it is too long for one.
-class configuration_bytes final {
-public:
-    [[nodiscard]] std::span<const char>
-    of(const bytes::fragmented_buffer& data) noexcept {
-        if (data.size().value() > raw_.size()) return {};
-        std::size_t size = 0;
-        for (const auto part : data) {
-            std::copy_n(part.data(), part.size(), raw_.begin() + size);
-            size += part.size();
-        }
-        return std::span<const char>{raw_}.first(size);
-    }
-
-private:
-    std::array<char, detail::configuration_entry_bytes_max> raw_;
-};
+std::span<const char> in_one_piece(
+  const bytes::fragmented_buffer& data, std::span<char> piece) noexcept {
+    const auto size = data.copy_to(piece);
+    return size ? piece.first(size->value()) : std::span<char>{};
+}
 
 bool is_configuration(
   const bytes::fragmented_buffer& data, codec::field_context c) noexcept {
-    configuration_bytes raw;
-    return detail::check_configuration_entry(raw.of(data), c).has_value();
+    std::array<char, detail::configuration_entry_bytes_max> raw;
+    return detail::check_configuration_entry(in_one_piece(data, raw), c)
+      .has_value();
 }
 
 // The entries' encoded size, or invalid_argument.
@@ -568,6 +547,9 @@ static_assert(
 static_assert(
   journal_file_header_bytes.value()
   == journal_record_overhead.value() + fixed_payload_bytes(kind::file_header));
+static_assert(
+  journal_hard_state_bytes.value()
+  == journal_record_overhead.value() + fixed_payload_bytes(kind::hard_state));
 static_assert(
   journal_summary_bytes_max.value()
   == journal_record_overhead.value() + payload_bytes_max);
@@ -620,7 +602,7 @@ bool holds(
           else if constexpr (std::same_as<T, group_summary>)
               return valid(value);
           else if constexpr (std::same_as<T, hard_state_record>)
-              return valid(value.state);
+              return is_valid(value.state);
           else if constexpr (std::same_as<T, snapshot_marker>)
               return (value.kind == snapshot_marker_kind::taken
                       || value.kind == snapshot_marker_kind::installed)
@@ -628,7 +610,10 @@ bool holds(
           else if constexpr (std::same_as<T, group_compaction>)
               return value.index.value() != 0 && value.term.value() != 0;
           else if constexpr (std::same_as<T, journal_seal>)
-              return value.successor_sequence > 1;
+              return value.successor_sequence > 1
+                     && value.successor_header
+                          != codec::immutable_object_digest{
+                            codec::content_digest{}};
           else if constexpr (std::same_as<T, journal_footer>)
               return value.start_number != 0;
           else
@@ -652,17 +637,28 @@ bool holds(const journal_entry_head& head) noexcept {
     }
     return false;
 }
+namespace {
+// The head of an entry of `bytes`, which are as many as it says.
+codec::result<configuration_head>
+configuration_entry_head(wire_reader& in, std::size_t bytes) noexcept {
+    in.require(bytes >= configuration_head_bytes, 0);
+    if (auto sound = in.outcome(); !sound) return codec::failure(sound.error());
+    const auto head = read_configuration_head(in);
+    in.require(
+      bytes == configuration_head_bytes + head.members() * voter_bytes,
+      configuration_head_bytes);
+    if (auto sound = in.outcome(); !sound) return codec::failure(sound.error());
+    return head;
+}
+} // namespace
+
 codec::result<void> check_configuration_entry(
   std::span<const char> data, codec::field_context c) noexcept {
     wire_reader in{
       data, c, static_cast<std::uint16_t>(journal_field::configuration)};
-    in.require(data.size() >= configuration_head_bytes, 0);
-    if (auto sound = in.outcome(); !sound) return sound;
-    const auto head = read_configuration_head(in);
-    in.require(
-      data.size() == configuration_head_bytes + head.members() * voter_bytes,
-      configuration_head_bytes);
-    if (auto sound = in.outcome(); !sound) return sound;
+    const auto read = configuration_entry_head(in, data.size());
+    if (!read) return codec::failure(read.error());
+    const auto& head = *read;
     std::array<voter_key, configuration_members_max> keys;
     const auto members = std::span<voter_key>{keys}.first(head.members());
     for (auto& key : members)
@@ -685,14 +681,15 @@ bool holds(const operator_request& request) noexcept {
                 != 0;
 }
 result<storage::aligned_envelope_layout> record_layout(
-  byte_count header,
   std::uint64_t payload,
   storage::storage_alignment alignment,
   runtime::file_position position,
   bool ends_write,
   const codec::limits& policy) noexcept {
     const auto layout = storage::aligned_envelope_layout::make(
-      {header, byte_count{common_bytes}, byte_count{payload}},
+      {byte_count{codec::envelope_prefix_bytes},
+       byte_count{common_bytes},
+       byte_count{payload}},
       position,
       ends_write ? storage::envelope_placement::ends_span
                  : storage::envelope_placement::continues,
@@ -712,7 +709,6 @@ codec::result<byte_count> journal_record_bytes(
   runtime::file_position position,
   bool ends_write) noexcept {
     const auto layout = detail::record_layout(
-      byte_count{codec::envelope_prefix_bytes},
       payload_bytes(record),
       file.alignment,
       position,
@@ -731,7 +727,6 @@ codec::result<byte_count> journal_entries_bytes(
     const auto payload = entries_payload(entries, c);
     if (!payload) return codec::failure(payload.error());
     const auto layout = detail::record_layout(
-      byte_count{codec::envelope_prefix_bytes},
       *payload,
       file.alignment,
       position,
@@ -784,16 +779,10 @@ seastar::future<codec::result<entry_chain>> append_journal_entries(
       || entries.size() - 1
            > std::numeric_limits<std::uint64_t>::max() - first.value()
       || (first.value() == 1) != (previous == empty_chain)
-      || file.owner.store_wide()
-      || !detail::belongs(group, file.owner, file.ring_size))
+      || file.owner.store_wide() || !belongs(group, file.owner, file.ring_size))
         co_return codec::failure(at(errc::invalid_argument, c));
     const auto layout = detail::record_layout(
-      byte_count{codec::envelope_prefix_bytes},
-      *payload,
-      file.alignment,
-      position,
-      stamps.ends_write,
-      work.policy());
+      *payload, file.alignment, position, stamps.ends_write, work.policy());
     if (!layout) co_return codec::failure(refused(layout.error(), c));
     detail::common_fields common{
       .kind = kind::entries,
@@ -943,20 +932,16 @@ encode_configuration_entry(const group_configuration& configuration) {
 codec::result<group_configuration>
 decode_configuration_entry(const bytes::fragmented_buffer& data) {
     const auto c = journal_context();
-    configuration_bytes raw;
-    const auto bytes = raw.of(data);
-    if (auto sound = detail::check_configuration_entry(bytes, c); !sound)
-        return codec::failure(sound.error());
+    std::array<char, detail::configuration_entry_bytes_max> raw;
+    const auto bytes = in_one_piece(data, raw);
     detail::wire_reader in{
       bytes, c, static_cast<std::uint16_t>(journal_field::configuration)};
-    const auto head = detail::read_configuration_head(in);
+    const auto head = detail::configuration_entry_head(in, bytes.size());
+    if (!head) return codec::failure(head.error());
     std::vector<voter_key> members;
-    members.reserve(head.members());
-    auto made = detail::read_members(in, head, std::move(members));
-    KWAQUE_INVARIANT(
-      invariant_id{"KQ-JOURNAL-CONFIGURATION"},
-      made.has_value(),
-      "a checked configuration could not be made");
+    members.reserve(head->members());
+    auto made = detail::read_members(in, *head, std::move(members));
+    if (!made) return codec::failure(in.outcome().error());
     return std::move(*made);
 }
 
@@ -972,12 +957,7 @@ codec::result<bytes::fragmented_buffer> encode_operator_request(
     const auto alignment = storage::storage_alignment::make(
       byte_count{storage::minimum_storage_alignment_bytes});
     const auto layout = detail::record_layout(
-      byte_count{codec::envelope_prefix_bytes},
-      payload,
-      alignment.value(),
-      runtime::file_position{0},
-      false,
-      policy);
+      payload, alignment.value(), runtime::file_position{0}, false, policy);
     if (!layout) return codec::failure(refused(layout.error(), c));
     record_prefix<
       detail::request_fixed_bytes + detail::request_reason_bytes_max>

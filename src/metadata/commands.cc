@@ -36,12 +36,8 @@ constexpr codec::error at(errc reason, command_field field) noexcept {
       reason, context.family, static_cast<std::uint16_t>(field)};
 }
 
-group_key group_of(const vnode_bootstrap& of) noexcept {
-    return {group_kind::vnode, of.vnode};
-}
-group_key group_of(const catalog_bootstrap& of) noexcept {
-    return {group_kind::catalog, of.shard};
-}
+// What a command's sharding key is of: every one there is, of its group.
+constexpr std::uint16_t key_is_group = 6;
 } // namespace
 
 codec::result<bytes::fragmented_buffer> encode_command(const command& of) {
@@ -59,7 +55,7 @@ codec::result<bytes::fragmented_buffer> encode_command(const command& of) {
     const auto head = [&](command_kind kind) {
         out.number(static_cast<std::uint16_t>(kind))
           .number(command_version)
-          .number(static_cast<std::uint16_t>(key_kind::group))
+          .number(key_is_group)
           .zeros(2)
           .id(of.id)
           .number(of.proposed_at.unix_nanoseconds());
@@ -95,12 +91,7 @@ decode_command(const bytes::fragmented_buffer& encoded) noexcept {
     if (encoded.size() < command_header_bytes)
         return codec::failure(at(errc::malformed_data, command_field::header));
     std::array<char, command_bytes_max> raw{};
-    std::size_t copied = 0;
-    for (const auto fragment : encoded) {
-        const auto bytes = fragment.bytes().substr(0, raw.size() - copied);
-        std::copy(bytes.begin(), bytes.end(), raw.begin() + copied);
-        copied += bytes.size();
-    }
+    static_cast<void>(encoded.copy_prefix_to(raw));
     codec::wire_reader head{
       std::span<const char>{raw}.first(command_header_bytes.value()),
       context,
@@ -112,9 +103,7 @@ decode_command(const bytes::fragmented_buffer& encoded) noexcept {
       sizeof(std::uint16_t),
       errc::unsupported_format);
     head.require(
-      head.number<std::uint16_t>()
-        == static_cast<std::uint16_t>(key_kind::group),
-      sizeof(std::uint16_t));
+      head.number<std::uint16_t>() == key_is_group, sizeof(std::uint16_t));
     head.zeros(2);
     command made{.id = head.id<model::command_id>()};
     made.proposed_at = runtime::wall_time{head.number<std::int64_t>()};

@@ -1,8 +1,10 @@
+#include "src/base/units.h"
 #include "src/raft/journal_types.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <type_traits>
@@ -106,7 +108,7 @@ TEST(JournalTypesTest, ASnapshotReferenceIsWithinItsFiles) {
       .file_count = 1,
       .root_bytes = snapshot_page_unit,
       .root_position = 4096,
-      .root_digest = codec::immutable_object_digest{codec::content_digest{}},
+      .root_digest = codec::immutable_object_digest{codec::content_digest{1}},
       .state_bytes = byte_count{8192}};
     EXPECT_TRUE(validate_snapshot_reference(right).has_value());
     const auto valid = [&](auto change) {
@@ -145,6 +147,9 @@ TEST(JournalTypesTest, ASnapshotReferenceIsWithinItsFiles) {
         r.state_bytes = byte_count{4096};
     }));
     EXPECT_FALSE(valid([](auto& r) { r.last_index = {}; }));
+    EXPECT_FALSE(valid([](auto& r) {
+        r.root_digest = codec::immutable_object_digest{codec::content_digest{}};
+    }));
     EXPECT_FALSE(valid([](auto& r) { r.last_term = {}; }));
     EXPECT_FALSE(valid([](auto& r) { r.file_count = 0; }));
     EXPECT_FALSE(valid([](auto& r) {

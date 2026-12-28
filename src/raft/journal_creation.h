@@ -54,7 +54,6 @@ begin_groups(journal&, model::broker_id, journal_groups&);
 template<runtime::file_system_backend Backend>
 [[nodiscard]] seastar::future<runtime::result<void>> create_journal(
   journal_directory<Backend>& directory,
-  const journal_reading& how,
   journal::providers with,
   journal_groups groups,
   byte_count write_allocation,
@@ -62,6 +61,7 @@ template<runtime::file_system_backend Backend>
     if (auto cleared = co_await directory.clear(work); !cleared)
         co_return cleared;
     const auto use = with.mint();
+    const auto& how = directory.reading();
     const auto broker = how.owner.broker();
     journal_state state;
     std::unique_ptr<journal> log;
@@ -103,7 +103,7 @@ template<runtime::file_system_backend Backend>
           failed.failed() || log->files_in_use() == 1,
           "a new journal's groups did not fit its first file");
     }
-    failed.observe(co_await directory.close_all(state.files));
+    failed.observe(co_await close_files(state.files));
     if (failed.failed()) co_return storage::detail::settled(failed);
     co_return co_await directory.begin(use);
 }
