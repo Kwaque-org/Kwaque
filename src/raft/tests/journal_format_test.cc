@@ -1248,7 +1248,7 @@ TEST(JournalFormatTest, AJointConfigurationIsItsStatedBytes) {
     storage::testing::put(stated, 4, 1, 2);
     storage::testing::put(stated, 6, 1, 2);
     storage::testing::put(stated, 8, 1, 1);
-    for (const std::uint8_t of : {1, 2, 3, 4, 3}) {
+    for (const auto of : std::to_array<std::uint8_t>({1, 2, 3, 4, 3})) {
         const auto key = member(of);
         for (const auto byte : key.broker.bytes())
             stated.push_back(static_cast<char>(byte));

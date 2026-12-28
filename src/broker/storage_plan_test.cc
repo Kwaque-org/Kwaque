@@ -583,10 +583,17 @@ SEASTAR_TEST_CASE(storage_plan_refusals_name_the_shortfall) {
               memory / 1_MiB,
               broker::describe_refusal(plan.error()).c_str());
             BOOST_CHECK(short_of.needed > short_of.held);
-            BOOST_CHECK(short_of.budget == storage::engine_budget::appends);
             BOOST_CHECK(short_of.unit == storage::engine_unit::bytes);
             const auto text = broker::describe_refusal(plan.error());
-            BOOST_CHECK(text.find("foreground_protocol") != std::string::npos);
+            // Which need sets the floor depends on what allocations cost.
+            const bool appends = short_of.budget
+                                 == storage::engine_budget::appends;
+            BOOST_CHECK(appends || memory != 132_MiB);
+            BOOST_CHECK(
+              text.find(
+                appends ? "workload class foreground_protocol"
+                        : "workload class metadata")
+              != std::string::npos);
             BOOST_CHECK(
               text.find(std::to_string(short_of.needed)) != std::string::npos);
             BOOST_CHECK(
@@ -816,15 +823,12 @@ SEASTAR_TEST_CASE(journal_configuration_maps_its_keys) {
     BOOST_CHECK(
       never->find("storage.metadata_alignment_bytes 65536")
       != std::string::npos);
-    // Every bound of the keys makes a journal, once the plan sized its
-    // histories.
+    // Every bound of the keys makes a journal.
     co_await with_cut([&](const budget_cut& cut) -> seastar::future<> {
         const auto budget = cut(
           workload_class::metadata, {64, byte_count{256_MiB}, 256});
-        for (auto bound : {mapped, other}) {
-            bound.history_bytes = raft::journal::least_history(bound);
+        for (const auto& bound : {mapped, other})
             BOOST_CHECK(raft::journal_charge(*budget, bound).has_value());
-        }
         co_return;
     });
 }
