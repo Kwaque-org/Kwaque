@@ -30,12 +30,12 @@ so the prerequisite check runs first.
 Packaged binaries need glibc 2.34 or newer and the host's `libgcc_s.so.1`.
 Everything else, including OpenSSL and the C++ runtime, is linked into them; the
 package tests reject any other host library, a run path, or a newer glibc symbol.
-A Linux 5.15 or newer kernel is the supported baseline for the Seastar runtime
-and its io_uring backend.
+A Linux 5.15 or newer kernel is the supported baseline for the Seastar runtime.
 
 Seastar's default reactor backend is `linux-aio`. The broker also accepts
-`--reactor-backend=io_uring`, `epoll`, or `asymmetric_io_uring`; see
-[Troubleshooting](troubleshooting.md) for choosing between them.
+`--reactor-backend=epoll`. It refuses the `io_uring` backends outside
+`developer_mode`: the kernel lets a process end before the writes it gave them
+have, and such a write may land over what the next start wrote.
 
 Put the data directory on a local XFS filesystem; ext4 works but is reported as
 a warning. Storage I/O bypasses the page cache, so tmpfs, overlayfs and network
@@ -65,8 +65,8 @@ bytes a 4 KiB page, in a power-of-two span of pages; the headroom is 32 MiB at
 1 GiB a shard) and a separate 6 MiB for admin state per shard before dividing
 the eight workload budgets. The start derives each shard's storage budget plan
 from those budgets before admin, and refuses with status 6
-a shard too small for one writable segment, one seal of a failed segment or a
-start over its derived catalog, naming the workload class, the budget and the
+a shard too small for its metadata journal, one writable segment, one seal of a
+failed segment or a start over its derived catalog, naming the workload class, the budget and the
 shortfall. The refusal also names the shard's memory and the least memory
 whose plan holds (180 MiB a shard natively at the defaults), searched up to the
 host's physical memory in the 2 MiB steps Seastar gives a shard its memory in;

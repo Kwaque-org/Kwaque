@@ -143,11 +143,19 @@ were given back from, the damaged places it passed over and the time, and one
 - Damage that lost something a group needs ends the start with status 13 and
   `.kwaque-store-damaged`, whichever shard it is on. A start reads such a journal
   a second time first, so that one bad read marks nothing. So does a journal that
-  is missing where a start once ran, and one that is another shard's or another
-  store's.
+  is missing where a start once ran, one that is another shard's or another
+  store's, and one of whose files there are two copies.
+- A place that the device does not read is as good as damaged where no group needs
+  it. Where one does, the start ends as any failure of the device does.
 - A shard without a journal, or with what is left of a header, on whose store no
   start ever ran is an initialization that did not end: status 6, and
   `--initialize-store` finishes it.
+
+A start that makes files of the set says so in `metadata journal files made`, and
+one that has no room for some in `metadata journal files not made`: a later start
+makes them, but with fewer than four none goes on. Files of a snapshot that could
+not be removed, at a start or behind a newer snapshot, are told by `metadata
+snapshot files not removed` and removed by a later start.
 
 A stop closes the journals after the storage engines and before the store's locks
 are let go. While a shard's commands have waited for a second for room in its
@@ -238,9 +246,10 @@ Metadata metrics, summed over the shards:
 `kwaque_metadata_journal_writes_total`, `kwaque_metadata_journal_records_total`,
 `kwaque_metadata_journal_bytes_total` and
 `kwaque_metadata_journal_write_microseconds_total`, whose ratios are the records,
-bytes and time of one commit write (the journal's own upkeep, zeroing a file it
-gives back, the footers that say how far it is durable and the records that begin
-a file, is in none of them but the time that a commit waited for its file);
+bytes and time of one commit write (entries carried forward and the markers of
+snapshots, which give files back, are written like commands and counted with
+them; zeroing a file, the footers that say how far one is durable and the records
+that begin one are not, but the time that a commit waited for its file is);
 `kwaque_metadata_journal_waiting_proposals` (commands that wait to be taken),
 `kwaque_metadata_journal_files` (files in use),
 `kwaque_metadata_journal_damaged_spans` (what the last start passed over),
@@ -341,7 +350,7 @@ do what it was asked, and ends with status 1.
 
 | Command | Effect |
 |---|---|
-| `--initialize-store [--cluster-id <uuid>]` | Makes the store on every configured device and each shard's metadata journal, or finishes an interrupted initialization with the identities and the journals it finds, minting only what no device holds. A complete store that matches the configuration is left as it is. Prints the cluster, broker and device identities and the shard count. Refused with 13 while `.kwaque-store-damaged` exists |
+| `--initialize-store [--cluster-id <uuid>]` | Makes the store on every configured device and each shard's metadata journal, or finishes an interrupted initialization with the identities and the journals it finds, minting only what no device holds. A complete store that matches the configuration is left as it is. Prints the cluster, broker and device identities and the shard count. Refused with 13 while `.kwaque-store-damaged` exists; damage that it finds itself ends it with status 6 and marks nothing, which is a start's to do |
 | `--initialize-store --add-device <path>` | Adds the configured data device at `<path>`, which must be empty, to a complete store |
 
 A start opens only a complete store that matches the configuration: one

@@ -6,6 +6,7 @@
 #include "src/broker/reactor_headroom.h"
 #include "src/config/bootstrap_config.h"
 #include "src/raft/journal.h"
+#include "src/raft/journal_charge.h"
 #include "src/resource/resource_config.h"
 #include "src/resource/workload_class.h"
 #include "src/runtime/cross_shard.h"
@@ -355,7 +356,7 @@ template<typename Fitting>
     // The journal takes its need of what those leave, and for its groups'
     // histories half of the rest. The other half is for the metadata itself.
     journal.history_bytes = raft::journal::least_history(journal);
-    auto journal_need = raft::journal::charge(*priced_metadata, journal);
+    auto journal_need = raft::journal_charge(*priced_metadata, journal);
     if (!journal_need) return refused(journal_need.error());
     const auto held_metadata = metadata_need.bytes.value()
                                + journal_need->bytes.value();
@@ -371,7 +372,7 @@ template<typename Fitting>
                            + journal.history_bytes.value();
     journal.history_bytes = std::max(
       journal.history_bytes, byte_count{unclaimed / 2});
-    journal_need = raft::journal::charge(*priced_metadata, journal);
+    journal_need = raft::journal_charge(*priced_metadata, journal);
     if (!journal_need) return refused(journal_need.error());
     const auto catalog = running->table.maximum_restart_catalog;
     const auto lease_need = Fitting::lease_charge(
@@ -596,7 +597,7 @@ struct wal_ceiling final {
   byte_count capacity,
   byte_count available,
   byte_count held,
-  byte_count journals = {}) noexcept {
+  byte_count journals) noexcept {
     const auto floor = storage::divide_space(
                          capacity, available, {}, 1, storage_space_sampler)
                          .floor;

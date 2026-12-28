@@ -7,6 +7,7 @@
 #include "src/bytes/allocation_profile.h"
 #include "src/config/bootstrap_config.h"
 #include "src/raft/journal.h"
+#include "src/raft/journal_charge.h"
 #include "src/resource/resource_config.h"
 #include "src/resource/resource_manager.h"
 #include "src/resource/resource_registry.h"
@@ -310,7 +311,7 @@ void check_plan(
           plan.metadata_state.value(), plan.journal.history_bytes.value());
     {
         const auto budget = cut(workload_class::metadata, plan.limits.journal);
-        const auto held = raft::journal::charge(*budget, plan.journal);
+        const auto held = raft::journal_charge(*budget, plan.journal);
         BOOST_REQUIRE(held.has_value());
         BOOST_CHECK_EQUAL(
           held->bytes.value(), plan.limits.journal.bytes.value());
@@ -806,12 +807,24 @@ SEASTAR_TEST_CASE(journal_configuration_maps_its_keys) {
     BOOST_CHECK(refusal->starts_with(
       "metadata.journal_file_bytes is 98566144 and has to be at least "
       "99614720: "));
-    // Every bound of the keys makes a journal.
+    // No size of file does for as many groups in blocks as large.
+    auto crowded = other;
+    crowded.groups = 4097;
+    const auto never = broker::journal_file_refusal(crowded);
+    BOOST_REQUIRE(never.has_value());
+    BOOST_CHECK(never->find("has to be at least") == std::string::npos);
+    BOOST_CHECK(
+      never->find("storage.metadata_alignment_bytes 65536")
+      != std::string::npos);
+    // Every bound of the keys makes a journal, once the plan sized its
+    // histories.
     co_await with_cut([&](const budget_cut& cut) -> seastar::future<> {
         const auto budget = cut(
           workload_class::metadata, {64, byte_count{256_MiB}, 256});
-        BOOST_CHECK(raft::journal::charge(*budget, mapped).has_value());
-        BOOST_CHECK(raft::journal::charge(*budget, other).has_value());
+        for (auto bound : {mapped, other}) {
+            bound.history_bytes = raft::journal::least_history(bound);
+            BOOST_CHECK(raft::journal_charge(*budget, bound).has_value());
+        }
         co_return;
     });
 }
@@ -881,7 +894,7 @@ SEASTAR_TEST_CASE(engine_configuration_maps_every_key) {
     for (const auto& [key, low, standard_value, high] : std::array{
            row{"storage.wal_file_bytes", 16_MiB, 128_MiB, 1_GiB},
            row{"storage.wal_retained_files", 2, 8, 64},
-           row{"storage.metadata_alignment_bytes", 512, 4096, 65536},
+           row{"storage.metadata_alignment_bytes", 4096, 4096, 65536},
            row{"range.unsealed_bytes", 128_MiB, 10_GiB, 1024_GiB},
            row{"range.maximum_consume_streams", 1, 0, 1'000'000},
            row{"topic_defaults.maximum_batch_bytes", 1, 1'052'672, 16_MiB + 32},
@@ -1033,7 +1046,13 @@ SEASTAR_TEST_CASE(storage_plan_first_start_ceiling) {
     const auto each = 8 * 128_MiB + reserve.value();
     // 1 % of 64 GiB is below the 1 GiB the floor keeps at least.
     const auto at = broker::first_start_ceiling(
-      4, wal, reserve, byte_count{64_GiB}, byte_count{10_GiB}, byte_count{});
+      4,
+      wal,
+      reserve,
+      byte_count{64_GiB},
+      byte_count{10_GiB},
+      byte_count{},
+      {});
     BOOST_CHECK_EQUAL(at.needed.value(), 4 * each + 1_GiB);
     BOOST_CHECK(at.fits);
     const auto tight = broker::first_start_ceiling(
@@ -1042,7 +1061,8 @@ SEASTAR_TEST_CASE(storage_plan_first_start_ceiling) {
       reserve,
       byte_count{64_GiB},
       byte_count{4 * each + 1_GiB - 1},
-      byte_count{});
+      byte_count{},
+      {});
     BOOST_CHECK(!tight.fits);
     // What an interrupted first start already made counts toward it.
     const auto resumed = broker::first_start_ceiling(
@@ -1051,23 +1071,30 @@ SEASTAR_TEST_CASE(storage_plan_first_start_ceiling) {
       reserve,
       byte_count{64_GiB},
       byte_count{4 * each + 1_GiB - 128_MiB},
-      byte_count{128_MiB});
+      byte_count{128_MiB},
+      {});
     BOOST_CHECK(resumed.fits);
     // 1 % of a 1 TiB filesystem is the floor there.
     const auto wide = broker::first_start_ceiling(
-      1, wal, reserve, byte_count{1024_GiB}, byte_count{20_GiB}, byte_count{});
+      1,
+      wal,
+      reserve,
+      byte_count{1024_GiB},
+      byte_count{20_GiB},
+      byte_count{},
+      {});
     BOOST_CHECK_EQUAL(wide.needed.value(), each + 1024_GiB / 100);
     // Every shard past its first start: nothing needed.
     BOOST_CHECK(
       broker::first_start_ceiling(
-        0, wal, reserve, byte_count{1_GiB}, byte_count{}, {})
+        0, wal, reserve, byte_count{1_GiB}, byte_count{}, {}, {})
         .fits);
     // A WAL that does not hold its files fills none.
     auto growing = wal;
     growing.preallocation_bytes = byte_count{8_MiB};
     BOOST_CHECK(
       broker::first_start_ceiling(
-        4, growing, reserve, byte_count{1_GiB}, byte_count{}, {})
+        4, growing, reserve, byte_count{1_GiB}, byte_count{}, {}, {})
         .fits);
     // The journals an initialization has yet to make are filled whatever the
     // WAL does, and beside it.

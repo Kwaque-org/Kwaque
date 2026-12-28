@@ -136,8 +136,8 @@ inline void space_pools(
 
 // What every shard's stage is made from. Made on the stage's owner shard
 // before the stage starts and destroyed after it stops; nothing in it changes
-// while the stage runs, but each shard's slots in `contexts`, `stages` and
-// `owners`, which only that shard writes, and shard 0's view.
+// while the stage runs, but each shard's slots in `contexts`, `stages`,
+// `unmade` and `owners`, which only that shard writes, and shard 0's view.
 template<typename Context>
 struct storage_stage_setup final {
     static_assert(storage_shard_context<Context>);
@@ -165,7 +165,7 @@ struct storage_stage_setup final {
       aside_once{};
     // Each shard's stage while it is constructed: a carry from another shard
     // runs on the receiver's shard, so it finds it here or nothing. Each
-    // shard writes its own slot, the one part of the setup that changes.
+    // shard writes its own slot.
     mutable std::vector<storage_shard<Context>*> stages;
     // Of each shard whose metadata read found no journal, what the files left
     // there hold; none of another. Written as its slot in `stages` is.
@@ -395,20 +395,20 @@ public:
         if (making && metadata_->unmade())
             setup_->unmade.at(shard_) = metadata_->left_by_unmade();
         else if (refused)
-            refuse(*refused);
+            refuse(*refused, making);
     }
     // Makes the shard's metadata journal if the read found none.
     seastar::future<> create_metadata() {
         assert_current();
         if (stopping_) throw seastar::abort_requested_exception{};
         if (!metadata_->unmade()) co_return;
-        if (auto refused = co_await metadata_->create()) refuse(*refused);
+        if (auto refused = co_await metadata_->create()) refuse(*refused, true);
     }
     // Goes on from the journal, once every shard's was read.
     seastar::future<> serve_metadata() {
         assert_current();
         if (stopping_) throw seastar::abort_requested_exception{};
-        if (auto refused = co_await metadata_->serve()) refuse(*refused);
+        if (auto refused = co_await metadata_->serve()) refuse(*refused, false);
         metadata_metrics_.emplace(
           [this]() noexcept { return metadata_->metrics(); },
           [this]() noexcept { return metadata_->waiting(); });
@@ -592,8 +592,6 @@ public:
         assert_current();
         return engine_.get();
     }
-    // What the shard's owners on the control device share, the engine's and the
-    // metadata journal's.
     [[nodiscard]] const storage::device_latch_ptr&
     control_latch() const noexcept {
         assert_current();
@@ -1164,20 +1162,24 @@ private:
         log::broker().error("storage start refused {}", text);
         refuse(verdict, text, storage::detail::recognized(report.failure));
     }
-    [[noreturn]] void refuse(const metadata_refusal& of) {
+    // A command ends as any failure does: nothing restarts it, and it holds
+    // nothing that a drain would touch.
+    [[noreturn]] void refuse(const metadata_refusal& of, bool command) {
         log::broker().error("metadata start refused {}", of.text);
-        refuse(of.verdict, of.text, of.error);
+        if (command) throw storage_start_refused(of.verdict, of.text);
+        refuse(of.verdict, of.text, of.error, control_);
     }
     [[noreturn]] void refuse(
       const start_verdict& verdict,
       const std::string& text,
-      const std::optional<runtime::operation_error>& error) {
+      const std::optional<runtime::operation_error>& error,
+      // Where the error is of one.
+      std::optional<std::size_t> device = std::nullopt) {
         if (verdict.action == start_action::end_device)
-            // The error names no device; the fatal line names none either.
             end(
               fatal_cause::device,
               to_string(verdict.reason),
-              std::nullopt,
+              device,
               nullptr,
               error,
               verdict.reason == start_reason::descriptors);
@@ -1326,7 +1328,10 @@ private:
     std::vector<storage::local_device_spec> specs_;
     // The ordinal of the device that holds the control records and the WAL.
     std::size_t control_{0};
+    // What the shard's owners on the control device share, the engine's and the
+    // metadata journal's.
     storage::device_latch_ptr control_latch_;
+    // Whether the metadata journal was opened to serve.
     storage_devices devices_;
     // Declared before the engine, which is destroyed first.
     shard_budgets budgets_;

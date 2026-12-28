@@ -224,8 +224,9 @@ damage_marker_outcome prepared_damage_marker::write(
     text.append(
       "The store is damaged. Every start of this broker refuses with exit "
       "status 13\nwhile this file exists.\n\nTo recover:\n1. Inspect the store "
-      "where this file says.\n2. Repair or restore what it names, or move that "
-      "aside.\n3. Remove this file: ");
+      "where this file says.\n2. Repair or restore what it names; the "
+      "troubleshooting guide says when moving it aside helps.\n3. Remove this "
+      "file: ");
     text.append(path());
     text.append("\n\nFound at: ");
     append_wall_time(text);

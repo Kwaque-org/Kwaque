@@ -149,6 +149,11 @@ seastar::future<byte_count> application_state::observe_minimum_shard_memory() {
           host.nodename,
           host.machine);
     }
+    if (
+      const auto warned = validate_reactor_backend(
+        seastar::engine().get_backend_name(), configuration_->developer_mode);
+      !warned.empty())
+        log::broker().warn("{}", warned);
     const unsigned shard_count = seastar::this_smp_shard_count();
     KWAQUE_INVARIANT(
       invariant_id{"KQ-BROKER-REACTOR-SHARDS"},
@@ -728,8 +733,8 @@ void tell_unsaid(const std::exception_ptr& failure) {
 }
 
 // Asks every shard's storage owner to abort once the owners are made and the
-// step has not ended. A request before they are made is seen by the step,
-// which checks the latch before it starts the engines.
+// step has not ended. A request before they are made is seen by the step, which
+// checks the latch before it does anything with them.
 seastar::future<> forward_storage_stop(
   stop_latch& latch,
   runtime::sharded_service<production_storage_shard>& owners) {
@@ -805,7 +810,7 @@ seastar::future<> application_state::make_storage_owners() {
 
 seastar::future<> application_state::run_journal() {
     co_await make_storage_owners();
-    co_await over_storage_owners(false, [this](this auto) -> seastar::future<> {
+    co_await over_storage_owners([this](this auto) -> seastar::future<> {
         auto& owners = *storage_->owners;
         const auto& setup = *storage_->setup;
         if (!mode_) {
@@ -825,13 +830,13 @@ seastar::future<> application_state::run_journal() {
 }
 
 seastar::future<> application_state::run_storage() {
-    co_await over_storage_owners(true, [this] {
+    co_await over_storage_owners([this] {
         return start_every_engine(*storage_->owners, *storage_->setup);
     });
 }
 
 seastar::future<> application_state::over_storage_owners(
-  bool made, seastar::noncopyable_function<seastar::future<>()> work) {
+  seastar::noncopyable_function<seastar::future<>()> work) {
     auto& parts = *storage_;
     stop_latch latch;
     latch.watch(stop_signal_->abort_source());
@@ -839,7 +844,9 @@ seastar::future<> application_state::over_storage_owners(
     std::exception_ptr failure;
     try {
         const production_storage_setup* shared = parts.setup.get();
-        if (!made) {
+        if (
+          parts.owners->state()
+          == runtime::sharded_service_state::constructed) {
             co_await parts.owners->start(shared);
         }
         latch.made = true;
@@ -865,7 +872,7 @@ seastar::future<> application_state::over_storage_owners(
     try {
         std::rethrow_exception(failure);
     } catch (const storage_start_refused& refused) {
-        switch (refused.verdict().action) {
+        switch (answered(refused.verdict(), purpose()).action) {
         case start_action::damage:
             end_damaged(
               to_string(refused.verdict().reason),
@@ -873,7 +880,10 @@ seastar::future<> application_state::over_storage_owners(
               "the restart's verdict, which a second reading gives again");
         case start_action::not_configured:
             throw configuration_error(
-              std::string{"the storage start was refused: "} + refused.what());
+              std::string{
+                mode_ ? "the store was not initialized: "
+                      : "the storage start was refused: "}
+              + refused.what());
         default:
             throw;
         }

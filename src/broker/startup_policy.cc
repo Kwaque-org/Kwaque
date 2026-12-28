@@ -12,6 +12,7 @@
 #include <arpa/inet.h>
 #include <boost/any.hpp>
 #include <boost/program_options/errors.hpp>
+#include <fmt/format.h>
 #include <openssl/evp.h>
 
 #include <array>
@@ -130,6 +131,17 @@ void validate_broker_profile(const config::bootstrap_config& configuration) {
 #else
     static_cast<void>(configuration);
 #endif
+}
+
+std::string
+validate_reactor_backend(std::string_view backend, bool developer_mode) {
+    if (!backend.ends_with("io_uring")) return {};
+    const auto why = fmt::format(
+      "--reactor-backend={} leaves writes in flight when the broker ends, and "
+      "they may land over what its next start wrote; use linux-aio or epoll",
+      backend);
+    if (!developer_mode) throw configuration_error(why);
+    return why;
 }
 
 namespace {

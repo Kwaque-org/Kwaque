@@ -27,7 +27,7 @@ top-level `kwaque` mapping.
 | `devices[].path` | required | | The device's root directory; absolute unless `developer_mode` is true, never starting with `~`, and no two the same |
 | `devices[].role` | required | `data`, `wal_control`, `all` | What the device holds: segments, the WAL and control records, or both |
 | `devices[].mount_marker` | unset | one file name | A file the operator makes at the root of the device's mounted file system; a start refuses with status 6 when it is missing, and `--initialize-store` makes no root where one is configured |
-| `metadata_alignment_bytes` | `4096` | 512 to 65,536, a power of two | The alignment of the WAL's and the control records' writes |
+| `metadata_alignment_bytes` | `4096` | 4,096 to 65,536, a power of two | The alignment of the WAL's, the control records' and the metadata journals' writes |
 | `wal_file_bytes` | `134217728` (128 MiB) | 16 MiB to 1 GiB, a multiple of 1 MiB | The size of each of a shard's WAL files |
 | `wal_retained_files` | `8` | 2 to 64 | The WAL files a shard holds on its device from its first start |
 
@@ -40,9 +40,9 @@ command is made durable in before it counts. It is read whole but for
   another value ends with status 6 and names both.
 - `journal_file_bytes` and `journal_retained_files` are the files each shard
   makes at `--initialize-store` and uses again and again. Another size, or
-  another number, is taken at the next start: a file in use keeps its size until
-  it is given back, and a start that would leave fewer files than are in use and
-  two besides is refused.
+  another number, is taken at a start, for the files that are not in use then: one
+  in use keeps its size until a start finds that it was given back. A start that
+  would leave fewer files than are in use and two besides is refused.
 - `cohort_bytes` is the most one write of the journal holds;
   `pending_proposals` and `pending_proposal_bytes` are the commands a shard takes
   before others wait.

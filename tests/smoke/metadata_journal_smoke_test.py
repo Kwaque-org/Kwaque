@@ -288,9 +288,12 @@ class MetadataJournalSmokeTest(unittest.TestCase):
             other.initialize()
             store.journal(1).rename(store.root / "aside")
             shutil.copytree(other.journal(1), store.journal(1))
-            output = self.refused(store, EXIT_STORE_DAMAGED, "--initialize-store")
+            output = self.refused(store, EXIT_NOT_CONFIGURED, "--initialize-store")
             self.assertIn("shard=1 reason=store content", output)
             self.assertIn("another store", output)
+            # Whether it is damage is a start's to say.
+            self.assertFalse((store.data / DAMAGE_MARKER).exists())
+            self.damaged(store, "shard=1 reason=store content", "another store")
 
     def test_a_flipped_byte_is_damage_only_where_a_group_needs_it(self) -> None:
         with test_directory() as directory:

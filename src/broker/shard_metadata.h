@@ -50,9 +50,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -140,7 +142,7 @@ public:
     [[nodiscard]] seastar::future<std::optional<metadata_refusal>> read() {
         assert_current();
         for (bool again = false;; again = true) {
-            auto refused = co_await read_once();
+            auto refused = co_await read_once_or_refuse();
             if (
               !refused || again
               || refused->verdict.action != start_action::damage)
@@ -160,7 +162,8 @@ public:
         assert_current();
         const auto began = now();
         codec::cooperative_work work{codec::limits::defaults(), stop_};
-        const auto made = co_await settled([&] { return make_journal(work); });
+        const auto made = co_await storage::detail::settled(
+          [&] { return make_journal(work); });
         if (!made) co_return refusal(made.error());
         log::broker().info(
           "metadata_journal_made shard={} groups={} files={} bytes={} "
@@ -179,7 +182,8 @@ public:
     [[nodiscard]] seastar::future<std::optional<metadata_refusal>> serve() {
         assert_current();
         codec::cooperative_work work{codec::limits::defaults(), stop_};
-        const auto served = co_await settled([&] { return go_on(work); });
+        const auto served = co_await storage::detail::settled(
+          [&] { return go_on(work); });
         if (!served) co_return refusal(served.error());
         co_return std::nullopt;
     }
@@ -271,32 +275,20 @@ private:
         return (now().nanoseconds() - began.nanoseconds()) / 1'000'000;
     }
 
-    // A failure of a call that may throw what an allocation does.
-    template<typename Call>
-    static std::invoke_result_t<Call> settled(Call call) {
-        runtime::first_failure thrown;
-        try {
-            co_return co_await call();
-        } catch (...) {
-            thrown.observe(std::current_exception());
-        }
-        const auto why = storage::detail::settled(thrown);
-        co_return runtime::failure(why.error());
-    }
     // Throws where the stop ended it: that is no refusal.
     [[nodiscard]] metadata_refusal refusal(
       const runtime::operation_error& why,
       std::string_view more = {},
       start_call at = start_call::journal) const {
         stop_.check();
-        const auto verdict = start_error_action(why, at);
-        return {
-          verdict,
-          "shard=" + std::to_string(of_.shard)
-            + " reason=" + std::string{to_string(verdict.reason)}
-            + " path=" + std::string{with_.directory.value()} + ": "
-            + (more.empty() ? error_text(why) : std::string{more}),
-          why};
+        auto refused = refused_metadata(
+          of_,
+          start_error_action(why, at),
+          with_.directory,
+          place_text(why)
+            + (more.empty() ? error_text(why) : std::string{more}));
+        refused.error = why;
+        return refused;
     }
 
     [[nodiscard]] raft::journal_reading reading() const {
@@ -360,16 +352,30 @@ private:
         return start_error_action(why, start_call::journal).reason
                    == start_reason::budget
                  ? "the shard's metadata holds more than the memory it is "
-                   "given "
-                   "now; start with the metadata.pending_proposals and the "
-                   "memory that it last ran with"
+                   "given now; start with the metadata settings and the memory "
+                   "that it last ran with"
                  : std::string_view{};
+    }
+    // Memory refused to the read is a refusal too.
+    seastar::future<std::optional<metadata_refusal>> read_once_or_refuse() {
+        try {
+            co_return co_await read_once();
+        } catch (const std::bad_alloc&) {
+        }
+        co_return refusal(
+          storage::detail::path_error(errc::resource_exhausted));
     }
     seastar::future<std::optional<metadata_refusal>>
     without_a_journal(codec::cooperative_work& work) {
         const auto before = co_await with_.started_before(work);
         if (!before)
-            co_return refusal(before.error(), {}, start_call::contents);
+            co_return refusal(
+              before.error(),
+              "the shard's control record, which says whether a start ever "
+              "ran, "
+              "did not read: "
+                + error_text(before.error()),
+              start_call::contents);
         const bool garbled = found_
                              && found_->report().verdict
                                   != raft::journal_verdict::unmade;
@@ -387,14 +393,13 @@ private:
             left_ = *held;
         }
         unmade_ = true;
-        co_return metadata_refusal{
+        co_return refused_metadata(
+          of_,
           {start_action::not_configured,
            start_reason::unfinished_initialization},
-          "shard=" + std::to_string(of_.shard)
-            + " reason=unfinished initialization path="
-            + std::string{with_.directory.value()}
-            + ": the store's initialization did not end; run it again with "
-              "--initialize-store"};
+          with_.directory,
+          "the store's initialization did not end; run it again with "
+          "--initialize-store");
     }
     void
     tell_read(const raft::journal_report& report, std::uint64_t took_ms) const {
@@ -489,7 +494,7 @@ private:
         open_directory();
         auto opened = co_await directory_->open(*with_.budget, work);
         if (!opened) co_return runtime::failure(opened.error());
-        if (auto closed = co_await directory_->close_all(*opened); !closed)
+        if (auto closed = co_await raft::close_files(*opened); !closed)
             co_return closed;
         const auto groups = groups_of(of_);
         // What ends the making is its answer, not the end of the process.
@@ -497,7 +502,6 @@ private:
         with.failed = {};
         co_return co_await raft::create_journal(
           *directory_,
-          reading(),
           std::move(with),
           {.ids = groups,
            .mint =
@@ -549,6 +553,9 @@ private:
           state, *zeros_, *piece, work);
         if (!missing) co_return runtime::failure(missing.error());
         tell_files(held, state.files.size(), *missing, *swept);
+        // With fewer, a command could wait for a file that nothing gives back.
+        if (state.files.size() < raft::journal_files_min)
+            co_return runtime::failure(*directory_->refusal());
         found_->release();
         directory_->release();
         auto made = raft::journal::make(
@@ -661,6 +668,13 @@ private:
               cause_text(why.why));
         }
         if (ended == raft::snapshot_end::marked) refusal_told_ = false;
+        if (
+          const auto left = snapshots_->statistics().left; left != left_files_)
+            log::broker().warn(
+              "metadata snapshot files not removed shard={} files={}: a later "
+              "start removes them",
+              of_.shard,
+              left - std::exchange(left_files_, left));
         co_return ended;
     }
     void tell_slow_write(runtime::monotonic_duration took) noexcept {
@@ -734,6 +748,8 @@ private:
     runtime::gcra slow_writes_;
     std::uint64_t slow_writes_untold_{0};
     bool refusal_told_{false};
+    // Files of superseded snapshots that stay, as they were last told.
+    std::uint64_t left_files_{0};
 };
 
 } // namespace kwaque::broker

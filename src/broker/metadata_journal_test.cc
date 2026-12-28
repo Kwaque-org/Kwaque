@@ -82,6 +82,10 @@ SEASTAR_TEST_CASE(metadata_journal_native_installed_snapshots) {
     return on_journal(
       [](native_shard& shard) { contract::installed_snapshots(shard); });
 }
+SEASTAR_TEST_CASE(metadata_journal_native_entries_that_stay) {
+    return on_journal(
+      [](native_shard& shard) { contract::entries_that_stay(shard); });
+}
 SEASTAR_TEST_CASE(metadata_journal_native_carried_logs) {
     return on_journal(
       [](native_shard& shard) { contract::carried_logs(shard); });

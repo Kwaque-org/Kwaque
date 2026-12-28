@@ -34,6 +34,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <new>
@@ -51,6 +52,7 @@ using broker::start_action;
 using broker::start_reason;
 using broker::start_verdict;
 using raft::testing::must;
+namespace journal_simulation = raft::testing::journal_simulation;
 using raft::testing::journal_simulation::device_changes;
 using raft::testing::journal_simulation::simulate;
 using raft::testing::journal_simulation::simulated;
@@ -190,7 +192,7 @@ SEASTAR_TEST_CASE(shard_metadata_making_is_cut_anywhere) {
                 store.make();
             } else {
                 BOOST_CHECK(!found);
-                ++whole;
+                whole += went ? 1 : 0;
             }
             store.serve();
             BOOST_CHECK_EQUAL(states(store, 0, 1).size(), 5U);
@@ -398,7 +400,7 @@ SEASTAR_TEST_CASE(shard_metadata_larger_than_its_memory) {
         refused(
           store.read(0),
           {start_action::not_configured, start_reason::budget},
-          {"metadata.pending_proposals", "memory"});
+          {"the metadata settings and the memory"});
         store.config.history_bytes = room;
         store.accept(store.read(0));
     });
@@ -732,6 +734,44 @@ SEASTAR_TEST_CASE(shard_metadata_free_file_is_made_again) {
     });
 }
 
+// Files that a full device has no room for are counted, all of them, and the
+// shard serves without them; but not with fewer than a journal runs with.
+SEASTAR_TEST_CASE(shard_metadata_files_that_find_no_room) {
+    fixture::environment_options options{.long_run = true};
+    options.capacity = byte_count{12_MiB};
+    return simulate(
+      [](const simulated& with) {
+          metadata_store store{with, 1, 4};
+          store.make();
+          journal_simulation::ballast rest{with, 0};
+          store.config.files = 7;
+          store.lay_out(1, 4);
+          {
+              const broker::testing::log_capture logged;
+              store.serve();
+              BOOST_CHECK_EQUAL(
+                logged.count(
+                  "metadata journal files not made shard=0 files=3 "
+                  "error=space"),
+                1U);
+              store.end();
+          }
+          store.config.files = 4;
+          store.lay_out(1, 4);
+          must(store.done(with.files.remove_file(store.path(0, 2))));
+          must(store.done(with.files.sync_directory(store.directory(0))));
+          rest.drop();
+          const journal_simulation::ballast again{with, 0};
+          metadata_store::accept(store.read(0));
+          const auto refused = store.done(store.at(0).serve());
+          BOOST_REQUIRE(refused);
+          BOOST_TEST_MESSAGE(refused->text);
+          BOOST_CHECK(refused->verdict.reason == start_reason::space);
+          BOOST_CHECK_EQUAL(store.names(0).size(), 3U);
+      },
+      std::move(options));
+}
+
 // What a start finds behind the head's content, cannot make and cannot remove
 // is said, each with what an operator has to know of it.
 SEASTAR_TEST_CASE(shard_metadata_start_says_what_it_met) {
@@ -835,23 +875,7 @@ SEASTAR_TEST_CASE(shard_metadata_full_device_is_explained) {
           store.make();
           store.serve();
           auto& one = store.at(0);
-          const auto left = [&] {
-              return must(store.done(with.files.space(with.root)))
-                .available()
-                .value();
-          };
-          const auto path = must(
-            runtime::file_path::make(with.root.value() + "/other"));
-          {
-              auto file = must(store.done(with.files.open(
-                path,
-                {.access = runtime::file_access::read_write, .create = true})));
-              for (std::uint64_t at = 0; left() >= 2 * unit; at += unit)
-                  must(store.done(file.write(
-                    runtime::file_position{at},
-                    raft::testing::bytes_of(std::string(unit, 'x')))));
-              must(store.done(file.close()));
-          }
+          journal_simulation::ballast other{with, unit};
           const broker::testing::log_capture logged;
           const auto group = must(
             one.log()->group({raft::group_kind::vnode, 2}));
@@ -891,7 +915,7 @@ SEASTAR_TEST_CASE(shard_metadata_full_device_is_explained) {
               "space\": "),
             1U);
           BOOST_CHECK_EQUAL(one.waiting(), 1U);
-          must(store.done(with.files.remove_file(path)));
+          other.drop();
           BOOST_CHECK(store.done(std::move(*answer)));
           BOOST_CHECK_EQUAL(
             logged.count("metadata_snapshot shard=0 group=\"vnode 2\""), 1U);

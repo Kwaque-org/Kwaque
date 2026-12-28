@@ -20,11 +20,13 @@
 #include <array>
 #include <chrono>
 #include <cinttypes>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -243,7 +245,7 @@ private:
             if (last < group->first_index() || last != group->accepted_index())
                 continue;
             staged_batch done;
-            done.batch.mark_snapshot(
+            done.mark(
               group,
               {group->id(),
                snapshot_marker_kind::taken,

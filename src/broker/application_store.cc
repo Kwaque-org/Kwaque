@@ -906,7 +906,13 @@ seastar::future<> application_state::open_store_devices(
             // Before an initialization writes anything: every shard of the
             // control device is at its first start.
             if (!outcome) {
-                co_await check_wal_ceiling(devices, opened, specs, nullptr);
+                headless_shards_ = seastar::this_smp_shard_count();
+                headless_held_ = {};
+                co_await check_wal_ceiling(
+                  devices,
+                  opened,
+                  specs,
+                  {.shards = headless_shards_, .held = {}});
             }
         }
         if (!outcome) {
@@ -939,7 +945,8 @@ seastar::future<> application_state::open_store_devices(
     store_was_made_ = already;
     // Before the first start fills the WAL of a shard with no WAL head yet.
     if (start) {
-        co_await check_wal_ceiling(devices, opened, specs, &*outcome);
+        // A start makes no journal: one that is missing refuses it.
+        co_await check_wal_ceiling(devices, opened, specs, {});
     }
 
     for (std::size_t at = 0; at < specs.size(); ++at) {
@@ -1062,20 +1069,13 @@ seastar::future<> application_state::check_wal_ceiling(
   std::span<store_step_device> devices,
   std::span<const std::size_t> opened,
   std::span<const storage::local_device_spec> specs,
-  const storage::local_bootstrap_outcome* found) {
+  const unmade_journals& missing) {
     // One device holds every shard's WAL, control record and metadata journal
     // (validate_local_device_set()).
     const auto control = static_cast<std::size_t>(
       std::ranges::find_if(specs, &storage::local_device_spec::controls)
       - specs.begin());
     auto& device = devices[opened[control]];
-    if (found == nullptr) {
-        headless_shards_ = seastar::this_smp_shard_count();
-        headless_held_ = {};
-    }
-    // A start makes no journal: one that is missing refuses it.
-    const unmade_journals missing{
-      .shards = found == nullptr ? headless_shards_ : 0, .held = {}};
     if (headless_shards_ == 0) {
         co_return;
     }

@@ -581,7 +581,7 @@ constexpr std::uint64_t no_maximum = 9'223'372'036'854'775'807;
 // Every integer key with its default and bounds, as the configuration
 // contract lists them.
 constexpr std::array frozen_bounds{
-  key_bounds{"storage", "metadata_alignment_bytes", 4'096, 512, 65'536, true},
+  key_bounds{"storage", "metadata_alignment_bytes", 4'096, 4'096, 65'536, true},
   key_bounds{
     "storage",
     "wal_file_bytes",

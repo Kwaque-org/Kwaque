@@ -472,7 +472,9 @@ decode_storage(const YAML::Node& settings, bool developer_mode) {
         *group,
         "metadata_alignment_bytes",
         "kwaque.storage",
-        {.minimum = 512, .maximum = 65'536, .power_of_two = true},
+        // A device of 512-byte sectors may write 4 KiB whole: what has to
+        // outlive a write beside it is never in the same.
+        {.minimum = 4'096, .maximum = 65'536, .power_of_two = true},
         storage.metadata_alignment_bytes);
       !read) {
         return std::unexpected(read.error());
@@ -618,7 +620,10 @@ decode_metadata(const YAML::Node& settings) {
         &metadata.ring_size},
       std::tuple{
         "journal_file_bytes",
-        integer_bounds{.minimum = 4_MiB, .maximum = 256_MiB, .multiple = 1_MiB},
+        integer_bounds{
+          .minimum = 4_MiB,
+          .maximum = journal_file_bytes_max,
+          .multiple = 1_MiB},
         &metadata.journal_file_bytes},
       std::tuple{
         "journal_retained_files",

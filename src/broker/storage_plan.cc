@@ -170,7 +170,8 @@ journal_configuration(const config::bootstrap_config& loaded, unsigned shards) {
           plan_detail::plan_error(errc::invalid_argument));
     const auto& metadata = loaded.metadata;
     const auto ring = static_cast<std::uint32_t>(metadata.ring_size);
-    raft::journal_config journal{
+    // Its histories are sized by the plan.
+    return raft::journal_config{
       .alignment = *alignment,
       .ring_size = ring,
       .files = static_cast<std::uint32_t>(metadata.journal_retained_files),
@@ -180,8 +181,6 @@ journal_configuration(const config::bootstrap_config& loaded, unsigned shards) {
         metadata.pending_proposals),
       .pending_proposal_bytes = byte_count{metadata.pending_proposal_bytes},
       .groups = (ring + shards - 1) / shards + 1};
-    journal.history_bytes = raft::journal::least_history(journal);
-    return journal;
 }
 
 std::optional<std::string>
@@ -189,6 +188,15 @@ journal_file_refusal(const raft::journal_config& journal) {
     const auto least = raft::journal::least_file_bytes(journal);
     if (journal.file_bytes >= least) return std::nullopt;
     const auto mebibytes = (least.value() + 1_MiB - 1) / 1_MiB;
+    if (mebibytes * 1_MiB > config::journal_file_bytes_max)
+        return "a file of the metadata journal would have to be larger than "
+               "metadata.journal_file_bytes may say: metadata.ring_size gives "
+               "a "
+               "shard "
+               + std::to_string(journal.groups)
+               + " metadata groups, too many for "
+                 "storage.metadata_alignment_bytes "
+               + std::to_string(journal.alignment.bytes().value());
     return "metadata.journal_file_bytes is "
            + std::to_string(journal.file_bytes.value())
            + " and has to be at least " + std::to_string(mebibytes * 1_MiB)

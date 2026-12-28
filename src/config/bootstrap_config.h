@@ -25,6 +25,8 @@ inline constexpr std::size_t max_bootstrap_config_bytes = 64_KiB;
 // fits a small reactor thread stack.
 inline constexpr std::size_t max_bootstrap_config_depth = 8;
 inline constexpr std::size_t max_rendered_config_value_bytes = 256;
+// The most that metadata.journal_file_bytes may say.
+inline constexpr std::uint64_t journal_file_bytes_max = 256_MiB;
 
 inline constexpr std::array<std::string_view, 11> bootstrap_config_keys{
   "schema_version",

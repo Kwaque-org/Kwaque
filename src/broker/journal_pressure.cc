@@ -1,6 +1,7 @@
 #include "src/broker/journal_pressure.h"
 
 #include "src/base/logging.h"
+#include "src/runtime/time.h"
 
 #include <new>
 #include <string>

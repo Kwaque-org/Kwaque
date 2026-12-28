@@ -22,7 +22,7 @@ using readiness_hook = seastar::noncopyable_function<void(
 
 // An episode merges what presses no further apart than this after it cleared:
 // one start line and one end line however often it holds and clears inside it.
-inline constexpr std::chrono::seconds storage_pressure_quiet{10};
+inline constexpr std::chrono::seconds pressure_quiet{10};
 
 struct pressure_episode final {
     runtime::monotonic_time began;

@@ -53,8 +53,7 @@ void pressure_episodes::report(bool held) noexcept {
 
 void pressure_episodes::arm_quiet(runtime::monotonic_time now) noexcept {
     static_cast<void>(quiet_entry_.cancel());
-    const auto until = now.checked_add(
-      runtime::duration_of(storage_pressure_quiet));
+    const auto until = now.checked_add(runtime::duration_of(pressure_quiet));
     if (
       !until
       || deadlines_.arm(

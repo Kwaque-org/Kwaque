@@ -13,6 +13,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -40,6 +41,8 @@ std::string_view words(raft::journal_damage_kind kind) noexcept {
         return "a file that is not there";
     case raft::journal_damage_kind::file_size:
         return "a file of another size than it was begun with";
+    case raft::journal_damage_kind::copied_file:
+        return "a second copy of one file";
     }
     return "damage";
 }
@@ -116,24 +119,45 @@ std::string to_text(const raft::journal_damage& damage) {
       words(damage.kind));
 }
 
+std::string place_text(const runtime::operation_error& why) {
+    using enum runtime::operation_context_key;
+    std::optional<std::uint64_t> file, at;
+    for (std::size_t i = 0; i != why.context_size(); ++i) {
+        const auto field = *why.context_at(i);
+        if (field.key == stable_id) file = field.value;
+        if (field.key == position) at = field.value;
+    }
+    if (!file || !at) return {};
+    return fmt::format(
+      "file={} position={}: ",
+      raft::journal_file_name(static_cast<std::uint32_t>(*file)).value(),
+      *at);
+}
+
+metadata_refusal refused_metadata(
+  const metadata_shard& shard,
+  start_verdict verdict,
+  const runtime::file_path& of,
+  std::string_view why) {
+    return {
+      verdict,
+      fmt::format(
+        "shard={} reason={} path={}: {}",
+        shard.shard,
+        to_string(verdict.reason),
+        of.value(),
+        why)};
+}
+
 std::optional<metadata_refusal> judge_metadata(
   const raft::recovered_journal& found,
   const metadata::group_machine& machine,
   const metadata_shard& of,
   const runtime::file_path& directory) {
-    const auto refused = [&](
-                           start_action action,
-                           start_reason reason,
-                           const std::string& why) -> metadata_refusal {
-        return {
-          {action, reason},
-          fmt::format(
-            "shard={} reason={} path={}: {}",
-            of.shard,
-            to_string(reason),
-            directory.value(),
-            why)};
-    };
+    const auto refused =
+      [&](start_action action, start_reason reason, const std::string& why) {
+          return refused_metadata(of, {action, reason}, directory, why);
+      };
     using enum start_action;
     const auto& report = found.report();
     const auto& held = found.state().groups;

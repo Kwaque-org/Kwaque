@@ -129,7 +129,8 @@ struct production_storage_context final {
 using production_storage_shard = storage_shard<production_storage_context>;
 using production_storage_setup
   = storage_stage_setup<production_storage_context>;
-// The storage step's parts (application_storage.h).
+// The storage owners and what they share, of the journal step
+// (application_storage.h).
 struct storage_parts;
 
 // The file operations one shard's file system has completed, which the start
@@ -385,10 +386,10 @@ private:
     // Makes the storage owners' setup, none of them started.
     [[nodiscard]] seastar::future<> make_storage_owners();
     // Runs `work` over the storage owners, which a stop request asks to abort
-    // once they are made; `made` says whether they are already. The first
-    // shard's verdict ends the start as it says.
+    // once they are made, which the first call does. The first shard's verdict
+    // ends the start as it says.
     [[nodiscard]] seastar::future<> over_storage_owners(
-      bool made, seastar::noncopyable_function<seastar::future<>()> work);
+      seastar::noncopyable_function<seastar::future<>()> work);
     // The engines, once every shard's metadata serves: every shard's started at
     // once. Each shard's failures are acted on by the storage actions; the
     // devices any start set aside reach every shard before the step returns.
@@ -402,13 +403,12 @@ private:
     // with no WAL head yet, and the metadata journals an initialization makes,
     // above the space kept free (first_start_ceiling()), naming the device and
     // both byte counts. A later start never is. `opened` names each spec's
-    // device; `found` is what opening the store found, null before one is made,
-    // when every shard is at its first start.
+    // device; `missing` is of the journals that are to be made beside.
     [[nodiscard]] seastar::future<> check_wal_ceiling(
       std::span<store_step_device> devices,
       std::span<const std::size_t> opened,
       std::span<const storage::local_device_spec> specs,
-      const storage::local_bootstrap_outcome* found);
+      const unmade_journals& missing);
     // The same for the journals alone that a store already made still lacks.
     [[nodiscard]] seastar::future<>
     check_journal_room(const unmade_journals& missing);
@@ -532,7 +532,7 @@ private:
     std::vector<storage::engine_unread_device> store_unread_;
     // Every probe file the step kept, removed by its rollback.
     std::vector<runtime::file_path> kept_probes_;
-    // The storage step's parts, from its start until its rollback.
+    // The storage owners' parts, from the journal step until its rollback.
     std::unique_ptr<storage_parts> storage_;
     // What an operator command prints when it ends.
     std::vector<std::string> mode_report_;

@@ -33,8 +33,9 @@ bazel-bin/src/broker/kwaque --smp 1
 ```
 
 A broker opens only a store `--initialize-store` made (see
-[Operator commands](operations.md#operator-commands)). Its first start writes
-the shard's WAL files whole, about 1 GiB in `./data` at the example's sizes,
+[Operator commands](operations.md#operator-commands)), which writes the shard's
+metadata journal, 128 MiB at the example's sizes. Its first start writes the
+shard's WAL files whole, about 1 GiB in `./data`,
 and refuses with status 6 when its file system cannot hold them above the space
 the broker keeps free (1 %, and at least 1 GiB). The development example
 binds the administrative listener to `127.0.0.1:7825` and keeps its data in

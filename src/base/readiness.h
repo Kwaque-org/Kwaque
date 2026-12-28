@@ -17,7 +17,8 @@ enum class readiness_reason : std::uint8_t {
     wal_ceiling = 1U << 0U,
     // A device has no space for new appends.
     no_space = 1U << 1U,
-    // Commands wait until the metadata journal gives a file back.
+    // Commands wait until the metadata journal gives back a file, or memory of
+    // its groups' logs.
     journal_ceiling = 1U << 2U,
 };
 

@@ -24,8 +24,6 @@ namespace kwaque::broker {
 // they hold no reason, as the WAL ceiling they lead to withdraws readiness.
 class storage_pressure final : public runtime::shard_affine {
 public:
-    using episode = pressure_episode;
-
     // `readiness` outlives this; `wal` names the shard's WAL device.
     storage_pressure(
       const readiness_hook* readiness,
@@ -49,7 +47,7 @@ public:
     // by the stop. Nothing more is told.
     void stop() noexcept;
 
-    [[nodiscard]] const std::optional<episode>& open() const noexcept {
+    [[nodiscard]] const std::optional<pressure_episode>& open() const noexcept {
         return episodes_.open();
     }
 

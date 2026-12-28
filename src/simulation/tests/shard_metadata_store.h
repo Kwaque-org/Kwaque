@@ -5,7 +5,9 @@
 #include "src/broker/metadata_start.h"
 #include "src/broker/pressure_episodes.h"
 #include "src/broker/shard_metadata.h"
+#include "src/codec/cooperative.h"
 #include "src/raft/journal.h"
+#include "src/raft/journal_charge.h"
 #include "src/raft/journal_files.h"
 #include "src/raft/tests/journal_harness.h"
 #include "src/resource/workload_class.h"
@@ -94,7 +96,7 @@ public:
                   limits);
             };
             const auto held = must(
-              raft::journal::charge(
+              raft::journal_charge(
                 *cut(
                   {64,
                    with.manager.hard_budget(resource::workload_class::metadata),

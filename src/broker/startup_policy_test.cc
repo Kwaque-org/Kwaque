@@ -47,6 +47,19 @@ kwaque::resource::resource_config test_resources() {
       kwaque::byte_count{128_MiB});
 }
 
+TEST(StartupPolicyTest, ABackendThatLeavesItsWritesBehindIsRefused) {
+    using kwaque::broker::detail::validate_reactor_backend;
+    for (const auto* backend : {"linux-aio", "epoll"})
+        for (const bool developer : {false, true})
+            EXPECT_EQ(validate_reactor_backend(backend, developer), "");
+    for (const auto* backend : {"io_uring", "asymmetric_io_uring"}) {
+        EXPECT_THROW(
+          static_cast<void>(validate_reactor_backend(backend, false)),
+          kwaque::broker::detail::configuration_error);
+        EXPECT_NE(validate_reactor_backend(backend, true), "");
+    }
+}
+
 TEST(StartupPolicyTest, PresetsOnlySupportedNativeAllocationFailureMode) {
     seastar::app_template::seastar_options options;
     configure_allocation_failure_policy(options);

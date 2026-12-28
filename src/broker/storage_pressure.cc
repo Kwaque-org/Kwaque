@@ -22,7 +22,7 @@ storage_pressure::storage_pressure(
       readiness_reason::wal_ceiling,
       wal,
       [shard](
-        const episode& ended,
+        const pressure_episode& ended,
         std::uint64_t length_ms,
         const char* why) noexcept {
           log::broker().info(
