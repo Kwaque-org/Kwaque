@@ -1,3 +1,4 @@
+#include "src/base/allocation.h"
 #include "src/base/units.h"
 #include "src/raft/tests/journal_contract.h"
 #include "src/raft/tests/journal_harness.h"
@@ -21,6 +22,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -762,6 +764,30 @@ SEASTAR_TEST_CASE(journal_waits_for_its_histories) {
           == errc::invalid_argument);
     });
 }
+// Nothing a journal holds is priced as one allocation larger than there may be,
+// where each is charged for its overhead too.
+SEASTAR_TEST_CASE(journal_priced_with_the_overhead_of_allocations) {
+    return simulate([](const simulated& with) {
+        const storage::workload_budget budget{
+          with.manager.acquire_workload(resource::workload_class::metadata),
+          {2, byte_count{1_MiB}, 1},
+          [](byte_count size) noexcept {
+              return size == byte_count{}
+                       ? size
+                       : byte_count{std::bit_ceil(
+                           size.value() + maximum_allocation_overhead_bytes)};
+          }};
+        auto config = small_journal();
+        BOOST_CHECK(raft::journal::charge(budget, config).has_value());
+        config.files = raft::journal_files_max;
+        config.groups = 2049;
+        config.cohort_bytes = raft::journal_payload_bytes_max;
+        config.pending_proposal_bytes = byte_count{16_MiB};
+        config.history_bytes = byte_count{64_MiB};
+        config.file_bytes = byte_count{256_MiB};
+        BOOST_CHECK(raft::journal::charge(budget, config).has_value());
+    });
+}
 // One that leaves the head of its lane lets the one behind it by.
 SEASTAR_TEST_CASE(journal_leaving_a_lane_lets_the_next_by) {
     return simulate([](const simulated& with) {
@@ -1133,7 +1159,7 @@ SEASTAR_TEST_CASE(journal_reads_within_a_budget) {
             BOOST_REQUIRE_GT(found.entries.size(), 0U);
             index += found.entries.size();
         }
-        const auto none = cut(byte_count{1024});
+        const auto none = cut(byte_count{2048});
         BOOST_CHECK(!read(1, *none).has_value());
         must(shard->close());
     });

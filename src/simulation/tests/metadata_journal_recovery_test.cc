@@ -565,12 +565,13 @@ SEASTAR_TEST_CASE(journal_reads_each_file_once) {
         BOOST_CHECK(judged(with, *shard).verdict == journal_verdict::sound);
         for (std::uint32_t file = 0; file != 5; ++file)
             reads[file] = count(file) - before[file];
-        // Whole files are eight windows. A file is looked at first by its first
+        const auto windows = 1_MiB / request_bytes;
+        // A file is looked at first by its first
         // block, its first write tells whether the pass begins there, and the
         // block behind its records holds its seal.
-        BOOST_CHECK_LE(reads[0], 8U + 3);
-        BOOST_CHECK_LE(reads[1], 8U + 3);
-        BOOST_CHECK_LE(reads[2], 2 * 8U + 3);
+        BOOST_CHECK_LE(reads[0], windows + 3);
+        BOOST_CHECK_LE(reads[1], windows + 3);
+        BOOST_CHECK_LE(reads[2], 2 * windows + 3);
         BOOST_CHECK_LE(reads[3], 2U);
         BOOST_CHECK_LE(reads[4], 2U);
         std::uint64_t all = 0;

@@ -492,7 +492,12 @@ TEST(SnapshotFormatTest, WhatCannotBeReadIsNotWritten) {
           invalid);
     }
     EXPECT_EQ(root([](auto& r) { r.files.clear(); }), invalid);
-    EXPECT_EQ(root([](auto& r) { r.files.assign(1025, r.files[0]); }), invalid);
+    EXPECT_EQ(
+      root([](auto& r) {
+          const auto one = r.files[0];
+          r.files.assign(1025, one);
+      }),
+      invalid);
     EXPECT_EQ(root([](auto& r) { r.files[0].pages = 0; }), invalid);
     EXPECT_EQ(root([](auto& r) { r.files[0].pages = 4; }), invalid);
     EXPECT_EQ(root([](auto& r) { r.files[0].pages = 1; }), invalid);

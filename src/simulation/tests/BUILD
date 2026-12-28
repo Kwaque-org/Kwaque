@@ -1697,6 +1697,12 @@ kwaque_cc_seastar_test(
     timeout = "moderate",
     srcs = ["journal_trace_test.cc"],
     data = ["//specs/journal:traces"],
+    # Seastar keeps the macro that shuffles its tasks to its own files.
+    local_defines = select({
+        "@seastar//:with_shuffle_task_queue": ["KWAQUE_SHUFFLED_TASKS"],
+        "@seastar//:with_shuffle_task_queue_auto": ["KWAQUE_SHUFFLED_TASKS"],
+        "//conditions:default": [],
+    }),
     memory = "512MiB",
     tags = ["simulated_storage"],
     deps = [

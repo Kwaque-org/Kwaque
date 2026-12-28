@@ -57,7 +57,11 @@ constexpr std::uint64_t sector = 512;
 // What one record's decode holds beside its bytes: its entries' places, or a
 // configuration's members, and the lists of its pieces.
 constexpr byte_count decode_metadata{128_KiB};
-constexpr storage::scan_reader_limits windows{};
+// A read's windows, each one allocation of `piece`: the largest that the budget
+// can price.
+constexpr storage::scan_reader_limits windows_of(byte_count piece) noexcept {
+    return {.window_bytes = piece};
+}
 
 // A record of the log, a file's first write apart.
 bool is_content(const journal_record& of) noexcept {
@@ -662,7 +666,7 @@ journal_reader::read_head(std::uint32_t file) {
       file_position{},
       end,
       false,
-      windows,
+      windows_of(piece_),
       work_);
     if (!content) co_return runtime::failure(content.error());
     // The write that was not whole says nothing.
@@ -686,7 +690,7 @@ journal_reader::read_head(std::uint32_t file) {
       budget_,
       content->end.value(),
       end.value(),
-      windows,
+      windows_of(piece_),
       [&](this auto, scan_reader& reader)
         -> seastar::future<runtime::result<void>> {
           const auto survives = [](const scan_slot&, const auto&) {
@@ -960,7 +964,7 @@ journal_reader::begins_late_enough(std::uint32_t file) {
       std::min(
         journal_first_write_max(how_.config.alignment, how_.config.groups),
         records_end(file)),
-      windows,
+      windows_of(piece_),
       [&](this auto, scan_reader& reader)
         -> seastar::future<runtime::result<void>> {
           while (late && !whole) {
@@ -1075,7 +1079,7 @@ journal_reader::pass_over(std::size_t at) {
       budget_,
       0,
       end,
-      windows,
+      windows_of(piece_),
       [&](this auto, scan_reader& reader)
         -> seastar::future<runtime::result<void>> {
           for (;;) {
@@ -1581,13 +1585,12 @@ seastar::future<runtime::result<void>> journal_reader::sort_the_rest() {
               budget_,
               0,
               end,
-              windows,
+              windows_of(piece_),
               [&](this auto, scan_reader& reader)
                 -> seastar::future<runtime::result<void>> {
                   while (zeros && reader.position().value() != end) {
                       const auto at = reader.position().value();
-                      const auto length = std::min(
-                        end - at, windows.window_bytes.value());
+                      const auto length = std::min(end - at, piece_.value());
                       const auto bytes = co_await reader.bytes(
                         byte_count{length}, work_);
                       if (!bytes) co_return runtime::failure(bytes.error());
@@ -1612,10 +1615,10 @@ runtime::result<byte_count> journal_reader::held_bytes(
     // lists; what every decode holds; the histories, whose places are charged
     // to nobody else until the journal goes on with them.
     constexpr auto node = 4 * sizeof(void*) + sizeof(group_id);
-    std::uint64_t total = config.history_bytes.value();
+    std::uint64_t total = config.history_bytes.value()
+                          + decode_metadata.value();
     const std::uint64_t groups = config.groups;
     for (const auto& [count, bytes] : {
-           std::pair{std::uint64_t{1}, decode_metadata.value()},
            std::pair{std::uint64_t{1}, std::uint64_t{sizeof(journal_reader)}},
            std::pair{groups, std::uint64_t{node + sizeof(facts)}},
            std::pair{
@@ -1659,9 +1662,9 @@ runtime::result<storage::workload_charge> journal_reading_charge(
       *piece,
       config.alignment);
     if (!again) return runtime::failure(again.error());
-    const auto reader = scan_reader::charge(budget, windows);
+    const auto reader = scan_reader::charge(budget, windows_of(*piece));
     const auto object = scan_reader::object_charge(
-      budget, windows, config.cohort_bytes);
+      budget, windows_of(*piece), config.cohort_bytes);
     const auto reread = storage::reservation_units(budget, again->bytes());
     const auto bytes = journal_reader::held_bytes(budget, config);
     if (!bytes) return runtime::failure(bytes.error());

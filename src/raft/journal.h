@@ -421,6 +421,9 @@ private:
         failure_.observe(std::forward<Failure>(why));
         if (!failure_.failed()) return;
         stop_zeroing_.request_abort();
+        // Nor what is left of a write that goes to its device in pieces.
+        for (auto& file : files_)
+            file.file.request_abort();
         given_back_.signal();
         if (providers_.failed) providers_.failed(failure_);
     }

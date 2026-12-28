@@ -572,8 +572,10 @@ SEASTAR_THREAD_TEST_CASE(journal_traces_as_written) {
     for (const std::uint64_t seed : {347U, 391U, 576U}) {
         const auto module = traced(seed, rounds_of(seed));
         keep(seed, module);
-#if !defined(SEASTAR_SHUFFLE_TASK_QUEUE)
-        // The order of tasks is part of a run.
+#if !defined(KWAQUE_SHUFFLED_TASKS)
+        // The order of tasks is part of a run, and so are the requests that a
+        // write goes to its device as.
+        if (!bytes::native_charge_profile) continue;
         std::ifstream file{
           std::filesystem::path{directory} / workspace / "specs/journal/traces"
           / ("run-" + std::to_string(seed) + ".tla")};

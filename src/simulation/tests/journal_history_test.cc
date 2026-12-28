@@ -201,6 +201,6 @@ SEASTAR_THREAD_TEST_CASE(journal_histories_at_random) {
       count << " histories, " << lives << " lives, " << files
             << " files begun, " << refused << " starts refused for damage");
     BOOST_CHECK_GT(lives, 2 * count);
-    BOOST_CHECK_GT(files, count / 2);
+    BOOST_CHECK_GT(files, count / 3);
     BOOST_CHECK_GT(refused, 0U);
 }

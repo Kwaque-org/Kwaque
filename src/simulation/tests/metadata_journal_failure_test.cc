@@ -108,8 +108,9 @@ SEASTAR_THREAD_TEST_CASE(a_failed_write_is_told_before_any_answer) {
         BOOST_REQUIRE_EQUAL(shard->log->statistics().writes, writes + 3);
         release(offers);
     }).get();
-    // Each of the large ones goes to the device as two requests.
-    for (std::uint64_t nth = 1; nth != 6; ++nth)
+    // The requests that each of the large ones goes to the device as.
+    constexpr auto parts = 256_KiB / request_bytes;
+    for (std::uint64_t nth = 1; nth != 2 + 2 * parts; ++nth)
         for (const auto& kind : kinds)
             simulate(
               [&](const simulated& with) {
@@ -117,7 +118,7 @@ SEASTAR_THREAD_TEST_CASE(a_failed_write_is_told_before_any_answer) {
                   const auto group = shard->create(0);
                   auto offers = three_writes(*shard, group);
                   const std::uint64_t durable
-                    = nth == 1 ? 0 : 1 + (nth - 2) / 2 * in_a_write;
+                    = nth == 1 ? 0 : 1 + (nth - 2) / parts * in_a_write;
                   // A device with no room is not one that failed.
                   const bool of_the_device = kind.detail
                                              != file_failure_detail::no_space;
@@ -322,6 +323,56 @@ SEASTAR_THREAD_TEST_CASE(a_failed_zeroing_stops_the_writer) {
     BOOST_CHECK_GT(beside, 0U);
 }
 
+// Nor is what is left of a file being zeroed, though most of it is one write.
+SEASTAR_THREAD_TEST_CASE(a_failed_write_stops_the_zeros) {
+    std::uint64_t object = 0, before = 0, beside = 0;
+    const auto run = [&](const simulated& with, bool fails) {
+        auto config = small_journal();
+        config.file_bytes = byte_count{5_MiB};
+        auto shard = with.journal(config, all_files());
+        auto log = made(*shard, 0);
+        fill_file(*shard, *log);
+        const auto zeroed = shard->log->statistics().zeroed;
+        staged_batch gives_back;
+        const auto marker = log->model.taken(log->model.last() - 1);
+        gives_back.batch.mark_snapshot(log->group, marker);
+        gives_back.batch.compact(log->group, marker.snapshot.last_index);
+        must(shard->write(gives_back));
+        if (!fails) {
+            object = with.object_of(shard->path(1)).value();
+            before = with.occurrences(
+              builtin_fault_point::file_write, shard->path(1));
+        }
+        std::uint64_t writes = 0;
+        shard->on_failure = [&](const runtime::first_failure&) noexcept {
+            writes = with.submitted(fake_submission_kind::write);
+            beside += shard->log->statistics().zeroed == zeroed ? 1 : 0;
+        };
+        proposals offers;
+        for (std::uint64_t i = 0; i != 6; ++i)
+            offers.push_back(offered(
+              *shard, log->group, i + 1, 60'000, journal_lane::freeing));
+        while (with.drive.step().get()) {
+        }
+        BOOST_CHECK_EQUAL(shard->failures_told, fails ? 1U : 0U);
+        if (fails)
+            BOOST_CHECK_EQUAL(
+              with.submitted(fake_submission_kind::write), writes);
+        release(offers);
+        shard->end();
+    };
+    simulate(
+      [&](const simulated& with) { run(with, false); },
+      uneven({.long_run = true}))
+      .get();
+    for (auto nth = before + 1; nth != before + 4; ++nth)
+        simulate(
+          [&](const simulated& with) { run(with, true); },
+          uneven(failing(kinds.back(), nth, object)))
+          .get();
+    BOOST_CHECK_GT(beside, 0U);
+}
+
 // Where the groups fill more than one write of the file that is begun, the next
 // one is not made either.
 SEASTAR_THREAD_TEST_CASE(a_failed_zeroing_stops_a_file_begun_in_parts) {
@@ -384,8 +435,8 @@ SEASTAR_THREAD_TEST_CASE(a_failed_zeroing_stops_a_file_begun_in_parts) {
             before = count();
         }
         // The new file is there, and its cut not counted yet.
-        const auto begins = [&] {
-            return shard->log->files_in_use() == 2
+        const auto begins = [&, free = shard->log->files_free()] {
+            return shard->log->files_free() < free
                    && shard->log->statistics().cuts == cuts;
         };
         std::uint64_t writes = 0;

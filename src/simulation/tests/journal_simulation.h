@@ -126,6 +126,11 @@ using fake_shard = shard_journal<fake_file_system, power_driver>;
 inline void settle() { runtime::testing::drain_reactor_tasks().get(); }
 
 // Files that a few writes fill, for few groups.
+// What one request to a device carries at most.
+inline constexpr std::uint64_t request_bytes = bytes::native_charge_profile
+                                                 ? 128_KiB
+                                                 : 64_KiB;
+
 inline journal_config short_files(std::uint32_t files = 4) {
     auto config = small_journal();
     config.groups = 4;

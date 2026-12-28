@@ -114,9 +114,10 @@ SEASTAR_TEST_CASE(journal_cuts_touch_no_name) {
         BOOST_CHECK_EQUAL(end.zeroed - start.zeroed, 100U);
         for (std::size_t i = 0; i != untouched.size(); ++i)
             BOOST_CHECK_EQUAL(with.occurrences(untouched[i]), before[i]);
-        // In requests of 128 KiB: a file's body is eight, whose first is a
-        // block short; the blocks before it are written over and zeroed alone.
-        const auto zeroing = 1 + 8 + 1;
+        // A file's body takes as many requests as the whole of it would, the
+        // last a block short; the block before it is written over and zeroed
+        // alone.
+        const auto zeroing = 1 + 1_MiB / request_bytes + 1;
         BOOST_CHECK_EQUAL(
           with.submitted(fake_submission_kind::write) - writes,
           end.writes - start.writes + 100 * (2 + zeroing));

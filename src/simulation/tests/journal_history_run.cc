@@ -1278,9 +1278,10 @@ environment(const journal_history_header& header, const journal_cuts& cuts) {
             cuts.failing ? std::optional{runtime::fault_object_key::from_u64(
                              cuts.failing->object)}
                          : std::nullopt,
-            // Behind the writes that make the files.
+            // Behind the writes that make the first file: its zeros, and four
+            // more until it is served.
             cuts.failing ? cuts.failing->nth
-                         : std::uint64_t{header.failing} + 8,
+                         : header.failing + file_bytes / request_bytes + 4,
             action,
             detail));
     }
