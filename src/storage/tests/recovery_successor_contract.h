@@ -493,7 +493,8 @@ seastar::future<> recovered_successor(
                 budget,
                 *commit,
                 *writer,
-                {.maximum_segments = 1, .maximum_requests = 1}));
+                {.maximum_segments = 1, .maximum_requests = 1},
+                seastar::make_lw_shared<device_latch>()));
             std::uint32_t visited = 0;
             const auto count = [&visited](const local_obligation&) {
                 ++visited;
@@ -550,7 +551,8 @@ seastar::future<> recovered_successor(
                 budget,
                 *commit,
                 *writer,
-                {.maximum_segments = 1, .maximum_requests = 1}));
+                {.maximum_segments = 1, .maximum_requests = 1},
+                seastar::make_lw_shared<device_latch>()));
             const auto segment = append_contract::context(5);
             const std::array two{local_pinned_obligation{
               old_head->incarnation, segment, 2, before[0].begin}};
@@ -603,7 +605,8 @@ seastar::future<> recovered_successor(
             *writer,
             {.segment_placement_bytes
              = byte_count{std::numeric_limits<std::uint64_t>::max()},
-             .held_run_bytes = byte_count{}}));
+             .held_run_bytes = byte_count{}},
+            seastar::make_lw_shared<device_latch>()));
         const std::array restored{local_pinned_obligation{
           rows[0].wal, rows[0].segment, rows[0].pinned, *rows[0].first_pinned}};
         take(append->restore_pinned(restored));

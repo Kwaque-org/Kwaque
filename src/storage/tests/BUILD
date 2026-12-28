@@ -1457,9 +1457,13 @@ kwaque_cc_library(
     deps = [
         ":wal_scan_contract",
         "//src/base",
+        "//src/base:error",
         "//src/codec:cooperative",
+        "//src/codec:error",
         "//src/codec:limits",
         "//src/codec/tests:envelope_test_fixture",
+        "//src/runtime:file_position",
+        "//src/runtime:first_failure",
         "//src/storage:scan_reader",
         "@seastar",
     ],

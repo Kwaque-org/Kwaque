@@ -338,7 +338,7 @@ SEASTAR_TEST_CASE(measured_publication_keeps_what_the_device_answered) {
                     codec::limits::defaults(), abort};
                   auto made = co_await drive.lifecycle(publisher.publish_stream(
                     {owner(), generation(1), {}},
-                    measured_pages{4, 0, then},
+                    measured_pages{4, then},
                     byte_count{64_KiB},
                     byte_count{64_KiB},
                     work));

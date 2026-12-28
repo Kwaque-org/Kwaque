@@ -340,7 +340,6 @@ kwaque_cc_library(
     visibility = [
         "//src/broker:__pkg__",
         "//src/raft:__pkg__",
-        "//src/raft/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
     deps = [
@@ -1815,7 +1814,6 @@ kwaque_cc_library(
     hdrs = ["zeroed_file.h"],
     visibility = [
         "//src/raft:__pkg__",
-        "//src/raft/tests:__pkg__",
     ],
     deps = [
         ":device_latch",
@@ -1952,7 +1950,6 @@ kwaque_cc_library(
     ],
     visibility = [
         "//src/raft:__pkg__",
-        "//src/raft/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
     deps = [

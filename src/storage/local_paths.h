@@ -16,11 +16,13 @@
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/timed_out_error.hh>
 
+#include <concepts>
 #include <exception>
 #include <new>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace kwaque::storage {
@@ -232,6 +234,19 @@ settled(const runtime::first_failure& kept) noexcept {
     if (!kept.exception()) return {};
     return runtime::failure(recognized(kept.exception())
                               .value_or(path_error(errc::invariant_violation)));
+}
+// The same of a call that may throw what an allocation does. The call is made
+// in here: one that was begun before would go on with nobody there.
+template<std::invocable Call>
+std::invoke_result_t<Call> settled(Call call) {
+    runtime::first_failure thrown;
+    try {
+        co_return co_await call();
+    } catch (...) {
+        thrown.observe(std::current_exception());
+    }
+    const auto why = settled(thrown);
+    co_return runtime::failure(why.error());
 }
 inline seastar::future<runtime::result<void>>
 path_checkpoint(codec::cooperative_work& work) {

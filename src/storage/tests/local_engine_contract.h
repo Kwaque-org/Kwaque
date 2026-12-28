@@ -256,7 +256,8 @@ runtime::result<leased_engine<local_engine<Backend, Owner, Clock>>> engine_on(
        .metadata = budgets.metadata,
        .maintenance = budgets.maintenance,
        .recovery = *lease,
-       .shared = shared.value_or(budgets.shared)},
+       .shared = shared.value_or(budgets.shared),
+       .control_latch = seastar::make_lw_shared<device_latch>()},
       std::move(config));
     if (!engine) return runtime::failure(engine.error());
     return leased_engine<engine_type>{
@@ -13546,7 +13547,8 @@ seastar::future<> metadata_at_charge(
            .metadata = budgets.metadata,
            .maintenance = budgets.maintenance,
            .recovery = *lease,
-           .shared = budgets.shared},
+           .shared = budgets.shared,
+           .control_latch = seastar::make_lw_shared<device_latch>()},
           config);
         require(
           !made && made.error() == fit_refusal_error(*short_of),
@@ -14198,7 +14200,8 @@ void fit_beside_fitted_owners(
                .metadata = budgets.metadata,
                .maintenance = budgets.maintenance,
                .recovery = *lease,
-               .shared = budgets.shared},
+               .shared = budgets.shared,
+               .control_latch = seastar::make_lw_shared<device_latch>()},
               point.config);
             require(
               !refused && refused.error().code() == errc::resource_exhausted,

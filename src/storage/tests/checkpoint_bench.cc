@@ -204,6 +204,7 @@ seastar::future<> open_stack(
         *s.commit,
         *s.writer,
         placed,
+        seastar::make_lw_shared<device_latch>(),
         {},
         [&s](const local_retention_pressure& report) noexcept {
             // Refusals only: a pressure's end is told once after them.

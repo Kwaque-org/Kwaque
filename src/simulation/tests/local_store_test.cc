@@ -1842,14 +1842,14 @@ seastar::future<std::size_t> publication_history(
 // effect: a start finds nothing under its name, or all of it.
 namespace {
 struct five_pages final {
-    seastar::future<runtime::result<byte_count>>
+    seastar::future<runtime::result<void>>
     operator()(local_publication_stream& stream, codec::cooperative_work&) {
         for (char page = 'a'; page != 'f'; ++page) {
             auto done = co_await stream.append(
               storage::testing::publication_contract::payload(page));
             if (!done) co_return runtime::failure(done.error());
         }
-        co_return stream.written();
+        co_return runtime::result<void>{};
     }
 };
 seastar::future<std::size_t> measured_history(

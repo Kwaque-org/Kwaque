@@ -323,7 +323,13 @@ seastar::future<written_store> write_store(
             config.segment_placement_bytes = byte_count{
               std::numeric_limits<std::uint64_t>::max()};
             if (!selected.held) config.held_run_bytes = byte_count{};
-            append = take(append_type::make(budget, *commit, *writer, config));
+            append = take(
+              append_type::make(
+                budget,
+                *commit,
+                *writer,
+                config,
+                seastar::make_lw_shared<device_latch>()));
         }
         segments.reserve(selected.segments);
         for (std::uint32_t f = 0; f < selected.segments; ++f) {

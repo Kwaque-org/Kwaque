@@ -219,13 +219,11 @@ seastar::future<> run(
 
 // What a measured writer makes of an append that failed.
 enum class after_failure : std::uint8_t { returns_it, deaf, its_own, throws };
-// Writes `pages` of 4 KiB, each of one letter, and reports `off` bytes more
-// than it wrote.
+// Writes `pages` of 4 KiB, each of one letter.
 struct measured_pages final {
     unsigned pages;
-    int off{0};
     after_failure then{after_failure::returns_it};
-    seastar::future<runtime::result<byte_count>>
+    seastar::future<runtime::result<void>>
     operator()(local_publication_stream& stream, codec::cooperative_work&) {
         for (unsigned page = 0; page != pages; ++page) {
             const auto before = stream.written();
@@ -242,21 +240,22 @@ struct measured_pages final {
             case after_failure::returns_it:
                 co_return runtime::failure(done.error());
             case after_failure::deaf:
-                co_return stream.written();
+                co_return runtime::result<void>{};
             case after_failure::its_own:
                 co_return runtime::failure(detail::path_error(errc::aborted));
             case after_failure::throws:
                 throw std::runtime_error("a measured writer gave up");
             }
         }
-        co_return byte_count{static_cast<std::uint64_t>(
-          static_cast<std::int64_t>(stream.written().value()) + off)};
+        co_return runtime::result<void>{};
     }
 };
 // How a writer can lose a page without saying so.
 enum class page_lost : std::uint8_t {
     // It begins a second append before the first ended, and minds neither.
     overlapped,
+    // It returns while one is still on its way.
+    running,
     // It swallows the failure of the append's own allocation.
     unallocated,
     // It throws, though every append succeeded.
@@ -264,7 +263,7 @@ enum class page_lost : std::uint8_t {
 };
 struct careless_pages final {
     page_lost how;
-    seastar::future<runtime::result<byte_count>>
+    seastar::future<runtime::result<void>>
     operator()(local_publication_stream& stream, codec::cooperative_work&) {
         take(co_await stream.append(payload('a')));
         if (how == page_lost::abandoned)
@@ -274,6 +273,11 @@ struct careless_pages final {
             require(!first.available(), "an append ended before it was waited");
             static_cast<void>(co_await stream.append(payload('c')));
             static_cast<void>(co_await std::move(first));
+        }
+        if (how == page_lost::running) {
+            auto left = stream.append(payload('b'));
+            require(!left.available(), "an append ended before it was waited");
+            static_cast<void>(std::move(left));
         }
 #if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
         if (how == page_lost::unallocated) {
@@ -294,7 +298,7 @@ struct careless_pages final {
             }
         }
 #endif
-        co_return stream.written();
+        co_return runtime::result<void>{};
     }
 };
 
@@ -323,6 +327,7 @@ seastar::future<> careless_writers(
   Driver drive) {
     for (const auto how :
          {page_lost::overlapped,
+          page_lost::running,
           page_lost::unallocated,
           page_lost::abandoned}) {
 #if !defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
@@ -431,23 +436,21 @@ seastar::future<> measured_streams(
     const std::array trials{
       trial{"measured-short", {3}, 64_KiB, std::nullopt},
       trial{"measured-full", {4}, 16_KiB, std::nullopt},
-      trial{"measured-more", {3, 1}, 64_KiB, errc::io_failure},
-      trial{"measured-less", {3, -1}, 64_KiB, errc::io_failure},
       trial{"measured-past", {4}, 16_KiB - 1, errc::out_of_range},
       trial{"measured-none", {0}, 64_KiB, errc::invalid_argument},
       trial{
         "measured-deaf",
-        {4, 0, after_failure::deaf},
+        {4, after_failure::deaf},
         16_KiB - 1,
         errc::out_of_range},
       trial{
         "measured-own",
-        {4, 0, after_failure::its_own},
+        {4, after_failure::its_own},
         16_KiB - 1,
         errc::out_of_range},
       trial{
         "measured-thrown",
-        {4, 0, after_failure::throws},
+        {4, after_failure::throws},
         16_KiB - 1,
         errc::out_of_range}};
     for (const auto& input : trials) {

@@ -244,10 +244,14 @@ public:
         appending_ = true;
         return finish(std::move(page));
     }
+    // Ends once an append does that its writer left running. None is begun
+    // after it.
+    [[nodiscard]] seastar::future<> close() { return appends_.close(); }
 
 private:
     seastar::future<runtime::result<void>>
     finish(bytes::fragmented_buffer page) {
+        const auto holder = appends_.hold();
         auto done = co_await write(std::move(page));
         appending_ = false;
         if (failed_) failed_ = done;
@@ -274,6 +278,7 @@ private:
     byte_count written_{};
     runtime::result<void> failed_{};
     bool appending_{false};
+    seastar::gate appends_;
 };
 namespace detail {
 template<typename Writer>
@@ -284,13 +289,13 @@ concept exact_publication_writer = requires(
     } -> std::same_as<seastar::future<runtime::result<void>>>;
 };
 template<typename Writer>
-concept measured_publication_writer = requires(
+concept paged_publication_writer = requires(
   Writer& writer,
   local_publication_stream& stream,
   codec::cooperative_work& work) {
     {
         writer(stream, work)
-    } -> std::same_as<seastar::future<runtime::result<byte_count>>>;
+    } -> std::same_as<seastar::future<runtime::result<void>>>;
 };
 } // namespace detail
 
@@ -439,11 +444,11 @@ public:
     // file_bytes; the writer stays alive through the joined call.
     //
     // A writer that takes a local_publication_stream does not know the length
-    // beforehand: file_bytes is then the most the file may have, and the writer
-    // returns what it wrote, which the file must have exactly.
+    // beforehand: file_bytes is then the most the file may have, and what the
+    // stream was given is what it must have exactly.
     template<typename Writer>
     requires(detail::exact_publication_writer<Writer>
-             || detail::measured_publication_writer<Writer>)
+             || detail::paged_publication_writer<Writer>)
             && std::is_nothrow_move_constructible_v<Writer>
     [[nodiscard]] seastar::future<local_publication_outcome> publish_stream(
       local_publication_request request,
@@ -482,7 +487,7 @@ public:
             if constexpr (detail::exact_publication_writer<Writer>)
                 return std::move(writer);
             else
-                return measured_writer<Writer>{std::move(writer), file_bytes};
+                return paged_writer<Writer>{std::move(writer), file_bytes};
         }();
         return publish_owned(
           request,
@@ -673,32 +678,35 @@ private:
         }
     };
     template<typename Writer>
-    struct measured_writer final {
+    struct paged_writer final {
         Writer writer;
         byte_count most;
         seastar::future<runtime::result<byte_count>>
         operator()(runtime::file& file, codec::cooperative_work& work) {
             local_publication_stream stream{file, most};
-            std::optional<runtime::result<byte_count>> written;
+            runtime::result<void> written;
             std::exception_ptr thrown;
             try {
-                written.emplace(co_await writer(stream, work));
+                written = co_await writer(stream, work);
             } catch (...) {
                 thrown = std::current_exception();
             }
+            const bool unfinished = stream.unfinished();
+            co_await stream.close();
             // What the device answered decides what becomes of its owners, so
             // the writer's own word for it never stands in its place.
             if (!stream.failed())
                 co_return runtime::failure(stream.failed().error());
             if (thrown) std::rethrow_exception(thrown);
-            if (stream.unfinished())
+            if (unfinished)
                 co_return runtime::failure(detail::path_error(errc::closed));
+            if (!written) co_return runtime::failure(written.error());
             // Nobody asks for an empty file, and a reader would take one for a
             // torn one.
-            if (*written && (*written)->value() == 0)
+            if (stream.written().value() == 0)
                 co_return runtime::failure(
                   detail::path_error(errc::invalid_argument));
-            co_return std::move(*written);
+            co_return stream.written();
         }
     };
     template<typename Writer, typename Ready>

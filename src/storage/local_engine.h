@@ -296,9 +296,9 @@ public:
         // (local_engine_fitting::fit_start()), and `recovery` must hold the
         // start it was fitted for.
         byte_count shared;
-        // The control device's, where an owner beside the engine has files
-        // there: none of them gives a proof after another met its failure.
-        device_latch_ptr control_latch{};
+        // The control device's one latch, which every owner of files there
+        // has: none gives a proof after another met its failure.
+        device_latch_ptr control_latch;
     };
     // Told on the shard, each after the owner that reports it is
     // consistent. None may throw. `checkpoints` is told every checkpoint that
@@ -1401,6 +1401,7 @@ private:
           *commit_,
           *writer_,
           config_.append,
+          control_latch_,
           [this](const local_storage_failure& failure) noexcept {
               failed_storage(failure);
           },
@@ -1418,8 +1419,7 @@ private:
                           return;
                       }
               told(held);
-          },
-          control_latch_);
+          });
         if (!append) co_return runtime::failure(append.error());
         append_ = std::move(*append);
         append_->retry_pressure(deadlines);

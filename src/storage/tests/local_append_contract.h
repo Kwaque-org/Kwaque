@@ -505,6 +505,7 @@ seastar::future<> with_local_append(
             *commit,
             *writer,
             placed,
+            seastar::make_lw_shared<device_latch>(),
             std::move(sink),
             std::move(refused)));
         made(
@@ -4403,7 +4404,12 @@ seastar::future<> admission_start_checked(
           config.writers.working_bytes = byte_count{1_MiB};
           const auto made = [&](std::uint64_t family) {
               config.admission_bytes = byte_count{family};
-              return append_type::make(budget, commit, writer, config);
+              return append_type::make(
+                budget,
+                commit,
+                writer,
+                config,
+                seastar::make_lw_shared<device_latch>());
           };
           const auto closed = [&](auto owner) -> seastar::future<> {
               take(co_await drive.lifecycle(owner->close()));

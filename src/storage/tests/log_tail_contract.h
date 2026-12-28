@@ -1,16 +1,26 @@
 #pragma once
 
+#include "src/base/error.h"
 #include "src/base/units.h"
 #include "src/codec/cooperative.h"
+#include "src/codec/error.h"
 #include "src/codec/limits.h"
 #include "src/codec/tests/envelope_decode_test_support.h"
+#include "src/runtime/file_position.h"
+#include "src/runtime/first_failure.h"
 #include "src/storage/log_tail_scan.h"
 #include "src/storage/tests/wal_scan_contract.h"
 
+#include <seastar/core/abort_source.hh>
 #include <seastar/core/coroutine.hh>
+#include <seastar/core/future.hh>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -85,9 +95,6 @@ struct toy_format final {
     [[nodiscard]] static runtime::file_position
     certified_end(const record& of) {
         return runtime::file_position{of.certified};
-    }
-    [[nodiscard]] static log_scan_stop stop_of(const codec::error&) {
-        return log_scan_stop::corrupt;
     }
     seastar::future<runtime::result<void>> passed(
       scan_reader& reader, const scan_slot& slot, runtime::file_position next) {

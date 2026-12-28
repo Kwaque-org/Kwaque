@@ -491,8 +491,8 @@ void merge_failure(
 // group and for WAL-placed ones only when a sync is asked: when the WAL moves
 // to a new file, at its retained limit, when the WAL fails, and when the
 // attachment quiesces or the owner closes. No timer syncs anything.
-// Providers outlive close(), which precedes closing them. `wal_latch` is that
-// of the WAL's device where others share it before this owner is made.
+// Providers outlive close(), which precedes closing them. `wal_latch` is the
+// one latch of the WAL's device, for every owner of files there.
 template<
   runtime::file_system_backend Backend,
   typename Owner,
@@ -509,11 +509,12 @@ public:
       wal_group_commit& commit,
       wal_type& writer,
       local_append_config config,
+      device_latch_ptr wal_latch,
       local_failure_sink sink = {},
-      local_retention_sink pressure = {},
-      device_latch_ptr wal_latch = {}) {
+      local_retention_sink pressure = {}) {
         if (auto valid = config.validate(); !valid)
             return runtime::failure(valid.error());
+        if (!wal_latch) return runtime::failure(error(errc::invalid_argument));
         const auto owned = owned_charge(budget, config);
         if (!owned) return runtime::failure(owned.error());
         const auto own = *owned;
@@ -525,7 +526,6 @@ public:
         auto held = budget.try_reserve(own);
         if (!held) return runtime::failure(held.error());
         try {
-            if (!wal_latch) wal_latch = seastar::make_lw_shared<device_latch>();
         } catch (const std::bad_alloc&) {
             return runtime::failure(error(errc::resource_exhausted));
         }

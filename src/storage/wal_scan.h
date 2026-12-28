@@ -37,8 +37,6 @@ struct wal_target final {
 [[nodiscard]] wal_target
 make_wal_target(const local_located_segment& located) noexcept;
 
-using wal_scan_stop = log_scan_stop;
-
 // How a PREPARE's claimed target was resolved. Only a resolved PREPARE was
 // decoded under independent context; the others stay WAL content without
 // any authority.
@@ -93,7 +91,7 @@ struct wal_file_scan final {
     runtime::file_position proven_end;
     std::uint64_t file_bytes{0};
     std::uint64_t prepares{0}, unresolved{0};
-    wal_scan_stop stop{wal_scan_stop::end};
+    log_scan_stop stop{log_scan_stop::end};
     std::optional<codec::error> cause;
     // A rotated file's bytes after its sealed end, which are never content.
     // Only the envelope prefix at the sealed end is examined. It is reported,
@@ -227,7 +225,6 @@ struct wal_resolution final {
            && claims.alignment == identity.alignment
            && claims.profile == identity.profile;
 }
-[[nodiscard]] wal_scan_stop wal_decode_stop(const codec::error&) noexcept;
 
 // WAL identity comes from the scan, never from the claims: a PREPARE of
 // another file, position, alignment or profile is foreign before any target
@@ -326,10 +323,7 @@ read_wal_claims(
       codec::input_boundary::complete);
     if (output.record) co_return output;
     const auto code = decoded.error().code();
-    if (
-      code == errc::unsupported_format || code == errc::resource_exhausted
-      || code == errc::aborted || code == errc::invalid_argument)
-        co_return runtime::failure(path_error(code));
+    if (refuses_bytes(code)) co_return runtime::failure(path_error(code));
     output.cause = decoded.error();
     co_return output;
 }
@@ -357,10 +351,6 @@ struct wal_log_format final {
     [[nodiscard]] static runtime::file_position
     certified_end(const record& claims) noexcept {
         return claims.stamps.wal_certified_end;
-    }
-    [[nodiscard]] static log_scan_stop
-    stop_of(const codec::error& cause) noexcept {
-        return wal_decode_stop(cause);
     }
 };
 
@@ -693,7 +683,7 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                 // the file content yet; a cutoff past a rotated file's sealed
                 // end, which the chain walk refuses, leaves none either.
                 if (report.begin > end) {
-                    report.stop = wal_scan_stop::torn;
+                    report.stop = log_scan_stop::torn;
                     break;
                 }
                 std::optional<detail::log_content> content;
@@ -725,6 +715,7 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                 }
                 reader = std::move(*made);
                 auto write_end = report.begin;
+                bool misread = false;
                 auto stamp = link->data_start;
                 for (;;) {
                     auto slot = co_await reader->next(work);
@@ -734,15 +725,8 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                     }
                     if (slot->kind != scan_slot_kind::object) {
                         report.cause = slot->cause;
-                        report.stop = slot->kind == scan_slot_kind::end
-                                        ? wal_scan_stop::end
-                                      : slot->kind == scan_slot_kind::zero
-                                        ? wal_scan_stop::unwritten
-                                      : slot->kind == scan_slot_kind::torn
-                                        ? wal_scan_stop::torn
-                                      : slot->kind == scan_slot_kind::corrupt
-                                        ? wal_scan_stop::corrupt
-                                        : wal_scan_stop::malformed;
+                        report.stop = detail::stop_of(slot->kind, false);
+                        misread = true;
                         if (content && slot->kind == scan_slot_kind::end) {
                             report.stop = content->stop;
                             report.cause = content->cause;
@@ -800,18 +784,14 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                         resolution = state.refused;
                     if (!resolution) {
                         const auto code = decoded.error().code();
-                        if (
-                          code == errc::unsupported_format
-                          || code == errc::resource_exhausted
-                          || code == errc::aborted
-                          || code == errc::invalid_argument) {
+                        if (detail::refuses_bytes(code)) {
                             failed.observe(detail::path_error(code));
                             break;
                         }
                         report.cause = decoded.error();
-                        report.stop = state.foreign ? wal_scan_stop::foreign
-                                                    : detail::wal_decode_stop(
-                                                        decoded.error());
+                        report.stop = state.foreign
+                                        ? log_scan_stop::foreign
+                                        : detail::stop_of(decoded.error());
                         break;
                     }
                     const auto certified
@@ -823,7 +803,7 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                             codec::format_family::wal_prepare),
                           0,
                           slot->position.value()};
-                        report.stop = wal_scan_stop::malformed;
+                        report.stop = log_scan_stop::malformed;
                         break;
                     }
                     stamp = certified;
@@ -877,15 +857,18 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                 // A head whose content the first pass proved whole, but whose
                 // decode stopped inside a write, ends where that write began.
                 // Bytes whose sums held then and do not now are an error of the
-                // device.
+                // device. A batch whose own sum is wrong inside a record whose
+                // sum holds was written so: it is damage, and no tail.
                 if (
                   content && !stopped && !failed.failed()
                   && report.content_end != content->end) {
                     if (
-                      report.stop == wal_scan_stop::corrupt
-                      || report.stop == wal_scan_stop::unwritten
-                      || report.stop == wal_scan_stop::torn) {
-                        failed.observe(detail::path_error(errc::io_failure));
+                      report.stop == log_scan_stop::corrupt
+                      || report.stop == log_scan_stop::unwritten
+                      || report.stop == log_scan_stop::torn) {
+                        failed.observe(
+                          detail::path_error(
+                            misread ? errc::io_failure : errc::corrupt_data));
                         break;
                     }
                     report.content_end = write_end;
@@ -926,7 +909,7 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
                 }
                 if (
                   failed.failed() || stopped || !link->sealed_end || bounded
-                  || report.stop != wal_scan_stop::end
+                  || report.stop != log_scan_stop::end
                   || report.file_bytes == link->sealed_end->value())
                     break;
                 report.slack = byte_count{
@@ -975,7 +958,7 @@ seastar::future<runtime::result<wal_scan_result>> scan_local_wal(
         output.prepares += report.prepares;
         output.unresolved += report.unresolved;
         const bool corrupt = !last && !stopped
-                             && report.stop != wal_scan_stop::end;
+                             && report.stop != log_scan_stop::end;
         if (auto seen = co_await visit_file(report); !seen)
             co_return runtime::failure(seen.error());
         if (stopped) co_return output;

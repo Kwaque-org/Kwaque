@@ -58,8 +58,7 @@ concept log_format = requires(
   Format& format,
   scan_reader& reader,
   const scan_slot& slot,
-  const typename Format::record& record,
-  const codec::error& cause) {
+  const typename Format::record& record) {
     // Reads the object `reader` stands at. An error is the device's or a
     // limit's, never damage.
     {
@@ -71,8 +70,21 @@ concept log_format = requires(
     { format.written_here(record, slot.position) } -> std::same_as<bool>;
     { format.ends_write(record) } -> std::same_as<bool>;
     { format.certified_end(record) } -> std::same_as<runtime::file_position>;
-    { format.stop_of(cause) } -> std::same_as<log_scan_stop>;
 };
+// A format that looks at the bytes behind the content too, which hold no record
+// of it: told of each place that is passed, up to the next.
+template<typename Format>
+concept passing_log_format
+  = log_format<Format>
+    && requires(
+      Format& format,
+      scan_reader& reader,
+      const scan_slot& slot,
+      runtime::file_position next) {
+           {
+               format.passed(reader, slot, next)
+           } -> std::same_as<seastar::future<runtime::result<void>>>;
+       };
 
 struct log_content final {
     runtime::file_position end;
@@ -82,6 +94,23 @@ struct log_content final {
     std::optional<codec::error> cause;
 };
 
+// Whether a decode that ended with `code` refused the bytes, and found nothing
+// wrong with them.
+[[nodiscard]] constexpr bool refuses_bytes(errc code) noexcept {
+    return code == errc::unsupported_format || code == errc::resource_exhausted
+           || code == errc::aborted || code == errc::invalid_argument;
+}
+// Of an object whose envelope is whole and whose decode found it wrong.
+[[nodiscard]] inline log_scan_stop stop_of(const codec::error& cause) noexcept {
+    switch (cause.code()) {
+    case errc::corrupt_data:
+        return log_scan_stop::corrupt;
+    case errc::wrong_context:
+        return log_scan_stop::foreign;
+    default:
+        return log_scan_stop::malformed;
+    }
+}
 [[nodiscard]] constexpr log_scan_stop
 stop_of(scan_slot_kind kind, bool inside_write) noexcept {
     switch (kind) {
@@ -141,7 +170,7 @@ seastar::future<runtime::result<log_content>> scan_log_content(
             }
             if (!read->record) {
                 output.cause = read->cause;
-                output.stop = format.stop_of(*read->cause);
+                output.stop = stop_of(*read->cause);
                 break;
             }
             if (!format.written_here(*read->record, slot->position)) {
@@ -193,7 +222,7 @@ seastar::future<runtime::result<bool>> probe_log_tail(
           object
             ? slot->position.value() + slot->prefix->encoded_bytes().value()
             : (slot->position.value() / unit + 1) * unit)};
-        if constexpr (requires { format.passed(reader, *slot, next); })
+        if constexpr (passing_log_format<Format>)
             if (auto seen = co_await format.passed(reader, *slot, next); !seen)
                 co_return runtime::failure(seen.error());
         if (object) {

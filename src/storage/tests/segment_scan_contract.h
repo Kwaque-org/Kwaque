@@ -1039,7 +1039,7 @@ seastar::future<classification> classify_store(
            file.content_end.value(),
            std::string{
              classify_recovery(
-               region_parameters(false, file.stop != wal_scan_stop::end, false))
+               region_parameters(false, file.stop != log_scan_stop::end, false))
                .label}});
     co_return out;
 }
