@@ -7,21 +7,25 @@ EXTENDS MetadataJournal
 
 Down == phase = "down"
 Served == Down /\ ~found.refused
+\* Nothing was damaged since the last start that served: what one passed over it
+\* repaired, or nobody needs.
+Unhurt == damage = 0
+\* Nothing ever was: garbage may stay in a file that nobody needs.
 Healthy == ~hurt
 \* The group is what some batch from the lo-th on left it.
 Since(g, lo) == \E n \in lo..Len(cur) : found.g[g] = At(n, g)
 
 \* With nothing damaged a start finds every answered entry.
-AnsweredSurvives == Served /\ Healthy => \A g \in Groups : Since(g, answered)
+AnsweredSurvives == Served /\ Unhurt => \A g \in Groups : Since(g, answered)
 \* With a block damaged it finds every certified one, or refuses.
-CertifiedDamageRefused == Served /\ ~Healthy => \A g \in Groups : Since(g, certified)
+CertifiedDamageRefused == Served /\ ~Unhurt => \A g \in Groups : Since(g, certified)
 \* It serves no entry that was not accepted, nor one that was replaced.
 NoneInvented == Served => \A g \in Groups : Since(g, 0)
 \* All groups are what the same batches left them: no batch is there in part.
 BatchWhole == Served => \E n \in 0..Len(cur) : Serves(n)
 \* With nothing damaged no start refuses, however full the journal, and none
 \* takes a write that a crash cut short for a damaged one, unless a crash garbles.
-HealthyStarts == Down /\ Healthy => ~found.refused
+HealthyStarts == Down /\ Unhurt => ~found.refused
 HealthyTail == Served /\ Healthy /\ ~Garbles => found.tail # "damaged"
 
 \* No two entries of a group share index and term.
@@ -56,7 +60,8 @@ SealNamesHead == Running /\ Len(run) >= 2 =>
         held == row[0].k = "first" /\ \E b \in Log, j \in 1..answered :
                    row[b].k = "record" /\ Of(row, row[b]) /\ row[b].v = cur[j]
         old == page[Previous]
-    IN held => old[0].k = "first" /\ \E b \in Log : disk[Previous][b] = Seal(old[0].id, seqno)
+    IN held => /\ SealsTo(disk[Previous], seqno) # {}
+               /\ old[0].k = "first" => Seal(old[0].id, seqno) \in {disk[Previous][b] : b \in Log}
 
 \* Whoever waits for room is let in: there is always room again.
 BoundMoves == []<>(Running => HasRoom("single", 1) /\ (GroupCount > 1 => HasRoom("pair", 2)))
@@ -100,6 +105,8 @@ PlottedSpec == Init /\ [][Next /\ Plotted]_vars
 NeverServesAfterTwoCrashes == ~(Running /\ crashes = 2 /\ answered > 0)
 NeverServesDamaged == ~(Running /\ hurt /\ answered > 0)
 NeverRefusesDamaged == ~(phase = "refused")
+NeverServesPastALostFirstBlock ==
+    ~(Served /\ \E f \in Range(found.joined) : page[f][0].k # "first")
 NeverStartsFull == ~(Running /\ crashes > 0 /\ free = {} /\ dirty = <<>>)
 NeverCrashesLate == ~(Down /\ Proposed > 12 /\ \E f \in Named(page) : page[f][0].id[1] > FileCount)
 NeverUsedAgain == ~(Running /\ page[1][0].k = "first" /\ page[1][0].id[1] > 1)

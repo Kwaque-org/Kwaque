@@ -36,13 +36,17 @@
 (*  - between two starts that served, at most MaxDamage durable blocks are *)
 (*    damaged: they read as garbage or as zeros;                           *)
 (*  - a checksum tells a damaged or partly written record.                 *)
+(*  - what a dead process was writing has ended before the next start      *)
+(*    reads, which the kernel sees to for linux-aio alone.                 *)
 (* A block written over in place is not assumed to be whole after a power  *)
 (* loss: it may be neither what it was nor what it was to be.              *)
 (*                                                                         *)
 (* Left out: how a journal is first made; the files of a snapshot, taken   *)
 (* as durable when `snap` is set; a group's removal and a snapshot         *)
 (* installed from elsewhere; a read that holds a file back from being      *)
-(* freed; a payload that looks like a record, which positions and          *)
+(* freed; a set that a start makes larger, smaller or of other sizes; an   *)
+(* overwrite's room, which its caller sees to here and nobody in the       *)
+(* journal; a payload that looks like a record, which positions and        *)
 (* incarnations refuse.                                                    *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, Sequences, TLC
@@ -62,6 +66,7 @@ CONSTANTS
     DeviceFills,    \* how often a snapshot finds the device full, until a freeing
                     \*   command commits: at first, then after each snapshot
     Garbles,        \* a power loss leaves garbage in a block that was not durable
+    ForMemory,      \* groups also give up their entries for the memory they take
     CrashKeeps,     \* a crash that loses nothing: a control, not a crash
     Omitted         \* the rules left out; {} is the protocol
 
@@ -253,11 +258,34 @@ TailOf(row, end) ==
        ELSE IF \E b \in end..upto : row[b].k \in {"zero", "torn"} THEN "torn"
        ELSE "damaged"
 
-\* The files that join f without a gap, oldest first.
+\* A file of the log as a start reads it: where its records end, and its row,
+\* whose first block is only known by its use where it does not read.
+Link(f, row, end) == [f |-> f, row |-> row, end |-> end]
+\* Where the file was left for the one of sequence q, by its seals.
+SealsTo(row, q) == {b \in Log : row[b].k = "seal" /\ row[b].id[1] = q - 1 /\ row[b].next = q}
+\* The file before a link's. The link's first block says where it ends, or that
+\* block is damaged and only the file's own seal does. Its first block names it,
+\* or is damaged, and the seal where it ends does.
+Preceding(im, link) ==
+    LET q == link.row[0].id[1]
+        told == link.row[0].k = "first"
+        headed == {h \in Files : /\ im[h][0].k = "first" /\ Sequence(im, h) = q - 1
+                                 /\ told \/ SealsTo(im[h], q) # {}}
+        sealed == IF ~told THEN {}
+                  ELSE {h \in Files : /\ im[h][0].k \notin {"first", "retired"}
+                                      /\ link.row[0].end \in SealsTo(im[h], q)}
+    IN IF headed # {}
+       THEN LET h == CHOOSE h \in headed : TRUE
+            IN <<Link(h, im[h], IF told THEN link.row[0].end ELSE Least(SealsTo(im[h], q)))>>
+       ELSE IF sealed # {}
+       THEN LET h == CHOOSE h \in sealed : TRUE end == link.row[0].end
+            IN <<Link(h, [im[h] EXCEPT ![0] = [k |-> "lost", id |-> im[h][end].id]], end)>>
+       ELSE <<>>
+\* The files that join a link's without a gap, oldest first.
 RECURSIVE Joined(_, _)
-Joined(im, f) ==
-    LET before == {h \in Named(im) : Sequence(im, h) = Sequence(im, f) - 1}
-    IN IF before = {} THEN <<f>> ELSE Append(Joined(im, CHOOSE h \in before : TRUE), f)
+Joined(im, link) ==
+    LET before == Preceding(im, link)
+    IN IF before = <<>> THEN <<link>> ELSE Append(Joined(im, before[1]), link)
 
 \* The records of batches that read back in a file, in order.
 Readable(row, end) ==
@@ -299,19 +327,16 @@ Pass(need, s, r, g) ==
 RECURSIVE PassAll(_, _, _, _)
 PassAll(need, s, rs, g) ==
     IF rs = <<>> THEN s ELSE PassAll(need, Pass(need, s, Head(rs), g), Tail(rs), g)
-\* A file's summary says what the group was there. Entries that end otherwise
-\* are not the group's: something was lost before them.
-Meet(s, m) ==
-    LET agrees == s.last = m.last /\ (Keeps("chain") => s.tip = m.tip)
-    IN [ids |-> IF agrees THEN s.ids ELSE <<>>, last |-> m.last,
-        tip |-> IF Keeps("chain") THEN m.tip ELSE s.tip, term |-> m.term]
-RECURSIVE Over(_, _, _, _, _)
-Over(im, need, s, fs, g) ==
-    IF fs = <<>> THEN s
-    ELSE LET row == im[fs[1]]
-             end == IF Len(fs) = 1 THEN Content(row, FirstBlocks) ELSE im[fs[2]][0].end
-         IN Over(im, need, PassAll(need, Meet(s, row[0].m[g]), Readable(row, end), g),
-                 Tail(fs), g)
+\* The head's summary says what the group was there, which the entries found have
+\* to come to. What an older file's says is not looked at.
+Meet(s, m) == [ids |-> s.ids, last |-> m.last, tip |-> IF Keeps("chain") THEN m.tip ELSE s.tip,
+               term |-> m.term]
+RECURSIVE Over(_, _, _, _)
+Over(need, s, links, g) ==
+    IF links = <<>> THEN s
+    ELSE LET row == links[1].row
+             met == IF Len(links) = 1 THEN Meet(s, row[0].m[g]) ELSE s
+         IN Over(need, PassAll(need, met, Readable(row, links[1].end), g), Tail(links), g)
 
 \* What a start reads and what it makes of it. It refuses when the head's
 \* seal names a file that is gone, when the head is damaged below what was
@@ -323,23 +348,24 @@ Find(im) ==
     LET h == HeadOf(im)
         row == im[h]
         end == Content(row, FirstBlocks)
-        joined == Joined(im, h)
+        joined == Joined(im, Link(h, row, end))
         records == Readable(row, end)
         need == [g \in Groups |-> Need(row[0].m, records, g)]
         \* The pass begins at the newest file that every group's needed
         \* entries were written after, or at the oldest that joins.
         enough == {j \in DOMAIN joined :
-                     \A g \in Groups : im[joined[j]][0].m[g].last < need[g].first}
+                     /\ joined[j].f \in Named(im)
+                     /\ \A g \in Groups : joined[j].row[0].m[g].last < need[g].first}
         from == IF enough = {} THEN 1 ELSE Greatest(enough)
         start == [ids |-> <<>>, last |-> 0, tip |-> 0, term |-> 0]
         pass == [g \in Groups |->
-                   Over(im, need[g], start, SubSeq(joined, from, Len(joined)), g)]
+                   Over(need[g], start, SubSeq(joined, from, Len(joined)), g)]
         whole == \A g \in Groups :
                    /\ need[g].first + Len(pass[g].ids) - 1 = pass[g].last
                    /\ Keeps("chain") =>
                         pass[g].tip = IF pass[g].ids = <<>> THEN need[g].base ELSE Last(pass[g].ids)
     IN [refused |-> Sealed(row) \/ end < Proven(row, end) \/ ~whole,
-        joined |-> joined, end |-> end, tail |-> TailOf(row, end),
+        joined |-> [j \in DOMAIN joined |-> joined[j].f], end |-> end, tail |-> TailOf(row, end),
         g |-> [g \in Groups |-> [first |-> need[g].first, base |-> need[g].base,
                                  ids |-> pass[g].ids, term |-> pass[g].term]]]
 
@@ -562,9 +588,15 @@ HoldsUp(s, g) == \E v \in Range(s.ids) : \A j \in 2..Len(run) : ~Holds(run[j], g
 \* proven or zeroes its block. So a group has at most one record there.
 Reclaims == /\ Running /\ cut = NoCut /\ Len(run) >= 2 /\ Len(run) >= Half
             /\ Keeps("one_at_a_time") => dirty = <<>>
+\* For its memory any group is carried whose entries lie in more records than a
+\* carry makes, whatever file they are in, and one that is snapshotted then too.
+Relieves == ForMemory /\ Running /\ cut = NoCut /\ dirty = <<>>
+Together(g) == \E v \in Range(cur) :
+    all[v].k = "carry" /\ all[v].g = g /\ all[v].c = Now(g).ids
 ReadCarry(g) ==
-    /\ Reclaims /\ g \notin Heavy /\ carry[g] = <<>> /\ ~Owes(g)
-    /\ At(durable, g) = Now(g) /\ HoldsUp(Now(g), g)
+    /\ \/ Reclaims /\ g \notin Heavy /\ HoldsUp(Now(g), g)
+       \/ Relieves /\ Len(Now(g).ids) >= 2 /\ ~Together(g)
+    /\ carry[g] = <<>> /\ ~Owes(g) /\ At(durable, g) = Now(g)
     /\ carry' = [carry EXCEPT ![g] = Now(g).ids]
     /\ UNCHANGED <<files, log, set, phase, found, life, snap, room, fills, bounds>>
 \* Dropped, and read again, if the group's entries are no longer those read:
@@ -583,8 +615,9 @@ Settled(g) ==
     IN Cardinality({j \in 1..Smaller(Len(was), Len(is)) : was[j] = is[j]})
 \* A snapshot whose files are durable and read back.
 TakeSnapshot(g) ==
-    /\ Reclaims /\ room /\ g \in Heavy /\ snap[g] = 0 /\ ~Owes(g)
-    /\ Settled(g) > 0 /\ HoldsUp(At(durable, g), g)
+    /\ \/ Reclaims /\ HoldsUp(At(durable, g), g)
+       \/ Relieves
+    /\ room /\ g \in Heavy /\ snap[g] = 0 /\ ~Owes(g) /\ Settled(g) > 0
     /\ snap' = [snap EXCEPT ![g] = Now(g).first + Settled(g) - 1]
     /\ room' = (fills = 0) /\ fills' = Greatest({0, fills - 1})
     /\ UNCHANGED <<files, log, set, phase, found, life, carry, bounds>>
@@ -697,10 +730,10 @@ Read ==
     /\ LET row == page[Last(found.joined)]
        IN /\ seqno' = row[0].id[1] /\ use' = row[0].id[2]
           /\ life' = Number(row) + (IF Keeps("new_term") THEN 1 ELSE 0)
-    \* A file is zeros if all that a first write can take of it is; any other that
-    \* is not in use is zeroed whole, whatever it holds.
+    \* A file not in use is zeros if all that a first write can take of it is; any
+    \* other is zeroed whole, whatever it holds.
     /\ LET span == IF Keeps("whole_first_write") THEN Front ELSE {0}
-           zeros == {f \in Files : \A b \in span : page[f][b] = Zero}
+           zeros == {f \in Files \ Range(found.joined) : \A b \in span : page[f][b] = Zero}
        IN /\ free' = zeros
           /\ dirty' = SelectSeq([f \in Files |-> f],
                                 LAMBDA f : f \notin zeros /\ f \notin Range(found.joined))
@@ -724,7 +757,7 @@ StartFlush ==
 Previous == run[Len(run) - 1]
 IssueStartSeal ==
     /\ Step("seal") /\ fly = {}
-    /\ IF Len(run) >= 2 /\ ~Sealed(page[Previous]) /\ Keeps("seal_written")
+    /\ IF Len(run) >= 2 /\ SealsTo(page[Previous], seqno) = {} /\ Keeps("seal_written")
        THEN /\ Issue(Write("seal", Previous, page[Last(run)][0].end,
                           <<Seal(page[Previous][0].id, seqno)>>))
             /\ UNCHANGED phase

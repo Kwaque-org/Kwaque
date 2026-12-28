@@ -38,6 +38,7 @@
     "MaxDamage": 0,
     "DeviceFills": 0,
     "Garbles": false,
+    "ForMemory": false,
     "CrashKeeps": false,
     "Omitted": []
   },
@@ -88,6 +89,18 @@
       }
     },
     {
+      "name": "wide-first-write-damaged",
+      "why": "The same, with a block of what a file was begun with damaged after the crash.",
+      "constants": {
+        "FirstBlocks": 2,
+        "Blocks": 8,
+        "MaxProposals": 1,
+        "MaxCrashes": 1,
+        "MaxDamage": 1,
+        "Filled": 1
+      }
+    },
+    {
       "name": "pairs",
       "why": "Batches of two groups, one carried and one snapshotted, torn by a crash.",
       "constants": {
@@ -118,6 +131,23 @@
         "MaxProposals": 0,
         "MaxCrashes": 1,
         "MaxDamage": 1
+      }
+    },
+    {
+      "name": "for-memory",
+      "why": "Groups that give up their entries for memory, one of them carried and snapshotted.",
+      "tier": "nightly",
+      "constants": {
+        "ForMemory": true,
+        "Blocks": 7,
+        "CohortBlocks": 2,
+        "GroupCount": 2,
+        "Heavy": [
+          2
+        ],
+        "Filled": 2,
+        "MaxProposals": 0,
+        "MaxCrashes": 1
       }
     },
     {
@@ -708,7 +738,7 @@
     },
     {
       "name": "without-not-during-a-cut",
-      "why": "The file a cut is leaving is freed before the next one is durable.",
+      "why": "The file a cut is leaving is freed while its seal is on its way, which then lands in a file of zeros.",
       "constants": {
         "Heavy": [
           1
@@ -981,6 +1011,17 @@
       "unreachable": "NeverRefusesDamaged"
     },
     {
+      "name": "reaches-lost-first-block",
+      "why": "A start serves from a file whose first block is damaged.",
+      "constants": {
+        "Filled": 2,
+        "MaxProposals": 0,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      },
+      "unreachable": "NeverServesPastALostFirstBlock"
+    },
+    {
       "name": "reaches-full-start",
       "why": "A journal with no free file starts.",
       "constants": {
@@ -1111,6 +1152,7 @@
       "MaxDamage": 1,
       "DeviceFills": 0,
       "Garbles": true,
+      "ForMemory": false,
       "CrashKeeps": false,
       "Omitted": []
     },
