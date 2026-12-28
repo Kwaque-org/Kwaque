@@ -68,6 +68,33 @@ kwaque_cc_test(
     ],
 )
 
+kwaque_cc_test(
+    name = "log_history_test",
+    srcs = ["log_history_test.cc"],
+    deps = [
+        "//src/raft:journal_room",
+        "//src/raft:journal_types",
+        "//src/raft:log_history",
+    ],
+)
+
+kwaque_cc_test(
+    name = "group_log_test",
+    srcs = ["group_log_test.cc"],
+    deps = [
+        "//src/base",
+        "//src/bytes:fragmented_buffer",
+        "//src/codec:digest",
+        "//src/model:identity",
+        "//src/raft:group_log",
+        "//src/raft:journal_format",
+        "//src/raft:journal_types",
+        "//src/raft:log_history",
+        "//src/runtime:file_position",
+        "@seastar",
+    ],
+)
+
 kwaque_cc_seastar_gtest(
     name = "snapshot_format_test",
     timeout = "moderate",
@@ -112,6 +139,49 @@ kwaque_cc_seastar_gtest(
         "//src/raft:journal_types",
         "//src/runtime:file_position",
         "//src/storage/tests:storage_test_support",
+    ],
+)
+
+kwaque_cc_library(
+    name = "journal_contract",
+    testonly = True,
+    hdrs = [
+        "journal_contract.h",
+        "journal_harness.h",
+        "log_model.h",
+    ],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/simulation/tests:__pkg__",
+    ],
+    deps = [
+        "//src/base",
+        "//src/base:error",
+        "//src/bytes:allocation_profile",
+        "//src/bytes:fragmented_buffer",
+        "//src/bytes:fragmented_buffer_builder",
+        "//src/bytes:fragmented_buffer_parser",
+        "//src/codec:cooperative",
+        "//src/codec:digest",
+        "//src/codec:error",
+        "//src/codec:integer",
+        "//src/codec:limits",
+        "//src/model:identity",
+        "//src/raft:group_log",
+        "//src/raft:journal",
+        "//src/raft:journal_format",
+        "//src/raft:journal_types",
+        "//src/resource:resource_manager",
+        "//src/resource:workload_class",
+        "//src/runtime:error",
+        "//src/runtime:file",
+        "//src/runtime:file_position",
+        "//src/storage:device_latch",
+        "//src/storage:local_types",
+        "//src/storage:workload_budget",
+        "//src/storage:zero_fill",
+        "@boost//:test.so",
+        "@seastar",
     ],
 )
 

@@ -404,6 +404,8 @@ kwaque_cc_library(
     hdrs = ["workload_budget.h"],
     visibility = [
         "//src/broker:__pkg__",
+        "//src/raft:__pkg__",
+        "//src/raft/tests:__pkg__",
         "//src/simulation/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
@@ -513,6 +515,7 @@ kwaque_cc_library(
     visibility = [
         "//src/raft:__pkg__",
         "//src/raft/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
     deps = [
@@ -1362,6 +1365,8 @@ kwaque_cc_library(
     name = "device_latch",
     hdrs = ["device_latch.h"],
     visibility = [
+        "//src/raft:__pkg__",
+        "//src/raft/tests:__pkg__",
         "//src/simulation/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
@@ -1781,7 +1786,11 @@ kwaque_cc_library(
     name = "zero_fill",
     srcs = ["zero_fill.cc"],
     hdrs = ["zero_fill.h"],
-    visibility = ["//src/storage/tests:__pkg__"],
+    visibility = [
+        "//src/raft:__pkg__",
+        "//src/raft/tests:__pkg__",
+        "//src/storage/tests:__pkg__",
+    ],
     deps = [
         ":local_paths",
         ":workload_budget",

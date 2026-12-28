@@ -74,6 +74,7 @@ namespace kwaque::broker::detail {
 struct storage_refusal final {
     plan_refusal refusal;
     storage::local_engine_config configured;
+    raft::journal_config journal;
     byte_count memory;
     std::uint64_t soft_limit{0};
     std::uint64_t descriptors{0};
@@ -400,8 +401,14 @@ seastar::future<> application_state::plan_storage() {
           + reserved.error().message());
     }
     const auto descriptors = shard_descriptors(soft, *reserved, shards);
+    const auto journal = journal_configuration(*configuration_, shards);
+    if (!journal) {
+        throw configuration_error(
+          "the metadata journal's configuration was refused: "
+          + error_text(journal.error()));
+    }
     auto plan = plan_shard<production_fitting>(
-      cut, classes, configured, descriptors);
+      cut, classes, configured, *journal, descriptors);
     if (!plan) {
         const auto* short_of = std::get_if<plan_shortfall>(&plan.error());
         if (
@@ -411,7 +418,7 @@ seastar::future<> application_state::plan_storage() {
             // descriptors, so its manager prices the least.
             const auto least
               = co_await least_planned_descriptors<production_fitting>(
-                cut, classes, configured, descriptors, *short_of);
+                cut, classes, configured, *journal, descriptors, *short_of);
             least_holding searched{
               .least = std::nullopt,
               .bound = open_file_limit(
@@ -430,6 +437,7 @@ seastar::future<> application_state::plan_storage() {
               storage_refusal{
                 .refusal = plan.error(),
                 .configured = configured,
+                .journal = *journal,
                 .memory = memory,
                 .soft_limit = soft,
                 .descriptors = descriptors});
@@ -487,6 +495,7 @@ seastar::future<std::string> application_state::describe_storage_refusal(
         const auto least = co_await least_planned_memory<production_fitting>(
           cut,
           refused->configured,
+          refused->journal,
           refused->descriptors,
           byte_count{refused->memory.value() + 1},
           bound);

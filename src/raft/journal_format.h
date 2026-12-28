@@ -306,6 +306,12 @@ append_journal_entries(
   std::size_t count,
   entry_chain previous,
   codec::cooperative_work& work);
+// The same over entries still to be written, the first of them at `first`.
+[[nodiscard]] seastar::future<codec::result<entry_chain>> fold_journal_entries(
+  std::span<const journal_entry_view>,
+  log_index first,
+  entry_chain previous,
+  codec::cooperative_work& work);
 
 // The data of an entry of kind configuration. The record codecs take no other
 // for one.

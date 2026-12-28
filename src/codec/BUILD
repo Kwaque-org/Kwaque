@@ -119,6 +119,7 @@ kwaque_cc_library(
         "//src/protocol/tests:__pkg__",
         "//src/raft:__pkg__",
         "//src/raft/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
         "//src/storage:__pkg__",
         "//src/storage/tests:__pkg__",
     ],

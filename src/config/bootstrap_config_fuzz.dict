@@ -23,7 +23,6 @@
 "snapshot_floor_bytes"
 "pending_proposals"
 "pending_proposal_bytes"
-"cohort_records"
 "cohort_bytes"
 "producer_expiration_ms"
 "topic_defaults"

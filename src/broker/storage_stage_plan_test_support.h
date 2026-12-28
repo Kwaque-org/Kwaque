@@ -2,6 +2,7 @@
 
 #include "src/broker/storage_plan.h"
 #include "src/broker/storage_stage.h"
+#include "src/config/bootstrap_config.h"
 #include "src/resource/resource_config.h"
 #include "src/storage/local_store_config.h"
 #include "src/storage/tests/local_engine_configuration.h"
@@ -42,6 +43,7 @@ void planned(
       cut,
       classes,
       storage::testing::local_engine_contract::wal_placed(),
+      journal_configuration(config::bootstrap_config{}, 1).value(),
       stage_descriptors);
     if (!plan) throw std::runtime_error(describe_refusal(plan.error()));
     setup.configuration = plan->asked;

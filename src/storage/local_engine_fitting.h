@@ -180,7 +180,10 @@ enum class engine_need : std::uint8_t {
     // A start over a catalog larger than every place the table lists.
     start,
     // One sealed segment open and one read of it beside the page cache.
-    read
+    read,
+    // The shard's metadata journal beside what the engine holds of the
+    // metadata.
+    journal
 };
 enum class engine_unit : std::uint8_t { bytes, tasks, handles };
 // No configuration the fitting derives fits: the least of them `needed` this

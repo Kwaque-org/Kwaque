@@ -4,6 +4,7 @@
 #include "src/base/units.h"
 #include "src/broker/storage_plan.h"
 #include "src/bytes/allocation_profile.h"
+#include "src/config/bootstrap_config.h"
 #include "src/resource/resource_config.h"
 #include "src/resource/workload_class.h"
 #include "src/runtime/testing/allocation_failures.h"
@@ -239,12 +240,15 @@ seastar::future<> read_on_the_plan(std::optional<std::uint64_t> memory) {
           asked.wal.preallocation_bytes = {};
           asked.writer.preallocation_bytes = {};
           asked.writer.preallocation_extension_bytes = {};
+          const auto journal = take(
+            broker::journal_configuration(config::bootstrap_config{}, 1));
           auto total = memory;
           if (!total)
               total = take(
                         co_await broker::least_planned_memory<fitting>(
                           cut,
                           asked,
+                          journal,
                           descriptors,
                           resource::resource_config::minimum_total_memory(),
                           byte_count{1_GiB}))
@@ -254,6 +258,7 @@ seastar::future<> read_on_the_plan(std::optional<std::uint64_t> memory) {
             cut,
             take(broker::shard_classes(byte_count{*total})),
             asked,
+            journal,
             descriptors);
           if (!plan)
               throw std::runtime_error(broker::describe_refusal(plan.error()));

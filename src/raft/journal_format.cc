@@ -897,6 +897,21 @@ seastar::future<codec::result<entry_chain>> fold_journal_entries(
       c);
 }
 
+seastar::future<codec::result<entry_chain>> fold_journal_entries(
+  std::span<const journal_entry_view> entries,
+  log_index first,
+  entry_chain previous,
+  codec::cooperative_work& work) {
+    return fold(
+      entries.size(),
+      first,
+      previous,
+      view_source{entries, std::nullopt},
+      nullptr,
+      work,
+      journal_context());
+}
+
 codec::result<bytes::fragmented_buffer>
 encode_configuration_entry(const group_configuration& configuration) {
     std::array<char, detail::configuration_entry_bytes_max> raw;

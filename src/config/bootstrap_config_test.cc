@@ -592,15 +592,20 @@ constexpr std::array frozen_bounds{
   key_bounds{"storage", "wal_retained_files", 8, 2, 64, false},
   key_bounds{"metadata", "ring_size", 256, 1, 4'096, true},
   key_bounds{
-    "metadata", "journal_file_bytes", 16 * mebi, mebi, 256 * mebi, false},
-  key_bounds{"metadata", "journal_retained_files", 64, 4, 1'024, false},
+    "metadata",
+    "journal_file_bytes",
+    16 * mebi,
+    4 * mebi,
+    256 * mebi,
+    false,
+    mebi},
+  key_bounds{"metadata", "journal_retained_files", 8, 4, 64, false},
   key_bounds{
     "metadata", "snapshot_floor_bytes", 4 * mebi, mebi, 256 * mebi, false},
   key_bounds{"metadata", "pending_proposals", 1'024, 64, 65'536, false},
   key_bounds{
     "metadata", "pending_proposal_bytes", 4 * mebi, mebi, 64 * mebi, false},
-  key_bounds{"metadata", "cohort_records", 128, 1, 1'024, false},
-  key_bounds{"metadata", "cohort_bytes", mebi, 65'536, 16 * mebi, false},
+  key_bounds{"metadata", "cohort_bytes", mebi, 262'144, mebi, false, 65'536},
   key_bounds{
     "metadata",
     "producer_expiration_ms",

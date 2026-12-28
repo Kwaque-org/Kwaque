@@ -439,6 +439,7 @@ kwaque_cc_library(
         "//src/bytes:allocation_profile",
         "//src/codec:limits",
         "//src/config:bootstrap_config",
+        "//src/raft:journal",
         "//src/resource:resource_config",
         "//src/resource:workload_class",
         "//src/runtime:cross_shard",
@@ -469,6 +470,7 @@ kwaque_cc_seastar_test(
         "//src/base",
         "//src/bytes:allocation_profile",
         "//src/config:bootstrap_config",
+        "//src/raft:journal",
         "//src/resource:resource_config",
         "//src/resource:resource_manager",
         "//src/resource:resource_registry",
@@ -672,6 +674,7 @@ kwaque_cc_library(
     deps = [
         ":storage_plan",
         ":storage_stage",
+        "//src/config:bootstrap_config",
         "//src/resource:resource_config",
         "//src/storage:local_store_config",
         "//src/storage/tests:local_engine_configuration",
@@ -1421,6 +1424,39 @@ kwaque_cc_seastar_test(
         "//src/storage/tests:segment_reader_contract",
         "//src/storage/tests:segment_writer_contract",
         "//src/storage/tests:sparse_index_contract",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "metadata_journal_test",
+    timeout = "moderate",
+    srcs = [
+        "metadata_journal_test.cc",
+        "native_store_test_support.h",
+    ],
+    data = ["//src/storage/tests:local_metadata_fixture_data"],
+    memory = "512MiB",
+    deps = [
+        ":device_lock_test_support",
+        ":storage_directories",
+        "//src/base",
+        "//src/raft:group_log",
+        "//src/raft:journal",
+        "//src/raft/tests:journal_contract",
+        "//src/resource:resource_config",
+        "//src/resource:resource_manager",
+        "//src/resource:resource_registry",
+        "//src/resource:workload_class",
+        "//src/runtime:file",
+        "//src/runtime/production:clocks",
+        "//src/runtime/production:file",
+        "//src/runtime/testing:reactor_tasks",
+        "//src/runtime/testing:test_directory",
+        "//src/runtime/testing/contracts:native_shard_timer",
+        "//src/storage:local_store_config",
+        "//src/storage:workload_budget",
+        "//src/storage/tests:engine_budgets",
+        "//src/storage/tests:local_store_contract",
     ],
 )
 

@@ -618,11 +618,11 @@ decode_metadata(const YAML::Node& settings) {
         &metadata.ring_size},
       std::tuple{
         "journal_file_bytes",
-        integer_bounds{.minimum = 1_MiB, .maximum = 256_MiB},
+        integer_bounds{.minimum = 4_MiB, .maximum = 256_MiB, .multiple = 1_MiB},
         &metadata.journal_file_bytes},
       std::tuple{
         "journal_retained_files",
-        integer_bounds{.minimum = 4, .maximum = 1'024},
+        integer_bounds{.minimum = 4, .maximum = 64},
         &metadata.journal_retained_files},
       std::tuple{
         "snapshot_floor_bytes",
@@ -637,12 +637,9 @@ decode_metadata(const YAML::Node& settings) {
         integer_bounds{.minimum = 1_MiB, .maximum = 64_MiB},
         &metadata.pending_proposal_bytes},
       std::tuple{
-        "cohort_records",
-        integer_bounds{.minimum = 1, .maximum = 1'024},
-        &metadata.cohort_records},
-      std::tuple{
         "cohort_bytes",
-        integer_bounds{.minimum = 64_KiB, .maximum = 16_MiB},
+        integer_bounds{
+          .minimum = 256_KiB, .maximum = 1_MiB, .multiple = 64_KiB},
         &metadata.cohort_bytes},
       std::tuple{
         "producer_expiration_ms",
@@ -1179,7 +1176,6 @@ std::string render_config(const bootstrap_config& configuration) {
     add(
       "metadata.pending_proposal_bytes",
       number(metadata.pending_proposal_bytes));
-    add("metadata.cohort_records", number(metadata.cohort_records));
     add("metadata.cohort_bytes", number(metadata.cohort_bytes));
     add(
       "metadata.producer_expiration_ms",

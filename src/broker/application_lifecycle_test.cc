@@ -514,6 +514,9 @@ SEASTAR_TEST_CASE(start_refuses_a_storage_plan_that_cannot_hold) {
         const auto configured = kwaque::broker::engine_configuration(
           configuration, 1);
         BOOST_REQUIRE(configured.has_value());
+        const auto journal = kwaque::broker::journal_configuration(
+          configuration, 1);
+        BOOST_REQUIRE(journal.has_value());
         const auto descriptors = start_descriptors();
         co_await with_pricing(
           named->required,
@@ -525,7 +528,7 @@ SEASTAR_TEST_CASE(start_refuses_a_storage_plan_that_cannot_hold) {
                   BOOST_REQUIRE(classes.has_value());
                   const auto plan
                     = kwaque::broker::plan_shard<production_fitting>(
-                      cut, *classes, *configured, descriptors);
+                      cut, *classes, *configured, *journal, descriptors);
                   BOOST_CHECK_MESSAGE(
                     plan.has_value() == (memory == named->required),
                     memory << " bytes: "
