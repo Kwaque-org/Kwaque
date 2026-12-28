@@ -263,8 +263,9 @@ buf build --config proto/buf.yaml --path proto --exclude-source-info \
 
 Dependabot proposes updates for registry modules in `MODULE.bazel`, for the
 pinned GitHub Actions and for the commit hooks' revisions. It does not track
-the archives in `bazel/repositories.bzl`, the LLVM toolchain, the sysroots, or
-`.bazelversion`; check those by hand before each release.
+the archives in `bazel/repositories.bzl`, the LLVM toolchain, the sysroots, the
+model checker pinned in `tools/run_tlc.py`, or `.bazelversion`; check those by
+hand before each release.
 
 ### Rolling back
 

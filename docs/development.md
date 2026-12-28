@@ -380,6 +380,30 @@ move, copy and redundancy checks to the baseline. Checks are listed one by one,
 apart from static-analyzer families, so a toolchain upgrade cannot enable new
 ones.
 
+## Protocol models
+
+`specs/` holds TLA+ models of protocols whose correctness depends on the order of
+their steps. The model checker takes every order a small instance allows, with
+crashes, power losses and damaged blocks between any two steps. It needs `java` on
+the path (CI uses 17); the driver downloads the pinned checker once, into
+`.cache/tlc`.
+
+```bash
+python3 tools/run_tlc.py                        # what a pull request runs
+python3 tools/run_tlc.py --tier nightly         # larger sizes and random walks
+python3 tools/run_tlc.py --case without-chain   # one case, by name
+```
+
+Each model's `cases.json` lists its cases. A case holds, or names the one property
+it must break: leaving out any rule of the protocol has to break something, and a
+state that a check relies on has to be reached. The driver fails a case that gives
+any other answer, and refuses a model with a rule, an invariant or a property that
+no case breaks. `--logs` keeps the checker's output, with the steps that lead to a
+violation.
+
+A change to a protocol's order of steps changes its model first. CI checks the
+models when they, the driver or the workflow change.
+
 ## Package
 
 Build the shipped artifact with the release configuration, and test it with
@@ -436,6 +460,7 @@ hooks.
 | `conf/` | Example broker configuration. |
 | `bazel/` | Build rules, dependency declarations, third-party overlays, packaging, rule probes. |
 | `tools/` | Repository scripts: formatting, static analysis, compilation database, integrity checks. |
+| `specs/` | TLA+ models of protocols, with the cases that check them. |
 | `tests/smoke/` | Subprocess tests that exercise the built broker as a process. |
 
 ### Dependency direction

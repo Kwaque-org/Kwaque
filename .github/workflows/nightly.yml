@@ -164,6 +164,37 @@ jobs:
         with:
           name: nightly-${{ github.job }}-${{ github.run_attempt }}
 
+  models:
+    name: Protocol models, larger sizes and random walks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      # A walk draws a new seed each night. A failure prints it with the number
+      # of workers: --seed takes the same walk only with the same --workers.
+      - name: Check the larger models
+        id: models
+        run: >-
+          python3 tools/run_tlc.py --tier=nightly --timeout=3600
+          --logs="${RUNNER_TEMP}/models"
+      - name: Keep the checker's output
+        # Also when the job reaches its limit, which cancels it.
+        if: ${{ !success() && steps.models.outcome != 'skipped' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nightly-models-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/models
+          retention-days: 30
+          if-no-files-found: error
+
   # Two cold release builds that share nothing but the source revision: separate
   # runners, output bases and checkout paths. The compare job requires
   # byte-identical archives.

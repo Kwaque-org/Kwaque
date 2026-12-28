@@ -24,6 +24,7 @@ embedded source file is authoritative.
 | `actions/attest-build-provenance` | 4.2.2 | https://github.com/actions/attest-build-provenance | MIT | CI only | Signed build provenance for released archives |
 | `actions/cache` | 6.1.0 | https://github.com/actions/cache | MIT | CI only | Keep each scheduled fuzz target's corpus between campaigns |
 | `actions/download-artifact` | 8.0.1 | https://github.com/actions/download-artifact | MIT | CI only | Collect two release builds for the reproducibility comparison, and the release builds to publish |
+| `actions/setup-java` | 6.3.0 | https://github.com/actions/setup-java | MIT | CI only | Java 17 for the protocol model checker, TLC 1.7.4 |
 | `actions/upload-artifact` | 7.0.1 | https://github.com/actions/upload-artifact | MIT | CI only | Retain failure diagnostics, coverage reports and release builds |
 | `astral-sh/ruff-action` | 4.1.0 | https://github.com/astral-sh/ruff-action | MIT | CI only | Python formatting and lint with ruff 0.16.9 |
 | `bazel-contrib/setup-bazel` | 0.19.0 | https://github.com/bazel-contrib/setup-bazel | Apache-2.0 | CI only | Bazel installation and download caches |

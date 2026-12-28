@@ -610,10 +610,12 @@ class CiCoverageTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn(command, guides)
         # No job waits for another job's build; all start from the change check.
+        self.assertIn("run_models: ${{ steps.changes.outputs.run_models }}", gate)
         for name in set(jobs_section(self.workflow)) - {"workflow-lint", "ci-ok"}:
+            selected = "run_models" if name == "models" else "run_checks"
             with self.subTest(job=name):
                 self.assertIn(
-                    "    if: needs.workflow-lint.outputs.run_checks != 'false'\n",
+                    f"    if: needs.workflow-lint.outputs.{selected} != 'false'\n",
                     jobs[name],
                 )
                 self.assertIn("    needs: workflow-lint\n", jobs[name])
@@ -1090,6 +1092,20 @@ class CiCoverageTest(unittest.TestCase):
         self.assertIn(
             "path: bazel-out/_coverage/_coverage_report.dat", jobs["coverage"]
         )
+
+    def test_models_are_checked_on_a_change_and_larger_ones_nightly(self) -> None:
+        for workflow, tier in ((WORKFLOW, "change"), (NIGHTLY_WORKFLOW, "nightly")):
+            with self.subTest(tier=tier):
+                job = job_blocks(workflow.read_text())["models"]
+                runs = [c for c in run_commands(job) if "run_tlc.py" in c]
+                self.assertEqual(len(runs), 1)
+                self.assertIn(f"--tier={tier}", runs[0].split())
+                # Every case of the tier, not some of them.
+                self.assertNotIn("--case", runs[0])
+                self.assertRegex(job, r"actions/setup-java@[0-9a-f]{40} # v")
+        job = job_blocks(self.workflow)["models"]
+        self.assertIn("python3 -m unittest tools.run_tlc_test", run_commands(job))
+        self.assertIn("          KWAQUE_TEST_TLC: '1'\n", job)
 
     def test_nightly_takes_every_cut_and_every_allocation_point(self) -> None:
         jobs = job_blocks(NIGHTLY_WORKFLOW.read_text())

@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       run_checks: ${{ steps.changes.outputs.run_checks }}
+      run_models: ${{ steps.changes.outputs.run_models }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -296,6 +297,30 @@ jobs:
           version: 0.16.9
           checksum: 1bfbb819b5d4f9af501748862276b60e412d336034d99387691a4d4bce7a6f13
 
+  models:
+    name: Protocol models
+    needs: workflow-lint
+    if: needs.workflow-lint.outputs.run_models != 'false'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      # The other suites have neither Java nor the checker.
+      - name: Test the model driver against the checker
+        env:
+          KWAQUE_TEST_TLC: '1'
+        run: python3 -m unittest tools.run_tlc_test
+      - name: Check every order of a small model's steps
+        run: python3 tools/run_tlc.py --tier=change --timeout=900
+
   clang-tidy:
     name: Clang tidy
     needs: workflow-lint
@@ -542,6 +567,7 @@ jobs:
       - goldens
       - cpp-format
       - python-lint
+      - models
       - clang-tidy
       - clang-tidy-fuzz
       - repository-checks

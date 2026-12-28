@@ -461,6 +461,26 @@ py_test(
     main = "verify_local_metadata_fixtures_test.py",
 )
 
+# Needs Java on the host, and downloads the pinned checker.
+py_binary(
+    name = "run_tlc",
+    srcs = ["run_tlc.py"],
+    main = "run_tlc.py",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "run_tlc_test",
+    size = "small",
+    srcs = [
+        "run_tlc.py",
+        "run_tlc_test.py",
+    ],
+    data = ["//specs/journal:model"],
+    main = "run_tlc_test.py",
+)
+
 py_binary(
     name = "storage_device_harness",
     srcs = ["storage_device_harness.py"],
