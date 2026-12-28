@@ -89,16 +89,16 @@ SEASTAR_THREAD_TEST_CASE(journal_recovery_fuzz_the_untouched_journal) {
     BOOST_CHECK_EQUAL(result.seen.changed, 0U);
 }
 
-// A bit in every sixteenth block of every file, and every sector of the first
-// block and of the last one.
+// A bit in every sixteenth block of each file in use, and every sector of its
+// first block and of its first footer.
 SEASTAR_THREAD_TEST_CASE(journal_recovery_fuzz_a_flip_in_every_place) {
     for (std::uint8_t file = 0; file != 3; ++file) {
         for (std::size_t at = 128; at < 1'048'576; at += 16 * 4096)
             holds({edit(file, journal_edit::flip, at, 7)});
         for (std::size_t at = 0; at != 8; ++at) {
             holds({edit(file, journal_edit::torn, at * 512, 0)});
-            holds(
-              {edit(file, journal_edit::torn, 1'048'576 - 512 - at * 512, 0)});
+            holds({edit(
+              file, journal_edit::torn, 1'048'576 - 12'288 + at * 512, 0)});
         }
     }
 }
@@ -108,7 +108,14 @@ SEASTAR_THREAD_TEST_CASE(journal_recovery_fuzz_every_seed_breaks_no_rule) {
         std::ifstream file{entry.path(), std::ios::binary};
         const std::vector<char> bytes{std::istreambuf_iterator<char>(file), {}};
         const std::vector<std::uint8_t> input{bytes.begin(), bytes.end()};
-        holds(journal_edits_of(input));
+        const auto edits = journal_edits_of(input);
+        const auto seen = holds(edits);
+        // Each does what it is there for, and nothing of it is left unread.
+        BOOST_CHECK_EQUAL(input.size(), edits.size() * 8);
+        BOOST_CHECK_MESSAGE(
+          seen.changed
+            == (entry.path().stem() == "untouched" ? 0U : edits.size()),
+          entry.path().stem() << " changes " << seen.changed);
         ++seeds;
     }
     BOOST_CHECK_GT(seeds, 20U);

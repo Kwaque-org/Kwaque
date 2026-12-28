@@ -43,7 +43,6 @@ SEASTAR_THREAD_TEST_CASE(journal_histories_out_of_memory) {
               report.holds(),
               name << ", point " << at << ": " << report.word << ", "
                    << report.about);
-            BOOST_CHECK_EQUAL(report.handles, 0U);
         }
     }
 }

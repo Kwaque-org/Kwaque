@@ -12,11 +12,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <exception>
 #include <map>
 #include <new>
 #include <optional>
 #include <utility>
+#include <variant>
 
 namespace kwaque::simulation::testing {
 namespace {
@@ -33,18 +35,29 @@ journal_options bare() {
 // were after every write: one rests on entries of the oldest file, one goes on
 // with snapshots and overwrites, one has a few entries in the first file and
 // the last, and one left.
+// The last write is one that nothing vouches for: a journal that is served
+// without it lost nothing.
+struct group_seen final {
+    std::uint64_t first, last;
+    entry_chain chain;
+    std::optional<hard_state> state;
+    std::optional<durable_snapshot> snapshot;
+    bool operator==(const group_seen&) const = default;
+};
 struct journal_image final {
     std::vector<std::string> files;
-    // Of each group, every log it ever had, by its last index and its chain.
-    std::vector<std::vector<std::pair<std::uint64_t, entry_chain>>> logs;
+    // Everything each group ever was.
+    std::map<group_id, std::vector<group_seen>> known;
     // The ends that a later write vouches for.
-    std::vector<std::uint64_t> certain;
+    std::map<group_id, std::uint64_t> certain;
     // Of each file, the sectors that every start needs.
     std::vector<std::vector<bool>> vital;
 };
 template<std::size_t Count>
-std::vector<std::vector<bool>>
-needed_sectors(fake_shard& shard, const std::array<twin*, Count>& groups) {
+std::vector<std::vector<bool>> needed_sectors(
+  fake_shard& shard,
+  const std::array<twin*, Count>& groups,
+  const std::map<group_id, std::uint64_t>& certain) {
     struct place final {
         std::uint32_t file;
         std::uint64_t begin, end;
@@ -57,17 +70,15 @@ needed_sectors(fake_shard& shard, const std::array<twin*, Count>& groups) {
     };
     // Of every entry, the last record that held it.
     std::map<std::pair<std::uint32_t, std::uint64_t>, place> holders;
-    for (std::uint32_t file = 0; file != 3; ++file)
-        for (const auto& write : shard.scan(file))
+    for (std::uint32_t file = 0; file != 3; ++file) {
+        const auto writes = shard.scan(file);
+        for (const auto& write : writes)
             for (const auto& record : write) {
                 const place at{
                   file,
                   record.position,
                   record.position + record.bytes.value()};
-                if (
-                  file == 2
-                  || std::holds_alternative<journal_file_header>(record.value))
-                    mark(at);
+                if (file == 2 && &write != &writes.back()) mark(at);
                 const auto* held = std::get_if<journal_entries>(&record.value);
                 if (!held) continue;
                 const auto group = held->group().number;
@@ -76,9 +87,10 @@ needed_sectors(fake_shard& shard, const std::array<twin*, Count>& groups) {
                      ++index)
                     holders.insert_or_assign(std::pair{group, index}, at);
             }
+    }
     for (std::uint32_t group = 0; group != Count; ++group)
         for (auto index = groups[group]->model.first();
-             index <= groups[group]->model.last();
+             index <= certain.at(vnode(group));
              ++index)
             mark(holders.at({group, index}));
     return needed;
@@ -89,22 +101,25 @@ journal_image made_image() {
         auto shard = with.journal(
           short_files(file_count), {.free_files = file_count - 1});
         twin rests{*shard, 0}, goes_on{*shard, 1}, again{*shard, 2};
-        image.logs.resize(3);
         const std::array all{&rests, &goes_on, &again};
         const auto note = [&] {
-            for (std::size_t i = 0; i != all.size(); ++i) {
-                const auto& model = all[i]->model;
-                auto& logs = image.logs[i];
-                const std::pair now{model.last(), model.chain(model.last())};
-                if (logs.empty() || logs.back() != now) logs.push_back(now);
+            for (const auto* one : all) {
+                const auto& is = one->model;
+                auto& known = image.known[one->group->id()];
+                group_seen now{
+                  is.first(),
+                  is.last(),
+                  is.chain(is.last()),
+                  is.state(),
+                  is.durable()};
+                if (known.empty() || known.back() != now)
+                    known.push_back(std::move(now));
             }
         };
         const auto ends = [&] {
-            image.certain.clear();
             for (const auto* one : all)
-                image.certain.push_back(one->model.last());
+                image.certain[one->group->id()] = one->model.last();
         };
-        note();
         for (auto* one : all) {
             one->reading(false);
             one->create(4, {configured(1, voters({7})), command(1, 2)});
@@ -126,20 +141,29 @@ journal_image made_image() {
                 goes_on.append(at + 1, {command(3, at + 200)});
                 note();
             }
-            if (at % 9 == 0) goes_on.snapshot(at - 1);
+            if (at % 9 == 0) {
+                goes_on.snapshot(at - 1);
+                note();
+            }
         }
         rests.append_in(6, {2, 2});
         note();
         again.append_in(5, {2});
         note();
+        auto voted = *again.model.state();
+        voted.term = log_term{voted.term.value() + 1};
+        voted.vote = voter(9);
+        again.put(voted);
+        note();
         ends();
-        // Nothing vouches for this one.
+        // A quiet second's footer.
+        pass(with, std::chrono::seconds{2});
         goes_on.append_in(goes_on.model.last() + 1, {3});
         note();
-        must(shard->close());
+        cut_off(*shard);
         for (std::uint32_t file = 0; file != file_count; ++file)
             image.files.push_back(shard->bytes(file, 0, 1_MiB));
-        image.vital = needed_sectors(*shard, all);
+        image.vital = needed_sectors(*shard, all, image.certain);
     }).get();
     return image;
 }
@@ -239,15 +263,17 @@ void apply(std::vector<std::string>& files, const journal_edit_control& of) {
         break;
     }
 }
-// The first sectors of a file that differ, no more than two; two of a file
-// whose size does.
+// The sectors of a file that differ, up to the second block with one; two of a
+// file whose size does.
 std::vector<std::size_t>
 sectors_changed(std::string_view was, std::string_view now) {
-    if (was.size() != now.size()) return {0, 1};
+    if (was.size() != now.size()) return {0, unit / 512};
     std::vector<std::size_t> found;
-    for (std::size_t at = 0; at != was.size() && found.size() != 2; at += 512)
-        if (was.substr(at, 512) != now.substr(at, 512))
-            found.push_back(at / 512);
+    for (std::size_t at = 0; at != was.size(); at += 512) {
+        if (was.substr(at, 512) == now.substr(at, 512)) continue;
+        found.push_back(at / 512);
+        if (found.front() * 512 / unit != at / unit) break;
+    }
     return found;
 }
 } // namespace
@@ -282,9 +308,13 @@ exercise_journal_recovery(std::span<const journal_edit_control> edits) {
           was, files[edit.file % file_count]);
         if (sectors.empty()) continue;
         ++seen.changed;
-        seen.wide = seen.wide || sectors.size() != 1;
+        seen.wide = seen.wide
+                    || sectors.front() * 512 / unit
+                         != sectors.back() * 512 / unit;
         seen.vital = seen.vital
-                     || image().vital[edit.file % file_count][sectors.front()];
+                     || std::ranges::any_of(sectors, [&](std::size_t at) {
+                            return image().vital[edit.file % file_count][at];
+                        });
         seen.forged = seen.forged
                       || edit.edit % journal_edit_count
                            == static_cast<std::uint8_t>(journal_edit::forged);
@@ -294,7 +324,7 @@ exercise_journal_recovery(std::span<const journal_edit_control> edits) {
             auto shard = with.journal(short_files(file_count), bare());
             for (std::uint32_t file = 0; file != file_count; ++file)
                 if (!files[file].empty()) shard->lay(file, files[file]);
-            using logs = std::vector<std::pair<std::uint64_t, entry_chain>>;
+            using logs = std::map<group_id, group_seen>;
             const auto read = [&]() -> std::optional<logs> {
                 const auto before = device_changes(with.files);
                 auto found = shard->read();
@@ -304,8 +334,14 @@ exercise_journal_recovery(std::span<const journal_edit_control> edits) {
                 if ((*found)->report().verdict == journal_verdict::sound) {
                     held.emplace();
                     for (const auto& [id, log] : (*found)->state().groups)
-                        held->emplace_back(
-                          log->last_index().value(), log->last_chain());
+                        held->emplace(
+                          id,
+                          group_seen{
+                            log->first_index().value(),
+                            log->last_index().value(),
+                            log->last_chain(),
+                            log->state(),
+                            log->snapshot()});
                 }
                 shard->done((*found)->close());
                 return held;
@@ -313,15 +349,15 @@ exercise_journal_recovery(std::span<const journal_edit_control> edits) {
             const auto first = read();
             if (!first) return;
             seen.sound = true;
-            // A group that is not there is one that lost everything.
-            seen.shorter = first->size() != image().logs.size();
-            for (std::size_t i = 0; !seen.shorter && i != first->size(); ++i) {
-                const auto& known = image().logs[i];
-                seen.invented = seen.invented
-                                || std::ranges::find(known, (*first)[i])
-                                     == known.end();
-                seen.shorter = seen.shorter
-                               || (*first)[i].first < image().certain[i];
+            for (const auto& [id, is] : *first) {
+                const auto known = image().known.find(id);
+                seen.invented = seen.invented || known == image().known.end()
+                                || !std::ranges::contains(known->second, is);
+            }
+            for (const auto& [id, last] : image().certain) {
+                const auto is = first->find(id);
+                seen.shorter = seen.shorter || is == first->end()
+                               || is->second.last < last;
             }
             shard->open();
             must(shard->close());

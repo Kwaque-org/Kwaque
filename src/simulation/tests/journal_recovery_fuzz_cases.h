@@ -43,17 +43,17 @@ struct journal_edit_control final {
 
 struct journal_recovery_seen final {
     // Edits that changed a byte, whether one of them changed more than one
-    // sector, and whether one was forged.
+    // block, and whether one was forged.
     std::size_t changed{0};
     bool wide{false}, forged{false};
     // One of them changed something that every start needs: a file's header,
-    // the head, or a record that holds an entry of a log.
+    // what is certified of the head, or a record that holds an entry of a log.
     bool vital{false};
     // The start's read changed the device.
     bool wrote{false};
     bool sound{false};
-    // A group's log that the journal never held, or that ends before what it
-    // was told is durable for good.
+    // A group as the journal never held it, or that is gone or ends before what
+    // it was told is durable for good.
     bool invented{false}, shorter{false};
     // A sound journal was repaired and gone on in, and the next start found it
     // sound with the same logs.
@@ -62,11 +62,10 @@ struct journal_recovery_seen final {
 // Nothing when what is declared holds; else one word for the rule that broke.
 //  - `baseline`: an untouched journal is sound, and whole.
 //  - `wrote`: a read changes nothing.
-//  - `invented`: no log is another than one the journal held, unless a record
-//    was forged.
-//  - `refused`: with one sector damaged that no start needs, a journal is
-//  sound.
-//  - `dropped`: with one sector damaged, a sound journal has every entry that a
+//  - `invented`: no group is there or is as it never was, unless a record was
+//    forged.
+//  - `refused`: with one block damaged that no start needs, a journal is sound.
+//  - `dropped`: with one block damaged, a sound journal has every entry that a
 //    later write vouches for. More may take that write too.
 //  - `stuck`: what one start serves the next one serves.
 [[nodiscard]] std::string_view

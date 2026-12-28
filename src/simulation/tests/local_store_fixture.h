@@ -96,6 +96,9 @@ struct environment_options final {
         runtime::monotonic_duration least, mean;
     };
     std::optional<latency> write_latency{};
+    // What the device draws by: which parts of a write a crash keeps, and how
+    // long each takes.
+    std::uint64_t seed{0};
     std::uint32_t native_max_length{
       static_cast<std::uint32_t>(maximum_contiguous_allocation_bytes)};
     // The DMA memory alignment every file the device opens reports.
@@ -121,6 +124,7 @@ inline environment_options catalog_scale_options() {
 inline environment_config_values
 config_values(environment_options options, const environment_profile& profile) {
     environment_config_values values;
+    values.master_seed = options.seed;
     values.file.crash_policy = options.crash;
     values.file.failed_flush = options.failed_flush;
     values.resource_total_memory = options.resource_total_memory.value_or(

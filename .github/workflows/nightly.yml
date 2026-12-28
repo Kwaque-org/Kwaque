@@ -99,7 +99,8 @@ jobs:
       # The commit seeds the shuffled task order: its first eight hexadecimal
       # digits, which the log prints for replay with
       # SEASTAR_SHUFFLE_TASK_QUEUE_SEED. A change takes a sample of each
-      # sweep's cuts; this takes every one.
+      # sweep's cuts; this takes every one. The run number picks the random
+      # histories, so each night has its own; KWAQUE_SWEEP_OFFSET replays them.
       - name: Seed the task order from the commit
         id: seed
         run: |
@@ -108,6 +109,7 @@ jobs:
         id: tests
         env:
           SHUFFLE_SEED: ${{ steps.seed.outputs.value }}
+          SWEEP_OFFSET: ${{ github.run_number }}
         # Two sweeps at a time take as long as four: the longest runs past
         # all the others together.
         run: >-
@@ -117,6 +119,7 @@ jobs:
           --test_timeout=14400
           --test_env=KWAQUE_FULL_SWEEPS=1
           --test_env=SEASTAR_SHUFFLE_TASK_QUEUE_SEED="${SHUFFLE_SEED}"
+          --test_env=KWAQUE_SWEEP_OFFSET="${SWEEP_OFFSET}"
           //src/storage/suites:storage_crash_tests
       - name: Retain failed test diagnostics
         if: failure() && steps.tests.outcome == 'failure'

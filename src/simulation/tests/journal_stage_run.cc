@@ -7,6 +7,7 @@
 #include "src/raft/journal_files.h"
 #include "src/raft/tests/journal_harness.h"
 #include "src/raft/tests/journal_machine.h"
+#include "src/runtime/file_position.h"
 #include "src/simulation/fake_file.h"
 #include "src/simulation/scheduler_driver.h"
 #include "src/simulation/tests/journal_simulation.h"
@@ -18,6 +19,7 @@
 #include <deque>
 #include <exception>
 #include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -28,18 +30,6 @@ namespace {
 using namespace kwaque::raft;
 using namespace kwaque::raft::testing;
 using namespace kwaque::raft::testing::journal_simulation;
-
-// One thing that does not hold.
-class broken final : public std::runtime_error {
-public:
-    broken(std::string word, const std::string& about)
-      : std::runtime_error(about)
-      , word_(std::move(word)) {}
-    [[nodiscard]] const std::string& word() const noexcept { return word_; }
-
-private:
-    std::string word_;
-};
 
 // Commands often, and what is rare where it is.
 enum class act : std::uint8_t {
@@ -85,6 +75,9 @@ struct header final {
     std::uint8_t kept;
     // A bit is changed in a file of the journal's directory after a crash.
     bool damaged;
+    // Writes take as long as they are drawn to.
+    bool uneven;
+    // What picks the damage, and what the device draws by.
     std::uint64_t places;
 };
 
@@ -113,6 +106,12 @@ public:
 
 private:
     using answer = seastar::future<journal_stage::driver::answer>;
+    // A bit that was changed, in one of the journal's own files or beside them.
+    struct flipped final {
+        runtime::file_path path;
+        std::optional<std::uint32_t> file;
+        std::uint64_t at{0};
+    };
     struct asked final {
         std::vector<std::uint32_t> groups;
         answer told;
@@ -324,7 +323,9 @@ private:
         if (on_->shard->told_waiting)
             throw broken{"room", state("nobody waits, and it is not told")};
         names(*on_, "a journal at rest");
-        if (ended() || on_->snapshot_failures != 0)
+        if (
+          ended() || on_->snapshot_failures != 0
+          || on_->reclaimer_failures != 0)
             throw broken{
               "failed",
               state(
@@ -416,25 +417,26 @@ private:
             // What takes the device's room goes first: a crash may have brought
             // it back.
             remove_ballast();
-            const auto flipped = how_.damaged ? damage() : std::nullopt;
-            damaged_ = flipped.has_value();
-            try {
-                starts();
-            } catch (const broken&) {
-                throw;
-            } catch (const std::runtime_error& refused) {
-                if (!flipped)
-                    throw broken{
-                      "refused", std::string{"a start: "} + refused.what()};
+            flipped_ = how_.damaged ? damage() : std::nullopt;
+            if (flipped_ && !sound()) {
                 // It is undone, and the start then has everything.
                 ++report_.damage_refused;
-                on_->shard->end();
-                flip(flipped->first, flipped->second);
-                damaged_ = false;
-                starts();
+                flip(with_, flipped_->path, flipped_->at);
+                flipped_.reset();
             }
-            damaged_ = false;
+            starts();
+            flipped_.reset();
         }
+    }
+    // Whether a start would serve, snapshots and all.
+    [[nodiscard]] bool sound() {
+        auto replay = on_->shard->replaying(
+          [](const group_log&, log_index, journal_entries&) {
+              return seastar::make_ready_future<runtime::result<void>>(
+                runtime::result<void>{});
+          });
+        return judged(with_, *on_->shard, &replay).verdict
+               == journal_verdict::sound;
     }
     // One that the power goes in is begun again by go_on().
     void starts() {
@@ -469,7 +471,7 @@ private:
                     + std::to_string(last) + " has "
                     + std::to_string(is.commands) + " commands, not "
                     + std::to_string(expected.commands)};
-            if (last < answered_[id] && !damaged_)
+            if (last < answered_[id] && !in_the_way())
                 throw broken{
                   "lost",
                   "group " + std::to_string(number) + " ends at "
@@ -480,35 +482,34 @@ private:
         names(on, "a start");
     }
 
+    // A snapshot takes nothing with it that was answered.
+    [[nodiscard]] bool in_the_way() const {
+        return flipped_ && flipped_->file
+               && takes_the_end(
+                 on_->shard->report, *flipped_->file, flipped_->at);
+    }
+
     std::uint64_t place() {
         places_ = places_ * 6364136223846793005ULL + 1442695040888963407ULL;
         return places_ >> 33U;
     }
-    void flip(const runtime::file_path& of, std::uint64_t at) {
-        const auto held = must(
-          fake_file_test_access::resolve(with_.files, of.value()));
-        const std::array byte{
-          std::byte{static_cast<unsigned char>(with_.visible(of)[at] ^ 0x10)}};
-        static_cast<void>(
-          must(fake_file_test_access::write(with_.files, held, at, byte)));
-        must(fake_file_test_access::flush(with_.files, held));
-    }
     // A bit of a block that holds something, in a snapshot as often as in the
     // journal's own files.
-    std::optional<std::pair<runtime::file_path, std::uint64_t>> damage() {
-        std::vector<runtime::file_path> files;
+    std::optional<flipped> damage() {
+        std::vector<flipped> files;
         const auto names = on_->others();
         if (!names.empty() && place() % 2 == 0)
             for (const auto& name : names)
                 files.push_back(
-                  runtime::file_path::make(
-                    on_->shard->directory_path().value() + "/" + name)
-                    .value());
+                  {runtime::file_path::make(
+                     on_->shard->directory_path().value() + "/" + name)
+                     .value(),
+                   std::nullopt});
         else
             for (std::uint32_t file = 0; file != how_.files; ++file)
-                files.push_back(on_->shard->path(file));
-        const auto& file = files[place() % files.size()];
-        const auto text = with_.visible(file);
+                files.push_back({on_->shard->path(file), file});
+        auto one = files[place() % files.size()];
+        const auto text = with_.visible(one.path);
         std::vector<std::uint64_t> held;
         for (std::uint64_t at = 0; at < text.size(); at += unit)
             if (
@@ -516,9 +517,12 @@ private:
               first < at + unit)
                 held.push_back(first);
         if (held.empty()) return std::nullopt;
-        const auto at = held[place() % held.size()];
-        flip(file, at);
-        return std::pair{file, at};
+        one.at = held[place() % held.size()];
+        // Not only what a block begins with.
+        if (place() % 2 == 0) one.at += place() % (unit - one.at % unit);
+        one.at = std::min<std::uint64_t>(one.at, text.size() - 1);
+        flip(with_, one.path, one.at);
+        return one;
     }
 
     const simulated& with_;
@@ -535,7 +539,7 @@ private:
     std::uint64_t value_{0}, ballast_{0};
     // On the device, when it was last asked.
     std::uint64_t left_{0};
-    bool damaged_{false};
+    std::optional<flipped> flipped_;
 };
 } // namespace
 
@@ -550,9 +554,12 @@ journal_stage_report run_journal_stage(std::span<const std::uint8_t> bytes) {
       .objects_a_page = pages[at(2) % pages.size()],
       .kept = static_cast<std::uint8_t>(at(3) % 5 * 25),
       .damaged = at(4) % 4 == 3,
+      .uneven = at(4) % 8 > 3,
       .places = 1 + at(5) + 256 * at(6) + 65'536 * at(7)};
     journal_stage_report report;
-    fixture::environment_options options{.long_run = true};
+    fixture::environment_options options{.long_run = true, .seed = how.places};
+    if (how.uneven)
+        options.write_latency = {{}, runtime::monotonic_duration{1000}};
     options.crash = fake_crash_policy{.data_percent = how.kept};
     options.capacity = byte_count{(how.files + 4) * 1_MiB};
     const auto calls = bytes.size() <= 8 ? std::span<const std::uint8_t>{}

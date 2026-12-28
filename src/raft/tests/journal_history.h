@@ -53,10 +53,13 @@ struct journal_history_header final {
     // Writes that end are not durable: a device that loses what it said it
     // had.
     bool forgets{false};
+    // Writes take as long as they are drawn to, so that they end in another
+    // order than they were asked in.
+    bool uneven{false};
     // The blocks left in the first file when the calls begin, or none for a
     // file that holds nothing.
     std::uint8_t left{0};
-    // What picks the blocks to damage.
+    // What picks the blocks to damage, and what the device draws by.
     std::uint32_t places{0};
 
     // Whether it does only what the journal's guarantees rest on: then a start
@@ -143,6 +146,7 @@ decode_journal_history(std::span<const std::uint8_t> bytes) {
       .fault = static_cast<journal_write_fault>(
         at(3) % journal_write_fault_count),
       .forgets = at(4) % 8 == 7,
+      .uneven = at(4) % 8 != 7 && at(4) % 2 != 0,
       .left = static_cast<std::uint8_t>(at(4) / 8),
       .places = static_cast<std::uint32_t>(at(5) | at(6) << 8U | at(7) << 16U)};
     const auto whole = bytes.size() > journal_history_header_bytes
@@ -169,7 +173,11 @@ encode_journal_history(const journal_history& history) {
       header.damaged,
       header.failing,
       static_cast<std::uint8_t>(header.fault),
-      static_cast<std::uint8_t>((header.forgets ? 7 : 0) + 8 * header.left),
+      static_cast<std::uint8_t>(
+        (header.forgets  ? 7
+         : header.uneven ? 1
+                         : 0)
+        + 8 * header.left),
       static_cast<std::uint8_t>(header.places),
       static_cast<std::uint8_t>(header.places >> 8U),
       static_cast<std::uint8_t>(header.places >> 16U)};

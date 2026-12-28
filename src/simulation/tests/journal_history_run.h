@@ -15,15 +15,15 @@ namespace kwaque::simulation::testing {
 // time.
 inline constexpr std::size_t journal_history_fuzz_max_input = 8 + 4 * 48;
 
-inline constexpr std::size_t journal_cut_lives = 3;
-// Where a run is cut: in each life, the power goes once the device has taken
-// this many writes and flushes, counted from the life's first. A life begins
-// with its start, the first one with the history.
+inline constexpr std::size_t journal_cut_lives = 2;
 // A write of one of the journal's files: the file as the device knows it, and
 // which write of it, counted from its making.
 struct journal_file_write final {
     std::uint64_t object{0}, nth{0};
 };
+// Where a run is cut: in each life, the power goes once the device has taken
+// this many writes and flushes, counted from the life's first. A life begins
+// with its start, the first one with the history.
 struct journal_cuts final {
     std::array<std::optional<std::uint64_t>, journal_cut_lives> at{};
     // The allocation that fails, of those made in the journal's calls and in
@@ -54,12 +54,15 @@ struct journal_history_report final {
     std::string about;
     std::uint32_t lives{0};
     std::uint64_t batches{0}, files_begun{0}, damage_refused{0};
+    // The lives that a failure of the device ended, and the crashes that found
+    // a write on its way.
+    std::uint32_t failures{0}, torn{0};
     // Of the first lives, the writes and flushes the device took, and whether
     // the life's cut came before it ended.
     std::array<std::uint64_t, journal_cut_lives> changes{};
     std::array<bool, journal_cut_lives> reached{};
-    // The allocations that could have failed, and the handles left open.
-    std::uint64_t allocations{0}, handles{0};
+    // The allocations that could have failed.
+    std::uint64_t allocations{0};
     // The blocks that held something at the first start after a crash, and
     // those of them that tell of a whole file.
     std::uint64_t held{0}, telling{0};

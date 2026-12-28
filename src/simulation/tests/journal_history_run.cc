@@ -2,6 +2,8 @@
 
 #include "src/base/error.h"
 #include "src/base/units.h"
+#include "src/codec/cooperative.h"
+#include "src/codec/limits.h"
 #include "src/raft/group_log.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_batch.h"
@@ -10,11 +12,14 @@
 #include "src/raft/tests/journal_harness.h"
 #include "src/raft/tests/log_model.h"
 #include "src/runtime/fault.h"
+#include "src/runtime/first_failure.h"
 #include "src/simulation/fake_file.h"
+#include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/scheduler_driver.h"
 #include "src/simulation/tests/journal_simulation.h"
 #include "src/simulation/tests/local_store_fixture.h"
 
+#include <seastar/core/abort_source.hh>
 #include <seastar/util/alloc_failure_injector.hh>
 #include <seastar/util/defer.hh>
 
@@ -26,6 +31,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace kwaque::simulation::testing {
@@ -39,18 +45,6 @@ constexpr std::uint32_t file_count = 6;
 constexpr std::uint64_t file_bytes = 128 * unit;
 // The most that a history puts into one batch.
 constexpr std::uint64_t batch_bytes = 120'000;
-
-// One thing that does not hold.
-class broken final : public std::runtime_error {
-public:
-    broken(std::string word, const std::string& about)
-      : std::runtime_error(about)
-      , word_(std::move(word)) {}
-    [[nodiscard]] const std::string& word() const noexcept { return word_; }
-
-private:
-    std::string word_;
-};
 
 journal_config history_config() {
     auto config = small_journal();
@@ -271,20 +265,16 @@ private:
         in_order_ = 0;
     }
 
-    // A file's bytes as they read, and one changed for good, with no operation
-    // of the device's.
+    struct flipped final {
+        std::uint32_t file;
+        std::uint64_t at;
+    };
+    // A file's bytes as they read.
     [[nodiscard]] std::string visible(std::uint32_t file) const {
         return with_.visible(shard_->path(file));
     }
-    void flip(std::uint32_t file, std::uint64_t at) {
-        const auto held = must(
-          fake_file_test_access::resolve(
-            with_.files, shard_->path(file).value()));
-        const std::array byte{
-          std::byte{static_cast<unsigned char>(visible(file)[at] ^ 0x10)}};
-        static_cast<void>(
-          must(fake_file_test_access::write(with_.files, held, at, byte)));
-        must(fake_file_test_access::flush(with_.files, held));
+    void flip(const flipped& one) {
+        journal_simulation::flip(with_, shard_->path(one.file), one.at);
     }
     // Runs a check that asks the journal, which ends as the life does when the
     // device goes under it.
@@ -658,7 +648,7 @@ private:
     }
     void mark(call& into, std::uint32_t group, std::uint64_t index) {
         const auto marker = accepted()[group]->taken(index);
-        into.staged.batch.mark_snapshot(handle(group), marker);
+        into.staged.mark(handle(group), marker);
         into.changes.emplace_back(
           group, changed([marker](log_model& of) { of.mark(marker); }));
     }
@@ -722,7 +712,7 @@ private:
             marker.kind = snapshot_marker_kind::installed;
         }
         auto made = std::make_unique<call>(journal_durability::now);
-        made->staged.batch.mark_snapshot(handle(group), marker);
+        made->staged.mark(handle(group), marker);
         made->changes.emplace_back(
           group, changed([marker](log_model& of) { of.mark(marker); }));
         made->on_durable = true;
@@ -887,6 +877,9 @@ private:
             if (!calls_.empty())
                 throw broken{"differs", "a close that told not all"};
         }
+        count_files();
+    }
+    void count_files() {
         report_.files_begun += shard_->log->statistics().cuts;
     }
     void restart() {
@@ -903,7 +896,9 @@ private:
             return true;
         for (;;) {
             if (shard_->log) {
+                if (failed()) ++report_.failures;
                 static_cast<void>(shard_->close());
+                count_files();
                 if (failed_at_ && !down() && *failed_at_ != writes_asked())
                     throw broken{"differs", "a write after a failure"};
                 // Some may have come while it ended.
@@ -912,6 +907,8 @@ private:
             }
             shard_->end();
             const bool crashed = down();
+            if (crashed)
+                report_.torn += std::exchange(with_.drive.supply->torn, 0);
             note_changes(crashed);
             with_.drive.supply->cut.reset();
             if (crashed) {
@@ -960,10 +957,6 @@ private:
         places_ = places_ * 6364136223846793005ULL + 1442695040888963407ULL;
         return places_ >> 33U;
     }
-    struct flipped final {
-        std::uint32_t file;
-        std::uint64_t at;
-    };
     std::vector<flipped> damaged() {
         std::vector<flipped> flips;
         // Those that hold something.
@@ -981,7 +974,7 @@ private:
         const auto others = std::ranges::stable_partition(
           held, [&all](const flipped& one) {
               const auto block = one.at / unit;
-              return block == 0 || block >= file_bytes / unit - 3
+              return block == 0 || block >= file_bytes / unit - journal_footers
                      || std::ranges::none_of(all, [&](const flipped& next) {
                             return next.file == one.file
                                    && next.at / unit == block + 1;
@@ -996,12 +989,17 @@ private:
         if (cuts_.struck) {
             if (first_time) flips.push_back(held[*cuts_.struck % held.size()]);
         } else {
-            for (unsigned i = 0; i != history_.header.damaged; ++i)
-                flips.push_back(
-                  held[place() % (place() % 2 == 0 ? telling : held.size())]);
+            for (unsigned i = 0; i != history_.header.damaged; ++i) {
+                const auto among = place() % 2 == 0 ? telling : held.size();
+                flips.push_back(held[place() % among]);
+            }
         }
+        // Not only what a block begins with: a record's body may be damaged
+        // where its head holds.
+        for (auto& one : flips)
+            if (place() % 2 == 0) one.at += place() % (unit - one.at % unit);
         for (const auto& one : flips)
-            flip(one.file, one.at);
+            flip(one);
         return flips;
     }
     // Reads what is there, with blocks damaged where the history says so, and
@@ -1011,15 +1009,15 @@ private:
         const bool strikes
           = after_crash_
             && (cuts_.struck ? again_ == cuts_.again : history_.header.damaged != 0);
-        const auto flips = strikes ? damaged() : std::vector<flipped>{};
-        damaged_ = !flips.empty();
+        flips_ = strikes ? damaged() : std::vector<flipped>{};
+        damaged_ = !flips_.empty();
         auto told = verdict();
         if (told.verdict == journal_verdict::sound) return true;
         if (!damaged_ && history_.header.kept())
             throw broken{"refused", "a start: " + rendered(told)};
         ++report_.damage_refused;
-        for (const auto& one : flips)
-            flip(one.file, one.at);
+        for (const auto& one : flips_)
+            flip(one);
         damaged_ = false;
         told = verdict();
         if (told.verdict == journal_verdict::sound) return true;
@@ -1062,11 +1060,9 @@ private:
                     all = all && is(group, states_[at][group]);
                 if (all) {
                     now = states_[at];
-                    // Damage takes only what it is in the way of.
-                    if (
-                      at < answered_
-                      && shard_->report.tail == journal_tail::unwritten)
-                        throw broken{"lost", "with a whole end: " + lost(is)};
+                    if (at < answered_ && !in_the_way())
+                        throw broken{
+                          "lost", "with nothing damaged there: " + lost(is)};
                 }
             }
             if (!now) throw broken{"lost", lost(is)};
@@ -1086,6 +1082,10 @@ private:
                 (*now)[group] = *at;
             }
         }
+        if (!damaged_ && history_.header.kept() && shard_->report.damages != 0)
+            throw broken{
+              "differs",
+              "damage told of a sound journal: " + rendered(shard_->report)};
         states_.clear();
         states_.push_back(std::move(*now));
         answered_ = footers_ = 0;
@@ -1096,6 +1096,11 @@ private:
               shard_->starts_free(file)
               && visible(file).find_first_not_of('\0') != std::string::npos)
                 throw broken{"differs", "a free file is not zeros"};
+    }
+    [[nodiscard]] bool in_the_way() const {
+        return std::ranges::any_of(flips_, [this](const flipped& one) {
+            return takes_the_end(shard_->report, one.file, one.at);
+        });
     }
     template<typename Is>
     std::string lost(Is is) {
@@ -1199,6 +1204,7 @@ private:
     std::uint32_t life_{0};
     std::uint64_t started_at_{0};
     bool after_crash_{false}, damaged_{false}, restarted_{false};
+    std::vector<flipped> flips_;
     std::uint32_t crashes_{0};
     bool again_{false};
     std::uint64_t served_number_{0};
@@ -1219,7 +1225,10 @@ private:
 
 fixture::environment_options
 environment(const journal_history_header& header, const journal_cuts& cuts) {
-    fixture::environment_options options{.long_run = true};
+    fixture::environment_options options{
+      .long_run = true, .seed = header.places};
+    if (header.uneven)
+        options.write_latency = {{}, runtime::monotonic_duration{1000}};
     switch (header.survival) {
     case journal_survival::none:
         break;
@@ -1297,7 +1306,6 @@ run_journal_history(const journal_history& history, const journal_cuts& cuts) {
           [&](const simulated& with) {
               history_run run{with, history, cuts, report};
               run.run();
-              report.handles = fake_file_test_access::open_handles(with.files);
           },
           environment(history.header, cuts))
           .get();
