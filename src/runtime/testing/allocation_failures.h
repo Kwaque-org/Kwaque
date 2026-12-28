@@ -1,7 +1,12 @@
 #pragma once
 
+#include <seastar/core/future.hh>
+#include <seastar/core/loop.hh>
 #include <seastar/core/memory.hh>
+#include <seastar/core/scheduling.hh>
+#include <seastar/core/with_scheduling_group.hh>
 #include <seastar/util/alloc_failure_injector.hh>
+#include <seastar/util/later.hh>
 
 #include <algorithm>
 #include <charconv>
@@ -10,15 +15,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <ranges>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
 #include <vector>
 
 // Fails the allocations of one window of a test a point at a time. A
-// coroutine's frame, a continuation, a shared future's waiter, an item sent to
-// another shard and a task's queue place are allocated where a failure ends the
-// process: they are neither failed nor counted here.
+// coroutine's frame, a continuation, a shared future's waiter and an item sent
+// to another shard are allocated where a failure ends the process: they are
+// neither failed nor counted here. Nor is there one for a task's queue place
+// once grow_task_queue() made room.
 namespace kwaque::runtime::testing {
 
 inline constexpr bool allocation_failures_available =
@@ -153,6 +160,17 @@ stride_position(std::uint64_t offset, std::uint64_t stride) noexcept {
     for (std::uint64_t i = 0; i != count; ++i)
         chosen.push_back(i * points / count + within);
     return chosen;
+}
+
+// Makes room for many ready tasks of a group before a window opens. Seastar
+// grows that queue where nothing may throw: refused there, an allocation ends
+// the process, and says nothing of what is swept.
+inline seastar::future<> grow_task_queue(seastar::scheduling_group group) {
+    static constexpr int tasks = 1024;
+    return seastar::with_scheduling_group(group, [] {
+        return seastar::parallel_for_each(
+          std::views::iota(0, tasks), [](int) { return seastar::yield(); });
+    });
 }
 
 // Runs round(window) once with nothing failing, counting the window's

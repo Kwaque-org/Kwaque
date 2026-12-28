@@ -949,7 +949,11 @@ seastar::future<> discovery_cleanup(
     const auto unknown = take(local_child_path(
       spec.root, runtime::file_name::make(".unrecognized").value()));
     co_await write_bytes(files, unknown, "preserve", drive);
-    unsigned publications = 0, deletions = 0, temporaries = 0, unrecognized = 0;
+    // Zeros, and no record: it is known by its name and never read.
+    co_await write_bytes(
+      files, take(paths.reserve(0)), std::string(4096, '\0'), drive);
+    unsigned publications = 0, deletions = 0, temporaries = 0, unrecognized = 0,
+             reserves = 0;
     auto refs = [](const local_discovered_record& record) {
         local_cleanup_references facts;
         if (
@@ -999,6 +1003,14 @@ seastar::future<> discovery_cleanup(
               "validated temporary debt lost");
             ++temporaries;
         }
+        if (record.entry.kind == local_entry_kind::reserve) {
+            require(
+              cleanup.classification == local_cleanup_class::structural
+                && !record.damage && !record.claims && !record.decoded
+                && record.file_bytes == 0,
+              "a shard's reserve was read as a record");
+            ++reserves;
+        }
         if (record.entry.kind == local_entry_kind::unknown) {
             require(
               cleanup.classification == local_cleanup_class::unsupported,
@@ -1024,7 +1036,7 @@ seastar::future<> discovery_cleanup(
         visit)));
     require(
       complete.complete && publications == 1 && deletions == 1
-        && temporaries == 1 && unrecognized == 1,
+        && temporaries == 1 && unrecognized == 1 && reserves == 1,
       "bounded inventory omitted records");
     require(
       (co_await read_bytes(files, temp, drive)) == marker

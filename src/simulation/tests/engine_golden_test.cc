@@ -204,7 +204,7 @@ SEASTAR_TEST_CASE(engine_history_fake_the_store_is_the_same_on_every_build) {
     }
     BOOST_TEST_MESSAGE("the store's files:" << listing.str());
     BOOST_CHECK_MESSAGE(
-      left == UINT64_C(0x501a2b06710165bb),
+      left == UINT64_C(0xc04f46b1c62f78f4),
       "the store's digest is 0x" << std::hex << left << std::dec
                                  << "; its files:" << listing.str());
 }

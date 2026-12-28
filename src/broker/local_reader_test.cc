@@ -6,6 +6,7 @@
 #include "src/runtime/production/file.h"
 #include "src/runtime/testing/test_directory.h"
 #include "src/storage/tests/local_reader_contract.h"
+#include "src/storage/tests/log_tail_contract.h"
 #include "src/storage/tests/recovery_contract.h"
 #include "src/storage/tests/segment_scan_contract.h"
 #include "src/storage/tests/wal_scan_contract.h"
@@ -263,6 +264,14 @@ SEASTAR_TEST_CASE(local_scan_reader_slots_native) {
       51,
       [](auto& files, auto& owner, const auto& spec, auto& budget, auto drive) {
           return storage::testing::scan_contract::reader_slots(
+            files, owner, spec, budget, drive);
+      });
+}
+SEASTAR_TEST_CASE(local_log_tails_native) {
+    co_await with_readers(
+      51,
+      [](auto& files, auto& owner, const auto& spec, auto& budget, auto drive) {
+          return storage::testing::scan_contract::log_tails(
             files, owner, spec, budget, drive);
       });
 }

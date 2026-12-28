@@ -30,6 +30,7 @@ STOP_ORDER = (
     "services",
     "space",
     "storage",
+    "journal",
     "store",
     "stall_judge",
     "admin",
@@ -104,6 +105,7 @@ class ServiceManagerSmokeTest(unittest.TestCase):
                     [
                         "STATUS=stall_judge",
                         "STATUS=store",
+                        "STATUS=journal",
                         "STATUS=storage",
                         "STATUS=space",
                     ],

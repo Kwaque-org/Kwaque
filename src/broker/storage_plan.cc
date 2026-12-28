@@ -90,6 +90,8 @@ std::string_view need_name(engine_need need) noexcept {
         return "a start over its derived catalog";
     case engine_need::read:
         return "one read of a sealed segment beside the page cache";
+    case engine_need::journal:
+        return "the metadata journal beside the storage engine";
     }
     return "unknown";
 }
@@ -155,6 +157,54 @@ engine_configuration(const config::bootstrap_config& loaded, unsigned shards) {
     config.maximum_batch_bytes = byte_count{
       loaded.topic_defaults.maximum_batch_bytes};
     return config;
+}
+
+runtime::result<raft::journal_config>
+journal_configuration(const config::bootstrap_config& loaded, unsigned shards) {
+    const auto alignment = storage::storage_alignment::make(
+      byte_count{loaded.storage.metadata_alignment_bytes});
+    if (!alignment)
+        return runtime::failure(plan_detail::plan_error(alignment.error()));
+    if (shards == 0)
+        return runtime::failure(
+          plan_detail::plan_error(errc::invalid_argument));
+    const auto& metadata = loaded.metadata;
+    const auto ring = static_cast<std::uint32_t>(metadata.ring_size);
+    // Its histories are sized by the plan.
+    return raft::journal_config{
+      .alignment = *alignment,
+      .ring_size = ring,
+      .files = static_cast<std::uint32_t>(metadata.journal_retained_files),
+      .file_bytes = byte_count{metadata.journal_file_bytes},
+      .cohort_bytes = byte_count{metadata.cohort_bytes},
+      .pending_proposals = static_cast<std::uint32_t>(
+        metadata.pending_proposals),
+      .pending_proposal_bytes = byte_count{metadata.pending_proposal_bytes},
+      .groups = (ring + shards - 1) / shards + 1};
+}
+
+std::optional<std::string>
+journal_file_refusal(const raft::journal_config& journal) {
+    const auto least = raft::journal::least_file_bytes(journal);
+    if (journal.file_bytes >= least) return std::nullopt;
+    const auto mebibytes = (least.value() + 1_MiB - 1) / 1_MiB;
+    if (mebibytes * 1_MiB > config::journal_file_bytes_max)
+        return "a file of the metadata journal would have to be larger than "
+               "metadata.journal_file_bytes may say: metadata.ring_size gives "
+               "a "
+               "shard "
+               + std::to_string(journal.groups)
+               + " metadata groups, too many for "
+                 "storage.metadata_alignment_bytes "
+               + std::to_string(journal.alignment.bytes().value());
+    return "metadata.journal_file_bytes is "
+           + std::to_string(journal.file_bytes.value())
+           + " and has to be at least " + std::to_string(mebibytes * 1_MiB)
+           + ": a file holds what " + std::to_string(journal.groups)
+           + " metadata groups of a shard write when it is begun and when the "
+             "oldest one is given back, and four writes of "
+             "metadata.cohort_bytes, "
+           + std::to_string(journal.cohort_bytes.value());
 }
 
 std::vector<std::pair<std::string, std::string>> mapped_values(
@@ -359,6 +409,7 @@ std::string render_storage_plan(const storage_plan& plan) {
     add_budget("appends", plan.limits.appends);
     add_budget("readers", plan.limits.readers);
     add_budget("metadata", plan.limits.metadata);
+    add_budget("journal", plan.limits.journal);
     add_budget("maintenance", plan.limits.maintenance);
     add_budget("lease", plan.limits.lease);
     add("writable_ceiling", plan.writable_ceiling);
@@ -377,6 +428,9 @@ std::string render_storage_plan(const storage_plan& plan) {
     add("metadata_held_bytes", plan.metadata_held.bytes.value());
     add("metadata_held_tasks", plan.metadata_held.tasks);
     add("metadata_held_handles", plan.metadata_held.handles);
+    add("journal_groups", plan.journal.groups);
+    add("journal_history_bytes", plan.journal.history_bytes.value());
+    add("metadata_state_bytes", plan.metadata_state.value());
     add("cache_capacity_bytes", configuration.cache.capacity.value());
     add("cache_load_slots", configuration.cache.load_slots);
     add("open_sealed_segments", configuration.table.maximum_open_sealed);
@@ -420,6 +474,7 @@ cut_shard_budgets(const budget_cut& cut, const shard_budget_limits& limits) {
       cut(workload_class::foreground_protocol, limits.appends),
       cut(workload_class::foreground_protocol, limits.readers),
       cut(workload_class::metadata, limits.metadata),
+      cut(workload_class::metadata, limits.journal),
       cut(workload_class::maintenance, limits.maintenance),
       cut(workload_class::foreground_protocol, limits.lease)};
 }

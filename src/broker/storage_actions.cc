@@ -23,6 +23,19 @@ storage_devices storage_devices::of(
     return output;
 }
 
+namespace {
+std::string_view log_name(storage::local_storage_path log) noexcept {
+    switch (log) {
+    case storage::local_storage_path::wal:
+        return "wal";
+    case storage::local_storage_path::journal:
+        return "journal";
+    default:
+        return "control";
+    }
+}
+} // namespace
+
 std::optional<std::size_t>
 storage_devices::find(storage::device_store_id id) const noexcept {
     for (std::size_t i = 0; i != count; ++i)
@@ -57,25 +70,21 @@ storage_verdict storage_failure_action(
   const storage_devices& devices,
   bool stopping) noexcept {
     const auto error = storage::detail::recognized(report.failure);
-    const bool wal_side = report.path == storage::local_storage_path::wal
-                          || report.path
-                               == storage::local_storage_path::control;
+    const bool of_a_log = storage::is_shard_log(report.path);
     if (
-      stopping && wal_side && error
+      stopping && of_a_log && error
       && (error->code() == errc::aborted || error->code() == errc::closed))
         return {storage_action::none, {}};
     // A failure of no operational family is a defect wherever it is met.
     if (
-      wal_side
+      of_a_log
       && ((report.failure.exception() && !error) || (error && error->code() == errc::invariant_violation)))
-        return {
-          storage_action::end_defect,
-          report.path == storage::local_storage_path::wal ? "wal" : "control"};
+        return {storage_action::end_defect, log_name(report.path)};
     switch (report.path) {
     case storage::local_storage_path::wal:
-        return {storage_action::end_device, "wal"};
     case storage::local_storage_path::control:
-        return {storage_action::end_device, "control"};
+    case storage::local_storage_path::journal:
+        return {storage_action::end_device, log_name(report.path)};
     case storage::local_storage_path::internal:
         return {storage_action::end_defect, "internal"};
     case storage::local_storage_path::damage:

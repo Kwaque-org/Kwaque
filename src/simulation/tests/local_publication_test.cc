@@ -4,6 +4,7 @@
 #include "src/simulation/fake_file_test_support.h"
 #include "src/simulation/scheduler_driver.h"
 #include "src/simulation/tests/local_store_fixture.h"
+#include "src/storage/device_latch.h"
 #include "src/storage/device_placement.h"
 #include "src/storage/tests/local_publication_contract.h"
 
@@ -80,6 +81,8 @@ SEASTAR_TEST_CASE(local_publication_and_bounded_discovery_use_fake_files) {
       [](auto& environment, auto& budget, auto drive) -> seastar::future<> {
           auto root = take(runtime::file_path::make("/kwaque/store"));
           co_await kwaque::storage::testing::publication_contract::run(
+            environment.file_system(), budget, root, drive);
+          co_await measured_streams(
             environment.file_system(), budget, root, drive);
           co_await walk(environment.file_system(), root, drive);
           for (unsigned restart = 0; restart < 2; ++restart) {
@@ -293,6 +296,63 @@ SEASTAR_TEST_CASE(local_publication_space_refusal_fences_only_once_written) {
                   if (point == runtime::builtin_fault_point::file_open)
                       co_await check_contents(
                         files, take(local_child_path(root, name)), drive, 't');
+              });
+        }
+    }
+}
+
+// What the device answered a measured writer's append decides what becomes of
+// the publisher and of the device, whatever the writer makes of it.
+SEASTAR_TEST_CASE(measured_publication_keeps_what_the_device_answered) {
+    using runtime::file_failure_detail;
+    for (const auto detail :
+         {file_failure_detail::no_space, file_failure_detail::device_io}) {
+        for (const auto then :
+             {after_failure::returns_it,
+              after_failure::deaf,
+              after_failure::its_own,
+              after_failure::throws}) {
+            co_await with_environment(
+              config(
+                {.faults = {fault_at(
+                   1,
+                   runtime::builtin_fault_point::file_write,
+                   std::nullopt,
+                   2,
+                   runtime::fault_action::file_failure_before_effect,
+                   detail)}}),
+              [detail, then](auto& environment, auto& budget, auto drive)
+                -> seastar::future<> {
+                  auto& files = environment.file_system();
+                  auto root = take(
+                    runtime::file_path::make("/kwaque/measured-failure"));
+                  take(
+                    co_await drive.lifecycle(files.create_directories(root)));
+                  stabilize_root(files);
+                  auto publisher = measured_publisher(
+                    files, budget, root, "measured");
+                  auto latch = seastar::make_lw_shared<storage::device_latch>();
+                  publisher.share_device_latch(latch);
+                  seastar::abort_source abort;
+                  codec::cooperative_work work{
+                    codec::limits::defaults(), abort};
+                  auto made = co_await drive.lifecycle(publisher.publish_stream(
+                    {owner(), generation(1), {}},
+                    measured_pages{4, then},
+                    byte_count{64_KiB},
+                    byte_count{64_KiB},
+                    work));
+                  const bool space = detail == file_failure_detail::no_space;
+                  BOOST_REQUIRE(made.failure.error());
+                  BOOST_CHECK(
+                    runtime::file_detail(*made.failure.error()) == detail);
+                  BOOST_CHECK(
+                    made.disposition
+                    == local_publication_disposition::untouched);
+                  BOOST_CHECK_EQUAL(made.space_refused, space);
+                  BOOST_CHECK_EQUAL(publisher.fenced(), !space);
+                  BOOST_CHECK_EQUAL(latch->failure().has_value(), !space);
+                  take(co_await drive.lifecycle(publisher.close()));
               });
         }
     }

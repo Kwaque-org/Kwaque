@@ -671,6 +671,81 @@ constexpr std::array descriptors{
     metric_value_kind::counter,
     metric_label_domain::none,
     true},
+  metric_descriptor{
+    metric_id::metadata_journal_writes_total,
+    "metadata",
+    "journal_writes_total",
+    "Commit writes of the shard metadata journal",
+    metric_value_kind::counter,
+    metric_label_domain::none,
+    true},
+  metric_descriptor{
+    metric_id::metadata_journal_records_total,
+    "metadata",
+    "journal_records_total",
+    "Records those writes made durable",
+    metric_value_kind::counter,
+    metric_label_domain::none,
+    true},
+  metric_descriptor{
+    metric_id::metadata_journal_bytes_total,
+    "metadata",
+    "journal_bytes_total",
+    "Bytes those writes made durable, padding included",
+    metric_value_kind::counter,
+    metric_label_domain::none,
+    true},
+  metric_descriptor{
+    metric_id::metadata_journal_write_microseconds_total,
+    "metadata",
+    "journal_write_microseconds_total",
+    "Time those writes took, one after another, with that of beginning a file "
+    "for "
+    "them",
+    metric_value_kind::counter,
+    metric_label_domain::none,
+    true},
+  metric_descriptor{
+    metric_id::metadata_journal_waiting_proposals,
+    "metadata",
+    "journal_waiting_proposals",
+    "Commands that wait for units, room or memory of the metadata journal",
+    metric_value_kind::gauge,
+    metric_label_domain::none,
+    true},
+  metric_descriptor{
+    metric_id::metadata_journal_files,
+    "metadata",
+    "journal_files",
+    "Metadata journal files in use",
+    metric_value_kind::gauge,
+    metric_label_domain::none,
+    true},
+  metric_descriptor{
+    metric_id::metadata_journal_damaged_spans,
+    "metadata",
+    "journal_damaged_spans",
+    "Damaged places in the metadata journal that the last start passed "
+    "over, since no group needs them",
+    metric_value_kind::gauge,
+    metric_label_domain::none,
+    true},
+  metric_descriptor{
+    metric_id::metadata_snapshots_total,
+    "metadata",
+    "snapshots_total",
+    "Snapshots of metadata groups made durable",
+    metric_value_kind::counter,
+    metric_label_domain::none,
+    true},
+  metric_descriptor{
+    metric_id::metadata_snapshot_bytes_total,
+    "metadata",
+    "snapshot_bytes_total",
+    "Bytes of those snapshots",
+    metric_value_kind::counter,
+    metric_label_domain::none,
+    true},
 };
 
 [[nodiscard]] consteval bool valid_name(std::string_view name) {

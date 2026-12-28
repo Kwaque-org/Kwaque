@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <utility>
+
 namespace kwaque::storage {
 namespace {
 template<typename T>
@@ -150,5 +152,81 @@ TEST(LocalDiscoveryContractTest, SelectedVersionDoesNotIgnoreExplicitPins) {
     auto rejected = validate_discovery_expectation(spec, path, expected);
     ASSERT_FALSE(rejected);
     EXPECT_EQ(rejected.error().code(), errc::invalid_argument);
+}
+
+// What a control shard's directory may hold that is no record.
+TEST(LocalNamespaceTest, SparesReserveAndJournalAreStructuralAndNotEntered) {
+    local_device_spec spec{
+      runtime::file_path::make("/store").value(),
+      local_store_context::make(
+        identity<model::cluster_id>(1),
+        identity<model::broker_id>(2),
+        identity<device_store_id>(3),
+        local_store_shard)
+        .value(),
+      {1,
+       storage_alignment::make(byte_count{4096}).value(),
+       1,
+       local_device_role::all},
+      {1, 1},
+      storage_alignment::make(byte_count{4096}).value()};
+    const auto parent = runtime::file_path::make("/store/shards/0").value();
+    const detail::local_walk_position shard{
+      detail::local_namespace_node::shard, 0};
+    const auto classified = [&](
+                              std::string_view name, runtime::file_kind kind) {
+        return detail::classify_local_entry(
+                 spec,
+                 parent,
+                 shard,
+                 {runtime::file_name::make(name).value(), kind})
+          .value();
+    };
+    const auto cleaned = [](const local_namespace_entry& entry) {
+        return classify_local_cleanup(local_discovered_record{entry}, {})
+          .classification;
+    };
+    for (const auto* name : {"metadata", "wal-spares", "segment-spares"}) {
+        const auto held = classified(name, runtime::file_kind::directory);
+        EXPECT_EQ(held.entry.kind, local_entry_kind::directory) << name;
+        EXPECT_FALSE(held.entry.unexpected_kind) << name;
+        EXPECT_FALSE(held.descend) << name;
+        EXPECT_EQ(cleaned(held.entry), local_cleanup_class::structural) << name;
+        EXPECT_TRUE(
+          classified(name, runtime::file_kind::regular).entry.unexpected_kind)
+          << name;
+    }
+    const auto reserve = classified("reserve", runtime::file_kind::regular);
+    EXPECT_EQ(reserve.entry.kind, local_entry_kind::reserve);
+    EXPECT_EQ(cleaned(reserve.entry), local_cleanup_class::structural);
+    // It is zeroed under its own name, so nothing is ever a temporary of it.
+    for (const auto& [name, kind] :
+         {std::pair{"control", local_entry_kind::temporary},
+          std::pair{"reserve", local_entry_kind::unknown}})
+        EXPECT_EQ(
+          classified(
+            local_temporary_name(
+              runtime::file_name::make(name).value(),
+              local_publication_generation::make(1).value(),
+              0)
+              .value()
+              .value(),
+            runtime::file_kind::regular)
+            .entry.kind,
+          kind)
+          << name;
+    EXPECT_TRUE(classified("wal", runtime::file_kind::directory).descend);
+
+    // Each belongs to its device's role.
+    spec.identity.role = local_device_role::data;
+    for (const auto* name : {"metadata", "wal-spares", "reserve"})
+        EXPECT_EQ(
+          classified(name, runtime::file_kind::directory).entry.kind,
+          local_entry_kind::unknown)
+          << name;
+    spec.identity.role = local_device_role::wal_control;
+    EXPECT_EQ(
+      classified("segment-spares", runtime::file_kind::directory).entry.kind,
+      local_entry_kind::unknown);
 }
 } // namespace kwaque::storage

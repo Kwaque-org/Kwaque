@@ -97,15 +97,6 @@ void refuse(
       std::nullopt);
 }
 
-// What a command answers where a start would mark damage: it is no store it
-// finishes, and a start is what reads it as one it would serve.
-start_verdict answered(start_verdict verdict, store_purpose purpose) noexcept {
-    if (
-      purpose != store_purpose::start && verdict.action == start_action::damage)
-        verdict.action = start_action::not_configured;
-    return verdict;
-}
-
 // What the device failed with, and what resolves it where an operator can.
 std::string
 describe_failure(const store_device& device, const start_verdict& verdict) {
@@ -166,6 +157,7 @@ describe_failure(const store_device& device, const start_verdict& verdict) {
         text += "its identity cannot be read" + cause;
         break;
     case start_call::contents:
+    case start_call::journal:
     case start_call::engine:
         text += "its store cannot be read" + cause;
         break;
@@ -182,6 +174,13 @@ bool holds_data(const store_device& device) noexcept {
 }
 
 } // namespace
+
+start_verdict answered(start_verdict verdict, store_purpose purpose) noexcept {
+    if (
+      purpose != store_purpose::start && verdict.action == start_action::damage)
+        verdict.action = start_action::not_configured;
+    return verdict;
+}
 
 store_judgement judge_store_failures(
   std::span<const store_device> devices, store_purpose purpose) {

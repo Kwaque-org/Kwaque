@@ -232,6 +232,12 @@ local_paths::control(std::uint32_t n) const {
     return append(*base, "control");
 }
 runtime::result<runtime::file_path>
+local_paths::journal(std::uint32_t n) const {
+    auto base = shard(n);
+    if (!base) return runtime::failure(base.error());
+    return append(*base, local_journal_directory);
+}
+runtime::result<runtime::file_path>
 local_paths::reserve(std::uint32_t n) const {
     auto base = shard(n);
     if (!base) return runtime::failure(base.error());

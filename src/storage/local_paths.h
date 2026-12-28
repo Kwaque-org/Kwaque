@@ -16,11 +16,13 @@
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/timed_out_error.hh>
 
+#include <concepts>
 #include <exception>
 #include <new>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace kwaque::storage {
@@ -102,6 +104,11 @@ struct local_temporary_identity final {
 [[nodiscard]] runtime::result<local_temporary_identity>
 parse_local_temporary_name(std::string_view, const runtime::file_name& target);
 
+// In each control shard's directory: the metadata journal's files, which are
+// the journal's to name and to judge. Storage makes the directory and never
+// enters it, and a store without it is whole.
+inline constexpr std::string_view local_journal_directory{"metadata"};
+
 class local_paths final {
 public:
     [[nodiscard]] static runtime::result<local_paths>
@@ -113,6 +120,9 @@ public:
     [[nodiscard]] runtime::result<runtime::file_path> store() const;
     [[nodiscard]] runtime::result<runtime::file_path>
     control(std::uint32_t shard) const;
+    // The directory of a control shard's metadata journal.
+    [[nodiscard]] runtime::result<runtime::file_path>
+    journal(std::uint32_t shard) const;
     [[nodiscard]] runtime::result<runtime::file_path>
     buckets(std::uint32_t shard, local_bucket_kind) const;
     [[nodiscard]] runtime::result<runtime::file_path>
@@ -224,6 +234,19 @@ settled(const runtime::first_failure& kept) noexcept {
     if (!kept.exception()) return {};
     return runtime::failure(recognized(kept.exception())
                               .value_or(path_error(errc::invariant_violation)));
+}
+// The same of a call that may throw what an allocation does. The call is made
+// in here: one that was begun before would go on with nobody there.
+template<std::invocable Call>
+std::invoke_result_t<Call> settled(Call call) {
+    runtime::first_failure thrown;
+    try {
+        co_return co_await call();
+    } catch (...) {
+        thrown.observe(std::current_exception());
+    }
+    const auto why = settled(thrown);
+    co_return runtime::failure(why.error());
 }
 inline seastar::future<runtime::result<void>>
 path_checkpoint(codec::cooperative_work& work) {

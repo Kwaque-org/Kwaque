@@ -11,7 +11,7 @@ bool operation_error::add_context(
     if (
       context_size_ == max_context_fields
       || static_cast<std::uint8_t>(key)
-           > static_cast<std::uint8_t>(operation_context_key::detail)) {
+           > static_cast<std::uint8_t>(operation_context_key::position)) {
         return false;
     }
     for (std::size_t index = 0; index < context_size_; ++index) {
@@ -111,6 +111,8 @@ std::string_view to_string(operation_context_key key) noexcept {
         return "actual";
     case operation_context_key::detail:
         return "detail";
+    case operation_context_key::position:
+        return "position";
     }
     return "unknown";
 }

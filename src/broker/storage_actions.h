@@ -69,7 +69,8 @@ struct storage_verdict final {
 
 // One action for one report of an engine's failures sink, decided on the
 // reporting shard from the report alone and the store's devices:
-// - a WAL or control record failure ends the process with status 1;
+// - a WAL, control record or metadata journal failure ends the process with
+//   status 1;
 // - an internal failure, and any failure of no operational family (an
 //   exception none of the expected families, or invariant_violation), takes
 //   the invariant path;
@@ -79,7 +80,7 @@ struct storage_verdict final {
 //   aside;
 // - a segment failure for space or of its own (descriptors, admission,
 //   budgets) asks nothing: its owner seals the segment where it is.
-// Once a stop was asked (`stopping`), a WAL or control record operation ended
+// Once a stop was asked (`stopping`), an operation of any of those three ended
 // `aborted` or `closed` is the stop's own doing, not a storage failure, and
 // asks nothing.
 [[nodiscard]] storage_verdict storage_failure_action(

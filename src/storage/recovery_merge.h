@@ -2028,7 +2028,7 @@ private:
         if (value.begin < value.content_end)
             regions[0] = region(
               value.begin, value.content_end, false, false, rotated);
-        if (value.stop != wal_scan_stop::end) {
+        if (value.stop != log_scan_stop::end) {
             // A rotated file's damage lies inside its sealed prefix; the
             // head's is certified when a stamp proves it was.
             const runtime::file_position end{

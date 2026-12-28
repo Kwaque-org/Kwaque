@@ -524,6 +524,10 @@ BYTE_COPIES = {
         "std::memcpy(visible.data() + position, value.data(), value.size());",
         "reinterpret_cast<const char*>(oracle.visible.data())",
     ),
+    "src/simulation/tests/journal_simulation.h": (
+        "std::as_writable_bytes(std::span{text}.subspan(from, 4096))",
+        "std::as_bytes(std::span{data})",
+    ),
     "src/simulation/tests/fuzz_cases.cc": (
         "reinterpret_cast<const std::uint8_t*>(object.visible_bytes.data())",
         "reinterpret_cast<const std::uint8_t*>(object.durable_bytes.data())",

@@ -351,7 +351,12 @@ seastar::future<> open_stack(
           std::numeric_limits<std::uint64_t>::max()};
         config.held_run_bytes = byte_count{};
         s.append = take(
-          append_type::make(s.budget, *s.commit, *s.writer, config));
+          append_type::make(
+            s.budget,
+            *s.commit,
+            *s.writer,
+            config,
+            seastar::make_lw_shared<device_latch>()));
     }
     s.segments.reserve(selected.segments);
     for (std::uint32_t i = 0; i < selected.segments; ++i) {

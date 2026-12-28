@@ -25,6 +25,8 @@ inline constexpr std::size_t max_bootstrap_config_bytes = 64_KiB;
 // fits a small reactor thread stack.
 inline constexpr std::size_t max_bootstrap_config_depth = 8;
 inline constexpr std::size_t max_rendered_config_value_bytes = 256;
+// The most that metadata.journal_file_bytes may say.
+inline constexpr std::uint64_t journal_file_bytes_max = 256_MiB;
 
 inline constexpr std::array<std::string_view, 11> bootstrap_config_keys{
   "schema_version",
@@ -50,14 +52,12 @@ inline constexpr std::array<std::string_view, 3> bootstrap_device_keys{
 inline constexpr std::size_t max_bootstrap_devices = 8;
 // The most consume streams range.maximum_consume_streams admits for a shard.
 inline constexpr std::uint64_t maximum_consume_streams_bound = 1'000'000;
-inline constexpr std::array<std::string_view, 9> bootstrap_metadata_keys{
+inline constexpr std::array<std::string_view, 7> bootstrap_metadata_keys{
   "ring_size",
   "journal_file_bytes",
   "journal_retained_files",
-  "snapshot_floor_bytes",
   "pending_proposals",
   "pending_proposal_bytes",
-  "cohort_records",
   "cohort_bytes",
   "producer_expiration_ms"};
 inline constexpr std::array<std::string_view, 9> bootstrap_topic_default_keys{
@@ -113,11 +113,9 @@ struct storage_config final {
 struct metadata_config final {
     std::uint64_t ring_size{256};
     std::uint64_t journal_file_bytes{16_MiB};
-    std::uint64_t journal_retained_files{64};
-    std::uint64_t snapshot_floor_bytes{4_MiB};
+    std::uint64_t journal_retained_files{8};
     std::uint64_t pending_proposals{1024};
     std::uint64_t pending_proposal_bytes{4_MiB};
-    std::uint64_t cohort_records{128};
     std::uint64_t cohort_bytes{1_MiB};
     std::uint64_t producer_expiration_ms{86'400'000};
 

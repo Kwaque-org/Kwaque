@@ -79,6 +79,11 @@ struct store_judgement final {
     }
 };
 
+// What a command answers where a start would mark damage: it is no store it
+// finishes, and a start is what reads it as one it would serve.
+[[nodiscard]] start_verdict
+answered(start_verdict verdict, store_purpose purpose) noexcept;
+
 // Judges what failed devices, in configured order, whichever call met it. A
 // start goes on without a data device that failed as a device while another
 // data device is left; any other failure, space and quota among them, is what

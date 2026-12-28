@@ -35,8 +35,7 @@ local_cleanup_observation classify_local_cleanup(
             return {local_cleanup_class::recovery_required, true};
     }
     if (
-      kind != local_entry_kind::temporary
-      && (kind == local_entry_kind::store || kind == local_entry_kind::control || kind == local_entry_kind::descriptor || kind == local_entry_kind::data || kind == local_entry_kind::publication || kind == local_entry_kind::directory || kind == local_entry_kind::segment_directory))
+      kind != local_entry_kind::temporary && (kind == local_entry_kind::store || kind == local_entry_kind::control || kind == local_entry_kind::reserve || kind == local_entry_kind::descriptor || kind == local_entry_kind::data || kind == local_entry_kind::publication || kind == local_entry_kind::directory || kind == local_entry_kind::segment_directory))
         return {local_cleanup_class::structural, false};
     if (facts.persisted != local_reference_status::absent)
         return {local_cleanup_class::unresolved, true};

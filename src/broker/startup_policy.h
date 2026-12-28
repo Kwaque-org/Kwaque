@@ -41,6 +41,13 @@ void configure_allocation_failure_policy(
   seastar::app_template::seastar_options& options);
 void validate_broker_profile(const config::bootstrap_config& configuration);
 
+// Refuses a reactor backend that leaves its writes behind: a process that ends
+// waits for what it gave to linux-aio, and not for what it gave to an io_uring,
+// which its device may still end once the next process has written there. A
+// developer's broker is only told, by what this returns.
+[[nodiscard]] std::string
+validate_reactor_backend(std::string_view backend, bool developer_mode);
+
 // Whether the command line gave the option `name`; a switch, whether it is on.
 [[nodiscard]] bool given(
   const boost::program_options::variables_map& options, std::string_view name);

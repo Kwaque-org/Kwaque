@@ -6,6 +6,8 @@
 #include "src/broker/storage_plan.h"
 #include "src/bytes/allocation_profile.h"
 #include "src/config/bootstrap_config.h"
+#include "src/raft/journal.h"
+#include "src/raft/journal_charge.h"
 #include "src/resource/resource_config.h"
 #include "src/resource/resource_manager.h"
 #include "src/resource/resource_registry.h"
@@ -83,6 +85,9 @@ seastar::future<> with_cut(Body body, std::uint64_t memory = 16_GiB) {
 storage::local_engine_config defaults() {
     return broker::engine_configuration(config::bootstrap_config{}, 1).value();
 }
+raft::journal_config journal() {
+    return broker::journal_configuration(config::bootstrap_config{}, 1).value();
+}
 
 resource::resource_config classes_at(std::uint64_t memory) {
     auto classes = broker::shard_classes(byte_count{memory});
@@ -104,6 +109,7 @@ seastar::future<std::uint64_t> floor_of(
       = co_await broker::least_planned_memory<production_fitting>(
         cut,
         configured,
+        journal(),
         shard_descriptors,
         resource::resource_config::minimum_total_memory(),
         byte_count{through});
@@ -127,7 +133,7 @@ scanned scan(
     const auto began = std::chrono::steady_clock::now();
     for (auto memory = from; memory <= to; memory += 1_MiB) {
         const auto plan = broker::plan_shard<production_fitting>(
-          cut, classes_at(memory), configured, shard_descriptors);
+          cut, classes_at(memory), configured, journal(), shard_descriptors);
         if (plan) {
             if (!found.first) found.first = memory;
         } else {
@@ -239,6 +245,7 @@ void check_plan(
       &plan.limits.appends,
       &plan.limits.readers,
       &plan.limits.metadata,
+      &plan.limits.journal,
       &plan.limits.maintenance,
       &plan.limits.lease};
     std::uint64_t handles = 0;
@@ -290,9 +297,27 @@ void check_plan(
     BOOST_CHECK_GE(
       plan.configuration.cache.capacity.value(),
       plan.limits.readers.bytes.value() / 2);
+    // The metadata class is the engine's need of it, the journal's budget and
+    // what is kept for the metadata in memory, no less than the journal's
+    // histories have above their least.
     BOOST_CHECK_EQUAL(
-      plan.limits.metadata.bytes.value(),
+      plan.limits.metadata.bytes.value() + plan.limits.journal.bytes.value()
+        + plan.metadata_state.value(),
       classes.budget(workload_class::metadata).value());
+    const auto least = raft::journal::least_history(plan.journal);
+    BOOST_CHECK_GE(plan.journal.history_bytes.value(), least.value());
+    if (plan.journal.history_bytes > least)
+        BOOST_CHECK_GE(
+          plan.metadata_state.value(), plan.journal.history_bytes.value());
+    {
+        const auto budget = cut(workload_class::metadata, plan.limits.journal);
+        const auto held = raft::journal_charge(*budget, plan.journal);
+        BOOST_REQUIRE(held.has_value());
+        BOOST_CHECK_EQUAL(
+          held->bytes.value(), plan.limits.journal.bytes.value());
+        BOOST_CHECK_EQUAL(held->tasks, plan.limits.journal.tasks);
+        BOOST_CHECK_EQUAL(held->handles, plan.limits.journal.handles);
+    }
     BOOST_CHECK_EQUAL(
       plan.limits.maintenance.bytes.value(),
       classes.budget(workload_class::maintenance).value());
@@ -406,7 +431,7 @@ SEASTAR_TEST_CASE(storage_plan_at_the_scale_points) {
                                   : expected.memory;
             const auto classes = classes_at(memory);
             const auto plan = broker::plan_shard<production_fitting>(
-              cut, classes, configured, shard_descriptors);
+              cut, classes, configured, journal(), shard_descriptors);
             if (!plan) BOOST_FAIL(broker::describe_refusal(plan.error()));
             print_plan(memory, *plan);
             const auto found = point_of(memory, *plan);
@@ -434,7 +459,7 @@ SEASTAR_TEST_CASE(storage_plan_at_the_scale_points) {
         }
         // From 4 GiB the appends are what keeps the defaults, below half.
         const auto plan = broker::plan_shard<production_fitting>(
-          cut, classes_at(4_GiB), configured, shard_descriptors);
+          cut, classes_at(4_GiB), configured, journal(), shard_descriptors);
         BOOST_REQUIRE(plan.has_value());
         BOOST_CHECK(plan->appends_need.has_value());
         BOOST_CHECK_EQUAL(
@@ -499,7 +524,11 @@ SEASTAR_TEST_CASE(storage_plan_names_no_memory_below_a_refused_one) {
         auto asked = defaults();
         const auto holds = [&](std::uint64_t memory) {
             return broker::plan_shard<production_fitting>(
-                     cut, classes_at(memory), asked, shard_descriptors)
+                     cut,
+                     classes_at(memory),
+                     asked,
+                     journal(),
+                     shard_descriptors)
               .has_value();
         };
         // The least batch whose plan 512 MiB refuses.
@@ -543,7 +572,11 @@ SEASTAR_TEST_CASE(storage_plan_refusals_name_the_shortfall) {
         const auto derived = co_await floor_of(cut, configured);
         for (const auto memory : {std::uint64_t{132_MiB}, derived - 2_MiB}) {
             const auto plan = broker::plan_shard<production_fitting>(
-              cut, classes_at(memory), configured, shard_descriptors);
+              cut,
+              classes_at(memory),
+              configured,
+              journal(),
+              shard_descriptors);
             const auto& short_of = shortfall_of(plan);
             std::printf(
               "%" PRIu64 " MiB refused: %s\n",
@@ -567,13 +600,14 @@ SEASTAR_TEST_CASE(storage_plan_refusals_name_the_shortfall) {
           = co_await broker::least_planned_memory<production_fitting>(
             cut,
             configured,
+            journal(),
             shard_descriptors,
             byte_count{132_MiB + 1},
             byte_count{4_GiB});
         BOOST_REQUIRE(named.has_value() && named->has_value());
         BOOST_CHECK_EQUAL((*named)->value(), derived);
         const auto refused = broker::plan_shard<production_fitting>(
-          cut, small, configured, shard_descriptors);
+          cut, small, configured, journal(), shard_descriptors);
         BOOST_REQUIRE(!refused.has_value());
         const auto line = broker::describe_start_refusal(
           refused.error(),
@@ -608,7 +642,7 @@ SEASTAR_TEST_CASE(storage_plan_refusals_name_the_shortfall) {
         const auto classes = classes_at(1_GiB);
         const auto holds = [&](std::uint64_t descriptors) {
             return broker::plan_shard<production_fitting>(
-                     cut, classes, configured, descriptors)
+                     cut, classes, configured, journal(), descriptors)
               .has_value();
         };
         std::uint64_t low = 1, high = shard_descriptors;
@@ -621,7 +655,7 @@ SEASTAR_TEST_CASE(storage_plan_refusals_name_the_shortfall) {
                 low = middle + 1;
         }
         const auto plan = broker::plan_shard<production_fitting>(
-          cut, classes, configured, high - 1);
+          cut, classes, configured, journal(), high - 1);
         const auto& short_of = shortfall_of(plan);
         std::printf(
           "%" PRIu64 " descriptors hold a plan; %" PRIu64 " refused: %s\n",
@@ -633,7 +667,7 @@ SEASTAR_TEST_CASE(storage_plan_refusals_name_the_shortfall) {
         BOOST_CHECK(short_of.unit == storage::engine_unit::handles);
         BOOST_CHECK_EQUAL(short_of.held, high - 1);
         const auto fewest = broker::plan_shard<production_fitting>(
-          cut, classes, configured, high);
+          cut, classes, configured, journal(), high);
         BOOST_REQUIRE(fewest.has_value());
         BOOST_CHECK_EQUAL(fewest->configuration.table.maximum_writable, 1U);
         // The appends take every descriptor but the fewest the readers read
@@ -647,11 +681,12 @@ SEASTAR_TEST_CASE(storage_plan_refusals_name_the_shortfall) {
         BOOST_CHECK_LE(
           std::uint64_t{fewest->limits.appends.handles}
             + fewest->limits.readers.handles + fewest->limits.metadata.handles
+            + fewest->limits.journal.handles
             + fewest->limits.maintenance.handles + fewest->limits.lease.handles,
           high);
         const auto least
           = co_await broker::least_planned_descriptors<production_fitting>(
-            cut, classes, configured, high - 1, short_of);
+            cut, classes, configured, journal(), high - 1, short_of);
         BOOST_REQUIRE(least.has_value() && least->has_value());
         BOOST_CHECK_EQUAL(**least, high);
         constexpr unsigned shards = 64;
@@ -666,6 +701,7 @@ SEASTAR_TEST_CASE(storage_plan_refusals_name_the_shortfall) {
             cut,
             classes,
             configured,
+            journal(),
             broker::shard_descriptors(limit, reserved, shards))
             .has_value());
         const auto soft = broker::open_file_limit(high - 1, reserved, shards);
@@ -689,6 +725,110 @@ SEASTAR_TEST_CASE(storage_plan_refusals_name_the_shortfall) {
     });
 }
 
+// The metadata class holds the journal beside the engine to the byte: one more
+// is refused, names the journal and says what is short.
+SEASTAR_TEST_CASE(storage_plan_refuses_a_class_short_of_the_journal) {
+    co_await with_cut([](const budget_cut& cut) -> seastar::future<> {
+        const auto classes = classes_at(1_GiB);
+        const auto planned = [&](const raft::journal_config& asked) {
+            return broker::plan_shard<production_fitting>(
+              cut, classes, defaults(), asked, shard_descriptors);
+        };
+        auto asked = journal();
+        asked.pending_proposal_bytes = classes.budget(workload_class::metadata);
+        const auto too_large = planned(asked);
+        const auto& large = shortfall_of(too_large);
+        BOOST_CHECK(large.budget == storage::engine_budget::metadata);
+        BOOST_CHECK(large.need == storage::engine_need::journal);
+        BOOST_CHECK(large.unit == storage::engine_unit::bytes);
+        BOOST_CHECK_EQUAL(
+          large.held, classes.budget(workload_class::metadata).value());
+        // Its units are held as they are, so what is short of them is short.
+        asked.pending_proposal_bytes = byte_count{
+          asked.pending_proposal_bytes.value() - (large.needed - large.held)};
+        const auto whole = planned(asked);
+        if (!whole) BOOST_FAIL(broker::describe_refusal(whole.error()));
+        BOOST_CHECK_EQUAL(whole->metadata_state.value(), 0U);
+        BOOST_CHECK(
+          whole->journal.history_bytes
+          == raft::journal::least_history(whole->journal));
+        asked.pending_proposal_bytes = byte_count{
+          asked.pending_proposal_bytes.value() + 1};
+        const auto refused = planned(asked);
+        const auto& short_of = shortfall_of(refused);
+        BOOST_CHECK(short_of.need == storage::engine_need::journal);
+        BOOST_CHECK_EQUAL(short_of.needed, short_of.held + 1);
+        const auto text = broker::describe_refusal(refused.error());
+        std::printf("a journal one byte too large: %s\n", text.c_str());
+        BOOST_CHECK(text.find("the metadata journal") != std::string::npos);
+        BOOST_CHECK(text.find("class metadata") != std::string::npos);
+        co_return;
+    });
+}
+
+// The journal's configuration takes its keys at their defaults and bounds, and
+// each shard an even share of the ring beside its own catalog.
+SEASTAR_TEST_CASE(journal_configuration_maps_its_keys) {
+    const auto mapped = journal();
+    const raft::journal_config standard{.alignment = mapped.alignment};
+    BOOST_CHECK_EQUAL(mapped.alignment.bytes().value(), 4096U);
+    BOOST_CHECK_EQUAL(mapped.ring_size, standard.ring_size);
+    BOOST_CHECK_EQUAL(mapped.files, standard.files);
+    BOOST_CHECK(mapped.file_bytes == standard.file_bytes);
+    BOOST_CHECK(mapped.cohort_bytes == standard.cohort_bytes);
+    BOOST_CHECK_EQUAL(mapped.pending_proposals, standard.pending_proposals);
+    BOOST_CHECK(
+      mapped.pending_proposal_bytes == standard.pending_proposal_bytes);
+    BOOST_CHECK_EQUAL(mapped.groups, 257U);
+    config::bootstrap_config loaded;
+    loaded.storage.metadata_alignment_bytes = 65536;
+    loaded.metadata.ring_size = 4096;
+    loaded.metadata.journal_file_bytes = 95_MiB;
+    loaded.metadata.journal_retained_files = 64;
+    loaded.metadata.cohort_bytes = 256_KiB;
+    loaded.metadata.pending_proposals = 65'536;
+    loaded.metadata.pending_proposal_bytes = 64_MiB;
+    const auto other = broker::journal_configuration(loaded, 3).value();
+    BOOST_CHECK_EQUAL(other.alignment.bytes().value(), 65536U);
+    BOOST_CHECK_EQUAL(other.ring_size, 4096U);
+    BOOST_CHECK_EQUAL(other.files, 64U);
+    BOOST_CHECK_EQUAL(other.file_bytes.value(), 95_MiB);
+    BOOST_CHECK_EQUAL(other.cohort_bytes.value(), 256_KiB);
+    BOOST_CHECK_EQUAL(other.pending_proposals, 65'536U);
+    BOOST_CHECK_EQUAL(other.pending_proposal_bytes.value(), 64_MiB);
+    BOOST_CHECK_EQUAL(other.groups, 1366U + 1U);
+    BOOST_CHECK(!broker::journal_file_refusal(mapped));
+    BOOST_CHECK(!broker::journal_file_refusal(other));
+    // Smaller files are refused with the key and the value that would do.
+    auto small = other;
+    small.file_bytes = byte_count{94_MiB};
+    const auto refusal = broker::journal_file_refusal(small);
+    BOOST_REQUIRE(refusal.has_value());
+    BOOST_CHECK(refusal->starts_with(
+      "metadata.journal_file_bytes is 98566144 and has to be at least "
+      "99614720: "));
+    // No size of file does for as many groups in blocks as large.
+    auto crowded = other;
+    crowded.groups = 4097;
+    const auto never = broker::journal_file_refusal(crowded);
+    BOOST_REQUIRE(never.has_value());
+    BOOST_CHECK(never->find("has to be at least") == std::string::npos);
+    BOOST_CHECK(
+      never->find("storage.metadata_alignment_bytes 65536")
+      != std::string::npos);
+    // Every bound of the keys makes a journal, once the plan sized its
+    // histories.
+    co_await with_cut([&](const budget_cut& cut) -> seastar::future<> {
+        const auto budget = cut(
+          workload_class::metadata, {64, byte_count{256_MiB}, 256});
+        for (auto bound : {mapped, other}) {
+            bound.history_bytes = raft::journal::least_history(bound);
+            BOOST_CHECK(raft::journal_charge(*budget, bound).has_value());
+        }
+        co_return;
+    });
+}
+
 // Where the host's physical memory is not observed, a refused start searches
 // up to the most memory a shard can hold, and finds the same floor.
 SEASTAR_TEST_CASE(storage_plan_floor_searched_to_the_most_shard_memory) {
@@ -701,6 +841,7 @@ SEASTAR_TEST_CASE(storage_plan_floor_searched_to_the_most_shard_memory) {
             = co_await broker::least_planned_memory<production_fitting>(
               cut,
               configured,
+              journal(),
               shard_descriptors,
               byte_count{132_MiB + 1},
               byte_count{broker::most_shard_memory});
@@ -753,7 +894,7 @@ SEASTAR_TEST_CASE(engine_configuration_maps_every_key) {
     for (const auto& [key, low, standard_value, high] : std::array{
            row{"storage.wal_file_bytes", 16_MiB, 128_MiB, 1_GiB},
            row{"storage.wal_retained_files", 2, 8, 64},
-           row{"storage.metadata_alignment_bytes", 512, 4096, 65536},
+           row{"storage.metadata_alignment_bytes", 4096, 4096, 65536},
            row{"range.unsealed_bytes", 128_MiB, 10_GiB, 1024_GiB},
            row{"range.maximum_consume_streams", 1, 0, 1'000'000},
            row{"topic_defaults.maximum_batch_bytes", 1, 1'052'672, 16_MiB + 32},
@@ -828,7 +969,7 @@ SEASTAR_TEST_CASE(engine_configuration_maps_every_key) {
     co_await with_cut([small](const budget_cut& cut) -> seastar::future<> {
         auto configured = broker::engine_configuration(small, 64).value();
         const auto plan = broker::plan_shard<production_fitting>(
-          cut, classes_at(1_GiB), configured, shard_descriptors);
+          cut, classes_at(1_GiB), configured, journal(), shard_descriptors);
         BOOST_CHECK(plan.has_value());
         co_return;
     });
@@ -905,7 +1046,13 @@ SEASTAR_TEST_CASE(storage_plan_first_start_ceiling) {
     const auto each = 8 * 128_MiB + reserve.value();
     // 1 % of 64 GiB is below the 1 GiB the floor keeps at least.
     const auto at = broker::first_start_ceiling(
-      4, wal, reserve, byte_count{64_GiB}, byte_count{10_GiB}, byte_count{});
+      4,
+      wal,
+      reserve,
+      byte_count{64_GiB},
+      byte_count{10_GiB},
+      byte_count{},
+      {});
     BOOST_CHECK_EQUAL(at.needed.value(), 4 * each + 1_GiB);
     BOOST_CHECK(at.fits);
     const auto tight = broker::first_start_ceiling(
@@ -914,7 +1061,8 @@ SEASTAR_TEST_CASE(storage_plan_first_start_ceiling) {
       reserve,
       byte_count{64_GiB},
       byte_count{4 * each + 1_GiB - 1},
-      byte_count{});
+      byte_count{},
+      {});
     BOOST_CHECK(!tight.fits);
     // What an interrupted first start already made counts toward it.
     const auto resumed = broker::first_start_ceiling(
@@ -923,24 +1071,51 @@ SEASTAR_TEST_CASE(storage_plan_first_start_ceiling) {
       reserve,
       byte_count{64_GiB},
       byte_count{4 * each + 1_GiB - 128_MiB},
-      byte_count{128_MiB});
+      byte_count{128_MiB},
+      {});
     BOOST_CHECK(resumed.fits);
     // 1 % of a 1 TiB filesystem is the floor there.
     const auto wide = broker::first_start_ceiling(
-      1, wal, reserve, byte_count{1024_GiB}, byte_count{20_GiB}, byte_count{});
+      1,
+      wal,
+      reserve,
+      byte_count{1024_GiB},
+      byte_count{20_GiB},
+      byte_count{},
+      {});
     BOOST_CHECK_EQUAL(wide.needed.value(), each + 1024_GiB / 100);
     // Every shard past its first start: nothing needed.
     BOOST_CHECK(
       broker::first_start_ceiling(
-        0, wal, reserve, byte_count{1_GiB}, byte_count{}, {})
+        0, wal, reserve, byte_count{1_GiB}, byte_count{}, {}, {})
         .fits);
     // A WAL that does not hold its files fills none.
     auto growing = wal;
     growing.preallocation_bytes = byte_count{8_MiB};
     BOOST_CHECK(
       broker::first_start_ceiling(
-        4, growing, reserve, byte_count{1_GiB}, byte_count{}, {})
+        4, growing, reserve, byte_count{1_GiB}, byte_count{}, {}, {})
         .fits);
+    // The journals an initialization has yet to make are filled whatever the
+    // WAL does, and beside it.
+    const byte_count journals{4 * 128_MiB};
+    for (const auto& [shards, with, needs] :
+         {std::tuple{4U, wal, 4 * each + journals.value()},
+          std::tuple{0U, wal, journals.value()},
+          std::tuple{4U, growing, journals.value()}})
+        for (const std::uint64_t less : {0U, 1U}) {
+            const auto found = broker::first_start_ceiling(
+              shards,
+              with,
+              reserve,
+              byte_count{64_GiB},
+              byte_count{needs + 1_GiB - 1_MiB - less},
+              byte_count{1_MiB},
+              journals);
+            BOOST_CHECK_EQUAL(found.fits, less == 0);
+            BOOST_CHECK_EQUAL(
+              found.needed.value(), shards * each + journals.value() + 1_GiB);
+        }
     co_return;
 }
 

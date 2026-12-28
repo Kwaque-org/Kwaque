@@ -1,4 +1,8 @@
-"""Skip native CI only when a complete Git diff proves documentation-only changes."""
+"""Select CI jobs from a complete Git diff.
+
+Native CI is skipped only for changes proven to be documentation, and the protocol
+models are checked unless a change is proven to leave them alone.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +12,10 @@ import re
 import subprocess
 from pathlib import Path, PurePosixPath
 
+# What decides a model's answer: the models, their driver and the job that runs it.
+MODEL_DRIVERS = frozenset(
+    {"tools/run_tlc.py", "tools/run_tlc_test.py", ".github/workflows/ci.yml"}
+)
 ROOT_DOCUMENTS = frozenset({"CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "SECURITY.md"})
 
 
@@ -20,13 +28,25 @@ def documentation_path(path: str) -> bool:
     )
 
 
-def documentation_only(diff: bytes) -> bool:
+def changes(diff: bytes) -> list[tuple[bytes, str]]:
     fields = diff.split(b"\0")
     if fields.pop() != b"" or len(fields) % 2 or any(not path for path in fields[1::2]):
         raise ValueError("incomplete Git name-status output")
+    return [
+        (status, os.fsdecode(path)) for status, path in zip(fields[::2], fields[1::2])
+    ]
+
+
+def documentation_only(diff: bytes) -> bool:
     return all(
-        status in {b"A", b"M"} and documentation_path(os.fsdecode(path))
-        for status, path in zip(fields[::2], fields[1::2])
+        status in {b"A", b"M"} and documentation_path(path)
+        for status, path in changes(diff)
+    )
+
+
+def touches_models(diff: bytes) -> bool:
+    return any(
+        path.startswith("specs/") or path in MODEL_DRIVERS for _, path in changes(diff)
     )
 
 
@@ -41,11 +61,12 @@ def comparison_base(event_name: str, event: dict) -> str | None:
     return None
 
 
-def requires_checks(event_name: str, event: dict, head: str, root: Path) -> bool:
+def complete_diff(event_name: str, event: dict, head: str, root: Path) -> bytes | None:
+    """The change's name-status output, or None when it cannot be known."""
     try:
         base = comparison_base(event_name, event)
         if base is None:
-            return True
+            return None
         for revision in (base, head):
             if not re.fullmatch(
                 r"[0-9a-f]{40}|[0-9a-f]{64}", revision
@@ -82,7 +103,8 @@ def requires_checks(event_name: str, event: dict, head: str, root: Path) -> bool
             capture_output=True,
             timeout=30,
         ).stdout
-        return not documentation_only(diff)
+        changes(diff)
+        return diff
     except (
         KeyError,
         TypeError,
@@ -90,8 +112,16 @@ def requires_checks(event_name: str, event: dict, head: str, root: Path) -> bool
         OSError,
         subprocess.SubprocessError,
     ) as error:
-        print(f"Cannot prove documentation-only changes; running all checks: {error}")
-        return True
+        print(f"Cannot read the complete change; running all checks: {error}")
+        return None
+
+
+def requires_checks(diff: bytes | None) -> bool:
+    return diff is None or not documentation_only(diff)
+
+
+def requires_models(diff: bytes | None) -> bool:
+    return diff is None or touches_models(diff)
 
 
 def main() -> None:
@@ -99,7 +129,7 @@ def main() -> None:
         event = json.loads(
             Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8")
         )
-        run_checks = requires_checks(
+        diff = complete_diff(
             os.environ["GITHUB_EVENT_NAME"],
             event,
             os.environ["GITHUB_SHA"],
@@ -107,15 +137,18 @@ def main() -> None:
         )
     except (KeyError, ValueError, OSError) as error:
         print(f"Cannot read workflow event; running all checks: {error}")
-        run_checks = True
-    value = str(run_checks).lower()
+        diff = None
+    run_checks = requires_checks(diff)
+    run_models = requires_models(diff)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-        output.write(f"run_checks={value}\n")
+        output.write(f"run_checks={str(run_checks).lower()}\n")
+        output.write(f"run_models={str(run_models).lower()}\n")
     print(
         "Full CI checks selected"
         if run_checks
         else "Documentation-only changes; native CI skipped"
     )
+    print("Protocol models selected" if run_models else "Protocol models unchanged")
 
 
 if __name__ == "__main__":

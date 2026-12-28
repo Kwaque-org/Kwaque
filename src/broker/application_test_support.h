@@ -46,9 +46,12 @@ class application_test_access final {
 public:
     static constexpr std::size_t start_boundary_count{
       application_state::start_checkpoints};
-    // The checkpoints before the store's step and the engines'.
+    // The checkpoints before the store's step, the journals', which makes the
+    // storage owners, and the engines'.
     static constexpr std::size_t store_boundary{
       application_state::store_checkpoint};
+    static constexpr std::size_t journal_boundary{
+      application_state::journal_checkpoint};
     static constexpr std::size_t storage_boundary{
       application_state::storage_checkpoint};
     // The checkpoint a refused plan's search passes once its manager runs.

@@ -385,6 +385,8 @@ SEASTAR_TEST_CASE(start_plans_storage_for_its_devices) {
       {.path = data_directory, .role = device_role::all}};
     // The first start fills the WAL: no more than it must.
     configuration.storage.wal_file_bytes = 16_MiB;
+    configuration.metadata.journal_file_bytes = 5_MiB;
+    configuration.metadata.journal_retained_files = 4;
     // A start opens only a store an initialization made.
     {
         kwaque::broker::detail::application_state initialize;
@@ -514,6 +516,9 @@ SEASTAR_TEST_CASE(start_refuses_a_storage_plan_that_cannot_hold) {
         const auto configured = kwaque::broker::engine_configuration(
           configuration, 1);
         BOOST_REQUIRE(configured.has_value());
+        const auto journal = kwaque::broker::journal_configuration(
+          configuration, 1);
+        BOOST_REQUIRE(journal.has_value());
         const auto descriptors = start_descriptors();
         co_await with_pricing(
           named->required,
@@ -525,7 +530,7 @@ SEASTAR_TEST_CASE(start_refuses_a_storage_plan_that_cannot_hold) {
                   BOOST_REQUIRE(classes.has_value());
                   const auto plan
                     = kwaque::broker::plan_shard<production_fitting>(
-                      cut, *classes, *configured, descriptors);
+                      cut, *classes, *configured, *journal, descriptors);
                   BOOST_CHECK_MESSAGE(
                     plan.has_value() == (memory == named->required),
                     memory << " bytes: "

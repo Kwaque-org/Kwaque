@@ -6,6 +6,8 @@ struct spelling final {
     local_entry_kind kind{local_entry_kind::unknown};
     local_walk_position child;
     bool directory{false};
+    // A directory known by its name alone: what it holds is its owner's.
+    bool closed{false};
     // Admitted whatever it is (local_root_entry::broker_entry).
     bool any_kind{false};
     std::optional<model::wal_incarnation_id> wal;
@@ -23,6 +25,11 @@ spelling classify_spelling(
         result.kind = kind;
         result.directory = true;
         result.child.node = node;
+    };
+    const auto closed = [&] {
+        result.kind = local_entry_kind::directory;
+        result.directory = true;
+        result.closed = true;
     };
     switch (parent.node) {
     case local_namespace_node::root:
@@ -65,9 +72,15 @@ spelling classify_spelling(
                 directory(local_namespace_node::decisions);
             else if (name == "deletions")
                 directory(local_namespace_node::deletions);
+            else if (name == "reserve")
+                result.kind = local_entry_kind::reserve;
+            else if (name == "wal-spares" || name == local_journal_directory)
+                closed();
         }
         if (spec.stores_data() && name == "segments")
             directory(local_namespace_node::segments);
+        else if (spec.stores_data() && name == "segment-spares")
+            closed();
         break;
     case local_namespace_node::wal:
     case local_namespace_node::segments:
@@ -168,6 +181,7 @@ runtime::result<local_classified_entry> classify_local_entry(
             if (
               parsed && !candidate.directory
               && candidate.kind != local_entry_kind::unknown
+              && candidate.kind != local_entry_kind::reserve
               && candidate.kind != local_entry_kind::broker_file) {
                 temporary = *parsed;
                 spelling = candidate;
@@ -196,7 +210,7 @@ runtime::result<local_classified_entry> classify_local_entry(
         result.unexpected_kind
           = entry.kind
             != (spelling.directory ? runtime::file_kind::directory : runtime::file_kind::regular);
-        if (spelling.directory && !result.unexpected_kind)
+        if (spelling.directory && !spelling.closed && !result.unexpected_kind)
             descend = spelling.child;
     }
     return local_classified_entry{std::move(result), descend};

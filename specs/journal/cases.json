@@ -1,0 +1,1423 @@
+{
+  "module": "MCMetadataJournal",
+  "rules_in": "MetadataJournal",
+  "safety": "Spec",
+  "liveness": "FairSpec",
+  "walk": "WalkSpec",
+  "invariants": [
+    "AnsweredSurvives",
+    "CertifiedDamageRefused",
+    "NoneInvented",
+    "BatchWhole",
+    "HealthyStarts",
+    "HealthyTail",
+    "IndexTermUnique",
+    "NumberKept",
+    "RoomHeld",
+    "LastFileKept",
+    "CutMeetsZeros",
+    "SealNamesHead"
+  ],
+  "properties": [
+    "BoundMoves",
+    "StartsEnd"
+  ],
+  "constants": {
+    "FileCount": 4,
+    "Blocks": 7,
+    "FirstBlocks": 1,
+    "CohortBlocks": 1,
+    "GroupCount": 1,
+    "Heavy": [],
+    "Filled": 0,
+    "Kinds": [
+      "single"
+    ],
+    "MaxProposals": 0,
+    "MaxCrashes": 0,
+    "MaxDamage": 0,
+    "DeviceFills": 0,
+    "Garbles": false,
+    "ForMemory": false,
+    "CrashKeeps": false,
+    "Omitted": []
+  },
+  "cases": [
+    {
+      "name": "light",
+      "why": "A carried group through two crashes.",
+      "constants": {
+        "MaxProposals": 3,
+        "MaxCrashes": 2
+      }
+    },
+    {
+      "name": "light-damaged",
+      "why": "A carried group, a crash and a damaged block.",
+      "constants": {
+        "MaxProposals": 3,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      }
+    },
+    {
+      "name": "light-damaged-again",
+      "why": "A carried group, two crashes and a damaged block after each.",
+      "constants": {
+        "MaxProposals": 2,
+        "MaxCrashes": 2,
+        "MaxDamage": 1
+      }
+    },
+    {
+      "name": "garbled",
+      "why": "A power loss leaves garbage in what was being written.",
+      "constants": {
+        "Garbles": true,
+        "MaxProposals": 3,
+        "MaxCrashes": 1
+      }
+    },
+    {
+      "name": "wide-first-write",
+      "why": "Files whose first write a crash can tear.",
+      "constants": {
+        "FirstBlocks": 2,
+        "Blocks": 8,
+        "MaxProposals": 3,
+        "MaxCrashes": 1
+      }
+    },
+    {
+      "name": "wide-first-write-damaged",
+      "why": "The same, with a block of what a file was begun with damaged after the crash.",
+      "constants": {
+        "FirstBlocks": 2,
+        "Blocks": 8,
+        "MaxProposals": 1,
+        "MaxCrashes": 1,
+        "MaxDamage": 1,
+        "Filled": 1
+      }
+    },
+    {
+      "name": "pairs",
+      "why": "Batches of two groups, one carried and one snapshotted, torn by a crash.",
+      "constants": {
+        "Kinds": [
+          "pair"
+        ],
+        "CohortBlocks": 2,
+        "GroupCount": 2,
+        "Heavy": [
+          2
+        ],
+        "Blocks": 7,
+        "MaxProposals": 2,
+        "MaxCrashes": 1
+      }
+    },
+    {
+      "name": "pairs-full-damaged",
+      "why": "Two groups in a journal nearly full, a crash and a damaged block.",
+      "constants": {
+        "Blocks": 7,
+        "CohortBlocks": 2,
+        "GroupCount": 2,
+        "Heavy": [
+          2
+        ],
+        "Filled": 2,
+        "MaxProposals": 0,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      }
+    },
+    {
+      "name": "for-memory",
+      "why": "Groups that give up their entries for memory, one of them carried and snapshotted.",
+      "tier": "nightly",
+      "constants": {
+        "ForMemory": true,
+        "Blocks": 7,
+        "CohortBlocks": 2,
+        "GroupCount": 2,
+        "Heavy": [
+          2
+        ],
+        "Filled": 2,
+        "MaxProposals": 0,
+        "MaxCrashes": 1
+      }
+    },
+    {
+      "name": "full",
+      "why": "A journal with its last free file left, through two crashes.",
+      "constants": {
+        "Filled": 3,
+        "MaxProposals": 1,
+        "MaxCrashes": 2
+      }
+    },
+    {
+      "name": "full-damaged",
+      "why": "A journal nearly full, a crash and a damaged block.",
+      "constants": {
+        "Filled": 2,
+        "MaxProposals": 1,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      }
+    },
+    {
+      "name": "overwrites",
+      "why": "Entries replaced by another leader's.",
+      "constants": {
+        "Kinds": [
+          "single",
+          "overwrite"
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 1
+      }
+    },
+    {
+      "name": "overwrites-snapshotted",
+      "why": "Entries replaced by another leader's beside a snapshot of those before them.",
+      "constants": {
+        "Heavy": [
+          1
+        ],
+        "Kinds": [
+          "single",
+          "overwrite"
+        ],
+        "Filled": 2,
+        "MaxProposals": 2,
+        "MaxCrashes": 1
+      }
+    },
+    {
+      "name": "full-device",
+      "why": "A snapshotted group on a device that is full until a command frees some.",
+      "constants": {
+        "Heavy": [
+          1
+        ],
+        "Kinds": [
+          "single",
+          "freeing"
+        ],
+        "DeviceFills": 1,
+        "Filled": 2,
+        "MaxProposals": 2,
+        "MaxCrashes": 1
+      }
+    },
+    {
+      "name": "bound-moves",
+      "why": "A full journal on a full device lets proposals in again, after a crash.",
+      "constants": {
+        "Heavy": [
+          1
+        ],
+        "Kinds": [
+          "single",
+          "freeing"
+        ],
+        "DeviceFills": 1,
+        "Filled": 2,
+        "MaxProposals": 0,
+        "MaxCrashes": 1
+      },
+      "temporal": true
+    },
+    {
+      "name": "starts-end",
+      "why": "Every start of a journal nearly full ends.",
+      "constants": {
+        "Filled": 3,
+        "MaxProposals": 0,
+        "MaxCrashes": 1
+      },
+      "temporal": true
+    },
+    {
+      "name": "heavy",
+      "why": "A snapshotted group through two crashes.",
+      "tier": "nightly",
+      "constants": {
+        "Heavy": [
+          1
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 2
+      }
+    },
+    {
+      "name": "heavy-damaged",
+      "why": "A snapshotted group, a crash and a damaged block.",
+      "tier": "nightly",
+      "constants": {
+        "Heavy": [
+          1
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      }
+    },
+    {
+      "name": "damaged-three-times",
+      "why": "The number of a start through three crashes and a damaged block after each.",
+      "tier": "nightly",
+      "constants": {
+        "MaxProposals": 1,
+        "MaxCrashes": 3,
+        "MaxDamage": 1
+      }
+    },
+    {
+      "name": "overwrites-damaged",
+      "why": "Entries replaced by another leader's, a crash and a damaged block.",
+      "tier": "nightly",
+      "constants": {
+        "Kinds": [
+          "single",
+          "overwrite"
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      }
+    },
+    {
+      "name": "pairs-more",
+      "why": "Batches of one and of two groups, torn by a crash.",
+      "tier": "nightly",
+      "constants": {
+        "Kinds": [
+          "single",
+          "pair"
+        ],
+        "CohortBlocks": 2,
+        "GroupCount": 2,
+        "Heavy": [
+          2
+        ],
+        "Blocks": 7,
+        "MaxProposals": 2,
+        "MaxCrashes": 1
+      }
+    },
+    {
+      "name": "pairs-damaged",
+      "why": "Batches of two groups, a crash and a damaged block.",
+      "tier": "nightly",
+      "constants": {
+        "Kinds": [
+          "pair"
+        ],
+        "CohortBlocks": 2,
+        "GroupCount": 2,
+        "Heavy": [
+          2
+        ],
+        "Blocks": 7,
+        "MaxProposals": 2,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      }
+    },
+    {
+      "name": "full-device-more",
+      "why": "A snapshotted group and a device that fills again, from an empty journal.",
+      "tier": "nightly",
+      "constants": {
+        "Heavy": [
+          1
+        ],
+        "Kinds": [
+          "single",
+          "freeing"
+        ],
+        "DeviceFills": 2,
+        "MaxProposals": 2,
+        "MaxCrashes": 1
+      }
+    },
+    {
+      "name": "bound-moves-again",
+      "why": "A full journal on a full device lets proposals in, however often it crashes.",
+      "tier": "nightly",
+      "temporal": true,
+      "constants": {
+        "Heavy": [
+          1
+        ],
+        "Kinds": [
+          "single",
+          "freeing"
+        ],
+        "DeviceFills": 1,
+        "Filled": 2,
+        "MaxCrashes": 3
+      }
+    },
+    {
+      "name": "bound-moves-refilled",
+      "why": "A full journal on a device that fills again lets proposals in, after a crash.",
+      "tier": "nightly",
+      "temporal": true,
+      "constants": {
+        "Heavy": [
+          1
+        ],
+        "Kinds": [
+          "single",
+          "freeing"
+        ],
+        "DeviceFills": 2,
+        "Filled": 2,
+        "MaxCrashes": 1
+      }
+    },
+    {
+      "name": "starts-end-again",
+      "why": "Every start of a full journal ends, after a proposal and two crashes.",
+      "tier": "nightly",
+      "temporal": true,
+      "constants": {
+        "Filled": 3,
+        "MaxProposals": 1,
+        "MaxCrashes": 2
+      }
+    },
+    {
+      "name": "wide-first-write-more",
+      "why": "Files whose first write a crash can tear, twice.",
+      "tier": "nightly",
+      "constants": {
+        "FirstBlocks": 2,
+        "Blocks": 8,
+        "MaxProposals": 3,
+        "MaxCrashes": 2
+      }
+    },
+    {
+      "name": "garbled-more",
+      "why": "Two power losses leave garbage in what was being written.",
+      "tier": "nightly",
+      "constants": {
+        "Garbles": true,
+        "MaxProposals": 3,
+        "MaxCrashes": 2
+      }
+    },
+    {
+      "name": "bound-moves-pairs",
+      "why": "Two groups on a full device, one carried and one snapshotted.",
+      "tier": "nightly",
+      "constants": {
+        "Kinds": [
+          "pair",
+          "freeing"
+        ],
+        "DeviceFills": 1,
+        "Filled": 2,
+        "CohortBlocks": 2,
+        "GroupCount": 2,
+        "Heavy": [
+          2
+        ],
+        "Blocks": 7,
+        "MaxProposals": 0,
+        "MaxCrashes": 1
+      },
+      "temporal": true
+    },
+    {
+      "name": "walk",
+      "why": "Long histories that go round the files, through four crashes.",
+      "tier": "nightly",
+      "constants": {
+        "MaxCrashes": 4,
+        "CohortBlocks": 2,
+        "GroupCount": 2,
+        "Heavy": [
+          2
+        ],
+        "Blocks": 8,
+        "Kinds": [
+          "single",
+          "pair",
+          "overwrite",
+          "freeing"
+        ],
+        "DeviceFills": 3,
+        "MaxProposals": 40
+      },
+      "simulate": {
+        "traces": 1500,
+        "depth": 400
+      }
+    },
+    {
+      "name": "walk-damaged",
+      "why": "Long histories that go round the files, through crashes and damaged blocks.",
+      "tier": "nightly",
+      "constants": {
+        "MaxCrashes": 3,
+        "MaxDamage": 1,
+        "CohortBlocks": 2,
+        "GroupCount": 2,
+        "Heavy": [
+          2
+        ],
+        "Blocks": 8,
+        "Kinds": [
+          "single",
+          "pair",
+          "overwrite",
+          "freeing"
+        ],
+        "DeviceFills": 3,
+        "MaxProposals": 40
+      },
+      "simulate": {
+        "traces": 1500,
+        "depth": 400
+      }
+    },
+    {
+      "name": "walk-often-crashed",
+      "why": "Files of one record through many crashes, a block damaged after each.",
+      "tier": "nightly",
+      "specification": "StruckSpec",
+      "constants": {
+        "Blocks": 6,
+        "MaxProposals": 12,
+        "MaxCrashes": 12,
+        "MaxDamage": 1
+      },
+      "simulate": {
+        "traces": 700,
+        "depth": 400
+      }
+    },
+    {
+      "name": "walk-often-crashed-snapshotted",
+      "why": "The same with a group that is snapshotted.",
+      "tier": "nightly",
+      "specification": "StruckSpec",
+      "constants": {
+        "Blocks": 6,
+        "MaxProposals": 12,
+        "MaxCrashes": 12,
+        "MaxDamage": 1,
+        "Heavy": [
+          1
+        ]
+      },
+      "simulate": {
+        "traces": 700,
+        "depth": 400
+      }
+    },
+    {
+      "name": "walk-often-without-third-footer",
+      "why": "Such a walk finds a start's number given out twice.",
+      "tier": "nightly",
+      "specification": "StruckSpec",
+      "violates": "NumberKept",
+      "constants": {
+        "Blocks": 6,
+        "MaxProposals": 12,
+        "MaxCrashes": 12,
+        "MaxDamage": 1,
+        "Omitted": [
+          "third_footer"
+        ]
+      },
+      "simulate": {
+        "traces": 700,
+        "depth": 400
+      }
+    },
+    {
+      "name": "crash-keeps-all",
+      "why": "What the rules about crashes prevent is loss: a crash that loses nothing breaks none.",
+      "constants": {
+        "CrashKeeps": true,
+        "CohortBlocks": 2,
+        "Omitted": [
+          "zeros_flushed",
+          "last_write_flushed",
+          "whole_writes",
+          "head_flushed_before_seal",
+          "previous_flushed"
+        ],
+        "MaxProposals": 2,
+        "MaxCrashes": 2
+      }
+    },
+    {
+      "name": "without-answer-after-seal",
+      "why": "A file's first write is answered before the old file names it.",
+      "constants": {
+        "Omitted": [
+          "answer_after_seal"
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 0
+      },
+      "violates": "SealNamesHead"
+    },
+    {
+      "name": "without-seal-after-first",
+      "why": "A seal names a file whose first write a crash took.",
+      "constants": {
+        "Omitted": [
+          "seal_after_first"
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 1
+      },
+      "violates": "HealthyStarts"
+    },
+    {
+      "name": "without-cohort-trimmed",
+      "why": "A head is left for a whole cohort, and the room its first batches had is lost.",
+      "constants": {
+        "Omitted": [
+          "cohort_trimmed"
+        ],
+        "CohortBlocks": 2,
+        "MaxProposals": 7,
+        "MaxCrashes": 0
+      },
+      "violates": "LastFileKept"
+    },
+    {
+      "name": "without-certification",
+      "why": "A quiet journal does not know its last write was durable.",
+      "constants": {
+        "Omitted": [
+          "certification"
+        ],
+        "MaxProposals": 2,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      },
+      "violates": "CertifiedDamageRefused"
+    },
+    {
+      "name": "without-new-term",
+      "why": "A start goes on under the number it found.",
+      "constants": {
+        "Omitted": [
+          "new_term"
+        ],
+        "MaxProposals": 2,
+        "MaxCrashes": 1
+      },
+      "violates": "IndexTermUnique"
+    },
+    {
+      "name": "without-number-durable-first",
+      "why": "A start serves under a number that the next one does not know of.",
+      "constants": {
+        "Omitted": [
+          "number_durable_first"
+        ],
+        "MaxProposals": 2,
+        "MaxCrashes": 2
+      },
+      "violates": "IndexTermUnique"
+    },
+    {
+      "name": "without-number-in-every-footer",
+      "why": "A start's number is in one footer, which is damaged, and the number is taken again.",
+      "constants": {
+        "Omitted": [
+          "number_in_every_footer"
+        ],
+        "MaxProposals": 2,
+        "MaxCrashes": 2,
+        "MaxDamage": 1
+      },
+      "violates": "IndexTermUnique"
+    },
+    {
+      "name": "without-third-footer",
+      "why": "A crash destroys the footer being written and the other one is damaged.",
+      "violates": "NumberKept",
+      "constants": {
+        "MaxProposals": 1,
+        "MaxCrashes": 2,
+        "MaxDamage": 1,
+        "Omitted": [
+          "third_footer"
+        ]
+      }
+    },
+    {
+      "name": "without-oldest-footer-first",
+      "why": "A crash destroys the footer that said the most.",
+      "constants": {
+        "Omitted": [
+          "oldest_footer_first"
+        ],
+        "MaxProposals": 2,
+        "MaxCrashes": 2,
+        "MaxDamage": 1
+      },
+      "violates": "CertifiedDamageRefused"
+    },
+    {
+      "name": "without-room-counted",
+      "why": "Proposals are let in by the files free when they come.",
+      "constants": {
+        "Omitted": [
+          "room_counted"
+        ],
+        "Filled": 1,
+        "MaxProposals": 7,
+        "MaxCrashes": 0
+      },
+      "violates": "RoomHeld"
+    },
+    {
+      "name": "without-last-file-kept",
+      "why": "An ordinary proposal takes the file kept for what frees the journal.",
+      "constants": {
+        "Omitted": [
+          "last_file_kept"
+        ],
+        "Filled": 1,
+        "MaxProposals": 5,
+        "MaxCrashes": 0
+      },
+      "violates": "LastFileKept"
+    },
+    {
+      "name": "without-freeing-file-kept",
+      "why": "Ordinary proposals leave no file for the command that frees the device.",
+      "constants": {
+        "Omitted": [
+          "freeing_file_kept"
+        ],
+        "Heavy": [
+          1
+        ],
+        "Kinds": [
+          "single",
+          "freeing"
+        ],
+        "DeviceFills": 1,
+        "Filled": 2,
+        "MaxProposals": 2,
+        "MaxCrashes": 0
+      },
+      "violates": "BoundMoves"
+    },
+    {
+      "name": "without-free-when-durable",
+      "why": "A file is freed for a snapshot that a crash makes the journal forget.",
+      "constants": {
+        "Omitted": [
+          "free_when_durable"
+        ],
+        "Heavy": [
+          1
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 1
+      },
+      "violates": "HealthyStarts"
+    },
+    {
+      "name": "without-not-during-a-cut",
+      "why": "The file a cut is leaving is freed while its seal is on its way, which then lands in a file of zeros.",
+      "constants": {
+        "Heavy": [
+          1
+        ],
+        "Filled": 2,
+        "MaxProposals": 0,
+        "MaxCrashes": 1,
+        "Omitted": [
+          "not_during_a_cut"
+        ]
+      },
+      "violates": "CutMeetsZeros"
+    },
+    {
+      "name": "without-carry-checked",
+      "why": "A carry read before its group appended replaces what was appended.",
+      "constants": {
+        "Omitted": [
+          "carry_checked"
+        ],
+        "MaxProposals": 4,
+        "MaxCrashes": 1
+      },
+      "violates": "AnsweredSurvives"
+    },
+    {
+      "name": "without-one-at-a-time",
+      "why": "The next file's records take the room a group needs when a freed file comes back.",
+      "specification": "PlottedSpec",
+      "violates": "RoomHeld",
+      "constants": {
+        "CohortBlocks": 2,
+        "GroupCount": 2,
+        "Heavy": [
+          2
+        ],
+        "Kinds": [
+          "single",
+          "freeing"
+        ],
+        "DeviceFills": 2,
+        "Filled": 1,
+        "MaxProposals": 1,
+        "MaxCrashes": 1,
+        "MaxDamage": 1,
+        "CrashKeeps": true,
+        "Omitted": [
+          "one_at_a_time"
+        ]
+      }
+    },
+    {
+      "name": "without-zeroed-before-reuse",
+      "why": "A cut takes a file that still holds its old records.",
+      "constants": {
+        "Omitted": [
+          "zeroed_before_reuse"
+        ],
+        "Heavy": [
+          1
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 0
+      },
+      "violates": "CutMeetsZeros"
+    },
+    {
+      "name": "without-name-retired-first",
+      "why": "A freed file that lost its seal is taken for the head.",
+      "constants": {
+        "Omitted": [
+          "name_retired_first"
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      },
+      "violates": "CertifiedDamageRefused"
+    },
+    {
+      "name": "without-front-zeroed-last",
+      "why": "A file that begins with zeros still holds its old records.",
+      "constants": {
+        "Omitted": [
+          "front_zeroed_last"
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 1
+      },
+      "violates": "CutMeetsZeros"
+    },
+    {
+      "name": "without-whole-writes",
+      "why": "A start takes the first half of a torn write.",
+      "constants": {
+        "Omitted": [
+          "whole_writes"
+        ],
+        "GroupCount": 2,
+        "Blocks": 7,
+        "CohortBlocks": 2,
+        "Kinds": [
+          "pair"
+        ],
+        "MaxProposals": 1,
+        "MaxCrashes": 1
+      },
+      "violates": "BatchWhole"
+    },
+    {
+      "name": "without-whole-first-write",
+      "why": "A file with half of a torn first write is taken for zeros.",
+      "constants": {
+        "Omitted": [
+          "whole_first_write"
+        ],
+        "FirstBlocks": 2,
+        "Blocks": 8,
+        "MaxProposals": 3,
+        "MaxCrashes": 1
+      },
+      "violates": "CutMeetsZeros"
+    },
+    {
+      "name": "without-read-past-damage",
+      "why": "A start stops at a damaged block and drops the writes behind it.",
+      "constants": {
+        "Omitted": [
+          "read_past_damage"
+        ],
+        "MaxProposals": 2,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      },
+      "violates": "CertifiedDamageRefused"
+    },
+    {
+      "name": "without-chain",
+      "why": "A start joins entries that no leader wrote one after the other.",
+      "constants": {
+        "Omitted": [
+          "chain"
+        ],
+        "Kinds": [
+          "single",
+          "overwrite"
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      },
+      "violates": "NoneInvented"
+    },
+    {
+      "name": "without-incarnation",
+      "why": "A file damaged to zeros in front is used again, and its old records read as new.",
+      "specification": "StruckSpec",
+      "violates": "NoneInvented",
+      "constants": {
+        "Blocks": 6,
+        "MaxProposals": 3,
+        "MaxCrashes": 2,
+        "MaxDamage": 1,
+        "Omitted": [
+          "incarnation"
+        ]
+      }
+    },
+    {
+      "name": "without-zeros-flushed",
+      "why": "A second crash finds the first one's torn write behind new ones.",
+      "constants": {
+        "Omitted": [
+          "zeros_flushed"
+        ],
+        "CohortBlocks": 2,
+        "MaxProposals": 3,
+        "MaxCrashes": 2
+      },
+      "violates": "HealthyTail"
+    },
+    {
+      "name": "without-last-write-flushed",
+      "why": "A footer says that a write was durable which only the page cache held.",
+      "constants": {
+        "Omitted": [
+          "last_write_flushed"
+        ],
+        "MaxProposals": 2,
+        "MaxCrashes": 2
+      },
+      "violates": "HealthyStarts"
+    },
+    {
+      "name": "without-head-flushed-before-seal",
+      "why": "A durable seal names a head that a power loss took.",
+      "constants": {
+        "Omitted": [
+          "head_flushed_before_seal"
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 2
+      },
+      "violates": "HealthyStarts"
+    },
+    {
+      "name": "without-seal-written",
+      "why": "A start goes on in a head that no seal names.",
+      "constants": {
+        "Omitted": [
+          "seal_written"
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 1
+      },
+      "violates": "SealNamesHead"
+    },
+    {
+      "name": "without-previous-flushed",
+      "why": "A power loss takes a seal that a start only read.",
+      "constants": {
+        "Omitted": [
+          "previous_flushed"
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 1
+      },
+      "violates": "SealNamesHead"
+    },
+    {
+      "name": "without-goes-on-in-head",
+      "why": "A start that needs a free file waits for one that never comes.",
+      "constants": {
+        "Omitted": [
+          "goes_on_in_head"
+        ],
+        "Filled": 3,
+        "MaxProposals": 0,
+        "MaxCrashes": 1
+      },
+      "violates": "StartsEnd"
+    },
+    {
+      "name": "reaches-second-start",
+      "why": "Entries are served after two crashes.",
+      "constants": {
+        "MaxProposals": 2,
+        "MaxCrashes": 2
+      },
+      "unreachable": "NeverServesAfterTwoCrashes"
+    },
+    {
+      "name": "reaches-served-damage",
+      "why": "A journal with a damaged block is served.",
+      "constants": {
+        "MaxProposals": 2,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      },
+      "unreachable": "NeverServesDamaged"
+    },
+    {
+      "name": "reaches-refusal",
+      "why": "A damaged journal is refused.",
+      "constants": {
+        "MaxProposals": 2,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      },
+      "unreachable": "NeverRefusesDamaged"
+    },
+    {
+      "name": "reaches-lost-first-block",
+      "why": "A start serves from a file whose first block is damaged.",
+      "constants": {
+        "Filled": 2,
+        "MaxProposals": 0,
+        "MaxCrashes": 1,
+        "MaxDamage": 1
+      },
+      "unreachable": "NeverServesPastALostFirstBlock"
+    },
+    {
+      "name": "reaches-full-start",
+      "why": "A journal with no free file starts.",
+      "constants": {
+        "Filled": 3,
+        "MaxProposals": 1,
+        "MaxCrashes": 1
+      },
+      "unreachable": "NeverStartsFull"
+    },
+    {
+      "name": "reaches-torn-tail",
+      "why": "A crash cuts the last write short.",
+      "constants": {
+        "MaxProposals": 2,
+        "MaxCrashes": 1
+      },
+      "unreachable": "NeverTorn"
+    },
+    {
+      "name": "reaches-carry",
+      "why": "A start finds a group in its carry alone.",
+      "constants": {
+        "MaxProposals": 4,
+        "MaxCrashes": 1
+      },
+      "unreachable": "NeverServesFromCarry"
+    },
+    {
+      "name": "reaches-snapshot",
+      "why": "A start begins a group at its snapshot.",
+      "constants": {
+        "Heavy": [
+          1
+        ],
+        "MaxProposals": 3,
+        "MaxCrashes": 1
+      },
+      "unreachable": "NeverServesFromSnapshot"
+    },
+    {
+      "name": "reaches-reused-file",
+      "why": "A file is used a second time.",
+      "constants": {
+        "MaxProposals": 5,
+        "MaxCrashes": 0
+      },
+      "unreachable": "NeverUsedAgain"
+    },
+    {
+      "name": "walk-without-carry-checked",
+      "why": "A walk finds what takes a history that goes round the files.",
+      "tier": "nightly",
+      "constants": {
+        "MaxCrashes": 4,
+        "Omitted": [
+          "carry_checked"
+        ],
+        "CohortBlocks": 2,
+        "GroupCount": 2,
+        "Heavy": [
+          2
+        ],
+        "Blocks": 8,
+        "Kinds": [
+          "single",
+          "pair",
+          "overwrite",
+          "freeing"
+        ],
+        "DeviceFills": 3,
+        "MaxProposals": 40
+      },
+      "violates": "AnsweredSurvives",
+      "simulate": {
+        "traces": 1500,
+        "depth": 400
+      }
+    },
+    {
+      "name": "walk-reaches-late-crash",
+      "why": "Walks crash once the files were used again.",
+      "tier": "nightly",
+      "constants": {
+        "MaxCrashes": 4,
+        "CohortBlocks": 2,
+        "GroupCount": 2,
+        "Heavy": [
+          2
+        ],
+        "Blocks": 8,
+        "Kinds": [
+          "single",
+          "pair",
+          "overwrite",
+          "freeing"
+        ],
+        "DeviceFills": 3,
+        "MaxProposals": 40
+      },
+      "unreachable": "NeverCrashesLate",
+      "simulate": {
+        "traces": 1500,
+        "depth": 400
+      }
+    }
+  ],
+  "traces": {
+    "module": "TraceMetadataJournal",
+    "holder": "JournalTrace",
+    "specification": "TraceSpec",
+    "taken": "NotTaken",
+    "constants": {
+      "FileCount": 4,
+      "Blocks": 128,
+      "FirstBlocks": 1,
+      "CohortBlocks": 32,
+      "GroupCount": 6,
+      "Heavy": [],
+      "Filled": 0,
+      "Kinds": [
+        "single",
+        "pair",
+        "overwrite",
+        "freeing"
+      ],
+      "MaxProposals": 1000000,
+      "MaxCrashes": 1000,
+      "MaxDamage": 1,
+      "DeviceFills": 0,
+      "Garbles": true,
+      "ForMemory": false,
+      "CrashKeeps": false,
+      "Omitted": []
+    },
+    "altered": [
+      {
+        "name": "answered-before-durable",
+        "why": "A batch is answered while its write is in flight.",
+        "trace": "run-391",
+        "at": "\"ended\", w \\|-> \"cohort\"",
+        "change": "drop",
+        "refused": "\"answered\""
+      },
+      {
+        "name": "answered-before-seal",
+        "why": "A new file's batches are answered before the seal that names it is durable.",
+        "trace": "run-347",
+        "after": "is \\|-> \"first\"",
+        "at": "\"ended\", w \\|-> \"seal\"",
+        "change": "drop",
+        "refused": "\"answered\""
+      },
+      {
+        "name": "written-before-accepted",
+        "why": "A write takes a batch that nobody was told of.",
+        "trace": "run-391",
+        "at": "\"accept\"",
+        "change": "drop",
+        "refused": "\"cohort\""
+      },
+      {
+        "name": "written-twice",
+        "why": "The same write is issued again.",
+        "trace": "run-391",
+        "after": "\"answered\"",
+        "at": "\"cohort\"",
+        "change": "repeat",
+        "refused": "\"cohort\""
+      },
+      {
+        "name": "exchanged",
+        "why": "Two steps in the other order.",
+        "trace": "run-391",
+        "after": "is \\|-> \"first\"",
+        "at": "\"ended\", w \\|-> \"first\"",
+        "change": "swap",
+        "refused": "\"cohort\""
+      },
+      {
+        "name": "begun-before-durable",
+        "why": "Batches follow a file's first write before it is durable.",
+        "trace": "run-391",
+        "at": "\"ended\", w \\|-> \"first\"",
+        "change": "drop",
+        "refused": "\"cohort\""
+      },
+      {
+        "name": "sealed-before-begun",
+        "why": "The old file's seal goes out beside the first write of the next.",
+        "trace": "run-391",
+        "at": "\"ended\", w \\|-> \"first\"",
+        "change": [
+          "\"ended\", w |-> \"first\", f |-> 2, b |-> 0",
+          "\"sealing\", f |-> 1, b |-> 124"
+        ],
+        "refused": "\"sealing\""
+      },
+      {
+        "name": "other-stamp",
+        "why": "A write certifies less than was durable.",
+        "trace": "run-391",
+        "after": "\"answered\"",
+        "at": "\"cohort\"",
+        "change": [
+          "s |-> 2",
+          "s |-> 1"
+        ],
+        "refused": "\"cohort\""
+      },
+      {
+        "name": "residue-left",
+        "why": "A start leaves behind the log's end what a crash cut short.",
+        "trace": "run-347",
+        "after": "\"dies\"",
+        "at": "\"flush\"",
+        "change": [
+          "TRUE",
+          "FALSE"
+        ],
+        "refused": "\"flush\""
+      },
+      {
+        "name": "seal-before-head-flushed",
+        "why": "A start names a head that the next crash can take.",
+        "trace": "run-391",
+        "after": "is \\|-> \"first\"",
+        "at": "\"flush\"",
+        "change": "drop",
+        "refused": "is \\|-> \"seal\""
+      },
+      {
+        "name": "left-without-seal",
+        "why": "A start serves two files of which the first has no seal.",
+        "trace": "run-391",
+        "at": "is \\|-> \"seal\"",
+        "change": "drop",
+        "refused": "\"ended\", w \\|-> \"seal\""
+      },
+      {
+        "name": "footer-before-seal-flushed",
+        "why": "A start writes its number before the seal it read is durable.",
+        "trace": "run-391",
+        "after": "is \\|-> \"seal\"",
+        "at": "\"flush\"",
+        "change": "drop",
+        "refused": "\"footer\""
+      },
+      {
+        "name": "served-without-footer",
+        "why": "A start serves with one footer that does not hold its number.",
+        "trace": "run-391",
+        "after": "is \\|-> \"seal\"",
+        "at": "\"footer\", f \\|-> 2, b \\|-> 127",
+        "change": "drop",
+        "refused": "\"ended\", w \\|-> \"footer\""
+      },
+      {
+        "name": "front-before-body",
+        "why": "A freed file begins with zeros while the rest is not zeroed.",
+        "trace": "run-347",
+        "at": "\"ended\", w \\|-> \"body\"",
+        "change": "drop",
+        "refused": "\"zeros\", w \\|-> \"front\""
+      },
+      {
+        "name": "other-content",
+        "why": "A start takes less than is there.",
+        "trace": "run-347",
+        "after": "\"dies\"",
+        "at": "\"read\"",
+        "change": [
+          "end |-> 11",
+          "end |-> 10"
+        ],
+        "refused": "\"read\""
+      },
+      {
+        "name": "other-entries",
+        "why": "A start serves a group with one entry fewer.",
+        "trace": "run-391",
+        "after": "is \\|-> \"seal\"",
+        "at": "\"serve\"",
+        "change": [
+          "27, 111, 26, 111",
+          "27, 111, 25, 111"
+        ],
+        "refused": "\"serve\""
+      },
+      {
+        "name": "kept-and-never-written",
+        "why": "A power loss leaves a block that nobody was writing.",
+        "trace": "run-391",
+        "at": "\"power\"",
+        "change": [
+          "fates |-> <<",
+          "fates |-> <<[f |-> 3, b |-> 50, as |-> \"kept\"], "
+        ],
+        "refused": "\"power\""
+      },
+      {
+        "name": "damage-served",
+        "why": "A start goes on with a file that has lost what was durable.",
+        "trace": "run-391",
+        "at": "refused \\|-> TRUE",
+        "change": [
+          "TRUE",
+          "FALSE"
+        ],
+        "refused": "\"read\""
+      },
+      {
+        "name": "damage-not-told",
+        "why": "A start refuses files that nothing damaged.",
+        "trace": "run-391",
+        "at": "\"damage\"",
+        "change": "drop",
+        "refused": "refused \\|-> TRUE"
+      },
+      {
+        "name": "certified-too-much",
+        "why": "A quiet second certifies a block that nobody wrote.",
+        "trace": "run-391",
+        "at": "\"footer\", f \\|-> 1, b \\|-> 126, no \\|-> 2, end \\|-> 3",
+        "change": [
+          "end |-> 3",
+          "end |-> 4"
+        ],
+        "refused": "\"footer\", f \\|-> 1, b \\|-> 126"
+      },
+      {
+        "name": "certified-out-of-turn",
+        "why": "A quiet second writes over a footer that says more than another.",
+        "trace": "run-391",
+        "at": "\"footer\", f \\|-> 1, b \\|-> 126, no \\|-> 2, end \\|-> 3",
+        "change": [
+          "b |-> 126",
+          "b |-> 127"
+        ],
+        "refused": "end \\|-> 3"
+      },
+      {
+        "name": "carried-for-nothing",
+        "why": "A group is read that does not hold the oldest file.",
+        "trace": "run-347",
+        "at": "\"reads\"",
+        "change": [
+          "g |-> 5",
+          "g |-> 4"
+        ],
+        "refused": "\"reads\""
+      },
+      {
+        "name": "carried-after-it-went-on",
+        "why": "What was read is written although the group has more by then.",
+        "trace": "run-576",
+        "at": "\"dropped\"",
+        "change": [
+          "\"dropped\"",
+          "\"carry\""
+        ],
+        "refused": "\"carry\""
+      },
+      {
+        "name": "freed-before-carried",
+        "why": "A file goes while the only other copy of its entries is in flight.",
+        "trace": "run-347",
+        "after": "\"carry\"",
+        "at": "\"ended\", w \\|-> \"cohort\"",
+        "change": "drop",
+        "refused": "\"zeros\", w \\|-> \"name\""
+      },
+      {
+        "name": "value-left-out",
+        "why": "The model chooses what a step does not tell.",
+        "trace": "run-391",
+        "after": "is \\|-> \"first\"",
+        "at": "\"read\"",
+        "change": [
+          ", end |-> 2",
+          ""
+        ]
+      }
+    ],
+    "invariants": [
+      "AnsweredSurvives",
+      "CertifiedDamageRefused",
+      "NoneInvented",
+      "BatchWhole",
+      "HealthyStarts",
+      "HealthyTail",
+      "NumberKept",
+      "RoomHeld",
+      "LastFileKept",
+      "CutMeetsZeros",
+      "SealNamesHead",
+      "NewestUnique"
+    ]
+  }
+}

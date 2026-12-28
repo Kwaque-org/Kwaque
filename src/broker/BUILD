@@ -63,6 +63,7 @@ kwaque_cc_library(
     name = "start_verdict",
     srcs = ["start_verdict.cc"],
     hdrs = ["start_verdict.h"],
+    visibility = ["//src/simulation/tests:__pkg__"],
     deps = [
         "//src/base:error",
         "//src/runtime:error",
@@ -99,6 +100,7 @@ kwaque_cc_library(
     name = "startup_policy",
     srcs = ["startup_policy.cc"],
     hdrs = ["startup_policy.h"],
+    implementation_deps = ["@fmt"],
     deps = [
         ":identity_text",
         "//src/admin:admin_limits",
@@ -309,12 +311,10 @@ kwaque_cc_seastar_test(
 
 kwaque_cc_seastar_test(
     name = "host_checks_test",
-    srcs = [
-        "host_checks_test.cc",
-        "log_capture_test_support.h",
-    ],
+    srcs = ["host_checks_test.cc"],
     deps = [
         ":host_checks",
+        ":log_capture_test_support",
         "//src/base",
     ],
 )
@@ -439,6 +439,8 @@ kwaque_cc_library(
         "//src/bytes:allocation_profile",
         "//src/codec:limits",
         "//src/config:bootstrap_config",
+        "//src/raft:journal",
+        "//src/raft:journal_charge",
         "//src/resource:resource_config",
         "//src/resource:workload_class",
         "//src/runtime:cross_shard",
@@ -469,6 +471,8 @@ kwaque_cc_seastar_test(
         "//src/base",
         "//src/bytes:allocation_profile",
         "//src/config:bootstrap_config",
+        "//src/raft:journal",
+        "//src/raft:journal_charge",
         "//src/resource:resource_config",
         "//src/resource:resource_manager",
         "//src/resource:resource_registry",
@@ -504,20 +508,120 @@ kwaque_cc_library(
 )
 
 kwaque_cc_library(
-    name = "storage_pressure",
-    srcs = ["storage_pressure.cc"],
-    hdrs = ["storage_pressure.h"],
+    name = "pressure_episodes",
+    srcs = ["pressure_episodes.cc"],
+    hdrs = ["pressure_episodes.h"],
+    visibility = ["//src/simulation/tests:__pkg__"],
     deps = [
-        ":storage_actions",
-        "//src/base:logging",
         "//src/base:readiness",
         "//src/runtime:deadline_wheel",
         "//src/runtime:deadlines",
         "//src/runtime:shard_affinity",
         "//src/runtime:time",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "journal_pressure",
+    srcs = ["journal_pressure.cc"],
+    hdrs = ["journal_pressure.h"],
+    implementation_deps = ["//src/runtime:time"],
+    deps = [
+        ":pressure_episodes",
+        "//src/base:logging",
+        "//src/base:readiness",
+        "//src/runtime:deadline_wheel",
+        "//src/runtime:deadlines",
+        "//src/runtime:shard_affinity",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "metadata_start",
+    srcs = ["metadata_start.cc"],
+    hdrs = ["metadata_start.h"],
+    visibility = ["//src/simulation/tests:__pkg__"],
+    deps = [
+        ":start_verdict",
+        "//src/base:error",
+        "//src/metadata:group_machine",
+        "//src/metadata:objects",
+        "//src/model:identity",
+        "//src/raft:journal_files",
+        "//src/raft:journal_recovery",
+        "//src/raft:journal_types",
+        "//src/raft:single_voter",
+        "//src/runtime:error",
+        "//src/runtime:file",
+        "@fmt",
+    ],
+)
+
+# One shard's metadata: its journal and all that runs over it.
+kwaque_cc_library(
+    name = "shard_metadata",
+    hdrs = ["shard_metadata.h"],
+    visibility = ["//src/simulation/tests:__pkg__"],
+    deps = [
+        ":journal_pressure",
+        ":metadata_start",
+        ":pressure_episodes",
+        ":start_verdict",
+        "//src/base",
+        "//src/base:error",
+        "//src/base:invariant",
+        "//src/base:logging",
+        "//src/bytes:fragmented_buffer",
+        "//src/codec:cooperative",
+        "//src/codec:limits",
+        "//src/metadata:commands",
+        "//src/metadata:group_machine",
+        "//src/metadata:metrics",
+        "//src/metadata:objects",
+        "//src/model:identity",
+        "//src/model:identity_mint",
+        "//src/raft:group_log",
+        "//src/raft:group_snapshots",
+        "//src/raft:journal",
+        "//src/raft:journal_creation",
+        "//src/raft:journal_files",
+        "//src/raft:journal_reclaim",
+        "//src/raft:journal_recovery",
+        "//src/raft:journal_types",
+        "//src/raft:single_voter",
+        "//src/raft:snapshot_source",
+        "//src/runtime:deadlines",
+        "//src/runtime:error",
+        "//src/runtime:file",
+        "//src/runtime:file_error",
+        "//src/runtime:first_failure",
+        "//src/runtime:gcra",
+        "//src/runtime:shard_affinity",
+        "//src/runtime:time",
+        "//src/storage:device_latch",
+        "//src/storage:local_paths",
+        "//src/storage:local_types",
+        "//src/storage:workload_budget",
+        "//src/storage:zero_fill",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "storage_pressure",
+    srcs = ["storage_pressure.cc"],
+    hdrs = ["storage_pressure.h"],
+    deps = [
+        ":pressure_episodes",
+        ":storage_actions",
+        "//src/base:logging",
+        "//src/base:readiness",
+        "//src/runtime:deadlines",
+        "//src/runtime:shard_affinity",
         "//src/storage:local_append",
         "//src/storage:segment_lifecycle",
-        "@seastar",
     ],
 )
 
@@ -539,17 +643,38 @@ kwaque_cc_library(
     ],
 )
 
+kwaque_cc_library(
+    name = "log_capture_test_support",
+    testonly = True,
+    hdrs = ["log_capture_test_support.h"],
+    visibility = ["//src/simulation/tests:__pkg__"],
+    deps = ["@seastar"],
+)
+
+kwaque_cc_seastar_gtest(
+    name = "journal_pressure_test",
+    srcs = ["journal_pressure_test.cc"],
+    memory = "256MiB",
+    deps = [
+        ":journal_pressure",
+        ":log_capture_test_support",
+        ":pressure_episodes",
+        "//src/base:readiness",
+        "//src/runtime:deadlines",
+        "//src/runtime:time",
+        "//src/runtime/testing/contracts:hand_alarm",
+    ],
+)
+
 # The pressure sink's episodes on a hand-rung clock, and a flapping ceiling
 # through the readiness owner.
 kwaque_cc_seastar_gtest(
     name = "storage_pressure_test",
-    srcs = [
-        "log_capture_test_support.h",
-        "storage_pressure_test.cc",
-    ],
+    srcs = ["storage_pressure_test.cc"],
     cpu = 2,
     memory = "256MiB",
     deps = [
+        ":log_capture_test_support",
         ":storage_pressure",
         "//src/admin:admin_server",
         "//src/admin:admin_server_test_support",
@@ -611,6 +736,8 @@ kwaque_cc_library(
     deps = [
         ":device_states",
         ":fatal_action",
+        ":metadata_start",
+        ":shard_metadata",
         ":start_verdict",
         ":storage_actions",
         ":storage_plan",
@@ -618,6 +745,12 @@ kwaque_cc_library(
         "//src/base",
         "//src/base:logging",
         "//src/base:readiness",
+        "//src/codec:cooperative",
+        "//src/metadata:metrics",
+        "//src/model:identity_mint",
+        "//src/raft:journal_files",
+        "//src/resource:resource_manager",
+        "//src/resource:workload_class",
         "//src/runtime:cross_shard",
         "//src/runtime:deadline_wheel",
         "//src/runtime:deadlines",
@@ -633,6 +766,8 @@ kwaque_cc_library(
         "//src/storage:idle_probe",
         "//src/storage:local_append",
         "//src/storage:local_engine",
+        "//src/storage:local_metadata",
+        "//src/storage:local_metadata_file",
         "//src/storage:local_paths",
         "//src/storage:local_store_config",
         "//src/storage:metrics",
@@ -672,6 +807,7 @@ kwaque_cc_library(
     deps = [
         ":storage_plan",
         ":storage_stage",
+        "//src/config:bootstrap_config",
         "//src/resource:resource_config",
         "//src/storage:local_store_config",
         "//src/storage/tests:local_engine_configuration",
@@ -1218,16 +1354,15 @@ kwaque_cc_seastar_test(
     name = "storage_shutdown_test",
     # Some forty starts of a broker, most of which write each shard's WAL files.
     timeout = "moderate",
-    srcs = [
-        "log_capture_test_support.h",
-        "storage_shutdown_test.cc",
-    ],
+    srcs = ["storage_shutdown_test.cc"],
     cpu = 2,
     # A shard's storage plan holds from 200 MiB.
     memory = "768MiB",
     deps = [
         ":application_internal",
         ":application_test_support",
+        ":damage_marker",
+        ":log_capture_test_support",
         ":notify_socket_test_support",
         ":startup_policy",
         "//src/admin:admin_server_test_support",
@@ -1421,6 +1556,72 @@ kwaque_cc_seastar_test(
         "//src/storage/tests:segment_reader_contract",
         "//src/storage/tests:segment_writer_contract",
         "//src/storage/tests:sparse_index_contract",
+    ],
+)
+
+kwaque_cc_benchmark(
+    name = "journal_bench",
+    srcs = [
+        "journal_bench.cc",
+        "native_store_test_support.h",
+    ],
+    memory = "512MiB",
+    deps = [
+        ":device_lock_test_support",
+        ":storage_directories",
+        "//src/base",
+        "//src/raft:group_log",
+        "//src/raft:journal",
+        "//src/raft/tests:journal_contract",
+        "//src/resource:resource_config",
+        "//src/resource:resource_manager",
+        "//src/resource:resource_registry",
+        "//src/resource:workload_class",
+        "//src/runtime:deadlines",
+        "//src/runtime:file",
+        "//src/runtime/production:clocks",
+        "//src/runtime/production:file",
+        "//src/runtime/testing:reactor_tasks",
+        "//src/runtime/testing:test_directory",
+        "//src/runtime/testing/contracts:native_shard_timer",
+        "//src/storage:local_store_config",
+        "//src/storage:workload_budget",
+        "//src/storage/tests:engine_budgets",
+        "//src/storage/tests:local_store_contract",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "metadata_journal_test",
+    timeout = "moderate",
+    srcs = [
+        "metadata_journal_test.cc",
+        "native_store_test_support.h",
+    ],
+    data = ["//src/storage/tests:local_metadata_fixture_data"],
+    memory = "512MiB",
+    deps = [
+        ":device_lock_test_support",
+        ":storage_directories",
+        "//src/base",
+        "//src/raft:group_log",
+        "//src/raft:journal",
+        "//src/raft/tests:journal_contract",
+        "//src/resource:resource_config",
+        "//src/resource:resource_manager",
+        "//src/resource:resource_registry",
+        "//src/resource:workload_class",
+        "//src/runtime:deadlines",
+        "//src/runtime:file",
+        "//src/runtime/production:clocks",
+        "//src/runtime/production:file",
+        "//src/runtime/testing:reactor_tasks",
+        "//src/runtime/testing:test_directory",
+        "//src/runtime/testing/contracts:native_shard_timer",
+        "//src/storage:local_store_config",
+        "//src/storage:workload_budget",
+        "//src/storage/tests:engine_budgets",
+        "//src/storage/tests:local_store_contract",
     ],
 )
 
@@ -1652,6 +1853,7 @@ kwaque_cc_seastar_test(
         "//src/runtime/testing:test_directory",
         "//src/storage:workload_budget",
         "//src/storage/tests:local_reader_contract",
+        "//src/storage/tests:log_tail_contract",
         "//src/storage/tests:recovery_contract",
         "//src/storage/tests:segment_scan_contract",
         "//src/storage/tests:wal_scan_contract",

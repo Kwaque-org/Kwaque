@@ -90,6 +90,7 @@ discover_local_records(
           entry.unexpected_kind
           || entry.file_kind != runtime::file_kind::regular
           || kind == local_entry_kind::unknown || kind == local_entry_kind::data
+          || kind == local_entry_kind::reserve
           || kind == local_entry_kind::broker_file)
             co_return co_await visit(observation);
         auto selected = co_await resolve(entry);

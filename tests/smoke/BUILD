@@ -83,6 +83,24 @@ kwaque_py_native_test(
     deps = [":broker_test_support"],
 )
 
+# The metadata journals of a store on two shards, over some forty starts and
+# commands.
+kwaque_py_native_test(
+    name = "metadata_journal_smoke_test",
+    timeout = "moderate",
+    srcs = ["metadata_journal_smoke_test.py"],
+    args = _COMMON_ARGS,
+    data = _COMMON_DATA,
+    main = "metadata_journal_smoke_test.py",
+    tags = [
+        "requires-network",
+        "resources:cpu:2",
+        "resources:memory:1024",
+        "smoke",
+    ],
+    deps = [":broker_test_support"],
+)
+
 # A first start on a control device too small for the WAL: the largest WAL of a
 # few shards against the test filesystem, refused before anything is filled.
 kwaque_py_native_test(

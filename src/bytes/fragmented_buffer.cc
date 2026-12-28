@@ -497,6 +497,21 @@ result<void> fragmented_buffer::trim_front(byte_count bytes) {
     return {};
 }
 
+bool fragmented_buffer::overwrite(
+  byte_count offset, std::span<const char> with) noexcept {
+    auto at = offset.value();
+    for (auto& fragment : fragments_) {
+        const std::uint64_t size = fragment.storage.size();
+        if (at < size) {
+            if (with.size() > size - at) return false;
+            std::ranges::copy(with, fragment.storage.get_write() + at);
+            return true;
+        }
+        at -= size;
+    }
+    return at == 0 && with.empty();
+}
+
 result<void> fragmented_buffer::trim_back(byte_count bytes) {
     if (bytes > size_) {
         return failure(errc::out_of_range);
@@ -630,6 +645,20 @@ fragmented_buffer::copy_to(std::span<char> destination) const {
         written += fragment.storage.size();
     }
     return byte_count{static_cast<std::uint64_t>(written)};
+}
+
+std::size_t
+fragmented_buffer::copy_prefix_to(std::span<char> destination) const noexcept {
+    std::size_t written = 0;
+    for (const auto& fragment : fragments_) {
+        const auto count = std::min(
+          fragment.storage.size(), destination.size() - written);
+        std::memcpy(
+          destination.data() + written, fragment.storage.get(), count);
+        written += count;
+        if (written == destination.size()) break;
+    }
+    return written;
 }
 
 result<seastar::net::packet> fragmented_buffer::copy_to_packet() const {

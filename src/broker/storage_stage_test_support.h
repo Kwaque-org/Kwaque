@@ -92,6 +92,9 @@ struct test_context final {
     using clock_type = runtime::production::environment::monotonic_clock;
     using timer_type = runtime::production::environment::timer_type;
     using deadlines_type = runtime::production::environment::deadlines_type;
+    using wall_clock_type = runtime::production::environment::wall_clock;
+    using identity_entropy_type
+      = runtime::production::environment::identity_entropy_type;
 
     runtime::production::environment* environment{nullptr};
     std::unique_ptr<parking_owner> owner;
@@ -100,6 +103,12 @@ struct test_context final {
     owner_type& ownership() { return *owner; }
     timer_type& timer() { return environment->timer(); }
     deadlines_type& deadlines() { return environment->deadlines(); }
+    identity_entropy_type& identity_entropy() {
+        return environment->identity_entropy();
+    }
+    resource::workload_handle workload(resource::workload_class of) {
+        return environment->resource_manager().acquire_workload(of);
+    }
     broker::shard_budgets
     cut_budgets(const broker::shard_budget_limits& limits) {
         return broker::cut_shard_budgets(
@@ -341,8 +350,9 @@ on_every_owner(std::vector<test_context>& contexts, bool arm, bool release) {
     }
 }
 
-// Starts every shard's engine at once while `before` runs beside the
-// start, then stops the stage; what the start ended with is returned.
+// Starts every shard's metadata, if the stage runs with any, and then every
+// shard's engine at once while `before` runs beside the start, then stops the
+// stage; what the start ended with is returned.
 template<typename Before, typename After = std::nullptr_t>
 inline seastar::future<std::exception_ptr> run_stage(
   setup_type& setup,
@@ -357,27 +367,36 @@ inline seastar::future<std::exception_ptr> run_stage(
     if (parking) co_await on_every_owner(contexts, true, false);
     std::exception_ptr ended;
     std::exception_ptr failure;
-    try {
-        auto starting = broker::start_every_engine(owners, setup);
-        try {
-            co_await before(owners);
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        if (parking) co_await on_every_owner(contexts, false, true);
-        try {
-            co_await std::move(starting);
-            // As the broker does once every start returned.
-            co_await owners.invoke_on_all(
-              [](stage_type& shard) { shard.watch_devices(); });
+    if (setup.journal) try {
+            co_await broker::make_every_metadata(
+              owners, setup, [](const broker::unmade_journals&) {
+                  return seastar::make_ready_future<>();
+              });
+            co_await broker::start_every_metadata(owners, setup);
         } catch (...) {
             ended = std::current_exception();
         }
-        if constexpr (!std::is_same_v<After, std::nullptr_t>)
-            co_await after(owners);
-    } catch (...) {
-        if (!failure) failure = std::current_exception();
-    }
+    if (!ended) try {
+            auto starting = broker::start_every_engine(owners, setup);
+            try {
+                co_await before(owners);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            if (parking) co_await on_every_owner(contexts, false, true);
+            try {
+                co_await std::move(starting);
+                // As the broker does once every start returned.
+                co_await owners.invoke_on_all(
+                  [](stage_type& shard) { shard.watch_devices(); });
+            } catch (...) {
+                ended = std::current_exception();
+            }
+            if constexpr (!std::is_same_v<After, std::nullptr_t>)
+                co_await after(owners);
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+        }
     try {
         co_await owners.stop();
     } catch (...) {

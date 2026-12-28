@@ -720,6 +720,12 @@ private:
                 }
                 if (name == "wal-spares")
                     co_return co_await descend(node::wal_spares);
+                if (name == local_journal_directory) {
+                    if (entry.kind != runtime::file_kind::directory)
+                        co_return runtime::failure(
+                          path_error(errc::wrong_context));
+                    co_return runtime::result<void>{};
+                }
                 // The shard's control reserve, which a start makes again
                 // when it is not whole: zeros, and no payload.
                 if (name == "reserve") {

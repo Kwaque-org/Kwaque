@@ -5,6 +5,8 @@
 #include "src/base/units.h"
 #include "src/broker/reactor_headroom.h"
 #include "src/config/bootstrap_config.h"
+#include "src/raft/journal.h"
+#include "src/raft/journal_charge.h"
 #include "src/resource/resource_config.h"
 #include "src/resource/workload_class.h"
 #include "src/runtime/cross_shard.h"
@@ -55,6 +57,16 @@ static_assert(
 // alignment, which the store step requires of its control device.
 [[nodiscard]] runtime::result<storage::local_engine_config>
 engine_configuration(const config::bootstrap_config& loaded, unsigned shards);
+// The metadata journal's, for each of `shards` shards: its files at the store's
+// metadata alignment, its bounds, and the most groups a shard holds, an even
+// share of the ring's vnodes and the shard's own catalog. Its histories have
+// the least they may, until the plan gives them more.
+[[nodiscard]] runtime::result<raft::journal_config>
+journal_configuration(const config::bootstrap_config& loaded, unsigned shards);
+// Why no journal can be kept in files of the size asked for, with the key and
+// its least value; nothing when one can.
+[[nodiscard]] std::optional<std::string>
+journal_file_refusal(const raft::journal_config&);
 
 // The descriptors one of `shards` shards may hold: the soft open-file limit
 // less what the process holds outside the shards' budgets, divided evenly.
@@ -110,10 +122,11 @@ planned_split(byte_count shared, std::optional<byte_count> need) noexcept {
     return {byte_count{appends}, byte_count{shared.value() - appends - later}};
 }
 
-// The limits of a shard's five budgets, sent to every shard.
+// The limits of a shard's six budgets, sent to every shard. The metadata's is
+// the storage engine's part of the metadata class, and the journal's another.
 struct shard_budget_limits final {
-    storage::workload_budget_limits appends, readers, metadata, maintenance,
-      lease;
+    storage::workload_budget_limits appends, readers, metadata, journal,
+      maintenance, lease;
 };
 
 // One shard's budget plan.
@@ -132,6 +145,10 @@ struct storage_plan final {
     // cache's capacity the plan's. The engine fits it to the shard's budgets
     // as the plan did, to `configuration`: W, C, the working sets.
     storage::local_engine_config asked, configuration;
+    // What each shard's metadata journal is made with.
+    raft::journal_config journal;
+    // What the metadata class keeps for the metadata held in memory.
+    byte_count metadata_state;
     // The writable segments configured, after the first stage and fitted.
     std::uint32_t writable_ceiling{0}, first_writable{0};
     // What the owners hold of the appends and the readers at the fitted W
@@ -193,10 +210,10 @@ struct least_holding final {
 
 // A shard's budgets: the start's lease holds what a start reserves and
 // releases, and is closed when the engine's start() returns, holding
-// nothing; the engine is destroyed before it.
+// nothing; the engine is destroyed before it, and the journal before its own.
 struct shard_budgets final {
     std::unique_ptr<storage::workload_budget> appends, readers, metadata,
-      maintenance, lease;
+      journal, maintenance, lease;
 };
 [[nodiscard]] shard_budgets
 cut_shard_budgets(const budget_cut& cut, const shard_budget_limits& limits);
@@ -222,10 +239,10 @@ inline constexpr std::uint32_t most_units = 65536;
 // one: the plan's handles stay within the shard's descriptors when the appends
 // take every other one.
 inline constexpr std::uint64_t maintenance_descriptors = 1;
-// No budget of a plan with more descriptors holds more handles: the five each
+// No budget of a plan with more descriptors holds more handles: the six each
 // at their most.
 inline constexpr std::uint64_t most_plan_descriptors
-  = 6 * std::uint64_t{most_units};
+  = 7 * std::uint64_t{most_units};
 
 [[nodiscard]] runtime::operation_error plan_error(errc code) noexcept;
 [[nodiscard]] runtime::operation_error
@@ -243,17 +260,18 @@ pricing(const budget_cut& cut, workload_class of, byte_count bytes) {
 }
 
 // The plan of a shard whose classes are `classes`, with `descriptors`
-// descriptors and the configuration `asked` for: the foreground class split
+// descriptors and the configurations `asked` for: the foreground class split
 // (planned_split()), the budgets, each cut from its class (the appends,
 // readers and the start's lease from the foreground class, the metadata and
-// the maintenance from theirs), the engine's configuration fitted to them,
-// and the lease cut as the foreground class less what the owners hold at the
-// fitted W.
+// the journal from the metadata's, the maintenance from its own), the engine's
+// configuration fitted to them, and the lease cut as the foreground class less
+// what the owners hold at the fitted W.
 template<typename Fitting>
 [[nodiscard]] plan_result plan_shard(
   const budget_cut& cut,
   const resource::resource_config& classes,
   storage::local_engine_config asked,
+  raft::journal_config journal,
   std::uint64_t descriptors) {
     const auto shared = classes.budget(workload_class::foreground_protocol);
     const auto metadata_class = classes.budget(workload_class::metadata);
@@ -326,30 +344,51 @@ template<typename Fitting>
     const auto opening = storage::local_bootstrap_charge(
       *priced_metadata, running->metadata);
     if (!opening) return refused(opening.error());
-    if (opening->bytes > metadata_class)
+    const auto metadata_need = storage::either({*owned_metadata, *opening});
+    if (metadata_need.bytes > metadata_class)
         return refused(
           plan_shortfall{
             engine_budget::metadata,
             engine_need::start,
             engine_unit::bytes,
-            opening->bytes.value(),
+            metadata_need.bytes.value(),
             metadata_class.value()});
-    const auto metadata_need = storage::either({*owned_metadata, *opening});
+    // The journal takes its need of what those leave, and for its groups'
+    // histories half of the rest. The other half is for the metadata itself.
+    journal.history_bytes = raft::journal::least_history(journal);
+    auto journal_need = raft::journal_charge(*priced_metadata, journal);
+    if (!journal_need) return refused(journal_need.error());
+    const auto held_metadata = metadata_need.bytes.value()
+                               + journal_need->bytes.value();
+    if (held_metadata > metadata_class.value())
+        return refused(
+          plan_shortfall{
+            engine_budget::metadata,
+            engine_need::journal,
+            engine_unit::bytes,
+            held_metadata,
+            metadata_class.value()});
+    const auto unclaimed = metadata_class.value() - held_metadata
+                           + journal.history_bytes.value();
+    journal.history_bytes = std::max(
+      journal.history_bytes, byte_count{unclaimed / 2});
+    journal_need = raft::journal_charge(*priced_metadata, journal);
+    if (!journal_need) return refused(journal_need.error());
     const auto catalog = running->table.maximum_restart_catalog;
     const auto lease_need = Fitting::lease_charge(
       *whole, *running, catalog, std::min(catalog, 2 * first_writable));
     if (!lease_need) return refused(lease_need.error());
 
     // Descriptors are the process's: the shard's are split among its
-    // budgets, metadata's, the start's and the fewest the readers read with
-    // first, then the appends', and the rest between the readers and the
-    // maintenance.
+    // budgets, metadata's, the journal's, the start's and the fewest the
+    // readers read with first, then the appends', and the rest between the
+    // readers and the maintenance.
     const auto least_reads = Fitting::reads_charge(
       *priced_readers, Fitting::least_reads(*running));
     if (!least_reads) return refused(least_reads.error());
     const auto held_back = least_reads->handles + maintenance_descriptors;
-    const auto reserved = metadata_need.handles + lease_need->handles
-                          + held_back;
+    const auto reserved = metadata_need.handles + journal_need->handles
+                          + lease_need->handles + held_back;
     const auto for_appends = descriptors > reserved ? descriptors - reserved
                                                     : 0;
     if (for_appends < appending->one_segment)
@@ -368,7 +407,9 @@ template<typename Fitting>
       = {units(appending->tasks), split.appends, units(appends_handles)},
       .readers = {most_units, split.readers, units(readers_handles)},
       .metadata
-      = {units(metadata_need.tasks), metadata_class, units(metadata_need.handles)},
+      = {units(metadata_need.tasks), metadata_need.bytes, units(metadata_need.handles)},
+      .journal
+      = {units(journal_need->tasks), journal_need->bytes, units(journal_need->handles)},
       .maintenance
       = {most_units, maintenance_class, units(rest - readers_handles)},
       .lease = {units(lease_need->tasks), shared, units(lease_need->handles)}};
@@ -411,6 +452,9 @@ template<typename Fitting>
       .limits = limits,
       .asked = std::move(asked),
       .configuration = std::move(*fitted),
+      .journal = journal,
+      .metadata_state
+      = byte_count{metadata_class.value() - metadata_need.bytes.value() - journal_need->bytes.value()},
       .writable_ceiling = ceiling,
       .first_writable = first_writable,
       .owners_appends = lease->owners.appends,
@@ -454,6 +498,7 @@ template<typename Fitting>
 least_planned_memory(
   const budget_cut& cut,
   const storage::local_engine_config& asked,
+  const raft::journal_config& journal,
   std::uint64_t descriptors,
   byte_count from,
   byte_count through) {
@@ -462,7 +507,7 @@ least_planned_memory(
         const auto classes = shard_classes(byte_count{memory});
         if (!classes) return false;
         return plan_holds(
-          plan_shard<Fitting>(cut, *classes, asked, descriptors));
+          plan_shard<Fitting>(cut, *classes, asked, journal, descriptors));
     };
     const auto steady = [&](std::uint64_t granules) -> runtime::result<bool> {
         const auto memory = granules * shard_memory_granule;
@@ -496,11 +541,13 @@ least_planned_descriptors(
   const budget_cut& cut,
   const resource::resource_config& classes,
   const storage::local_engine_config& asked,
+  const raft::journal_config& journal,
   std::uint64_t descriptors,
   const plan_shortfall& short_of) {
     using output = runtime::result<std::optional<std::uint64_t>>;
     const auto holds = [&](std::uint64_t count) {
-        return plan_holds(plan_shard<Fitting>(cut, classes, asked, count));
+        return plan_holds(
+          plan_shard<Fitting>(cut, classes, asked, journal, count));
     };
     const auto shortfall = short_of.needed > short_of.held
                              ? short_of.needed - short_of.held
@@ -524,12 +571,21 @@ least_planned_descriptors(
 // The space sampler's configuration, which the first start's ceiling shares.
 inline constexpr storage::space_sampler_config storage_space_sampler{};
 
+// The metadata journals that an initialization has yet to make.
+struct unmade_journals final {
+    std::uint32_t shards{0};
+    // What the files left where they go hold.
+    byte_count held;
+};
+
 // What a store's first start needs free on one control device before it
 // fills the WAL of each shard there that has no WAL head yet: each such
 // shard's retained_files files of capacity_bytes and its control reserve,
-// above the floor no segment is ever promised; less what the files found for
-// those shards already hold. A later start never needs it: its files exist,
-// and one it cannot make is owed in the space plan until it is made.
+// above the floor no segment is ever promised; and before that, what an
+// initialization has yet to make of the shards' metadata journals; less what
+// the files found for those shards already hold. A later start never needs it:
+// its files exist, and one it cannot make is owed in the space plan until it is
+// made.
 struct wal_ceiling final {
     byte_count needed;
     bool fits{true};
@@ -540,26 +596,30 @@ struct wal_ceiling final {
   byte_count reserve,
   byte_count capacity,
   byte_count available,
-  byte_count held) noexcept {
+  byte_count held,
+  byte_count journals) noexcept {
     const auto floor = storage::divide_space(
                          capacity, available, {}, 1, storage_space_sampler)
                          .floor;
     const auto each = static_cast<unsigned __int128>(wal.retained_files)
                         * wal.capacity_bytes.value()
                       + reserve.value();
-    const auto total = static_cast<unsigned __int128>(headless) * each
-                       + floor.value();
+    const auto wals = static_cast<unsigned __int128>(headless) * each;
+    const auto rest = static_cast<unsigned __int128>(journals.value())
+                      + floor.value();
     const auto maximum = std::numeric_limits<std::uint64_t>::max();
     wal_ceiling found;
     found.needed = byte_count{
-      total > maximum ? maximum : static_cast<std::uint64_t>(total)};
+      wals + rest > maximum ? maximum
+                            : static_cast<std::uint64_t>(wals + rest)};
     // A WAL that writes its files as it goes holds none to fill.
     const bool holds = wal.preallocation_bytes >= wal.capacity_bytes
                        && wal.preallocation_extension_bytes.value() == 0;
-    found.fits = !holds || headless == 0
+    const auto filled = holds ? wals : 0;
+    found.fits = (filled == 0 && journals == byte_count{})
                  || static_cast<unsigned __int128>(available.value())
                         + held.value()
-                      >= total;
+                      >= filled + rest;
     return found;
 }
 

@@ -44,6 +44,10 @@ ADMIN_PORT = 7825
 
 # The least storage.wal_file_bytes the configuration accepts.
 TEST_WAL_FILE_BYTES = 16 * 1024 * 1024
+# The fewest metadata journal files a shard may keep, and the least size of them
+# that holds the metadata groups of one shard at the default ring.
+TEST_JOURNAL_FILES = 4
+TEST_JOURNAL_FILE_BYTES = 5 * 1024 * 1024
 
 # What a shard's memory holds back for the admin service
 # (src/admin/admin_limits.h).
@@ -167,8 +171,9 @@ def write_config(
     if count > 1:
         raise AssertionError(f"{template} configures more than one device")
     # A store's first start zero-writes every WAL file a shard keeps and its
-    # control reserve: at the defaults, eight 128 MiB files a shard. Tests run
-    # beside one another, so they take the least file size.
+    # control reserve: at the defaults, eight 128 MiB files a shard; and its
+    # initialization every file of its metadata journals. Tests run beside one
+    # another, so they take the least of both.
     if "wal_file_bytes:" not in contents:
         contents, count = re.subn(
             r"(?m)^(\s*)storage:\s*$",
@@ -177,6 +182,15 @@ def write_config(
         )
         if count != 1:
             raise AssertionError(f"unable to size the WAL of {template}")
+    if "metadata:" not in contents:
+        contents, count = re.subn(
+            r"(?m)^(\s*)storage:\s*$",
+            rf"\g<1>metadata:\n\g<1>  journal_file_bytes: {TEST_JOURNAL_FILE_BYTES}\n"
+            rf"\g<1>  journal_retained_files: {TEST_JOURNAL_FILES}\n\g<0>",
+            contents,
+        )
+        if count != 1:
+            raise AssertionError(f"unable to size the metadata of {template}")
     output.write_text(contents, encoding="utf-8")
 
 
@@ -256,6 +270,16 @@ def store_digest(data_directory: Path) -> dict[str, str]:
         else ""
         for path in sorted(data_directory.rglob("*"))
         if path.relative_to(data_directory).parts[0] not in BROKER_NAMES
+    }
+
+
+def engine_digest(data_directory: Path) -> dict[str, str]:
+    """The same but for the metadata journals: every start that found them whole
+    counts itself in them, whatever ends it after."""
+    return {
+        name: digest
+        for name, digest in store_digest(data_directory).items()
+        if "metadata" not in Path(name).parts
     }
 
 
@@ -363,6 +387,23 @@ def assert_released_pid_file(path: Path, pid: int) -> None:
         text = held.read().decode("utf-8")
     if text != f"{pid}\n":
         raise AssertionError(f"{path} names {text!r}, not process {pid}")
+
+
+def set_metadata(config: Path, **values: int) -> None:
+    """Give keys of the metadata group write_config() made other values, and
+    those that it does not state theirs."""
+    contents = config.read_text(encoding="utf-8")
+    for key, value in values.items():
+        contents, count = re.subn(
+            rf"(?m)^(\s*{key}:)\s*\d+\s*$", rf"\g<1> {value}", contents
+        )
+        if count == 0:
+            contents, count = re.subn(
+                r"(?m)^(\s*)metadata:\s*$", rf"\g<0>\n\g<1>  {key}: {value}", contents
+            )
+        if count != 1:
+            raise AssertionError(f"unable to set metadata.{key} of {config}")
+    config.write_text(contents, encoding="utf-8")
 
 
 def initialize_store(

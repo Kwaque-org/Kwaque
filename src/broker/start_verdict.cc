@@ -49,6 +49,7 @@ start_verdict start_error_action(
         if (code == errc::invalid_argument)
             return {start_action::not_configured, start_reason::configuration};
         [[fallthrough]];
+    case start_call::journal:
     case start_call::engine:
         // A second reading of the same store gives the same verdict.
         switch (storage::recovery_failure_verdict(code).value_or(
@@ -75,6 +76,8 @@ start_verdict start_error_action(
         return {start_action::not_configured, start_reason::budget};
     if (at == start_call::engine && code == errc::out_of_range)
         return {start_action::not_configured, start_reason::catalog};
+    if (at == start_call::journal && code == errc::out_of_range)
+        return {start_action::not_configured, start_reason::configuration};
     // A stop request's abort is told apart before this mapping runs; an
     // abort nothing asked for (a cancelled wait, an incomplete walk) is a
     // failed start, which the service manager restarts.

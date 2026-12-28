@@ -99,7 +99,8 @@ jobs:
       # The commit seeds the shuffled task order: its first eight hexadecimal
       # digits, which the log prints for replay with
       # SEASTAR_SHUFFLE_TASK_QUEUE_SEED. A change takes a sample of each
-      # sweep's cuts; this takes every one.
+      # sweep's cuts; this takes every one. The run number picks the random
+      # histories, so each night has its own; KWAQUE_SWEEP_OFFSET replays them.
       - name: Seed the task order from the commit
         id: seed
         run: |
@@ -108,6 +109,7 @@ jobs:
         id: tests
         env:
           SHUFFLE_SEED: ${{ steps.seed.outputs.value }}
+          SWEEP_OFFSET: ${{ github.run_number }}
         # Two sweeps at a time take as long as four: the longest runs past
         # all the others together.
         run: >-
@@ -117,6 +119,7 @@ jobs:
           --test_timeout=14400
           --test_env=KWAQUE_FULL_SWEEPS=1
           --test_env=SEASTAR_SHUFFLE_TASK_QUEUE_SEED="${SHUFFLE_SEED}"
+          --test_env=KWAQUE_SWEEP_OFFSET="${SWEEP_OFFSET}"
           //src/storage/suites:storage_crash_tests
       - name: Retain failed test diagnostics
         if: failure() && steps.tests.outcome == 'failure'
@@ -158,11 +161,73 @@ jobs:
           --test_env=KWAQUE_SWEEP_OFFSET="${SWEEP_OFFSET}"
           //src/storage/suites:storage_scale_tests
           //src/broker:storage_plan_test
+          //src/simulation/tests:journal_trace_test
+      # New runs of the metadata journal each night, which its model must allow.
+      # The job above built the binary that writes them.
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Write tonight's runs of the metadata journal
+        env:
+          KWAQUE_SWEEP_OFFSET: ${{ github.run_number }}
+          KWAQUE_TRACES: ${{ runner.temp }}/runs
+        run: |
+          mkdir -p "${KWAQUE_TRACES}"
+          bazel-bin/src/simulation/tests/journal_trace_test \
+            --run_test=journal_traces_at_random -- -c1 -m512M --overprovisioned
+      - name: Ask the model whether it allows them
+        id: runs
+        run: >-
+          python3 tools/run_tlc.py --traces="${RUNNER_TEMP}/runs"
+          --logs="${RUNNER_TEMP}/runs-logs"
+      - name: Keep the runs it refused
+        if: failure() && steps.runs.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nightly-runs-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/runs
+            ${{ runner.temp }}/runs-logs
+          retention-days: 30
+          if-no-files-found: error
       - name: Retain failed test diagnostics
         if: failure() && steps.tests.outcome == 'failure'
         uses: ./.github/actions/retain-logs
         with:
           name: nightly-${{ github.job }}-${{ github.run_attempt }}
+
+  models:
+    name: Protocol models, larger sizes and random walks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      # A walk draws a new seed each night. A failure prints it with the number
+      # of workers: --seed takes the same walk only with the same --workers.
+      - name: Check the larger models
+        id: models
+        run: >-
+          python3 tools/run_tlc.py --tier=nightly --timeout=3600
+          --logs="${RUNNER_TEMP}/models"
+      - name: Keep the checker's output
+        # Also when the job reaches its limit, which cancels it.
+        if: ${{ !success() && steps.models.outcome != 'skipped' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nightly-models-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/models
+          retention-days: 30
+          if-no-files-found: error
 
   # Two cold release builds that share nothing but the source revision: separate
   # runners, output bases and checkout paths. The compare job requires

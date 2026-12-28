@@ -5,10 +5,18 @@
 #include "src/base/units.h"
 #include "src/broker/device_states.h"
 #include "src/broker/fatal_action.h"
+#include "src/broker/metadata_start.h"
+#include "src/broker/shard_metadata.h"
 #include "src/broker/start_verdict.h"
 #include "src/broker/storage_actions.h"
 #include "src/broker/storage_plan.h"
 #include "src/broker/storage_pressure.h"
+#include "src/codec/cooperative.h"
+#include "src/metadata/metrics.h"
+#include "src/model/identity_mint.h"
+#include "src/raft/journal_files.h"
+#include "src/resource/resource_manager.h"
+#include "src/resource/workload_class.h"
 #include "src/runtime/cross_shard.h"
 #include "src/runtime/deadline_wheel.h"
 #include "src/runtime/deadlines.h"
@@ -24,6 +32,8 @@
 #include "src/storage/idle_probe.h"
 #include "src/storage/local_append.h"
 #include "src/storage/local_engine.h"
+#include "src/storage/local_metadata.h"
+#include "src/storage/local_metadata_file.h"
 #include "src/storage/local_paths.h"
 #include "src/storage/local_store_config.h"
 #include "src/storage/metrics.h"
@@ -56,12 +66,14 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace kwaque::broker {
 // What one shard's storage stage is made of, on that shard: its file system,
-// the process's directory owner, its timer and deadline wheel, and its own
-// budgets cut from its resource manager.
+// the process's directory owner, its timer and deadline wheel, its clocks and
+// its source of identities, and its own budgets and workloads, of its resource
+// manager.
 template<typename Context>
 concept storage_shard_context = requires(
   Context& context,
@@ -72,13 +84,21 @@ concept storage_shard_context = requires(
     typename Context::clock_type;
     typename Context::timer_type;
     typename Context::deadlines_type;
+    requires runtime::wall_clock<typename Context::wall_clock_type>;
+    requires model::object_id_entropy<typename Context::identity_entropy_type>;
     {
         context.file_system()
     } -> std::same_as<typename Context::file_system_type&>;
     { context.ownership() } -> std::same_as<typename Context::owner_type&>;
     { context.timer() } -> std::same_as<typename Context::timer_type&>;
     { context.deadlines() } -> std::same_as<typename Context::deadlines_type&>;
+    {
+        context.identity_entropy()
+    } -> std::same_as<typename Context::identity_entropy_type&>;
     { context.cut_budgets(limits) } -> std::same_as<shard_budgets>;
+    {
+        context.workload(resource::workload_class::consensus_critical)
+    } -> std::same_as<resource::workload_handle>;
     {
         files.descriptor_short_since()
     } noexcept -> std::same_as<std::optional<runtime::monotonic_time>>;
@@ -116,8 +136,8 @@ inline void space_pools(
 
 // What every shard's stage is made from. Made on the stage's owner shard
 // before the stage starts and destroyed after it stops; nothing in it changes
-// while the stage runs, but each shard's slots in `contexts`, `stages` and
-// `owners`, which only that shard writes, and shard 0's view.
+// while the stage runs, but each shard's slots in `contexts`, `stages`,
+// `unmade` and `owners`, which only that shard writes, and shard 0's view.
 template<typename Context>
 struct storage_stage_setup final {
     static_assert(storage_shard_context<Context>);
@@ -145,8 +165,11 @@ struct storage_stage_setup final {
       aside_once{};
     // Each shard's stage while it is constructed: a carry from another shard
     // runs on the receiver's shard, so it finds it here or nothing. Each
-    // shard writes its own slot, the one part of the setup that changes.
+    // shard writes its own slot.
     mutable std::vector<storage_shard<Context>*> stages;
+    // Of each shard whose metadata read found no journal, what the files left
+    // there hold; none of another. Written as its slot in `stages` is.
+    mutable std::vector<std::optional<byte_count>> unmade;
     // Each shard's owner token, which a carry to that shard is addressed by.
     // Written by its shard as its stage is made, before any engine starts;
     // read by the shard that carries.
@@ -162,6 +185,9 @@ struct storage_stage_setup final {
     // What each shard's engine is made with, which fits it to the shard's
     // budgets as the budget plan did.
     std::optional<storage::local_engine_config> configuration;
+    // What each shard's metadata journal is made with; none where the shards
+    // hold no metadata.
+    std::optional<raft::journal_config> journal;
     shard_budget_limits limits;
     // The bytes the start's lease shares with the appends and the readers.
     byte_count shared;
@@ -272,12 +298,14 @@ private:
     start_verdict verdict_;
 };
 
-// One shard's storage: its engine, the actions on what the engine reports,
-// and the storage entry that feeds the device table each period. Composed in
-// a runtime::sharded_service: start() makes the engine, which refuses its
-// configuration before any store opens; start_engine(), run on every shard at
-// once, starts it; watch_devices(), once every shard's start returned, begins
-// the entry.
+// One shard's storage: its metadata, its engine, the actions on what both
+// report, and the storage entry that feeds the device table each period.
+// Composed in a runtime::sharded_service: start() makes the engine, which
+// refuses its configuration before any store opens; read_metadata() and, once
+// every shard's returned, serve_metadata() start the metadata; start_engine(),
+// run on every shard at once, starts the engine; watch_devices(), once every
+// shard's start returned, begins the entry. The engines stop first, and then
+// the metadata.
 template<typename Context>
 class storage_shard final : public runtime::shard_affine {
     static_assert(storage_shard_context<Context>);
@@ -288,6 +316,7 @@ public:
     using clock_type = typename Context::clock_type;
     using engine_type
       = storage::local_engine<file_system_type, owner_type, clock_type>;
+    using metadata_type = shard_metadata<file_system_type>;
 
     explicit storage_shard(const storage_stage_setup<Context>* setup)
       : setup_(setup)
@@ -326,6 +355,7 @@ public:
               "no configured device holds shard " + std::to_string(shard_)
               + "'s control record");
         control_ = static_cast<std::size_t>(control - specs_.begin());
+        control_latch_ = seastar::make_lw_shared<storage::device_latch>();
         auto made = engine_type::make(
           typename engine_type::providers{
             .files = context_->file_system(),
@@ -339,7 +369,8 @@ public:
             .metadata = *budgets_.metadata,
             .maintenance = *budgets_.maintenance,
             .recovery = *budgets_.lease,
-            .shared = setup_->shared},
+            .shared = setup_->shared,
+            .control_latch = control_latch_},
           *setup_->configuration);
         if (!made)
             throw storage_start_failed(
@@ -349,7 +380,39 @@ public:
         engine_ = std::move(*made);
         // Registered before the start, whose remaining entries it shows.
         register_metrics();
+        if (setup_->journal) make_metadata(*control);
         co_return;
+    }
+
+    // Reads the shard's metadata journal and changes nothing. There is none
+    // where an initialization did not end: a start is refused for that, and
+    // that initialization, when it is run again (`making`), is told of it in
+    // the setup.
+    seastar::future<> read_metadata(bool making) {
+        assert_current();
+        if (stopping_) throw seastar::abort_requested_exception{};
+        auto refused = co_await metadata_->read();
+        if (making && metadata_->unmade())
+            setup_->unmade.at(shard_) = metadata_->left_by_unmade();
+        else if (refused)
+            refuse(*refused, making);
+    }
+    // Makes the shard's metadata journal if the read found none.
+    seastar::future<> create_metadata() {
+        assert_current();
+        if (stopping_) throw seastar::abort_requested_exception{};
+        if (!metadata_->unmade()) co_return;
+        if (auto refused = co_await metadata_->create()) refuse(*refused, true);
+    }
+    // Goes on from the journal, once every shard's was read.
+    seastar::future<> serve_metadata() {
+        assert_current();
+        if (stopping_) throw seastar::abort_requested_exception{};
+        if (auto refused = co_await metadata_->serve()) refuse(*refused, false);
+        metadata_metrics_.emplace(
+          [this]() noexcept { return metadata_->metrics(); },
+          [this]() noexcept { return metadata_->waiting(); });
+        metadata_metrics_->start();
     }
 
     // The early notice of a stop: a start not begun is not begun, one under
@@ -359,13 +422,45 @@ public:
         assert_current();
         stopping_ = true;
         if (engine_) engine_->stop_admission();
+        if (metadata_) metadata_->request_abort();
         static_cast<void>(period_.cancel());
         wake_.signal();
     }
 
-    // Stops the shard's storage: the storage entry, then the engine, whose
-    // failure is raised, then the carries this shard sent and its probes.
+    // Stops what is left of the shard's storage: the engine, if it was not
+    // stopped yet, and then the metadata, which what stops before it may still
+    // write to. The first failure is raised.
     seastar::future<> stop() {
+        std::exception_ptr failure;
+        try {
+            co_await stop_engine();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        metadata_metrics_.reset();
+        if (metadata_) {
+            try {
+                const auto closed = co_await metadata_->close();
+                if (!closed && !failure)
+                    failure = std::make_exception_ptr(
+                      std::system_error(
+                        make_error_code(closed.error().code()),
+                        "shard " + std::to_string(shard_)
+                          + "'s metadata journal did not close cleanly"));
+                else if (closed)
+                    log::broker().info(
+                      "metadata_journal_closed shard={}", shard_);
+            } catch (...) {
+                if (!failure) failure = std::current_exception();
+            }
+            metadata_.reset();
+        }
+        if (failure) std::rethrow_exception(failure);
+    }
+
+    // Stops the shard's engine: the storage entry, then the engine, whose
+    // failure is raised, then the carries this shard sent and its probes.
+    seastar::future<> stop_engine() {
         assert_current();
         stopping_ = true;
         static_cast<void>(period_.cancel());
@@ -487,10 +582,25 @@ public:
         wake_.signal();
     }
 
+    // The shard's metadata, where it has any.
+    [[nodiscard]] metadata_type* metadata() noexcept {
+        assert_current();
+        return metadata_ ? &*metadata_ : nullptr;
+    }
     // The shard's engine, once made.
     [[nodiscard]] engine_type* engine() noexcept {
         assert_current();
         return engine_.get();
+    }
+    [[nodiscard]] const storage::device_latch_ptr&
+    control_latch() const noexcept {
+        assert_current();
+        return control_latch_;
+    }
+    // The first failure of the shard's metadata journal, as the journal tells
+    // it: the end of the process, but for what its own stop ends.
+    void journal_failed(const runtime::first_failure& why) noexcept {
+        failed({storage::local_storage_path::journal, std::nullopt, why});
     }
     // Whether its stop was asked for: its start, if it runs, ends at its next
     // step.
@@ -537,6 +647,16 @@ public:
         if (engine_) {
             answer.owed = engine_->space_owed(
               std::span<const std::uint64_t>{setup_->pool_filesystems});
+            // What the next snapshot of the shard's metadata may take: no
+            // segment is promised that room.
+            if (metadata_) {
+                const auto pool = std::ranges::find(
+                                    setup_->pool_filesystems,
+                                    specs_[control_].directory.device)
+                                  - setup_->pool_filesystems.begin();
+                auto& sum = answer.owed[static_cast<std::size_t>(pool)];
+                sum = sum.checked_add(metadata_->owed()).value_or(sum);
+            }
             if (const auto* placement = engine_->placement()) {
                 const auto now = clock_type::now();
                 for (std::size_t i = 0; i != devices_.count; ++i)
@@ -588,19 +708,71 @@ private:
         storage_shard* stage{nullptr};
     };
 
-    // The engine's failures sink: one action for the report. A WAL's or a
-    // control record's is its control device's.
+    void make_metadata(const storage::local_device_spec& control) {
+        const auto paths = storage::local_paths::make(control.root).value();
+        commits_.emplace(
+          context_->workload(resource::workload_class::consensus_critical));
+        metadata_.emplace(
+          typename metadata_type::providers{
+            .files = &context_->file_system(),
+            .root = control.root,
+            .directory = paths.journal(shard_).value(),
+            .owner = control.shard_owner(shard_).value(),
+            .shards = control.identity.shard_count,
+            .config = *setup_->journal,
+            .budget = budgets_.journal.get(),
+            .latch = control_latch_,
+            .commits = commits_->scheduling_group(),
+            .deadlines = runtime::deadlines_handle{context_->deadlines()},
+            .wall_clock =
+              []() noexcept { return Context::wall_clock_type::now(); },
+            .entropy =
+              [this](std::span<std::uint8_t, 16> into) noexcept {
+                  context_->identity_entropy().fill(into);
+              },
+            .started_before =
+              [this](codec::cooperative_work& work) {
+                  return names_a_wal(work);
+              },
+            .failed =
+              [this](const runtime::first_failure& why) noexcept {
+                  journal_failed(why);
+              },
+            .readiness = &setup_->readiness,
+            .control = static_cast<readiness_devices>(
+              1U << setup_->configured[control_])});
+    }
+    // Whether an engine ever started on the shard's store: its control record
+    // names the head of a WAL from then on.
+    seastar::future<runtime::result<bool>>
+    names_a_wal(codec::cooperative_work& work) {
+        const auto& control = specs_[control_];
+        const auto paths = storage::local_paths::make(control.root).value();
+        const auto record = co_await storage::load_local_control(
+          context_->file_system(),
+          control,
+          shard_,
+          paths.control(shard_).value(),
+          *budgets_.metadata,
+          setup_->configuration->metadata,
+          work);
+        if (!record) co_return runtime::failure(record.error());
+        co_return std::get<storage::local_shard_control>(
+          record->value.payload())
+          .wal_head.has_value();
+    }
+
+    // The engine's failures sink: one action for the report. One of the shard's
+    // logs is its control device's.
     void failed(const storage::local_storage_failure& report) noexcept {
         assert_current();
         const auto verdict = storage_failure_action(
           report, devices_, stopping_);
         const auto error = storage::detail::recognized(report.failure);
-        const bool wal_side = report.path == storage::local_storage_path::wal
-                              || report.path
-                                   == storage::local_storage_path::control;
         const auto ordinal = report.device ? devices_.find(*report.device)
-                             : wal_side    ? std::optional{control_}
-                                           : std::nullopt;
+                             : storage::is_shard_log(report.path)
+                               ? std::optional{control_}
+                               : std::nullopt;
         switch (verdict.action) {
         case storage_action::none:
             return;
@@ -988,13 +1160,26 @@ private:
         const auto text = describe_start(
           report, verdict, shard_, specs_[control_].root.value());
         log::broker().error("storage start refused {}", text);
-        const auto error = storage::detail::recognized(report.failure);
+        refuse(verdict, text, storage::detail::recognized(report.failure));
+    }
+    // A command ends as any failure does: nothing restarts it, and it holds
+    // nothing that a drain would touch.
+    [[noreturn]] void refuse(const metadata_refusal& of, bool command) {
+        log::broker().error("metadata start refused {}", of.text);
+        if (command) throw storage_start_refused(of.verdict, of.text);
+        refuse(of.verdict, of.text, of.error, control_);
+    }
+    [[noreturn]] void refuse(
+      const start_verdict& verdict,
+      const std::string& text,
+      const std::optional<runtime::operation_error>& error,
+      // Where the error is of one.
+      std::optional<std::size_t> device = std::nullopt) {
         if (verdict.action == start_action::end_device)
-            // The error names no device; the fatal line names none either.
             end(
               fatal_cause::device,
               to_string(verdict.reason),
-              std::nullopt,
+              device,
               nullptr,
               error,
               verdict.reason == start_reason::descriptors);
@@ -1143,10 +1328,19 @@ private:
     std::vector<storage::local_device_spec> specs_;
     // The ordinal of the device that holds the control records and the WAL.
     std::size_t control_{0};
+    // What the shard's owners on the control device share, the engine's and the
+    // metadata journal's.
+    storage::device_latch_ptr control_latch_;
+    // Whether the metadata journal was opened to serve.
     storage_devices devices_;
     // Declared before the engine, which is destroyed first.
     shard_budgets budgets_;
     std::optional<storage_pressure> pressure_;
+    // The class whose group writes the metadata's commits.
+    std::optional<resource::workload_handle> commits_;
+    std::optional<metadata_type> metadata_;
+    // Reads the metadata: destroyed before it.
+    std::optional<metadata::journal_metrics> metadata_metrics_;
     std::unique_ptr<engine_type> engine_;
     // Reads the engine: destroyed before it.
     std::optional<storage::storage_metrics> metrics_;
@@ -1176,28 +1370,24 @@ private:
     bool stopping_{false};
 };
 
-// Starts every shard's engine at once, one invocation a shard, and returns
-// once each has returned: a start grows with stored data, so shards started
-// one after another would wait for each other's (sharded_service::start runs
-// shard by shard). The first shard's start to fail stops every other start at
-// its next step, so no shard writes on behind a store whose start was
-// refused; that first failure is the step's.
-template<typename Context>
-[[nodiscard]] seastar::future<> start_every_engine(
+// Runs one step of a start on every shard at once, one invocation a shard, and
+// returns once each has returned: a start grows with stored data, so shards
+// started one after another would wait for each other's (sharded_service::start
+// runs shard by shard). The first shard's step to fail stops every other at its
+// next one, so no shard writes on behind a store whose start was refused; that
+// first failure is the step's.
+template<typename Context, typename Step>
+[[nodiscard]] seastar::future<> on_every_shard(
   runtime::sharded_service<storage_shard<Context>>& owners,
-  const storage_stage_setup<Context>& setup) {
+  const storage_stage_setup<Context>& setup,
+  Step step) {
     std::exception_ptr first;
     std::optional<seastar::future<>> stopping;
     std::vector<seastar::future<>> starts;
     starts.reserve(setup.owners.size());
     for (const auto& owner : setup.owners)
         starts.push_back(
-          owners
-            .invoke_on_owner(
-              owner,
-              [](storage_shard<Context>& shard) {
-                  return shard.start_engine();
-              })
+          owners.invoke_on_owner(owner, step)
             .handle_exception(
               [&first, &stopping, &owners](std::exception_ptr failed) noexcept {
                   if (first) return;
@@ -1211,6 +1401,60 @@ template<typename Context>
     co_await seastar::when_all(starts.begin(), starts.end());
     if (stopping) co_await std::move(*stopping);
     if (first) std::rethrow_exception(first);
+}
+
+template<typename Context>
+[[nodiscard]] seastar::future<> start_every_engine(
+  runtime::sharded_service<storage_shard<Context>>& owners,
+  const storage_stage_setup<Context>& setup) {
+    return on_every_shard(owners, setup, [](storage_shard<Context>& shard) {
+        return shard.start_engine();
+    });
+}
+
+// Reads every shard's metadata journal, and changes none; then every shard goes
+// on from its own. A start is refused by any shard's before another's changed.
+template<typename Context>
+[[nodiscard]] seastar::future<> start_every_metadata(
+  runtime::sharded_service<storage_shard<Context>>& owners,
+  const storage_stage_setup<Context>& setup) {
+    co_await on_every_shard(owners, setup, [](storage_shard<Context>& shard) {
+        return shard.read_metadata(false);
+    });
+    co_await on_every_shard(owners, setup, [](storage_shard<Context>& shard) {
+        return shard.serve_metadata();
+    });
+}
+
+// Makes the metadata journal of every shard that has none, and leaves the
+// others as they are, all of them read before any is made. `check` is asked
+// before that whether what is missing may be made, and throws if not. What was
+// made is read back from the device before it is answered for. Answers how many
+// were.
+template<typename Context, typename Check>
+[[nodiscard]] seastar::future<std::uint32_t> make_every_metadata(
+  runtime::sharded_service<storage_shard<Context>>& owners,
+  const storage_stage_setup<Context>& setup,
+  Check check) {
+    setup.unmade.assign(setup.owners.size(), std::nullopt);
+    co_await on_every_shard(owners, setup, [](storage_shard<Context>& shard) {
+        return shard.read_metadata(true);
+    });
+    unmade_journals missing;
+    for (const auto& left : setup.unmade) {
+        if (!left) continue;
+        ++missing.shards;
+        missing.held = missing.held.checked_add(*left).value_or(missing.held);
+    }
+    if (missing.shards == 0) co_return 0;
+    co_await check(missing);
+    co_await on_every_shard(owners, setup, [](storage_shard<Context>& shard) {
+        return shard.create_metadata();
+    });
+    co_await on_every_shard(owners, setup, [](storage_shard<Context>& shard) {
+        return shard.read_metadata(false);
+    });
+    co_return missing.shards;
 }
 
 } // namespace kwaque::broker

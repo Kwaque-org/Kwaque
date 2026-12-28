@@ -667,6 +667,7 @@ kwaque_cc_library(
         "storage_metadata_fixture.h",
         "wal_test_support.h",
     ],
+    visibility = ["//src/raft/tests:__pkg__"],
     deps = [
         "//src/base",
         "//src/base:error",
@@ -1243,7 +1244,10 @@ kwaque_cc_library(
         "local_metadata_fixture.h",
         "local_metadata_fixture_cases.h",
     ],
-    deps = ["//src/base:error"],
+    deps = [
+        "//src/base:error",
+        "//src/codec/tests:format_fixture",
+    ],
 )
 
 kwaque_cc_library(
@@ -1336,6 +1340,7 @@ kwaque_cc_library(
         "//src/runtime:first_failure",
         "//src/storage:local_control",
         "//src/storage:local_metadata",
+        "//src/storage:local_namespace",
         "//src/storage:local_paths",
         "//src/storage:local_publication",
         "//src/storage:local_store_bootstrap",
@@ -1435,7 +1440,31 @@ kwaque_cc_library(
         ":storage_test_support",
         "//src/base",
         "//src/storage:local_metadata_layout",
+        "//src/storage:scan_reader",
         "//src/storage:storage_scan",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "log_tail_contract",
+    testonly = True,
+    hdrs = ["log_tail_contract.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/simulation/tests:__pkg__",
+    ],
+    deps = [
+        ":wal_scan_contract",
+        "//src/base",
+        "//src/base:error",
+        "//src/codec:cooperative",
+        "//src/codec:error",
+        "//src/codec:limits",
+        "//src/codec/tests:envelope_test_fixture",
+        "//src/runtime:file_position",
+        "//src/runtime:first_failure",
+        "//src/storage:scan_reader",
         "@seastar",
     ],
 )
@@ -1518,6 +1547,7 @@ kwaque_cc_library(
         "//src/storage:retained_wal",
         "//src/storage:retry_lookup",
         "//src/storage:retry_summary",
+        "//src/storage:scan_reader",
         "//src/storage:storage_scan",
         "//src/storage:wal_reclaimer",
         "@seastar",
@@ -1698,6 +1728,7 @@ kwaque_cc_test(
         "//src/storage:local_metadata",
         "//src/storage:local_namespace",
         "//src/storage:local_paths",
+        "//src/storage:local_store_config",
         "//src/storage:local_types",
     ],
 )

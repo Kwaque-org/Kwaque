@@ -13,17 +13,17 @@
 
 namespace kwaque::codec::testing::format_fixture {
 // Small checked-in artifacts only. Large qualification keeps fragmented owners.
-inline std::string read(std::string_view name) {
+// `path` is from the workspace's root; a longer file than `maximum` is refused.
+inline std::string read_file(std::string_view path, std::size_t maximum) {
     const auto* directory = std::getenv("TEST_SRCDIR");
     const auto* workspace = std::getenv("TEST_WORKSPACE");
     const auto root = directory && workspace
                         ? std::string{directory} + "/" + workspace + "/"
                         : std::string{};
-    std::ifstream file{
-      root + "src/codec/tests/testdata/formats/" + std::string{name} + ".hex"};
+    std::ifstream file{root + std::string{path}};
     if (!file) throw std::runtime_error("cannot open format fixture");
     std::string result;
-    result.reserve(4096);
+    result.reserve(maximum);
     std::string token;
     while (file >> token) {
         if (token.size() % 2 != 0 || token.size() > 8192)
@@ -34,7 +34,7 @@ inline std::string read(std::string_view name) {
               token.data() + at, token.data() + at + 2, octet, 16);
             if (
               parsed.ec != std::errc{} || parsed.ptr != token.data() + at + 2
-              || result.size() == 4096)
+              || result.size() == maximum)
                 throw std::runtime_error("invalid format fixture extent");
             result.push_back(
               std::bit_cast<char>(static_cast<std::uint8_t>(octet)));
@@ -42,6 +42,10 @@ inline std::string read(std::string_view name) {
     }
     if (!file.eof()) throw std::runtime_error("cannot read format fixture");
     return result;
+}
+inline std::string read(std::string_view name) {
+    return read_file(
+      "src/codec/tests/testdata/formats/" + std::string{name} + ".hex", 4096);
 }
 
 // A content digest fixture holds exactly the 16-byte digest value.

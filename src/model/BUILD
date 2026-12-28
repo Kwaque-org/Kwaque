@@ -49,6 +49,15 @@ kwaque_cc_library(
 )
 
 kwaque_cc_library(
+    name = "metadata_group",
+    hdrs = ["metadata_group.h"],
+    visibility = [
+        "//src/metadata:__pkg__",
+        "//src/raft:__pkg__",
+    ],
+)
+
+kwaque_cc_library(
     name = "identity",
     hdrs = ["identity.h"],
     visibility = [
@@ -124,6 +133,7 @@ kwaque_cc_library(
         "//src/model/tests:__pkg__",
         "//src/protocol:__pkg__",
         "//src/protocol/tests:__pkg__",
+        "//src/raft:__pkg__",
         "//src/storage:__pkg__",
         "//src/storage/tests:__pkg__",
     ],

@@ -90,6 +90,15 @@ struct environment_options final {
     std::optional<std::uint64_t> trace_bytes{};
     // Unset, the fake's: the bytes the device holds.
     std::optional<byte_count> capacity{};
+    // Unset, none beyond the fake's step: how long the device takes for a
+    // write, at least and on average. Alike, every write takes as long.
+    struct latency final {
+        runtime::monotonic_duration least, mean;
+    };
+    std::optional<latency> write_latency{};
+    // What the device draws by: which parts of a write a crash keeps, and how
+    // long each takes.
+    std::uint64_t seed{0};
     std::uint32_t native_max_length{
       static_cast<std::uint32_t>(maximum_contiguous_allocation_bytes)};
     // The DMA memory alignment every file the device opens reports.
@@ -115,6 +124,7 @@ inline environment_options catalog_scale_options() {
 inline environment_config_values
 config_values(environment_options options, const environment_profile& profile) {
     environment_config_values values;
+    values.master_seed = options.seed;
     values.file.crash_policy = options.crash;
     values.file.failed_flush = options.failed_flush;
     values.resource_total_memory = options.resource_total_memory.value_or(
@@ -142,6 +152,10 @@ config_values(environment_options options, const environment_profile& profile) {
     values.file.maximum_open_handles = options.maximum_open_handles.value_or(
       options.long_run ? 64U : profile.maximum_open_handles);
     if (options.capacity) values.file.logical_capacity = *options.capacity;
+    if (options.write_latency) {
+        values.file.write_latency_min = options.write_latency->least;
+        values.file.write_latency_mean = options.write_latency->mean;
+    }
     values.file.native_max_length = options.native_max_length;
     values.file.maximum_pending_operations = operations;
     values.file.maximum_pending_reads = options.maximum_pending_reads.value_or(

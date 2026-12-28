@@ -11,8 +11,10 @@ kwaque_cc_library(
     hdrs = ["format_fixture.h"],
     visibility = [
         "//src/compression/tests:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol/tests:__pkg__",
+        "//src/raft/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
 )
@@ -55,6 +57,8 @@ kwaque_cc_library(
         "//src/compression/tests:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
+        "//src/storage/tests:__pkg__",
     ],
     deps = [
         "//src/bytes:fragmented_buffer",
@@ -624,6 +628,7 @@ kwaque_cc_library(
         "//src/broker:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol/tests:__pkg__",
+        "//src/raft/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
     deps = [

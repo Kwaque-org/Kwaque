@@ -1,0 +1,5405 @@
+{
+ "version": 1,
+ "fixtures": [
+  {
+   "name": "cmd_catalog_bootstrap",
+   "path": "cmd_catalog_bootstrap.hex",
+   "size": 72,
+   "fields": [
+    {
+     "name": "header",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "command_kind",
+       "offset": 0,
+       "width": 2,
+       "le": 2
+      },
+      {
+       "name": "command_version",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "key_kind",
+       "offset": 4,
+       "width": 2,
+       "le": 6
+      },
+      {
+       "name": "command_flags",
+       "offset": 6,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "command_id",
+       "offset": 8,
+       "width": 16,
+       "hex": "673e6af6e23d4e5eb5d151a0cd113633"
+      },
+      {
+       "name": "proposed_at",
+       "offset": 24,
+       "width": 8,
+       "le": 1767225600000000001
+      }
+     ]
+    },
+    {
+     "name": "body",
+     "offset": 32,
+     "width": 40,
+     "fields": [
+      {
+       "name": "cluster",
+       "offset": 0,
+       "width": 16,
+       "hex": "9057767f9c7545cca62b5e7eb1627eeb"
+      },
+      {
+       "name": "broker",
+       "offset": 16,
+       "width": 16,
+       "hex": "641bbfcd6b504288879c3ff4d2621077"
+      },
+      {
+       "name": "shard",
+       "offset": 32,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "shard_count",
+       "offset": 36,
+       "width": 4,
+       "le": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "cmd_vnode_bootstrap",
+   "path": "cmd_vnode_bootstrap.hex",
+   "size": 72,
+   "fields": [
+    {
+     "name": "header",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "command_kind",
+       "offset": 0,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "command_version",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "key_kind",
+       "offset": 4,
+       "width": 2,
+       "le": 6
+      },
+      {
+       "name": "command_flags",
+       "offset": 6,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "command_id",
+       "offset": 8,
+       "width": 16,
+       "hex": "1308ed1dcfa843c1a6ae2b02259a38b4"
+      },
+      {
+       "name": "proposed_at",
+       "offset": 24,
+       "width": 8,
+       "le": 1767225600000000001
+      }
+     ]
+    },
+    {
+     "name": "body",
+     "offset": 32,
+     "width": 40,
+     "fields": [
+      {
+       "name": "cluster",
+       "offset": 0,
+       "width": 16,
+       "hex": "9057767f9c7545cca62b5e7eb1627eeb"
+      },
+      {
+       "name": "ring_size",
+       "offset": 16,
+       "width": 4,
+       "le": 1
+      },
+      {
+       "name": "vnode",
+       "offset": 20,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "default_tenant",
+       "offset": 24,
+       "width": 16,
+       "hex": "80a6ea4f4d4040d99cba73abc7c0ca7c"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "cmd_create_topic",
+   "path": "cmd_create_topic.hex",
+   "size": 176,
+   "fields": [
+    {
+     "name": "header",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "command_kind",
+       "offset": 0,
+       "width": 2,
+       "le": 20
+      },
+      {
+       "name": "command_version",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "key_kind",
+       "offset": 4,
+       "width": 2,
+       "le": 2
+      },
+      {
+       "name": "command_flags",
+       "offset": 6,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "command_id",
+       "offset": 8,
+       "width": 16,
+       "hex": "7cffdffd2bd14a1b8a9111ed0a395e7f"
+      },
+      {
+       "name": "proposed_at",
+       "offset": 24,
+       "width": 8,
+       "le": 1767225600000000002
+      }
+     ]
+    },
+    {
+     "name": "body",
+     "offset": 32,
+     "width": 128,
+     "fields": [
+      {
+       "name": "topic",
+       "offset": 0,
+       "width": 16,
+       "hex": "901e4633e52f491d8381bcc9fba01903"
+      },
+      {
+       "name": "tenant",
+       "offset": 16,
+       "width": 16,
+       "hex": "80a6ea4f4d4040d99cba73abc7c0ca7c"
+      },
+      {
+       "name": "initial_range",
+       "offset": 32,
+       "width": 16,
+       "hex": "d79d97736dd249638d3c0e576298d479"
+      },
+      {
+       "name": "policy_version",
+       "offset": 48,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "set_mask",
+       "offset": 56,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "retry_depth",
+       "offset": 60,
+       "width": 1,
+       "le": 8
+      },
+      {
+       "name": "policy_reserved_a",
+       "offset": 61,
+       "width": 3,
+       "zero": true
+      },
+      {
+       "name": "maximum_record_bytes",
+       "offset": 64,
+       "width": 8,
+       "le": 1048576
+      },
+      {
+       "name": "maximum_batch_bytes",
+       "offset": 72,
+       "width": 8,
+       "le": 1052672
+      },
+      {
+       "name": "segment_bytes",
+       "offset": 80,
+       "width": 8,
+       "le": 1000000000
+      },
+      {
+       "name": "segment_lifetime_ns",
+       "offset": 88,
+       "width": 8,
+       "le": 3600000000000
+      },
+      {
+       "name": "retention_time_ns",
+       "offset": 96,
+       "width": 8,
+       "le": 604800000000000
+      },
+      {
+       "name": "retention_bytes",
+       "offset": 104,
+       "width": 8,
+       "le": 62259000000000
+      },
+      {
+       "name": "retry_window_ns",
+       "offset": 112,
+       "width": 8,
+       "le": 86400000000000
+      },
+      {
+       "name": "active_leaf_cap",
+       "offset": 120,
+       "width": 4,
+       "le": 4096
+      },
+      {
+       "name": "policy_reserved_b",
+       "offset": 124,
+       "width": 4,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "tail",
+     "offset": 160,
+     "width": 16,
+     "fields": [
+      {
+       "name": "name_length",
+       "offset": 0,
+       "width": 2,
+       "le": 9
+      },
+      {
+       "name": "name",
+       "offset": 2,
+       "width": 9,
+       "hex": "6f72646572732e7631"
+      },
+      {
+       "name": "name_padding",
+       "offset": 11,
+       "width": 5,
+       "zero": true
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "cmd_claim_name",
+   "path": "cmd_claim_name.hex",
+   "size": 96,
+   "fields": [
+    {
+     "name": "header",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "command_kind",
+       "offset": 0,
+       "width": 2,
+       "le": 10
+      },
+      {
+       "name": "command_version",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "key_kind",
+       "offset": 4,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "command_flags",
+       "offset": 6,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "command_id",
+       "offset": 8,
+       "width": 16,
+       "hex": "58d9b727d8c04c5ab3599cc7e90129ba"
+      },
+      {
+       "name": "proposed_at",
+       "offset": 24,
+       "width": 8,
+       "le": 1767225600000000003
+      }
+     ]
+    },
+    {
+     "name": "body",
+     "offset": 32,
+     "width": 48,
+     "fields": [
+      {
+       "name": "tenant",
+       "offset": 0,
+       "width": 16,
+       "hex": "80a6ea4f4d4040d99cba73abc7c0ca7c"
+      },
+      {
+       "name": "topic",
+       "offset": 16,
+       "width": 16,
+       "hex": "901e4633e52f491d8381bcc9fba01903"
+      },
+      {
+       "name": "creating_command",
+       "offset": 32,
+       "width": 16,
+       "hex": "7cffdffd2bd14a1b8a9111ed0a395e7f"
+      }
+     ]
+    },
+    {
+     "name": "tail",
+     "offset": 80,
+     "width": 16,
+     "fields": [
+      {
+       "name": "name_length",
+       "offset": 0,
+       "width": 2,
+       "le": 9
+      },
+      {
+       "name": "name",
+       "offset": 2,
+       "width": 9,
+       "hex": "6f72646572732e7631"
+      },
+      {
+       "name": "name_padding",
+       "offset": 11,
+       "width": 5,
+       "zero": true
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "cmd_create_range",
+   "path": "cmd_create_range.hex",
+   "size": 208,
+   "fields": [
+    {
+     "name": "header",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "command_kind",
+       "offset": 0,
+       "width": 2,
+       "le": 40
+      },
+      {
+       "name": "command_version",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "key_kind",
+       "offset": 4,
+       "width": 2,
+       "le": 3
+      },
+      {
+       "name": "command_flags",
+       "offset": 6,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "command_id",
+       "offset": 8,
+       "width": 16,
+       "hex": "ee01c765b77c423f975890f5d02e051c"
+      },
+      {
+       "name": "proposed_at",
+       "offset": 24,
+       "width": 8,
+       "le": 1767225600000000004
+      }
+     ]
+    },
+    {
+     "name": "body",
+     "offset": 32,
+     "width": 176,
+     "fields": [
+      {
+       "name": "range",
+       "offset": 0,
+       "width": 16,
+       "hex": "d79d97736dd249638d3c0e576298d479"
+      },
+      {
+       "name": "topic",
+       "offset": 16,
+       "width": 16,
+       "hex": "901e4633e52f491d8381bcc9fba01903"
+      },
+      {
+       "name": "prefix",
+       "offset": 32,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "depth",
+       "offset": 40,
+       "width": 1,
+       "le": 0
+      },
+      {
+       "name": "parent_count",
+       "offset": 41,
+       "width": 1,
+       "le": 0
+      },
+      {
+       "name": "range_reserved",
+       "offset": 42,
+       "width": 6,
+       "zero": true
+      },
+      {
+       "name": "generation",
+       "offset": 48,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "routing_epoch",
+       "offset": 56,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "parent_a",
+       "offset": 64,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "parent_b",
+       "offset": 80,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "policy_version",
+       "offset": 96,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "set_mask",
+       "offset": 104,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "retry_depth",
+       "offset": 108,
+       "width": 1,
+       "le": 8
+      },
+      {
+       "name": "policy_reserved_a",
+       "offset": 109,
+       "width": 3,
+       "zero": true
+      },
+      {
+       "name": "maximum_record_bytes",
+       "offset": 112,
+       "width": 8,
+       "le": 1048576
+      },
+      {
+       "name": "maximum_batch_bytes",
+       "offset": 120,
+       "width": 8,
+       "le": 1052672
+      },
+      {
+       "name": "segment_bytes",
+       "offset": 128,
+       "width": 8,
+       "le": 1000000000
+      },
+      {
+       "name": "segment_lifetime_ns",
+       "offset": 136,
+       "width": 8,
+       "le": 3600000000000
+      },
+      {
+       "name": "retention_time_ns",
+       "offset": 144,
+       "width": 8,
+       "le": 604800000000000
+      },
+      {
+       "name": "retention_bytes",
+       "offset": 152,
+       "width": 8,
+       "le": 62259000000000
+      },
+      {
+       "name": "retry_window_ns",
+       "offset": 160,
+       "width": 8,
+       "le": 86400000000000
+      },
+      {
+       "name": "active_leaf_cap",
+       "offset": 168,
+       "width": 4,
+       "le": 4096
+      },
+      {
+       "name": "policy_reserved_b",
+       "offset": 172,
+       "width": 4,
+       "zero": true
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "cmd_activate_topic",
+   "path": "cmd_activate_topic.hex",
+   "size": 56,
+   "fields": [
+    {
+     "name": "header",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "command_kind",
+       "offset": 0,
+       "width": 2,
+       "le": 21
+      },
+      {
+       "name": "command_version",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "key_kind",
+       "offset": 4,
+       "width": 2,
+       "le": 2
+      },
+      {
+       "name": "command_flags",
+       "offset": 6,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "command_id",
+       "offset": 8,
+       "width": 16,
+       "hex": "092d7d8d90f44a72a2daf974d465aacc"
+      },
+      {
+       "name": "proposed_at",
+       "offset": 24,
+       "width": 8,
+       "le": 1767225600000000005
+      }
+     ]
+    },
+    {
+     "name": "body",
+     "offset": 32,
+     "width": 24,
+     "fields": [
+      {
+       "name": "topic",
+       "offset": 0,
+       "width": 16,
+       "hex": "901e4633e52f491d8381bcc9fba01903"
+      },
+      {
+       "name": "expected_epoch",
+       "offset": 16,
+       "width": 8,
+       "le": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "journal_file_header",
+   "path": "journal_file_header.hex",
+   "size": 4096,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 12
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 4064
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 2622134206
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 1371568183
+      }
+     ]
+    },
+    {
+     "name": "common",
+     "offset": 32,
+     "width": 80,
+     "fields": [
+      {
+       "name": "kind",
+       "offset": 0,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "flags",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "shard",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "file_incarnation",
+       "offset": 8,
+       "width": 16,
+       "hex": "078bfd7920ea407282c74856ce079f53"
+      },
+      {
+       "name": "position",
+       "offset": 24,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "certified_end",
+       "offset": 32,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "payload_bytes",
+       "offset": 40,
+       "width": 4,
+       "le": 136
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 44,
+       "width": 4,
+       "le": 3848
+      },
+      {
+       "name": "chain",
+       "offset": 48,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 64,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "payload",
+     "offset": 112,
+     "width": 136,
+     "fields": [
+      {
+       "name": "cluster",
+       "offset": 0,
+       "width": 16,
+       "hex": "9057767f9c7545cca62b5e7eb1627eeb"
+      },
+      {
+       "name": "broker",
+       "offset": 16,
+       "width": 16,
+       "hex": "641bbfcd6b504288879c3ff4d2621077"
+      },
+      {
+       "name": "device",
+       "offset": 32,
+       "width": 16,
+       "hex": "960a803bfaa544b2a6e62601d9a75379"
+      },
+      {
+       "name": "sequence",
+       "offset": 48,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "alignment",
+       "offset": 56,
+       "width": 4,
+       "le": 4096
+      },
+      {
+       "name": "header_reserved",
+       "offset": 60,
+       "width": 4,
+       "zero": true
+      },
+      {
+       "name": "capacity_bytes",
+       "offset": 64,
+       "width": 8,
+       "le": 16777216
+      },
+      {
+       "name": "predecessor_incarnation",
+       "offset": 72,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "predecessor_sealed_end",
+       "offset": 88,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "start_number",
+       "offset": 96,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "predecessor_header_digest",
+       "offset": 104,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "predecessor_header_digest_slot",
+       "offset": 120,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "padding",
+     "offset": 248,
+     "width": 3848,
+     "zero": true
+    }
+   ]
+  },
+  {
+   "name": "journal_hard_state",
+   "path": "journal_hard_state.hex",
+   "size": 184,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 12
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 152
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 784575204
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 36739886
+      }
+     ]
+    },
+    {
+     "name": "common",
+     "offset": 32,
+     "width": 80,
+     "fields": [
+      {
+       "name": "kind",
+       "offset": 0,
+       "width": 2,
+       "le": 4
+      },
+      {
+       "name": "flags",
+       "offset": 2,
+       "width": 2,
+       "le": 0
+      },
+      {
+       "name": "shard",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "file_incarnation",
+       "offset": 8,
+       "width": 16,
+       "hex": "078bfd7920ea407282c74856ce079f53"
+      },
+      {
+       "name": "position",
+       "offset": 24,
+       "width": 8,
+       "le": 4096
+      },
+      {
+       "name": "certified_end",
+       "offset": 32,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "payload_bytes",
+       "offset": 40,
+       "width": 4,
+       "le": 72
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 44,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "chain",
+       "offset": 48,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 64,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "payload",
+     "offset": 112,
+     "width": 72,
+     "fields": [
+      {
+       "name": "group_kind",
+       "offset": 0,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "group_reserved",
+       "offset": 2,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "group_number",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "term",
+       "offset": 8,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "vote_broker",
+       "offset": 16,
+       "width": 16,
+       "hex": "641bbfcd6b504288879c3ff4d2621077"
+      },
+      {
+       "name": "vote_replica_incarnation",
+       "offset": 32,
+       "width": 16,
+       "hex": "851635ec4bff4a8f881c3a30208b3309"
+      },
+      {
+       "name": "commit",
+       "offset": 48,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "replica_incarnation",
+       "offset": 56,
+       "width": 16,
+       "hex": "851635ec4bff4a8f881c3a30208b3309"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "journal_entries_bootstrap",
+   "path": "journal_entries_bootstrap.hex",
+   "size": 3912,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 12
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 3880
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 3584133472
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 675762065
+      }
+     ]
+    },
+    {
+     "name": "common",
+     "offset": 32,
+     "width": 80,
+     "fields": [
+      {
+       "name": "kind",
+       "offset": 0,
+       "width": 2,
+       "le": 3
+      },
+      {
+       "name": "flags",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "shard",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "file_incarnation",
+       "offset": 8,
+       "width": 16,
+       "hex": "078bfd7920ea407282c74856ce079f53"
+      },
+      {
+       "name": "position",
+       "offset": 24,
+       "width": 8,
+       "le": 4280
+      },
+      {
+       "name": "certified_end",
+       "offset": 32,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "payload_bytes",
+       "offset": 40,
+       "width": 4,
+       "le": 176
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 44,
+       "width": 4,
+       "le": 3624
+      },
+      {
+       "name": "chain",
+       "offset": 48,
+       "width": 16,
+       "hex": "c7dfb771c0928b8ee1a38c68e81e086e"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 64,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "payload",
+     "offset": 112,
+     "width": 176,
+     "fields": [
+      {
+       "name": "entries_head",
+       "offset": 0,
+       "width": 24,
+       "fields": [
+        {
+         "name": "group_kind",
+         "offset": 0,
+         "width": 2,
+         "le": 1
+        },
+        {
+         "name": "group_reserved",
+         "offset": 2,
+         "width": 2,
+         "zero": true
+        },
+        {
+         "name": "group_number",
+         "offset": 4,
+         "width": 4,
+         "le": 0
+        },
+        {
+         "name": "first_index",
+         "offset": 8,
+         "width": 8,
+         "le": 1
+        },
+        {
+         "name": "count",
+         "offset": 16,
+         "width": 4,
+         "le": 2
+        },
+        {
+         "name": "entries_reserved",
+         "offset": 20,
+         "width": 4,
+         "zero": true
+        }
+       ]
+      },
+      {
+       "name": "entry_0",
+       "offset": 24,
+       "width": 64,
+       "fields": [
+        {
+         "name": "entry_head",
+         "offset": 0,
+         "width": 16,
+         "fields": [
+          {
+           "name": "term",
+           "offset": 0,
+           "width": 8,
+           "le": 1
+          },
+          {
+           "name": "entry_kind",
+           "offset": 8,
+           "width": 2,
+           "le": 2
+          },
+          {
+           "name": "entry_reserved",
+           "offset": 10,
+           "width": 2,
+           "zero": true
+          },
+          {
+           "name": "entry_bytes",
+           "offset": 12,
+           "width": 4,
+           "le": 48
+          }
+         ]
+        },
+        {
+         "name": "data",
+         "offset": 16,
+         "width": 48,
+         "fields": [
+          {
+           "name": "configuration",
+           "offset": 0,
+           "width": 16,
+           "fields": [
+            {
+             "name": "voters",
+             "offset": 0,
+             "width": 2,
+             "le": 1
+            },
+            {
+             "name": "voters_outgoing",
+             "offset": 2,
+             "width": 2,
+             "le": 0
+            },
+            {
+             "name": "learners",
+             "offset": 4,
+             "width": 2,
+             "le": 0
+            },
+            {
+             "name": "learners_next",
+             "offset": 6,
+             "width": 2,
+             "le": 0
+            },
+            {
+             "name": "auto_leave",
+             "offset": 8,
+             "width": 1,
+             "le": 0
+            },
+            {
+             "name": "configuration_reserved",
+             "offset": 9,
+             "width": 7,
+             "zero": true
+            }
+           ]
+          },
+          {
+           "name": "voter_0",
+           "offset": 16,
+           "width": 32,
+           "fields": [
+            {
+             "name": "broker",
+             "offset": 0,
+             "width": 16,
+             "hex": "641bbfcd6b504288879c3ff4d2621077"
+            },
+            {
+             "name": "replica_incarnation",
+             "offset": 16,
+             "width": 16,
+             "hex": "851635ec4bff4a8f881c3a30208b3309"
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "name": "entry_1",
+       "offset": 88,
+       "width": 88,
+       "fields": [
+        {
+         "name": "entry_head",
+         "offset": 0,
+         "width": 16,
+         "fields": [
+          {
+           "name": "term",
+           "offset": 0,
+           "width": 8,
+           "le": 1
+          },
+          {
+           "name": "entry_kind",
+           "offset": 8,
+           "width": 2,
+           "le": 1
+          },
+          {
+           "name": "entry_reserved",
+           "offset": 10,
+           "width": 2,
+           "zero": true
+          },
+          {
+           "name": "entry_bytes",
+           "offset": 12,
+           "width": 4,
+           "le": 72
+          }
+         ]
+        },
+        {
+         "name": "data",
+         "offset": 16,
+         "width": 72,
+         "fields": [
+          {
+           "name": "command",
+           "offset": 0,
+           "width": 72,
+           "fixture": "cmd_vnode_bootstrap"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "name": "padding",
+     "offset": 288,
+     "width": 3624,
+     "zero": true
+    }
+   ]
+  },
+  {
+   "name": "journal_entries_create",
+   "path": "journal_entries_create.hex",
+   "size": 4096,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 12
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 4064
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 4143324412
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 3359734409
+      }
+     ]
+    },
+    {
+     "name": "common",
+     "offset": 32,
+     "width": 80,
+     "fields": [
+      {
+       "name": "kind",
+       "offset": 0,
+       "width": 2,
+       "le": 3
+      },
+      {
+       "name": "flags",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "shard",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "file_incarnation",
+       "offset": 8,
+       "width": 16,
+       "hex": "078bfd7920ea407282c74856ce079f53"
+      },
+      {
+       "name": "position",
+       "offset": 24,
+       "width": 8,
+       "le": 8192
+      },
+      {
+       "name": "certified_end",
+       "offset": 32,
+       "width": 8,
+       "le": 8192
+      },
+      {
+       "name": "payload_bytes",
+       "offset": 40,
+       "width": 4,
+       "le": 624
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 44,
+       "width": 4,
+       "le": 3360
+      },
+      {
+       "name": "chain",
+       "offset": 48,
+       "width": 16,
+       "hex": "510114ee84e01ac1badba348f4dec541"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 64,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "payload",
+     "offset": 112,
+     "width": 624,
+     "fields": [
+      {
+       "name": "entries_head",
+       "offset": 0,
+       "width": 24,
+       "fields": [
+        {
+         "name": "group_kind",
+         "offset": 0,
+         "width": 2,
+         "le": 1
+        },
+        {
+         "name": "group_reserved",
+         "offset": 2,
+         "width": 2,
+         "zero": true
+        },
+        {
+         "name": "group_number",
+         "offset": 4,
+         "width": 4,
+         "le": 0
+        },
+        {
+         "name": "first_index",
+         "offset": 8,
+         "width": 8,
+         "le": 3
+        },
+        {
+         "name": "count",
+         "offset": 16,
+         "width": 4,
+         "le": 4
+        },
+        {
+         "name": "entries_reserved",
+         "offset": 20,
+         "width": 4,
+         "zero": true
+        }
+       ]
+      },
+      {
+       "name": "entry_0",
+       "offset": 24,
+       "width": 192,
+       "fields": [
+        {
+         "name": "entry_head",
+         "offset": 0,
+         "width": 16,
+         "fields": [
+          {
+           "name": "term",
+           "offset": 0,
+           "width": 8,
+           "le": 1
+          },
+          {
+           "name": "entry_kind",
+           "offset": 8,
+           "width": 2,
+           "le": 1
+          },
+          {
+           "name": "entry_reserved",
+           "offset": 10,
+           "width": 2,
+           "zero": true
+          },
+          {
+           "name": "entry_bytes",
+           "offset": 12,
+           "width": 4,
+           "le": 176
+          }
+         ]
+        },
+        {
+         "name": "data",
+         "offset": 16,
+         "width": 176,
+         "fields": [
+          {
+           "name": "command",
+           "offset": 0,
+           "width": 176,
+           "fixture": "cmd_create_topic"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "name": "entry_1",
+       "offset": 216,
+       "width": 112,
+       "fields": [
+        {
+         "name": "entry_head",
+         "offset": 0,
+         "width": 16,
+         "fields": [
+          {
+           "name": "term",
+           "offset": 0,
+           "width": 8,
+           "le": 1
+          },
+          {
+           "name": "entry_kind",
+           "offset": 8,
+           "width": 2,
+           "le": 1
+          },
+          {
+           "name": "entry_reserved",
+           "offset": 10,
+           "width": 2,
+           "zero": true
+          },
+          {
+           "name": "entry_bytes",
+           "offset": 12,
+           "width": 4,
+           "le": 96
+          }
+         ]
+        },
+        {
+         "name": "data",
+         "offset": 16,
+         "width": 96,
+         "fields": [
+          {
+           "name": "command",
+           "offset": 0,
+           "width": 96,
+           "fixture": "cmd_claim_name"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "name": "entry_2",
+       "offset": 328,
+       "width": 224,
+       "fields": [
+        {
+         "name": "entry_head",
+         "offset": 0,
+         "width": 16,
+         "fields": [
+          {
+           "name": "term",
+           "offset": 0,
+           "width": 8,
+           "le": 1
+          },
+          {
+           "name": "entry_kind",
+           "offset": 8,
+           "width": 2,
+           "le": 1
+          },
+          {
+           "name": "entry_reserved",
+           "offset": 10,
+           "width": 2,
+           "zero": true
+          },
+          {
+           "name": "entry_bytes",
+           "offset": 12,
+           "width": 4,
+           "le": 208
+          }
+         ]
+        },
+        {
+         "name": "data",
+         "offset": 16,
+         "width": 208,
+         "fields": [
+          {
+           "name": "command",
+           "offset": 0,
+           "width": 208,
+           "fixture": "cmd_create_range"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "name": "entry_3",
+       "offset": 552,
+       "width": 72,
+       "fields": [
+        {
+         "name": "entry_head",
+         "offset": 0,
+         "width": 16,
+         "fields": [
+          {
+           "name": "term",
+           "offset": 0,
+           "width": 8,
+           "le": 1
+          },
+          {
+           "name": "entry_kind",
+           "offset": 8,
+           "width": 2,
+           "le": 1
+          },
+          {
+           "name": "entry_reserved",
+           "offset": 10,
+           "width": 2,
+           "zero": true
+          },
+          {
+           "name": "entry_bytes",
+           "offset": 12,
+           "width": 4,
+           "le": 56
+          }
+         ]
+        },
+        {
+         "name": "data",
+         "offset": 16,
+         "width": 56,
+         "fields": [
+          {
+           "name": "command",
+           "offset": 0,
+           "width": 56,
+           "fixture": "cmd_activate_topic"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "name": "padding",
+     "offset": 736,
+     "width": 3360,
+     "zero": true
+    }
+   ]
+  },
+  {
+   "name": "snapshot_group_state",
+   "path": "snapshot_group_state.hex",
+   "size": 4096,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 13
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 4064
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 552444439
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 1838088206
+      }
+     ]
+    },
+    {
+     "name": "page_head",
+     "offset": 32,
+     "width": 88,
+     "fields": [
+      {
+       "name": "class",
+       "offset": 0,
+       "width": 2,
+       "le": 2
+      },
+      {
+       "name": "class_version",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "group_kind",
+       "offset": 4,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "group_reserved",
+       "offset": 6,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "group_number",
+       "offset": 8,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 3912
+      },
+      {
+       "name": "chain",
+       "offset": 16,
+       "width": 16,
+       "hex": "510114ee84e01ac1badba348f4dec541"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 32,
+       "width": 16,
+       "zero": true
+      },
+      {
+       "name": "last_index",
+       "offset": 48,
+       "width": 8,
+       "le": 6
+      },
+      {
+       "name": "last_term",
+       "offset": 56,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "file_ordinal",
+       "offset": 64,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "page_ordinal",
+       "offset": 68,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "entry_count",
+       "offset": 72,
+       "width": 4,
+       "le": 1
+      },
+      {
+       "name": "entry_width",
+       "offset": 76,
+       "width": 4,
+       "le": 64
+      },
+      {
+       "name": "first_ordinal",
+       "offset": 80,
+       "width": 8,
+       "le": 0
+      }
+     ]
+    },
+    {
+     "name": "group_state",
+     "offset": 120,
+     "width": 64,
+     "fields": [
+      {
+       "name": "cluster",
+       "offset": 0,
+       "width": 16,
+       "hex": "9057767f9c7545cca62b5e7eb1627eeb"
+      },
+      {
+       "name": "broker",
+       "offset": 16,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "default_tenant",
+       "offset": 32,
+       "width": 16,
+       "hex": "80a6ea4f4d4040d99cba73abc7c0ca7c"
+      },
+      {
+       "name": "ring_size",
+       "offset": 48,
+       "width": 4,
+       "le": 1
+      },
+      {
+       "name": "shard_count",
+       "offset": 52,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "last_proposed_at",
+       "offset": 56,
+       "width": 8,
+       "le": 1767225600000000005
+      }
+     ]
+    },
+    {
+     "name": "padding",
+     "offset": 184,
+     "width": 3912,
+     "zero": true
+    }
+   ]
+  },
+  {
+   "name": "snapshot_manifest",
+   "path": "snapshot_manifest.hex",
+   "size": 4096,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 13
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 4064
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 456330478
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 4037056666
+      }
+     ]
+    },
+    {
+     "name": "page_head",
+     "offset": 32,
+     "width": 88,
+     "fields": [
+      {
+       "name": "class",
+       "offset": 0,
+       "width": 2,
+       "le": 6
+      },
+      {
+       "name": "class_version",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "group_kind",
+       "offset": 4,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "group_reserved",
+       "offset": 6,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "group_number",
+       "offset": 8,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 3656
+      },
+      {
+       "name": "chain",
+       "offset": 16,
+       "width": 16,
+       "hex": "510114ee84e01ac1badba348f4dec541"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 32,
+       "width": 16,
+       "zero": true
+      },
+      {
+       "name": "last_index",
+       "offset": 48,
+       "width": 8,
+       "le": 6
+      },
+      {
+       "name": "last_term",
+       "offset": 56,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "file_ordinal",
+       "offset": 64,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "page_ordinal",
+       "offset": 68,
+       "width": 4,
+       "le": 1
+      },
+      {
+       "name": "entry_count",
+       "offset": 72,
+       "width": 4,
+       "le": 1
+      },
+      {
+       "name": "entry_width",
+       "offset": 76,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "first_ordinal",
+       "offset": 80,
+       "width": 8,
+       "le": 0
+      }
+     ]
+    },
+    {
+     "name": "run",
+     "offset": 120,
+     "width": 32,
+     "fields": [
+      {
+       "name": "range",
+       "offset": 0,
+       "width": 16,
+       "hex": "d79d97736dd249638d3c0e576298d479"
+      },
+      {
+       "name": "run_first_ordinal",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "run_count",
+       "offset": 24,
+       "width": 4,
+       "le": 2
+      },
+      {
+       "name": "run_reserved",
+       "offset": 28,
+       "width": 4,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "entry_0",
+     "offset": 152,
+     "width": 144,
+     "fields": [
+      {
+       "name": "segment",
+       "offset": 0,
+       "width": 16,
+       "hex": "ed06b44464b740ccb803baa7c42b0496"
+      },
+      {
+       "name": "generation",
+       "offset": 16,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "logical_begin",
+       "offset": 24,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "logical_end",
+       "offset": 32,
+       "width": 8,
+       "le": 4096
+      },
+      {
+       "name": "physical_begin",
+       "offset": 40,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "physical_end",
+       "offset": 48,
+       "width": 8,
+       "le": 4096
+      },
+      {
+       "name": "range_chain",
+       "offset": 56,
+       "width": 16,
+       "hex": "a3d7e4cef35b1f44c2915ca0df7ad4c1"
+      },
+      {
+       "name": "range_chain_slot",
+       "offset": 72,
+       "width": 16,
+       "zero": true
+      },
+      {
+       "name": "first_append_time",
+       "offset": 88,
+       "width": 8,
+       "le": 1767225600000000000
+      },
+      {
+       "name": "max_append_time",
+       "offset": 96,
+       "width": 8,
+       "le": 1767225600000000000
+      },
+      {
+       "name": "max_record_time",
+       "offset": 104,
+       "width": 8,
+       "le": 1767225600000000000
+      },
+      {
+       "name": "sealed_at",
+       "offset": 112,
+       "width": 8,
+       "le": 1767225600000000000
+      },
+      {
+       "name": "data_bytes",
+       "offset": 120,
+       "width": 8,
+       "le": 1048576
+      },
+      {
+       "name": "cumulative_bytes",
+       "offset": 128,
+       "width": 8,
+       "le": 1048576
+      },
+      {
+       "name": "entry_state",
+       "offset": 136,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "seal_reason",
+       "offset": 138,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "entry_reserved",
+       "offset": 140,
+       "width": 4,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "entry_1",
+     "offset": 296,
+     "width": 144,
+     "fields": [
+      {
+       "name": "segment",
+       "offset": 0,
+       "width": 16,
+       "hex": "64724b3d40f7463c842de61ab1b8e633"
+      },
+      {
+       "name": "generation",
+       "offset": 16,
+       "width": 8,
+       "le": 2
+      },
+      {
+       "name": "logical_begin",
+       "offset": 24,
+       "width": 8,
+       "le": 4096
+      },
+      {
+       "name": "logical_end",
+       "offset": 32,
+       "width": 8,
+       "le": 8192
+      },
+      {
+       "name": "physical_begin",
+       "offset": 40,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "physical_end",
+       "offset": 48,
+       "width": 8,
+       "le": 4096
+      },
+      {
+       "name": "range_chain",
+       "offset": 56,
+       "width": 16,
+       "hex": "e33914b3796055808ec1bdf41ea5cb70"
+      },
+      {
+       "name": "range_chain_slot",
+       "offset": 72,
+       "width": 16,
+       "zero": true
+      },
+      {
+       "name": "first_append_time",
+       "offset": 88,
+       "width": 8,
+       "le": 1767225600000000001
+      },
+      {
+       "name": "max_append_time",
+       "offset": 96,
+       "width": 8,
+       "le": 1767225600000000001
+      },
+      {
+       "name": "max_record_time",
+       "offset": 104,
+       "width": 8,
+       "le": 1767225600000000000
+      },
+      {
+       "name": "sealed_at",
+       "offset": 112,
+       "width": 8,
+       "le": 1767225600000000001
+      },
+      {
+       "name": "data_bytes",
+       "offset": 120,
+       "width": 8,
+       "le": 1048576
+      },
+      {
+       "name": "cumulative_bytes",
+       "offset": 128,
+       "width": 8,
+       "le": 2097152
+      },
+      {
+       "name": "entry_state",
+       "offset": 136,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "seal_reason",
+       "offset": 138,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "entry_reserved",
+       "offset": 140,
+       "width": 4,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "padding",
+     "offset": 440,
+     "width": 3656,
+     "zero": true
+    }
+   ]
+  },
+  {
+   "name": "snapshot_root",
+   "path": "snapshot_root.hex",
+   "size": 4096,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 13
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 4064
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 3316145101
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 3598899018
+      }
+     ]
+    },
+    {
+     "name": "page_head",
+     "offset": 32,
+     "width": 88,
+     "fields": [
+      {
+       "name": "class",
+       "offset": 0,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "class_version",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "group_kind",
+       "offset": 4,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "group_reserved",
+       "offset": 6,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "group_number",
+       "offset": 8,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 3880
+      },
+      {
+       "name": "chain",
+       "offset": 16,
+       "width": 16,
+       "hex": "510114ee84e01ac1badba348f4dec541"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 32,
+       "width": 16,
+       "zero": true
+      },
+      {
+       "name": "last_index",
+       "offset": 48,
+       "width": 8,
+       "le": 6
+      },
+      {
+       "name": "last_term",
+       "offset": 56,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "file_ordinal",
+       "offset": 64,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "page_ordinal",
+       "offset": 68,
+       "width": 4,
+       "le": 2
+      },
+      {
+       "name": "entry_count",
+       "offset": 72,
+       "width": 4,
+       "le": 1
+      },
+      {
+       "name": "entry_width",
+       "offset": 76,
+       "width": 4,
+       "le": 48
+      },
+      {
+       "name": "first_ordinal",
+       "offset": 80,
+       "width": 8,
+       "le": 0
+      }
+     ]
+    },
+    {
+     "name": "configuration",
+     "offset": 120,
+     "width": 16,
+     "fields": [
+      {
+       "name": "voters",
+       "offset": 0,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "voters_outgoing",
+       "offset": 2,
+       "width": 2,
+       "le": 0
+      },
+      {
+       "name": "learners",
+       "offset": 4,
+       "width": 2,
+       "le": 0
+      },
+      {
+       "name": "learners_next",
+       "offset": 6,
+       "width": 2,
+       "le": 0
+      },
+      {
+       "name": "auto_leave",
+       "offset": 8,
+       "width": 1,
+       "le": 0
+      },
+      {
+       "name": "configuration_reserved",
+       "offset": 9,
+       "width": 7,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "voter_0",
+     "offset": 136,
+     "width": 32,
+     "fields": [
+      {
+       "name": "broker",
+       "offset": 0,
+       "width": 16,
+       "hex": "641bbfcd6b504288879c3ff4d2621077"
+      },
+      {
+       "name": "replica_incarnation",
+       "offset": 16,
+       "width": 16,
+       "hex": "851635ec4bff4a8f881c3a30208b3309"
+      }
+     ]
+    },
+    {
+     "name": "file_0",
+     "offset": 168,
+     "width": 48,
+     "fields": [
+      {
+       "name": "file_ordinal",
+       "offset": 0,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "pages",
+       "offset": 4,
+       "width": 4,
+       "le": 3
+      },
+      {
+       "name": "file_bytes",
+       "offset": 8,
+       "width": 8,
+       "le": 12288
+      },
+      {
+       "name": "file_digest",
+       "offset": 16,
+       "width": 16,
+       "hex": "b4c09cd5647e7f65820aeadbfcee2cd7"
+      },
+      {
+       "name": "file_digest_slot",
+       "offset": 32,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "padding",
+     "offset": 216,
+     "width": 3880,
+     "zero": true
+    }
+   ]
+  },
+  {
+   "name": "journal_snapshot_marker",
+   "path": "journal_snapshot_marker.hex",
+   "size": 4096,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 12
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 4064
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 3944012853
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 3170612865
+      }
+     ]
+    },
+    {
+     "name": "common",
+     "offset": 32,
+     "width": 80,
+     "fields": [
+      {
+       "name": "kind",
+       "offset": 0,
+       "width": 2,
+       "le": 5
+      },
+      {
+       "name": "flags",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "shard",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "file_incarnation",
+       "offset": 8,
+       "width": 16,
+       "hex": "078bfd7920ea407282c74856ce079f53"
+      },
+      {
+       "name": "position",
+       "offset": 24,
+       "width": 8,
+       "le": 12288
+      },
+      {
+       "name": "certified_end",
+       "offset": 32,
+       "width": 8,
+       "le": 12288
+      },
+      {
+       "name": "payload_bytes",
+       "offset": 40,
+       "width": 4,
+       "le": 136
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 44,
+       "width": 4,
+       "le": 3848
+      },
+      {
+       "name": "chain",
+       "offset": 48,
+       "width": 16,
+       "hex": "510114ee84e01ac1badba348f4dec541"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 64,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "payload",
+     "offset": 112,
+     "width": 136,
+     "fields": [
+      {
+       "name": "group_kind",
+       "offset": 0,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "group_reserved",
+       "offset": 2,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "group_number",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "last_index",
+       "offset": 8,
+       "width": 8,
+       "le": 6
+      },
+      {
+       "name": "last_term",
+       "offset": 16,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "file_count",
+       "offset": 24,
+       "width": 4,
+       "le": 1
+      },
+      {
+       "name": "root_bytes",
+       "offset": 28,
+       "width": 4,
+       "le": 4096
+      },
+      {
+       "name": "root_position",
+       "offset": 32,
+       "width": 8,
+       "le": 8192
+      },
+      {
+       "name": "root_digest",
+       "offset": 40,
+       "width": 16,
+       "hex": "1f35cbe2743945776cdf2dbe077cbfc4"
+      },
+      {
+       "name": "root_digest_slot",
+       "offset": 56,
+       "width": 16,
+       "zero": true
+      },
+      {
+       "name": "state_bytes",
+       "offset": 72,
+       "width": 8,
+       "le": 12288
+      },
+      {
+       "name": "marker_kind",
+       "offset": 80,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "marker_reserved",
+       "offset": 82,
+       "width": 6,
+       "zero": true
+      },
+      {
+       "name": "voters",
+       "offset": 88,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "voters_outgoing",
+       "offset": 90,
+       "width": 2,
+       "le": 0
+      },
+      {
+       "name": "learners",
+       "offset": 92,
+       "width": 2,
+       "le": 0
+      },
+      {
+       "name": "learners_next",
+       "offset": 94,
+       "width": 2,
+       "le": 0
+      },
+      {
+       "name": "auto_leave",
+       "offset": 96,
+       "width": 1,
+       "le": 0
+      },
+      {
+       "name": "configuration_reserved",
+       "offset": 97,
+       "width": 7,
+       "zero": true
+      },
+      {
+       "name": "voter_0",
+       "offset": 104,
+       "width": 32,
+       "fields": [
+        {
+         "name": "broker",
+         "offset": 0,
+         "width": 16,
+         "hex": "641bbfcd6b504288879c3ff4d2621077"
+        },
+        {
+         "name": "replica_incarnation",
+         "offset": 16,
+         "width": 16,
+         "hex": "851635ec4bff4a8f881c3a30208b3309"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "name": "padding",
+     "offset": 248,
+     "width": 3848,
+     "zero": true
+    }
+   ]
+  },
+  {
+   "name": "journal_compact",
+   "path": "journal_compact.hex",
+   "size": 4096,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 12
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 4064
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 3855101329
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 3083731550
+      }
+     ]
+    },
+    {
+     "name": "common",
+     "offset": 32,
+     "width": 80,
+     "fields": [
+      {
+       "name": "kind",
+       "offset": 0,
+       "width": 2,
+       "le": 6
+      },
+      {
+       "name": "flags",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "shard",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "file_incarnation",
+       "offset": 8,
+       "width": 16,
+       "hex": "078bfd7920ea407282c74856ce079f53"
+      },
+      {
+       "name": "position",
+       "offset": 24,
+       "width": 8,
+       "le": 16384
+      },
+      {
+       "name": "certified_end",
+       "offset": 32,
+       "width": 8,
+       "le": 16384
+      },
+      {
+       "name": "payload_bytes",
+       "offset": 40,
+       "width": 4,
+       "le": 24
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 44,
+       "width": 4,
+       "le": 3960
+      },
+      {
+       "name": "chain",
+       "offset": 48,
+       "width": 16,
+       "hex": "510114ee84e01ac1badba348f4dec541"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 64,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "payload",
+     "offset": 112,
+     "width": 24,
+     "fields": [
+      {
+       "name": "group_kind",
+       "offset": 0,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "group_reserved",
+       "offset": 2,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "group_number",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "compact_index",
+       "offset": 8,
+       "width": 8,
+       "le": 6
+      },
+      {
+       "name": "compact_term",
+       "offset": 16,
+       "width": 8,
+       "le": 1
+      }
+     ]
+    },
+    {
+     "name": "padding",
+     "offset": 136,
+     "width": 3960,
+     "zero": true
+    }
+   ]
+  },
+  {
+   "name": "journal_next_file_header",
+   "path": "journal_next_file_header.hex",
+   "size": 248,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 12
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 216
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 1579164858
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 1323380746
+      }
+     ]
+    },
+    {
+     "name": "common",
+     "offset": 32,
+     "width": 80,
+     "fields": [
+      {
+       "name": "kind",
+       "offset": 0,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "flags",
+       "offset": 2,
+       "width": 2,
+       "le": 0
+      },
+      {
+       "name": "shard",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "file_incarnation",
+       "offset": 8,
+       "width": 16,
+       "hex": "cfceabf0860443e9acacf572282970bd"
+      },
+      {
+       "name": "position",
+       "offset": 24,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "certified_end",
+       "offset": 32,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "payload_bytes",
+       "offset": 40,
+       "width": 4,
+       "le": 136
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 44,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "chain",
+       "offset": 48,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 64,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "payload",
+     "offset": 112,
+     "width": 136,
+     "fields": [
+      {
+       "name": "cluster",
+       "offset": 0,
+       "width": 16,
+       "hex": "9057767f9c7545cca62b5e7eb1627eeb"
+      },
+      {
+       "name": "broker",
+       "offset": 16,
+       "width": 16,
+       "hex": "641bbfcd6b504288879c3ff4d2621077"
+      },
+      {
+       "name": "device",
+       "offset": 32,
+       "width": 16,
+       "hex": "960a803bfaa544b2a6e62601d9a75379"
+      },
+      {
+       "name": "sequence",
+       "offset": 48,
+       "width": 8,
+       "le": 2
+      },
+      {
+       "name": "alignment",
+       "offset": 56,
+       "width": 4,
+       "le": 4096
+      },
+      {
+       "name": "header_reserved",
+       "offset": 60,
+       "width": 4,
+       "zero": true
+      },
+      {
+       "name": "capacity_bytes",
+       "offset": 64,
+       "width": 8,
+       "le": 16777216
+      },
+      {
+       "name": "predecessor_incarnation",
+       "offset": 72,
+       "width": 16,
+       "hex": "078bfd7920ea407282c74856ce079f53"
+      },
+      {
+       "name": "predecessor_sealed_end",
+       "offset": 88,
+       "width": 8,
+       "le": 20480
+      },
+      {
+       "name": "start_number",
+       "offset": 96,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "predecessor_header_digest",
+       "offset": 104,
+       "width": 16,
+       "hex": "dfd2f17343c38ccc011fb08f36f66c3a"
+      },
+      {
+       "name": "predecessor_header_digest_slot",
+       "offset": 120,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "journal_group_summary",
+   "path": "journal_group_summary.hex",
+   "size": 3848,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 12
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 3816
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 3623762551
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 1760900536
+      }
+     ]
+    },
+    {
+     "name": "common",
+     "offset": 32,
+     "width": 80,
+     "fields": [
+      {
+       "name": "kind",
+       "offset": 0,
+       "width": 2,
+       "le": 2
+      },
+      {
+       "name": "flags",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "shard",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "file_incarnation",
+       "offset": 8,
+       "width": 16,
+       "hex": "cfceabf0860443e9acacf572282970bd"
+      },
+      {
+       "name": "position",
+       "offset": 24,
+       "width": 8,
+       "le": 248
+      },
+      {
+       "name": "certified_end",
+       "offset": 32,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "payload_bytes",
+       "offset": 40,
+       "width": 4,
+       "le": 256
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 44,
+       "width": 4,
+       "le": 3480
+      },
+      {
+       "name": "chain",
+       "offset": 48,
+       "width": 16,
+       "hex": "510114ee84e01ac1badba348f4dec541"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 64,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "payload",
+     "offset": 112,
+     "width": 256,
+     "fields": [
+      {
+       "name": "group_kind",
+       "offset": 0,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "group_reserved",
+       "offset": 2,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "group_number",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "hard_term",
+       "offset": 8,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "vote_broker",
+       "offset": 16,
+       "width": 16,
+       "hex": "641bbfcd6b504288879c3ff4d2621077"
+      },
+      {
+       "name": "vote_replica_incarnation",
+       "offset": 32,
+       "width": 16,
+       "hex": "851635ec4bff4a8f881c3a30208b3309"
+      },
+      {
+       "name": "hard_commit",
+       "offset": 48,
+       "width": 8,
+       "le": 6
+      },
+      {
+       "name": "replica_incarnation",
+       "offset": 56,
+       "width": 16,
+       "hex": "851635ec4bff4a8f881c3a30208b3309"
+      },
+      {
+       "name": "first_index",
+       "offset": 72,
+       "width": 8,
+       "le": 7
+      },
+      {
+       "name": "last_index",
+       "offset": 80,
+       "width": 8,
+       "le": 6
+      },
+      {
+       "name": "last_term",
+       "offset": 88,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "prior_term",
+       "offset": 96,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "prior_chain",
+       "offset": 104,
+       "width": 16,
+       "hex": "510114ee84e01ac1badba348f4dec541"
+      },
+      {
+       "name": "prior_chain_slot",
+       "offset": 120,
+       "width": 16,
+       "zero": true
+      },
+      {
+       "name": "snapshot_last_index",
+       "offset": 136,
+       "width": 8,
+       "le": 6
+      },
+      {
+       "name": "snapshot_last_term",
+       "offset": 144,
+       "width": 8,
+       "le": 1
+      },
+      {
+       "name": "snapshot_file_count",
+       "offset": 152,
+       "width": 4,
+       "le": 1
+      },
+      {
+       "name": "snapshot_root_bytes",
+       "offset": 156,
+       "width": 4,
+       "le": 4096
+      },
+      {
+       "name": "snapshot_root_position",
+       "offset": 160,
+       "width": 8,
+       "le": 8192
+      },
+      {
+       "name": "snapshot_root_digest",
+       "offset": 168,
+       "width": 16,
+       "hex": "1f35cbe2743945776cdf2dbe077cbfc4"
+      },
+      {
+       "name": "snapshot_root_digest_slot",
+       "offset": 184,
+       "width": 16,
+       "zero": true
+      },
+      {
+       "name": "snapshot_state_bytes",
+       "offset": 200,
+       "width": 8,
+       "le": 12288
+      },
+      {
+       "name": "voters",
+       "offset": 208,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "voters_outgoing",
+       "offset": 210,
+       "width": 2,
+       "le": 0
+      },
+      {
+       "name": "learners",
+       "offset": 212,
+       "width": 2,
+       "le": 0
+      },
+      {
+       "name": "learners_next",
+       "offset": 214,
+       "width": 2,
+       "le": 0
+      },
+      {
+       "name": "auto_leave",
+       "offset": 216,
+       "width": 1,
+       "le": 0
+      },
+      {
+       "name": "configuration_reserved",
+       "offset": 217,
+       "width": 7,
+       "zero": true
+      },
+      {
+       "name": "voter_0",
+       "offset": 224,
+       "width": 32,
+       "fields": [
+        {
+         "name": "broker",
+         "offset": 0,
+         "width": 16,
+         "hex": "641bbfcd6b504288879c3ff4d2621077"
+        },
+        {
+         "name": "replica_incarnation",
+         "offset": 16,
+         "width": 16,
+         "hex": "851635ec4bff4a8f881c3a30208b3309"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "name": "padding",
+     "offset": 368,
+     "width": 3480,
+     "zero": true
+    }
+   ]
+  },
+  {
+   "name": "journal_hard_state_no_vote",
+   "path": "journal_hard_state_no_vote.hex",
+   "size": 4096,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 12
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 4064
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 835317084
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 3853035166
+      }
+     ]
+    },
+    {
+     "name": "common",
+     "offset": 32,
+     "width": 80,
+     "fields": [
+      {
+       "name": "kind",
+       "offset": 0,
+       "width": 2,
+       "le": 4
+      },
+      {
+       "name": "flags",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "shard",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "file_incarnation",
+       "offset": 8,
+       "width": 16,
+       "hex": "cfceabf0860443e9acacf572282970bd"
+      },
+      {
+       "name": "position",
+       "offset": 24,
+       "width": 8,
+       "le": 4096
+      },
+      {
+       "name": "certified_end",
+       "offset": 32,
+       "width": 8,
+       "le": 4096
+      },
+      {
+       "name": "payload_bytes",
+       "offset": 40,
+       "width": 4,
+       "le": 72
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 44,
+       "width": 4,
+       "le": 3912
+      },
+      {
+       "name": "chain",
+       "offset": 48,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 64,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "payload",
+     "offset": 112,
+     "width": 72,
+     "fields": [
+      {
+       "name": "group_kind",
+       "offset": 0,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "group_reserved",
+       "offset": 2,
+       "width": 2,
+       "zero": true
+      },
+      {
+       "name": "group_number",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "term",
+       "offset": 8,
+       "width": 8,
+       "le": 2
+      },
+      {
+       "name": "vote_broker",
+       "offset": 16,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "vote_replica_incarnation",
+       "offset": 32,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "commit",
+       "offset": 48,
+       "width": 8,
+       "le": 6
+      },
+      {
+       "name": "replica_incarnation",
+       "offset": 56,
+       "width": 16,
+       "hex": "851635ec4bff4a8f881c3a30208b3309"
+      }
+     ]
+    },
+    {
+     "name": "padding",
+     "offset": 184,
+     "width": 3912,
+     "zero": true
+    }
+   ]
+  },
+  {
+   "name": "journal_sealed",
+   "path": "journal_sealed.hex",
+   "size": 4096,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 12
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 4064
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 2343205434
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 3309070176
+      }
+     ]
+    },
+    {
+     "name": "common",
+     "offset": 32,
+     "width": 80,
+     "fields": [
+      {
+       "name": "kind",
+       "offset": 0,
+       "width": 2,
+       "le": 8
+      },
+      {
+       "name": "flags",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "shard",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "file_incarnation",
+       "offset": 8,
+       "width": 16,
+       "hex": "078bfd7920ea407282c74856ce079f53"
+      },
+      {
+       "name": "position",
+       "offset": 24,
+       "width": 8,
+       "le": 20480
+      },
+      {
+       "name": "certified_end",
+       "offset": 32,
+       "width": 8,
+       "le": 20480
+      },
+      {
+       "name": "payload_bytes",
+       "offset": 40,
+       "width": 4,
+       "le": 40
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 44,
+       "width": 4,
+       "le": 3944
+      },
+      {
+       "name": "chain",
+       "offset": 48,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 64,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "payload",
+     "offset": 112,
+     "width": 40,
+     "fields": [
+      {
+       "name": "successor_sequence",
+       "offset": 0,
+       "width": 8,
+       "le": 2
+      },
+      {
+       "name": "successor_header_digest",
+       "offset": 8,
+       "width": 16,
+       "hex": "b1204419138ff4316b92e3dcbb0b1ca9"
+      },
+      {
+       "name": "successor_header_digest_slot",
+       "offset": 24,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "padding",
+     "offset": 152,
+     "width": 3944,
+     "zero": true
+    }
+   ]
+  },
+  {
+   "name": "operator_request",
+   "path": "operator_request.hex",
+   "size": 248,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 12
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 216
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 243374236
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 2174264290
+      }
+     ]
+    },
+    {
+     "name": "common",
+     "offset": 32,
+     "width": 80,
+     "fields": [
+      {
+       "name": "kind",
+       "offset": 0,
+       "width": 2,
+       "le": 9
+      },
+      {
+       "name": "flags",
+       "offset": 2,
+       "width": 2,
+       "le": 0
+      },
+      {
+       "name": "shard",
+       "offset": 4,
+       "width": 4,
+       "le": 4294967295
+      },
+      {
+       "name": "file_incarnation",
+       "offset": 8,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "position",
+       "offset": 24,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "certified_end",
+       "offset": 32,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "payload_bytes",
+       "offset": 40,
+       "width": 4,
+       "le": 136
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 44,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "chain",
+       "offset": 48,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 64,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "payload",
+     "offset": 112,
+     "width": 136,
+     "fields": [
+      {
+       "name": "cluster",
+       "offset": 0,
+       "width": 16,
+       "hex": "9057767f9c7545cca62b5e7eb1627eeb"
+      },
+      {
+       "name": "broker",
+       "offset": 16,
+       "width": 16,
+       "hex": "641bbfcd6b504288879c3ff4d2621077"
+      },
+      {
+       "name": "device",
+       "offset": 32,
+       "width": 16,
+       "hex": "960a803bfaa544b2a6e62601d9a75379"
+      },
+      {
+       "name": "request_id",
+       "offset": 48,
+       "width": 16,
+       "hex": "f90835691c314598bc12d5af646d9f0c"
+      },
+      {
+       "name": "action",
+       "offset": 64,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "request_reserved",
+       "offset": 66,
+       "width": 6,
+       "zero": true
+      },
+      {
+       "name": "target",
+       "offset": 72,
+       "width": 16,
+       "hex": "ed06b44464b740ccb803baa7c42b0496"
+      },
+      {
+       "name": "created_at",
+       "offset": 88,
+       "width": 8,
+       "le": 1767225600000000050
+      },
+      {
+       "name": "reason_length",
+       "offset": 96,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "reason",
+       "offset": 98,
+       "width": 32,
+       "hex": "666c6970706564206279746520666f756e6420627920696e7370656374696f6e"
+      },
+      {
+       "name": "reason_padding",
+       "offset": 130,
+       "width": 6,
+       "zero": true
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "journal_footer",
+   "path": "journal_footer.hex",
+   "size": 4096,
+   "fields": [
+    {
+     "name": "prefix",
+     "offset": 0,
+     "width": 32,
+     "fields": [
+      {
+       "name": "magic",
+       "offset": 0,
+       "width": 4,
+       "hex": "4b514246"
+      },
+      {
+       "name": "family",
+       "offset": 4,
+       "width": 2,
+       "le": 12
+      },
+      {
+       "name": "writer_version",
+       "offset": 6,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "minimum_reader_version",
+       "offset": 8,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "header_bytes",
+       "offset": 10,
+       "width": 2,
+       "le": 32
+      },
+      {
+       "name": "body_bytes",
+       "offset": 12,
+       "width": 4,
+       "le": 4064
+      },
+      {
+       "name": "required_features",
+       "offset": 16,
+       "width": 8,
+       "le": 0
+      },
+      {
+       "name": "body_crc32c",
+       "offset": 24,
+       "width": 4,
+       "le": 268911236
+      },
+      {
+       "name": "header_crc32c",
+       "offset": 28,
+       "width": 4,
+       "le": 2933100376
+      }
+     ]
+    },
+    {
+     "name": "common",
+     "offset": 32,
+     "width": 80,
+     "fields": [
+      {
+       "name": "kind",
+       "offset": 0,
+       "width": 2,
+       "le": 10
+      },
+      {
+       "name": "flags",
+       "offset": 2,
+       "width": 2,
+       "le": 1
+      },
+      {
+       "name": "shard",
+       "offset": 4,
+       "width": 4,
+       "le": 0
+      },
+      {
+       "name": "file_incarnation",
+       "offset": 8,
+       "width": 16,
+       "hex": "cfceabf0860443e9acacf572282970bd"
+      },
+      {
+       "name": "position",
+       "offset": 24,
+       "width": 8,
+       "le": 16773120
+      },
+      {
+       "name": "certified_end",
+       "offset": 32,
+       "width": 8,
+       "le": 8192
+      },
+      {
+       "name": "payload_bytes",
+       "offset": 40,
+       "width": 4,
+       "le": 8
+      },
+      {
+       "name": "padding_bytes",
+       "offset": 44,
+       "width": 4,
+       "le": 3976
+      },
+      {
+       "name": "chain",
+       "offset": 48,
+       "width": 16,
+       "hex": "00000000000000000000000000000000"
+      },
+      {
+       "name": "chain_slot",
+       "offset": 64,
+       "width": 16,
+       "zero": true
+      }
+     ]
+    },
+    {
+     "name": "payload",
+     "offset": 112,
+     "width": 8,
+     "fields": [
+      {
+       "name": "start_number",
+       "offset": 0,
+       "width": 8,
+       "le": 2
+      }
+     ]
+    },
+    {
+     "name": "padding",
+     "offset": 120,
+     "width": 3976,
+     "zero": true
+    }
+   ]
+  }
+ ],
+ "checks": [
+  {
+   "name": "journal_file_header_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_file_header",
+     "range": [
+      32,
+      4064
+     ]
+    }
+   ],
+   "expected": "be974a9c",
+   "stored": {
+    "fixture": "journal_file_header",
+    "offset": 24
+   }
+  },
+  {
+   "name": "journal_file_header_header_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_file_header",
+     "range": [
+      0,
+      32
+     ],
+     "zero": [
+      [
+       28,
+       4
+      ]
+     ]
+    }
+   ],
+   "expected": "3778c051",
+   "stored": {
+    "fixture": "journal_file_header",
+    "offset": 28
+   }
+  },
+  {
+   "name": "journal_hard_state_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_hard_state",
+     "range": [
+      32,
+      152
+     ]
+    }
+   ],
+   "expected": "e4aac32e",
+   "stored": {
+    "fixture": "journal_hard_state",
+    "offset": 24
+   }
+  },
+  {
+   "name": "journal_hard_state_header_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_hard_state",
+     "range": [
+      0,
+      32
+     ],
+     "zero": [
+      [
+       28,
+       4
+      ]
+     ]
+    }
+   ],
+   "expected": "2e9b3002",
+   "stored": {
+    "fixture": "journal_hard_state",
+    "offset": 28
+   }
+  },
+  {
+   "name": "journal_entries_bootstrap_chain_1",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "hex": "00000000000000000000000000000000"
+    },
+    {
+     "hex": "0100000000000000"
+    },
+    {
+     "fixture": "journal_entries_bootstrap",
+     "range": [
+      136,
+      16
+     ]
+    },
+    {
+     "fixture": "journal_entries_bootstrap",
+     "range": [
+      152,
+      48
+     ]
+    }
+   ],
+   "expected": "11d84aef33514d0b1dde487282103606"
+  },
+  {
+   "name": "journal_entries_bootstrap_chain_2",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "hex": "11d84aef33514d0b1dde487282103606"
+    },
+    {
+     "hex": "0200000000000000"
+    },
+    {
+     "fixture": "journal_entries_bootstrap",
+     "range": [
+      200,
+      16
+     ]
+    },
+    {
+     "fixture": "journal_entries_bootstrap",
+     "range": [
+      216,
+      72
+     ]
+    }
+   ],
+   "expected": "c7dfb771c0928b8ee1a38c68e81e086e",
+   "stored": {
+    "fixture": "journal_entries_bootstrap",
+    "offset": 80
+   }
+  },
+  {
+   "name": "journal_entries_bootstrap_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_entries_bootstrap",
+     "range": [
+      32,
+      3880
+     ]
+    }
+   ],
+   "expected": "6089a1d5",
+   "stored": {
+    "fixture": "journal_entries_bootstrap",
+    "offset": 24
+   }
+  },
+  {
+   "name": "journal_entries_bootstrap_header_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_entries_bootstrap",
+     "range": [
+      0,
+      32
+     ],
+     "zero": [
+      [
+       28,
+       4
+      ]
+     ]
+    }
+   ],
+   "expected": "914f4728",
+   "stored": {
+    "fixture": "journal_entries_bootstrap",
+    "offset": 28
+   }
+  },
+  {
+   "name": "journal_entries_create_chain_3",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "fixture": "journal_entries_bootstrap",
+     "range": [
+      80,
+      16
+     ]
+    },
+    {
+     "hex": "0300000000000000"
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      136,
+      16
+     ]
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      152,
+      176
+     ]
+    }
+   ],
+   "expected": "d4c7e0c0908aad9088a1d0f51611116d"
+  },
+  {
+   "name": "journal_entries_create_chain_4",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "hex": "d4c7e0c0908aad9088a1d0f51611116d"
+    },
+    {
+     "hex": "0400000000000000"
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      328,
+      16
+     ]
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      344,
+      96
+     ]
+    }
+   ],
+   "expected": "d7f937dbfdb9216f5777304eea88e8de"
+  },
+  {
+   "name": "journal_entries_create_chain_5",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "hex": "d7f937dbfdb9216f5777304eea88e8de"
+    },
+    {
+     "hex": "0500000000000000"
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      440,
+      16
+     ]
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      456,
+      208
+     ]
+    }
+   ],
+   "expected": "0e3ce551c9a0dc6ab203272f84ec5e5f"
+  },
+  {
+   "name": "journal_entries_create_chain_6",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "hex": "0e3ce551c9a0dc6ab203272f84ec5e5f"
+    },
+    {
+     "hex": "0600000000000000"
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      664,
+      16
+     ]
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      680,
+      56
+     ]
+    }
+   ],
+   "expected": "510114ee84e01ac1badba348f4dec541",
+   "stored": {
+    "fixture": "journal_entries_create",
+    "offset": 80
+   }
+  },
+  {
+   "name": "journal_entries_create_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      32,
+      4064
+     ]
+    }
+   ],
+   "expected": "fc1cf6f6",
+   "stored": {
+    "fixture": "journal_entries_create",
+    "offset": 24
+   }
+  },
+  {
+   "name": "journal_entries_create_header_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      0,
+      32
+     ],
+     "zero": [
+      [
+       28,
+       4
+      ]
+     ]
+    }
+   ],
+   "expected": "897a41c8",
+   "stored": {
+    "fixture": "journal_entries_create",
+    "offset": 28
+   }
+  },
+  {
+   "name": "snapshot_group_state_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "snapshot_group_state",
+     "range": [
+      32,
+      4064
+     ]
+    }
+   ],
+   "expected": "17a2ed20",
+   "stored": {
+    "fixture": "snapshot_group_state",
+    "offset": 24
+   }
+  },
+  {
+   "name": "snapshot_manifest_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "snapshot_manifest",
+     "range": [
+      32,
+      4064
+     ]
+    }
+   ],
+   "expected": "ee0c331b",
+   "stored": {
+    "fixture": "snapshot_manifest",
+    "offset": 24
+   }
+  },
+  {
+   "name": "snapshot_root_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "snapshot_root",
+     "range": [
+      32,
+      4064
+     ]
+    }
+   ],
+   "expected": "cd5ba8c5",
+   "stored": {
+    "fixture": "snapshot_root",
+    "offset": 24
+   }
+  },
+  {
+   "name": "snapshot_root_file_digest",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "fixture": "snapshot_group_state",
+     "range": [
+      0,
+      4096
+     ]
+    },
+    {
+     "fixture": "snapshot_manifest",
+     "range": [
+      0,
+      4096
+     ]
+    }
+   ],
+   "expected": "b4c09cd5647e7f65820aeadbfcee2cd7",
+   "stored": {
+    "fixture": "snapshot_root",
+    "offset": 184
+   }
+  },
+  {
+   "name": "journal_snapshot_marker_chain",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "hex": "0e3ce551c9a0dc6ab203272f84ec5e5f"
+    },
+    {
+     "hex": "0600000000000000"
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      664,
+      16
+     ]
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      680,
+      56
+     ]
+    }
+   ],
+   "expected": "510114ee84e01ac1badba348f4dec541",
+   "stored": {
+    "fixture": "journal_snapshot_marker",
+    "offset": 80
+   }
+  },
+  {
+   "name": "journal_snapshot_marker_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_snapshot_marker",
+     "range": [
+      32,
+      4064
+     ]
+    }
+   ],
+   "expected": "35dc14eb",
+   "stored": {
+    "fixture": "journal_snapshot_marker",
+    "offset": 24
+   }
+  },
+  {
+   "name": "journal_snapshot_marker_header_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_snapshot_marker",
+     "range": [
+      0,
+      32
+     ],
+     "zero": [
+      [
+       28,
+       4
+      ]
+     ]
+    }
+   ],
+   "expected": "81b6fbbc",
+   "stored": {
+    "fixture": "journal_snapshot_marker",
+    "offset": 28
+   }
+  },
+  {
+   "name": "journal_snapshot_marker_root",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "fixture": "snapshot_root",
+     "range": [
+      0,
+      4096
+     ]
+    }
+   ],
+   "expected": "1f35cbe2743945776cdf2dbe077cbfc4",
+   "stored": {
+    "fixture": "journal_snapshot_marker",
+    "offset": 152
+   }
+  },
+  {
+   "name": "journal_compact_chain",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "hex": "0e3ce551c9a0dc6ab203272f84ec5e5f"
+    },
+    {
+     "hex": "0600000000000000"
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      664,
+      16
+     ]
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      680,
+      56
+     ]
+    }
+   ],
+   "expected": "510114ee84e01ac1badba348f4dec541",
+   "stored": {
+    "fixture": "journal_compact",
+    "offset": 80
+   }
+  },
+  {
+   "name": "journal_compact_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_compact",
+     "range": [
+      32,
+      4064
+     ]
+    }
+   ],
+   "expected": "912dc8e5",
+   "stored": {
+    "fixture": "journal_compact",
+    "offset": 24
+   }
+  },
+  {
+   "name": "journal_compact_header_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_compact",
+     "range": [
+      0,
+      32
+     ],
+     "zero": [
+      [
+       28,
+       4
+      ]
+     ]
+    }
+   ],
+   "expected": "5e02ceb7",
+   "stored": {
+    "fixture": "journal_compact",
+    "offset": 28
+   }
+  },
+  {
+   "name": "journal_next_file_header_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_next_file_header",
+     "range": [
+      32,
+      216
+     ]
+    }
+   ],
+   "expected": "ba24205e",
+   "stored": {
+    "fixture": "journal_next_file_header",
+    "offset": 24
+   }
+  },
+  {
+   "name": "journal_next_file_header_header_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_next_file_header",
+     "range": [
+      0,
+      32
+     ],
+     "zero": [
+      [
+       28,
+       4
+      ]
+     ]
+    }
+   ],
+   "expected": "0a30e14e",
+   "stored": {
+    "fixture": "journal_next_file_header",
+    "offset": 28
+   }
+  },
+  {
+   "name": "journal_next_file_header_link",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "fixture": "journal_file_header",
+     "range": [
+      0,
+      4096
+     ]
+    }
+   ],
+   "expected": "dfd2f17343c38ccc011fb08f36f66c3a",
+   "stored": {
+    "fixture": "journal_next_file_header",
+    "offset": 216
+   }
+  },
+  {
+   "name": "journal_group_summary_chain",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "hex": "0e3ce551c9a0dc6ab203272f84ec5e5f"
+    },
+    {
+     "hex": "0600000000000000"
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      664,
+      16
+     ]
+    },
+    {
+     "fixture": "journal_entries_create",
+     "range": [
+      680,
+      56
+     ]
+    }
+   ],
+   "expected": "510114ee84e01ac1badba348f4dec541",
+   "stored": {
+    "fixture": "journal_group_summary",
+    "offset": 80
+   }
+  },
+  {
+   "name": "journal_group_summary_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_group_summary",
+     "range": [
+      32,
+      3816
+     ]
+    }
+   ],
+   "expected": "773afed7",
+   "stored": {
+    "fixture": "journal_group_summary",
+    "offset": 24
+   }
+  },
+  {
+   "name": "journal_group_summary_header_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_group_summary",
+     "range": [
+      0,
+      32
+     ],
+     "zero": [
+      [
+       28,
+       4
+      ]
+     ]
+    }
+   ],
+   "expected": "b835f568",
+   "stored": {
+    "fixture": "journal_group_summary",
+    "offset": 28
+   }
+  },
+  {
+   "name": "journal_hard_state_no_vote_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_hard_state_no_vote",
+     "range": [
+      32,
+      4064
+     ]
+    }
+   ],
+   "expected": "5cedc931",
+   "stored": {
+    "fixture": "journal_hard_state_no_vote",
+    "offset": 24
+   }
+  },
+  {
+   "name": "journal_hard_state_no_vote_header_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_hard_state_no_vote",
+     "range": [
+      0,
+      32
+     ],
+     "zero": [
+      [
+       28,
+       4
+      ]
+     ]
+    }
+   ],
+   "expected": "9ea6a8e5",
+   "stored": {
+    "fixture": "journal_hard_state_no_vote",
+    "offset": 28
+   }
+  },
+  {
+   "name": "journal_sealed_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_sealed",
+     "range": [
+      32,
+      4064
+     ]
+    }
+   ],
+   "expected": "3a7aaa8b",
+   "stored": {
+    "fixture": "journal_sealed",
+    "offset": 24
+   }
+  },
+  {
+   "name": "journal_sealed_header_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_sealed",
+     "range": [
+      0,
+      32
+     ],
+     "zero": [
+      [
+       28,
+       4
+      ]
+     ]
+    }
+   ],
+   "expected": "60673cc5",
+   "stored": {
+    "fixture": "journal_sealed",
+    "offset": 28
+   }
+  },
+  {
+   "name": "journal_sealed_successor",
+   "algorithm": "xxh3_128",
+   "parts": [
+    {
+     "fixture": "journal_next_file_header",
+     "range": [
+      0,
+      248
+     ]
+    }
+   ],
+   "expected": "b1204419138ff4316b92e3dcbb0b1ca9",
+   "stored": {
+    "fixture": "journal_sealed",
+    "offset": 120
+   }
+  },
+  {
+   "name": "operator_request_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "operator_request",
+     "range": [
+      32,
+      216
+     ]
+    }
+   ],
+   "expected": "9c98810e",
+   "stored": {
+    "fixture": "operator_request",
+    "offset": 24
+   }
+  },
+  {
+   "name": "operator_request_header_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "operator_request",
+     "range": [
+      0,
+      32
+     ],
+     "zero": [
+      [
+       28,
+       4
+      ]
+     ]
+    }
+   ],
+   "expected": "e2a39881",
+   "stored": {
+    "fixture": "operator_request",
+    "offset": 28
+   }
+  },
+  {
+   "name": "journal_footer_body_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_footer",
+     "range": [
+      32,
+      4064
+     ]
+    }
+   ],
+   "expected": "84420710",
+   "stored": {
+    "fixture": "journal_footer",
+    "offset": 24
+   }
+  },
+  {
+   "name": "journal_footer_header_crc",
+   "algorithm": "crc32c",
+   "parts": [
+    {
+     "fixture": "journal_footer",
+     "range": [
+      0,
+      32
+     ],
+     "zero": [
+      [
+       28,
+       4
+      ]
+     ]
+    }
+   ],
+   "expected": "588fd3ae",
+   "stored": {
+    "fixture": "journal_footer",
+    "offset": 28
+   }
+  }
+ ]
+}

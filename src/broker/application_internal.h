@@ -79,6 +79,7 @@ template<typename Context>
 class storage_shard;
 template<typename Context>
 struct storage_stage_setup;
+struct unmade_journals;
 } // namespace kwaque::broker
 
 namespace kwaque::broker::detail {
@@ -103,6 +104,9 @@ struct production_storage_context final {
     using clock_type = runtime::production::environment::monotonic_clock;
     using timer_type = runtime::production::environment::timer_type;
     using deadlines_type = runtime::production::environment::deadlines_type;
+    using wall_clock_type = runtime::production::environment::wall_clock;
+    using identity_entropy_type
+      = runtime::production::environment::identity_entropy_type;
 
     runtime::production::environment* environment{nullptr};
     storage_directories* owner{nullptr};
@@ -115,13 +119,18 @@ struct production_storage_context final {
     [[nodiscard]] deadlines_type& deadlines() {
         return environment->deadlines();
     }
-    // The shard's five budgets, cut from its own manager's classes.
+    [[nodiscard]] identity_entropy_type& identity_entropy() {
+        return environment->identity_entropy();
+    }
+    // The shard's budgets, cut from its own manager's classes.
     [[nodiscard]] shard_budgets cut_budgets(const shard_budget_limits& limits);
+    [[nodiscard]] resource::workload_handle workload(resource::workload_class);
 };
 using production_storage_shard = storage_shard<production_storage_context>;
 using production_storage_setup
   = storage_stage_setup<production_storage_context>;
-// The storage step's parts (application_storage.h).
+// The storage owners and what they share, of the journal step
+// (application_storage.h).
 struct storage_parts;
 
 // The file operations one shard's file system has completed, which the start
@@ -363,11 +372,26 @@ private:
     // whatever the marker came to.
     [[noreturn]] void end_damaged(
       std::string_view what, std::string_view where, std::string_view error);
-    // The engines, once the store is open: one storage owner a shard, each
-    // made in turn (which refuses its configuration before any store
-    // opens), then every shard's engine started at once. A stop request
-    // during the step reaches every shard's start, and the step raises the
-    // abort. Each shard's failures are acted on by the storage actions; the
+    // The metadata journals, once the store is open: one storage owner a
+    // shard, each made in turn (which refuses its configuration before any
+    // store opens), then every shard's journal read at once, and only once
+    // each is judged every shard goes on from its own. An initialization makes
+    // those that are missing instead, and serves none. A stop request during
+    // the step reaches every shard, and the step raises the abort. Its rollback
+    // closes the journals, after the engines and before the locks are let go.
+    // Skipped with no storage device configured.
+    [[nodiscard]] seastar::future<> start_journal();
+    [[nodiscard]] seastar::future<> run_journal();
+    [[nodiscard]] seastar::future<> close_journal();
+    // Makes the storage owners' setup, none of them started.
+    [[nodiscard]] seastar::future<> make_storage_owners();
+    // Runs `work` over the storage owners, which a stop request asks to abort
+    // once they are made, which the first call does. The first shard's verdict
+    // ends the start as it says.
+    [[nodiscard]] seastar::future<> over_storage_owners(
+      seastar::noncopyable_function<seastar::future<>()> work);
+    // The engines, once every shard's metadata serves: every shard's started at
+    // once. Each shard's failures are acted on by the storage actions; the
     // devices any start set aside reach every shard before the step returns.
     // Skipped with no storage device configured, and by an operator command.
     [[nodiscard]] seastar::future<> start_storage();
@@ -376,18 +400,27 @@ private:
     // Before a store's first start fills the WAL, and before an
     // initialization writes anything: refused with status 6 when the control
     // device cannot hold the WAL's files and control reserves of its shards
-    // with no WAL head yet above the space kept free (first_start_ceiling()),
-    // naming the device and both byte counts. A later start never is. `opened`
-    // names each spec's device; `found` is what opening the store found, null
-    // before one is made, when every shard is at its first start.
+    // with no WAL head yet, and the metadata journals an initialization makes,
+    // above the space kept free (first_start_ceiling()), naming the device and
+    // both byte counts. A later start never is. `opened` names each spec's
+    // device; `missing` is of the journals that are to be made beside.
     [[nodiscard]] seastar::future<> check_wal_ceiling(
       std::span<store_step_device> devices,
       std::span<const std::size_t> opened,
       std::span<const storage::local_device_spec> specs,
-      const storage::local_bootstrap_outcome* found);
+      const unmade_journals& missing);
+    // The same for the journals alone that a store already made still lacks.
+    [[nodiscard]] seastar::future<>
+    check_journal_room(const unmade_journals& missing);
+    // Refuses a device at `path` with `space` that cannot hold them.
+    void require_first_start_room(
+      const std::string& path,
+      const runtime::file_system_space& space,
+      storage::storage_alignment alignment,
+      const unmade_journals& missing) const;
     // The space sampler, once the engines are ready: its first sample is
     // taken before the step returns, and it stops before the engines do.
-    // Skipped without the storage step.
+    // Skipped with no storage device configured, and by an operator command.
     [[nodiscard]] seastar::future<> start_space();
     [[nodiscard]] seastar::future<> run_space();
     [[nodiscard]] seastar::future<> stop_space();
@@ -431,9 +464,10 @@ private:
     // the named ones just before their step. A refused plan's search passes
     // floor_search_checkpoint after them.
     static constexpr std::size_t store_checkpoint{9};
-    static constexpr std::size_t storage_checkpoint{10};
-    static constexpr std::size_t space_checkpoint{11};
-    static constexpr std::size_t started_checkpoint{12};
+    static constexpr std::size_t journal_checkpoint{10};
+    static constexpr std::size_t storage_checkpoint{11};
+    static constexpr std::size_t space_checkpoint{12};
+    static constexpr std::size_t started_checkpoint{13};
     static constexpr std::size_t start_checkpoints{started_checkpoint + 1};
     static constexpr std::size_t floor_search_checkpoint{start_checkpoints};
 
@@ -487,10 +521,18 @@ private:
     // The store the step opened, in configured order, which the engines start
     // on; and the devices it was opened without.
     std::vector<opened_store_device> store_devices_;
+    // The shards whose store has no WAL head yet, and what their files hold.
+    std::uint32_t headless_shards_{0};
+    byte_count headless_held_;
+    // Whether the store was whole before this start, and whether the control
+    // device was found to have room for every shard's journal before anything
+    // was made.
+    bool store_was_made_{false};
+    bool journals_have_room_{false};
     std::vector<storage::engine_unread_device> store_unread_;
     // Every probe file the step kept, removed by its rollback.
     std::vector<runtime::file_path> kept_probes_;
-    // The storage step's parts, from its start until its rollback.
+    // The storage owners' parts, from the journal step until its rollback.
     std::unique_ptr<storage_parts> storage_;
     // What an operator command prints when it ends.
     std::vector<std::string> mode_report_;
@@ -584,6 +626,9 @@ seastar::future<> application_state::start_services_with(
         checkpoint(store_checkpoint);
         report_step("store");
         co_await start_store();
+        checkpoint(journal_checkpoint);
+        report_step("journal");
+        co_await start_journal();
         checkpoint(storage_checkpoint);
         report_step("storage");
         co_await start_storage();

@@ -10,7 +10,8 @@
 namespace kwaque::broker {
 
 // Where a start meets an error: the calls it makes on each storage device, in
-// order, then the engines. What an error means depends on which met it.
+// order, then each shard's metadata journal and the engines. What an error
+// means depends on which met it.
 enum class start_call : std::uint8_t {
     // The configured root and each part of its path.
     root,
@@ -23,6 +24,8 @@ enum class start_call : std::uint8_t {
     identity,
     // Everything else its store holds.
     contents,
+    // A shard's metadata journal, on the control device.
+    journal,
     // A shard's engine, over every device.
     engine,
 };
@@ -40,6 +43,8 @@ enum class start_call : std::uint8_t {
         return "identity";
     case start_call::contents:
         return "contents";
+    case start_call::journal:
+        return "journal";
     case start_call::engine:
         return "engine";
     }
@@ -87,6 +92,12 @@ enum class start_reason : std::uint8_t {
     unsupported_format,
     budget,
     catalog,
+    // What a shard's metadata journal says, or that there is none: the
+    // initialization that makes it did not end; the ring it was made for is not
+    // the one configured; its groups are not those of its shard.
+    unfinished_initialization,
+    ring_size,
+    groups,
     // No more than that the start failed.
     start,
 };
@@ -126,6 +137,12 @@ enum class start_reason : std::uint8_t {
         return "budget";
     case start_reason::catalog:
         return "catalog";
+    case start_reason::unfinished_initialization:
+        return "unfinished initialization";
+    case start_reason::ring_size:
+        return "ring size";
+    case start_reason::groups:
+        return "groups";
     case start_reason::start:
         return "start";
     }
@@ -145,7 +162,7 @@ error_text(const runtime::operation_error& error) {
 }
 
 // What an error a start met at `at` means for the process, the one table of
-// the store step and the engines; the first that applies:
+// the store step, the journals and the engines; the first that applies:
 // - invariant_violation: end_defect;
 // - permission, a read-only device's own failure apart: not_configured;
 // - a device-level failure, whatever its code: end_device. Whether the device
@@ -161,7 +178,8 @@ error_text(const runtime::operation_error& error) {
 //   not_configured;
 // - the start's own budget or a fixed bound refusing it (not an allocation
 //   that failed), a configuration the store step cannot name its devices with,
-//   or a catalog longer than one start reads: not_configured;
+//   a catalog longer than one start reads, or fewer journal files than are in
+//   use: not_configured;
 // - anything else: failed.
 [[nodiscard]] start_verdict start_error_action(
   const runtime::operation_error& error, start_call at) noexcept;

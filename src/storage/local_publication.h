@@ -209,6 +209,96 @@ local_publish_charge(const workload_budget& budget, byte_count working_bytes) {
     return *held + *staging;
 }
 
+// Appends to a file being published, from its first byte on, and never past the
+// most it may have: what would is refused out_of_range with nothing written.
+class local_publication_stream final {
+public:
+    local_publication_stream(runtime::file& file, byte_count most) noexcept
+      : file_(file)
+      , most_(most) {}
+    local_publication_stream(const local_publication_stream&) = delete;
+    local_publication_stream&
+    operator=(const local_publication_stream&) = delete;
+    [[nodiscard]] byte_count written() const noexcept { return written_; }
+    // The first append that failed. The publication fails with it, whatever its
+    // writer returns or throws.
+    [[nodiscard]] const runtime::result<void>& failed() const noexcept {
+        return failed_;
+    }
+    // An append that threw, or that its writer did not wait for.
+    [[nodiscard]] bool unfinished() const noexcept { return appending_; }
+    // At most 64 KiB. After a failure every later one is closed, and so is one
+    // begun before the last ended, which fails the file. One that throws, its
+    // own allocation's failure included, leaves the stream unfinished.
+    [[nodiscard]] seastar::future<runtime::result<void>>
+    append(bytes::fragmented_buffer page) {
+        const auto closed = [] {
+            return seastar::make_ready_future<runtime::result<void>>(
+              runtime::failure(detail::path_error(errc::closed)));
+        };
+        if (!failed_) return closed();
+        if (appending_) {
+            failed_ = runtime::failure(detail::path_error(errc::closed));
+            return closed();
+        }
+        appending_ = true;
+        return finish(std::move(page));
+    }
+    // Ends once an append does that its writer left running. None is begun
+    // after it.
+    [[nodiscard]] seastar::future<> close() { return appends_.close(); }
+
+private:
+    seastar::future<runtime::result<void>>
+    finish(bytes::fragmented_buffer page) {
+        const auto holder = appends_.hold();
+        auto done = co_await write(std::move(page));
+        appending_ = false;
+        if (failed_) failed_ = done;
+        co_return done;
+    }
+    seastar::future<runtime::result<void>>
+    write(bytes::fragmented_buffer page) {
+        const auto size = page.size();
+        if (size.value() == 0 || size.value() > 64_KiB)
+            co_return runtime::failure(
+              detail::path_error(errc::invalid_argument));
+        if (size.value() > most_.value() - written_.value())
+            co_return runtime::failure(detail::path_error(errc::out_of_range));
+        auto done = co_await file_.write(
+          runtime::file_position{written_.value()}, std::move(page));
+        if (!done) co_return runtime::failure(done.error());
+        if (*done != size)
+            co_return runtime::failure(detail::path_error(errc::io_failure));
+        written_ = byte_count{written_.value() + size.value()};
+        co_return runtime::result<void>{};
+    }
+    runtime::file& file_;
+    byte_count most_;
+    byte_count written_{};
+    runtime::result<void> failed_{};
+    bool appending_{false};
+    seastar::gate appends_;
+};
+namespace detail {
+template<typename Writer>
+concept exact_publication_writer = requires(
+  Writer& writer, runtime::file& file, codec::cooperative_work& work) {
+    {
+        writer(file, work)
+    } -> std::same_as<seastar::future<runtime::result<void>>>;
+};
+template<typename Writer>
+concept paged_publication_writer = requires(
+  Writer& writer,
+  local_publication_stream& stream,
+  codec::cooperative_work& work) {
+    {
+        writer(stream, work)
+    } -> std::same_as<seastar::future<runtime::result<void>>>;
+};
+} // namespace detail
+
 // One externally owned namespace target. The caller holds its serialization
 // from snapshot selection through publish completion, and the parent chain is
 // already durable. Rejects overlap without queuing and fences after uncertain
@@ -352,14 +442,14 @@ public:
     }
     // Stream pages of at most 64 KiB per write into a new immutable file of
     // file_bytes; the writer stays alive through the joined call.
+    //
+    // A writer that takes a local_publication_stream does not know the length
+    // beforehand: file_bytes is then the most the file may have, and what the
+    // stream was given is what it must have exactly.
     template<typename Writer>
-    requires std::same_as<
-               std::invoke_result_t<
-                 Writer&,
-                 runtime::file&,
-                 codec::cooperative_work&>,
-               seastar::future<runtime::result<void>>>
-             && std::is_nothrow_move_constructible_v<Writer>
+    requires(detail::exact_publication_writer<Writer>
+             || detail::paged_publication_writer<Writer>)
+            && std::is_nothrow_move_constructible_v<Writer>
     [[nodiscard]] seastar::future<local_publication_outcome> publish_stream(
       local_publication_request request,
       Writer writer,
@@ -393,9 +483,15 @@ public:
               !handles)
                 return reject(handles.error());
         }
+        auto native = [&] {
+            if constexpr (detail::exact_publication_writer<Writer>)
+                return std::move(writer);
+            else
+                return paged_writer<Writer>{std::move(writer), file_bytes};
+        }();
         return publish_owned(
           request,
-          std::move(writer),
+          std::move(native),
           file_bytes,
           std::move(*final),
           admission,
@@ -581,6 +677,38 @@ private:
             co_return runtime::result<void>{};
         }
     };
+    template<typename Writer>
+    struct paged_writer final {
+        Writer writer;
+        byte_count most;
+        seastar::future<runtime::result<byte_count>>
+        operator()(runtime::file& file, codec::cooperative_work& work) {
+            local_publication_stream stream{file, most};
+            runtime::result<void> written;
+            std::exception_ptr thrown;
+            try {
+                written = co_await writer(stream, work);
+            } catch (...) {
+                thrown = std::current_exception();
+            }
+            const bool unfinished = stream.unfinished();
+            co_await stream.close();
+            // What the device answered decides what becomes of its owners, so
+            // the writer's own word for it never stands in its place.
+            if (!stream.failed())
+                co_return runtime::failure(stream.failed().error());
+            if (thrown) std::rethrow_exception(thrown);
+            if (unfinished)
+                co_return runtime::failure(detail::path_error(errc::closed));
+            if (!written) co_return runtime::failure(written.error());
+            // Nobody asks for an empty file, and a reader would take one for a
+            // torn one.
+            if (stream.written().value() == 0)
+                co_return runtime::failure(
+                  detail::path_error(errc::invalid_argument));
+            co_return stream.written();
+        }
+    };
     template<typename Writer, typename Ready>
     seastar::future<local_publication_outcome> publish_owned(
       local_publication_request request,
@@ -758,12 +886,15 @@ private:
                     break;
                 }
                 if constexpr (!std::same_as<Writer, buffer_writer>) {
+                    auto expected = size;
+                    if constexpr (!detail::exact_publication_writer<Writer>)
+                        expected = *written;
                     auto actual = co_await temporary->size();
                     if (!actual) {
                         output.failure.observe(actual);
                         break;
                     }
-                    if (*actual != size.value()) {
+                    if (*actual != expected.value()) {
                         output.failure.observe(
                           detail::path_error(errc::io_failure));
                         break;

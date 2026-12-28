@@ -1,6 +1,45 @@
 #include "src/storage/page_internal.h"
 
+#include <seastar/core/deleter.hh>
+
 namespace kwaque::storage::detail {
+codec::result<bytes::fragmented_buffer_builder> admit_page_tail(
+  byte_count size,
+  const codec::limits& policy,
+  byte_count remaining,
+  bytes::allocation_charge_fn charge,
+  codec::field_context c) {
+    if (!charge || size.value() == 0)
+        return codec::failure(page_error(errc::invalid_argument, c));
+    const byte_count one_descriptor{
+      bytes::fragmented_buffer::fragment_descriptor_size()};
+    const byte_count one_control{sizeof(seastar::free_deleter_impl)};
+    const auto backing = charge(size);
+    const auto descriptor = charge(one_descriptor);
+    const auto control = charge(one_control);
+    if (backing < size || descriptor < one_descriptor || control < one_control)
+        return codec::failure(page_error(errc::invalid_argument, c));
+    if (
+      !policy.validate_allocation(backing)
+      || !policy.validate_allocation(descriptor)
+      || !policy.validate_allocation(control)
+      || backing > policy.config().max_retained_bytes
+      || !policy.remaining_operation_bytes(
+        {.staged_output = backing,
+         .payload_bookkeeping
+         = byte_count{descriptor.value() + control.value()}},
+        remaining))
+        return codec::failure(page_error(errc::resource_exhausted, c));
+    bytes::fragmented_buffer_builder tail{
+      bytes::fragmented_buffer_builder_config{
+        .initial_fragment_bytes = size,
+        .max_fragment_bytes = size,
+        .max_total_bytes = size,
+        .max_retained_bytes = size,
+        .max_fragments = 1}};
+    tail.reserve_fragments(item_count{1}).value();
+    return tail;
+}
 codec::result<void> check_subkind(
   std::uint16_t actual, std::uint16_t expected, codec::field_context c) {
     if (actual == 0) return codec::failure(page_error(errc::malformed_data, c));

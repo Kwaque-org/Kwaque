@@ -55,6 +55,22 @@ class DocumentationSelectionTest(unittest.TestCase):
                 diff = b"M\0README.md\0M\0" + os.fsencode(path) + b"\0"
                 self.assertFalse(ci_changes.documentation_only(diff))
 
+    def test_models_are_checked_when_they_or_what_runs_them_change(self) -> None:
+        for path, selected in (
+            ("specs/journal/MetadataJournal.tla", True),
+            ("specs/journal/cases.json", True),
+            ("tools/run_tlc.py", True),
+            ("tools/run_tlc_test.py", True),
+            (".github/workflows/ci.yml", True),
+            ("src/storage/file.cc", False),
+            ("docs/specs/page.md", False),
+        ):
+            for status in ("A", "M", "D"):
+                with self.subTest(path=path, status=status):
+                    diff = f"M\0src/a.cc\0{status}\0{path}\0".encode()
+                    self.assertEqual(ci_changes.requires_models(diff), selected)
+        self.assertTrue(ci_changes.requires_models(None))
+
     def test_deletions_and_type_changes_keep_validation(self) -> None:
         for status in ("D", "T", "U"):
             with self.subTest(status=status):
@@ -81,7 +97,9 @@ class DocumentationSelectionTest(unittest.TestCase):
         with mock.patch.object(ci_changes.subprocess, "run") as run:
             for event_name in ("workflow_dispatch", "unknown"):
                 self.assertTrue(
-                    ci_changes.requires_checks(event_name, {}, "", Path.cwd())
+                    ci_changes.requires_checks(
+                        ci_changes.complete_diff(event_name, {}, "", Path.cwd())
+                    )
                 )
             run.assert_not_called()
 
@@ -98,7 +116,7 @@ class DocumentationSelectionTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 ci_changes.main()
-            self.assertEqual(output.read_text(), "run_checks=true\n")
+            self.assertEqual(output.read_text(), "run_checks=true\nrun_models=true\n")
 
 
 class GitChangeSelectionTest(unittest.TestCase):
@@ -163,7 +181,9 @@ class GitChangeSelectionTest(unittest.TestCase):
         ):
             with self.subTest(event=name):
                 self.assertFalse(
-                    ci_changes.requires_checks(name, event, head, self.root)
+                    ci_changes.requires_checks(
+                        ci_changes.complete_diff(name, event, head, self.root)
+                    )
                 )
 
     def test_code_in_an_earlier_pushed_commit_is_included(self) -> None:
@@ -172,7 +192,9 @@ class GitChangeSelectionTest(unittest.TestCase):
         (self.root / "README.md").write_text("docs in final commit\n")
         head = self.commit()
         self.assertTrue(
-            ci_changes.requires_checks("push", {"before": self.base}, head, self.root)
+            ci_changes.requires_checks(
+                ci_changes.complete_diff("push", {"before": self.base}, head, self.root)
+            )
         )
 
     def test_pr_uses_tested_merge_tree_against_current_base(self) -> None:
@@ -186,10 +208,12 @@ class GitChangeSelectionTest(unittest.TestCase):
         head = self.git("rev-parse", "HEAD")
         self.assertFalse(
             ci_changes.requires_checks(
-                "pull_request",
-                {"pull_request": {"base": {"sha": base}}},
-                head,
-                self.root,
+                ci_changes.complete_diff(
+                    "pull_request",
+                    {"pull_request": {"base": {"sha": base}}},
+                    head,
+                    self.root,
+                )
             )
         )
 
@@ -198,14 +222,18 @@ class GitChangeSelectionTest(unittest.TestCase):
         (self.root / "source.cc").rename(self.root / "docs/README.md")
         head = self.commit()
         self.assertTrue(
-            ci_changes.requires_checks("push", {"before": self.base}, head, self.root)
+            ci_changes.requires_checks(
+                ci_changes.complete_diff("push", {"before": self.base}, head, self.root)
+            )
         )
 
     def test_removing_packaged_readme_keeps_checks(self) -> None:
         (self.root / "README.md").unlink()
         head = self.commit()
         self.assertTrue(
-            ci_changes.requires_checks("push", {"before": self.base}, head, self.root)
+            ci_changes.requires_checks(
+                ci_changes.complete_diff("push", {"before": self.base}, head, self.root)
+            )
         )
 
     def test_missing_history_invalid_event_and_wrong_checkout_run_checks(self) -> None:
@@ -221,7 +249,9 @@ class GitChangeSelectionTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 self.assertTrue(
-                    ci_changes.requires_checks("push", event, head, self.root)
+                    ci_changes.requires_checks(
+                        ci_changes.complete_diff("push", event, head, self.root)
+                    )
                 )
 
     def test_output_for_documentation_only_push(self) -> None:
@@ -243,7 +273,7 @@ class GitChangeSelectionTest(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             ci_changes.main()
-        self.assertEqual(output.read_text(), "run_checks=false\n")
+        self.assertEqual(output.read_text(), "run_checks=false\nrun_models=false\n")
 
 
 if __name__ == "__main__":

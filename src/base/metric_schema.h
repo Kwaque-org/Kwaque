@@ -107,6 +107,15 @@ enum class metric_id : std::uint16_t {
     storage_space_shortfall_bytes = 80,
     storage_start_remaining_entries = 81,
     storage_wal_renames_refused_total = 82,
+    metadata_journal_writes_total = 83,
+    metadata_journal_records_total = 84,
+    metadata_journal_bytes_total = 85,
+    metadata_journal_write_microseconds_total = 86,
+    metadata_journal_waiting_proposals = 87,
+    metadata_journal_files = 88,
+    metadata_journal_damaged_spans = 89,
+    metadata_snapshots_total = 90,
+    metadata_snapshot_bytes_total = 91,
 };
 
 struct metric_descriptor final {
@@ -121,7 +130,7 @@ struct metric_descriptor final {
     bool operator==(const metric_descriptor&) const = default;
 };
 
-inline constexpr std::size_t metric_inventory_size{82};
+inline constexpr std::size_t metric_inventory_size{91};
 inline constexpr std::string_view metric_workload_label{"workload"};
 inline constexpr std::array<std::string_view, 8> metric_workload_label_values{
   "foreground_protocol",
@@ -185,7 +194,7 @@ inline constexpr std::array<std::string_view, 21> metric_refusal_label_values{
   "closed",
   "unknown_producer",
 };
-inline constexpr std::size_t metric_series_per_shard{138};
+inline constexpr std::size_t metric_series_per_shard{147};
 
 // What one broker shard may register: three quarters of the admin scrape caps,
 // so a scrape never nears a cap. Each Kwaque group has a budget its descriptors
@@ -240,8 +249,8 @@ inline constexpr std::array metric_group_budgets{
   metric_group_budget{"broker", 5, 5},
   metric_group_budget{"observability", 1, 1},
   // Allocations for the components that will register more.
-  metric_group_budget{"storage", 53, 113},
-  metric_group_budget{"metadata", 11, 64},
+  metric_group_budget{"storage", 50, 113},
+  metric_group_budget{"metadata", 14, 64},
   metric_group_budget{"range", 13, 159},
 };
 

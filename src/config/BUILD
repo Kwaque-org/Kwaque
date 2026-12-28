@@ -22,6 +22,7 @@ kwaque_cc_test(
         "testdata/bootstrap_config_fuzz_corpus/complete.yaml",
         "//conf:kwaque_config",
         "//conf:kwaque_production_config",
+        "//docs:configuration.md",
     ],
     deps = [":bootstrap_config"],
 )

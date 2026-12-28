@@ -244,10 +244,12 @@ TEST(StorageActions, RecognizedAndUnrecognizedExceptions) {
         false)
         .action,
       storage_action::end_defect);
-    // On the WAL or control path too, a failure of no operational family is
-    // a defect, and a recognized one ends with status 1.
+    // On a log's path too, a failure of no operational family is a defect, and
+    // a recognized one ends with status 1.
     for (const auto path :
-         {local_storage_path::wal, local_storage_path::control}) {
+         {local_storage_path::wal,
+          local_storage_path::control,
+          local_storage_path::journal}) {
         EXPECT_EQ(
           storage_failure_action(
             report(
@@ -284,7 +286,9 @@ TEST(StorageActions, AStopsOwnAbortIsNoFailure) {
     const auto closed = failing(
       runtime::operation_error{errc::closed, runtime::operation_kind::file});
     for (const auto path :
-         {local_storage_path::wal, local_storage_path::control}) {
+         {local_storage_path::wal,
+          local_storage_path::control,
+          local_storage_path::journal}) {
         EXPECT_EQ(
           storage_failure_action(report(path, aborted), store(), true).action,
           storage_action::none);
@@ -295,8 +299,7 @@ TEST(StorageActions, AStopsOwnAbortIsNoFailure) {
           storage_failure_action(report(path, aborted), store(), false).action,
           storage_action::end_device);
     }
-    // Only the WAL and control record paths: an internal report is a defect
-    // during a stop too.
+    // Only the logs' paths: an internal report is a defect during a stop too.
     EXPECT_EQ(
       storage_failure_action(
         report(local_storage_path::internal, aborted), store(), true)
@@ -316,6 +319,13 @@ TEST(StorageActions, AControlRecordsDeviceErrorEndsAsTheDevicesInAStopToo) {
             store(),
             stopping),
           (broker::storage_verdict{storage_action::end_device, "control"}));
+    for (const bool stopping : {false, true})
+        EXPECT_EQ(
+          storage_failure_action(
+            report(local_storage_path::journal, failing(met)),
+            store(),
+            stopping),
+          (broker::storage_verdict{storage_action::end_device, "journal"}));
     EXPECT_EQ(broker::end_cause(met), broker::fatal_cause::device);
     EXPECT_EQ(
       broker::end_cause(

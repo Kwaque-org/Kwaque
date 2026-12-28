@@ -474,6 +474,33 @@ SEASTAR_TEST_CASE(storage_stage_applies_a_device_told_during_the_start) {
       });
 }
 
+// The latch that the stage lends an owner beside the engine is the one that the
+// engine's own owners keep their failures in and look at before a proof.
+SEASTAR_TEST_CASE(storage_stage_shares_the_control_devices_latch) {
+    co_await with_stage(
+      [](
+        setup_type& setup,
+        std::vector<test_context>& contexts) -> seastar::future<> {
+          const auto ended = co_await run_stage(
+            setup,
+            contexts,
+            [](storage_owner&) { return seastar::make_ready_future<>(); },
+            false,
+            [](storage_owner& owners) {
+                return owners.invoke_on_all([](stage_type& shard) {
+                    const auto& lent = shard.control_latch();
+                    require(
+                      lent
+                        && lent
+                             == shard.engine()->append()->held_device_latch(
+                               device(store_device)),
+                      "the engine keeps a latch of its own");
+                });
+            });
+          if (ended) std::rethrow_exception(ended);
+      });
+}
+
 // One told while this shard's engine stops is applied at once: what the stop
 // still drains is proved there no more.
 SEASTAR_TEST_CASE(storage_stage_applies_a_device_told_during_the_stop) {
@@ -933,6 +960,48 @@ SEASTAR_TEST_CASE(storage_stage_tells_stale_when_the_passes_stop) {
                   storage_gauge("device_state", "0") == 3.0,
                   "the state gauge did not show a device whose passes stopped "
                   "stale");
+            });
+          if (ended) std::rethrow_exception(ended);
+      });
+}
+
+// The pool of the control device, and every pool, set before any shard is
+// asked.
+std::size_t control_pool{0};
+const std::vector<std::uint64_t>* asked_pools{nullptr};
+std::span<const std::uint64_t> pools() { return *asked_pools; }
+
+// What a shard owes on the control device's pool counts what the next snapshot
+// of its metadata takes, and no other pool's does.
+SEASTAR_TEST_CASE(storage_stage_owes_what_a_metadata_snapshot_takes) {
+    co_await with_stage(
+      [](
+        setup_type& setup,
+        std::vector<test_context>& contexts) -> seastar::future<> {
+          const auto control = std::ranges::find_if(
+            setup.specs, [](const auto& spec) { return spec.controls(); });
+          setup.journal = small_journal(seastar::this_smp_shard_count());
+          asked_pools = &setup.pool_filesystems;
+          control_pool = static_cast<std::size_t>(
+            std::ranges::find(setup.pool_filesystems, control->directory.device)
+            - setup.pool_filesystems.begin());
+          const auto ended = co_await run_stage(
+            setup,
+            contexts,
+            [](storage_owner&) { return seastar::make_ready_future<>(); },
+            false,
+            [](storage_owner& owners) -> seastar::future<> {
+                co_await owners.invoke_on_all([](stage_type& shard) {
+                    const auto snapshot = shard.metadata()->owed();
+                    require(
+                      snapshot >= byte_count{8_KiB}, "no snapshot is owed");
+                    auto owed = shard.engine()->space_owed(pools());
+                    owed[control_pool] = byte_count{
+                      owed[control_pool].value() + snapshot.value()};
+                    require(
+                      shard.space_owed().owed == owed,
+                      "a snapshot's room was not owed once, on its pool");
+                });
             });
           if (ended) std::rethrow_exception(ended);
       });

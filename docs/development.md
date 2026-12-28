@@ -380,6 +380,48 @@ move, copy and redundancy checks to the baseline. Checks are listed one by one,
 apart from static-analyzer families, so a toolchain upgrade cannot enable new
 ones.
 
+## Protocol models
+
+`specs/` holds TLA+ models of protocols whose correctness depends on the order of
+their steps. The model checker takes every order a small instance allows, with
+crashes, power losses and damaged blocks between any two steps. It needs `java` on
+the path (CI uses 17); the driver downloads the pinned checker once, into
+`.cache/tlc`.
+
+```bash
+python3 tools/run_tlc.py                        # what a pull request runs
+python3 tools/run_tlc.py --tier nightly         # larger sizes and random walks
+python3 tools/run_tlc.py --case without-chain   # one case, by name
+```
+
+Each model's `cases.json` lists its cases. A case holds, or names the one property
+it must break: leaving out any rule of the protocol has to break something, and a
+state that a check relies on has to be reached. The driver fails a case that gives
+any other answer, and refuses a model with a rule, an invariant or a property that
+no case breaks. `--logs` keeps the checker's output, with the steps that lead to a
+violation.
+
+A model also holds runs of the code that implements it, under `traces/`: the steps
+that a test observed on its simulated device and told its callers, one a line. The
+checker must find a behaviour of the model that takes every step of a run, and must
+refuse the altered copies of it that `cases.json` lists, each at the step it names.
+A test keeps the checked-in runs true to the code. After a change to the order of
+steps, write them anew and ask the model:
+
+```bash
+runs="$(mktemp -d)"
+bazel build //src/simulation/tests:journal_trace_test
+TEST_SRCDIR="${PWD%/*}" TEST_WORKSPACE="${PWD##*/}" KWAQUE_TRACES="${runs}" \
+  bazel-bin/src/simulation/tests/journal_trace_test -- -c1 -m512M
+python3 tools/run_tlc.py --traces "${runs}"
+```
+
+A run that the model refuses is reported with the first step it does not allow.
+`KWAQUE_SWEEP_OFFSET` picks other random runs.
+
+A change to a protocol's order of steps changes its model first. CI checks the
+models when they, the driver or the workflow change.
+
 ## Package
 
 Build the shipped artifact with the release configuration, and test it with
@@ -430,12 +472,15 @@ hooks.
 | `src/model` | Records, batches, identities and positions, and their codecs. |
 | `src/storage` | The storage engine: the write-ahead log, segments, checkpoints, recovery, devices and space. |
 | `src/protocol` | The control codecs over the Protocol Buffers schemas. |
-| `src/raft`, `src/metadata`, `src/cluster`, `src/replication`, `src/range`, `src/consumer`, `src/cloud`, `src/security` | Packages reserved for components not yet built; each holds only its `BUILD` file. |
+| `src/raft` | The metadata journal: the records of its files and of snapshots, the log of each group a shard holds, its making, the writer that makes records durable, the start that reads its files and repairs the last one, the snapshots that let a log be cut, the reclaimer that gives files and memory back before proposals wait for them, and the driver that applies what a group of one voter committed. `src/broker/shard_metadata.h` composes one a shard. |
+| `src/metadata` | What the metadata's commands say and do: their encoding, the state a group's commands make and its place in a snapshot, and the machine that the journal's driver applies them to. The commands, the objects and `apply` are pure: they see no clock, configuration, storage or journal. |
+| `src/cluster`, `src/replication`, `src/range`, `src/consumer`, `src/cloud`, `src/security` | Packages reserved for components not yet built; each holds only its `BUILD` file. |
 | `docs/` | The guides: getting started, installation, configuration, operations, troubleshooting, development and the protocol boundary. |
 | `proto/` | Versioned Protocol Buffers control schemas and their generated-code consumers. |
 | `conf/` | Example broker configuration. |
 | `bazel/` | Build rules, dependency declarations, third-party overlays, packaging, rule probes. |
 | `tools/` | Repository scripts: formatting, static analysis, compilation database, integrity checks. |
+| `specs/` | TLA+ models of protocols, with the cases that check them. |
 | `tests/smoke/` | Subprocess tests that exercise the built broker as a process. |
 
 ### Dependency direction

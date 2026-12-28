@@ -79,6 +79,8 @@ config::bootstrap_config stored(
       {.path = config.data_directory, .role = config::device_role::all},
       {.path = root / "device", .role = config::device_role::data}};
     config.storage.wal_file_bytes = 16_MiB;
+    config.metadata.journal_file_bytes = 5_MiB;
+    config.metadata.journal_retained_files = 4;
     return config;
 }
 

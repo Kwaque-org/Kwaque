@@ -22,19 +22,4 @@ runtime::result<void> wal_scan_limits::validate() const noexcept {
     return {};
 }
 
-namespace detail {
-// Envelope and contextual decode failures of an integrity-checked object.
-// Only foreign identity is decided before this, by the resolution itself.
-wal_scan_stop wal_decode_stop(const codec::error& error) noexcept {
-    switch (error.code()) {
-    case errc::corrupt_data:
-        return wal_scan_stop::corrupt;
-    case errc::wrong_context:
-        return wal_scan_stop::foreign;
-    default:
-        return wal_scan_stop::malformed;
-    }
-}
-} // namespace detail
-
 } // namespace kwaque::storage

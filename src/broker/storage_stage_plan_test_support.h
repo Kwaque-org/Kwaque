@@ -2,6 +2,7 @@
 
 #include "src/broker/storage_plan.h"
 #include "src/broker/storage_stage.h"
+#include "src/config/bootstrap_config.h"
 #include "src/resource/resource_config.h"
 #include "src/storage/local_store_config.h"
 #include "src/storage/tests/local_engine_configuration.h"
@@ -30,6 +31,17 @@ inline storage::device_store_id device(std::uint8_t byte) {
     return storage::device_store_id::make(bytes).value();
 }
 
+// A metadata journal of few groups and short files. A stage whose setup is
+// given it runs with metadata: its plan has the room.
+inline raft::journal_config small_journal(unsigned shards) {
+    config::bootstrap_config loaded;
+    loaded.metadata.ring_size = 8;
+    loaded.metadata.journal_retained_files = 4;
+    loaded.metadata.journal_file_bytes = 1_MiB;
+    loaded.metadata.cohort_bytes = 256_KiB;
+    return journal_configuration(loaded, shards).value();
+}
+
 // `setup` given the plan the broker makes of one shard's `classes` for the
 // tests' engine, small groups placed in the WAL, and each store device's
 // configured index its place in the store.
@@ -42,6 +54,7 @@ void planned(
       cut,
       classes,
       storage::testing::local_engine_contract::wal_placed(),
+      small_journal(1),
       stage_descriptors);
     if (!plan) throw std::runtime_error(describe_refusal(plan.error()));
     setup.configuration = plan->asked;

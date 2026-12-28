@@ -27,34 +27,48 @@ top-level `kwaque` mapping.
 | `devices[].path` | required | | The device's root directory; absolute unless `developer_mode` is true, never starting with `~`, and no two the same |
 | `devices[].role` | required | `data`, `wal_control`, `all` | What the device holds: segments, the WAL and control records, or both |
 | `devices[].mount_marker` | unset | one file name | A file the operator makes at the root of the device's mounted file system; a start refuses with status 6 when it is missing, and `--initialize-store` makes no root where one is configured |
-| `metadata_alignment_bytes` | `4096` | 512 to 65,536, a power of two | The alignment of the WAL's and the control records' writes |
+| `metadata_alignment_bytes` | `4096` | 4,096 to 65,536, a power of two | The alignment of the WAL's, the control records' and the metadata journals' writes |
 | `wal_file_bytes` | `134217728` (128 MiB) | 16 MiB to 1 GiB, a multiple of 1 MiB | The size of each of a shard's WAL files |
 | `wal_retained_files` | `8` | 2 to 64 | The WAL files a shard holds on its device from its first start |
 
-The `metadata`, `topic_defaults` and `range` groups are optional and each key is
-checked against its bounds, so a file written for the components that will read
-them is accepted now. This broker reads three of their keys, for its storage
-budget plan: `topic_defaults.maximum_batch_bytes`, the largest batch a shard
-admits; `range.unsealed_bytes`, divided among the shards as the bytes each keeps
-in unsealed segments; and `range.maximum_consume_streams`, the most consume
-streams a shard serves, with no value the most its readers' budget serves.
+`metadata` sizes each shard's metadata journal, the log that every metadata
+command is made durable in before it counts. It is read whole but for
+`metadata.producer_expiration_ms`:
+
+- `ring_size` is the number of vnodes the cluster's metadata is divided among,
+  spread over the shards. It is fixed when the store is made: a start with
+  another value ends with status 6 and names both.
+- `journal_file_bytes` and `journal_retained_files` are the files each shard
+  makes at `--initialize-store` and uses again and again. Another size, or
+  another number, is taken at a start, for the files that are not in use then: one
+  in use keeps its size until a start finds that it was given back. A start that
+  would leave fewer files than are in use and two besides is refused.
+- `cohort_bytes` is the most one write of the journal holds;
+  `pending_proposals` and `pending_proposal_bytes` are the commands a shard takes
+  before others wait.
+
+The `topic_defaults` and `range` groups are optional too, and each key is checked
+against its bounds, so a file written for the components that will read them is
+accepted now. This broker reads three of their keys, for its storage budget plan:
+`topic_defaults.maximum_batch_bytes`, the largest batch a shard admits;
+`range.unsealed_bytes`, divided among the shards as the bytes each keeps in
+unsealed segments; and `range.maximum_consume_streams`, the most consume streams
+a shard serves, with no value the most its readers' budget serves.
 
 | Key | Default | Bounds |
 |---|---|---|
 | `metadata.ring_size` | `256` | 1 to 4,096, a power of two |
-| `metadata.journal_file_bytes` | 16 MiB | 1 MiB to 256 MiB |
-| `metadata.journal_retained_files` | `64` | 4 to 1,024 |
-| `metadata.snapshot_floor_bytes` | 4 MiB | 1 MiB to 256 MiB |
+| `metadata.journal_file_bytes` | 16 MiB | 4 MiB to 256 MiB, a multiple of 1 MiB, and at least four times `metadata.cohort_bytes` and what the shard's metadata groups write when a file is begun and when the oldest one is given back (16 KiB each, or a block of `storage.metadata_alignment_bytes` and up to 7 KiB more where that is larger) |
+| `metadata.journal_retained_files` | `8` | 4 to 64 |
 | `metadata.pending_proposals` | `1024` | 64 to 65,536 |
 | `metadata.pending_proposal_bytes` | 4 MiB | 1 MiB to 64 MiB |
-| `metadata.cohort_records` | `128` | 1 to 1,024 |
-| `metadata.cohort_bytes` | 1 MiB | 64 KiB to 16 MiB |
+| `metadata.cohort_bytes` | 1 MiB | 256 KiB to 1 MiB, a multiple of 64 KiB |
 | `metadata.producer_expiration_ms` | `86400000` | at least 60,000 |
 | `topic_defaults.maximum_record_bytes` | `1048576` | at least 1 |
 | `topic_defaults.maximum_batch_bytes` | `1052672` | at least 1 |
 | `topic_defaults.segment_bytes` | `1000000000` | at least 1 |
 | `topic_defaults.segment_lifetime_ms` | `3600000` | 60,000 to 31,536,000,000 |
-| `topic_defaults.retention_ms` | `604800000` | at least 1; `null` for no limit |
+| `topic_defaults.retention_ms` | `604800000` | at least 60,000, and no less than `retry_window_ms`; `null` for no limit |
 | `topic_defaults.retention_bytes` | unset | at least 1 |
 | `topic_defaults.retry_window_ms` | `86400000` | at least 60,000, and no more than `retention_ms` |
 | `topic_defaults.retry_depth` | `8` | 1 to 32 |

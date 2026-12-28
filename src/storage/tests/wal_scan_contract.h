@@ -393,7 +393,7 @@ seastar::future<> head_tails(
             && out.prepares[2].child == local_fixture::read("child_a2"),
           "exact children not preserved");
         require(
-          out.files.size() == 1 && out.files[0].stop == wal_scan_stop::end
+          out.files.size() == 1 && out.files[0].stop == log_scan_stop::end
             && out.files[0].file_bytes == 16384 && !out.files[0].sealed_end,
           "head report changed");
 
@@ -408,35 +408,35 @@ seastar::future<> head_tails(
         const auto head = local_fixture::read("wal_header") + a1;
         struct tail_case final {
             std::string bytes;
-            wal_scan_stop stop;
+            log_scan_stop stop;
             std::uint64_t content_end;
             std::size_t prepares;
         };
         const std::array tails{
           tail_case{
             interleaved() + std::string(4096, '\0'),
-            wal_scan_stop::unwritten,
+            log_scan_stop::unwritten,
             16384,
             3},
           tail_case{
             head + local_fixture::read("prepare_b1").substr(0, 2048),
-            wal_scan_stop::torn,
+            log_scan_stop::torn,
             8192,
             1},
           tail_case{
             head + body_damage + local_fixture::read("prepare_a2"),
-            wal_scan_stop::corrupt,
+            log_scan_stop::corrupt,
             8192,
             1},
-          tail_case{head + header_damage, wal_scan_stop::corrupt, 8192, 1},
+          tail_case{head + header_damage, log_scan_stop::corrupt, 8192, 1},
           tail_case{
-            head + std::string(4096, 'x'), wal_scan_stop::malformed, 8192, 1},
+            head + std::string(4096, 'x'), log_scan_stop::malformed, 8192, 1},
           // A PREPARE that names another position is foreign here.
-          tail_case{head + a1, wal_scan_stop::foreign, 8192, 1},
+          tail_case{head + a1, log_scan_stop::foreign, 8192, 1},
           // Another family's integrity-valid envelope is foreign too.
           tail_case{
             head + local_fixture::read("block_a1"),
-            wal_scan_stop::foreign,
+            log_scan_stop::foreign,
             8192,
             1}};
         for (const auto& tail : tails) {
@@ -521,7 +521,7 @@ seastar::future<> head_tails(
                 && out.prepares[1].survival && out.prepares[1].position == 12288
                 && out.prepares[1].target == segment()
                 && out.prepares[1].child.empty() && out.files.size() == 1
-                && out.files[0].stop == wal_scan_stop::corrupt
+                && out.files[0].stop == log_scan_stop::corrupt
                 && out.files[0].proven_end.value() == 12288,
               "a later intact PREPARE did not prove the head's damage");
             auto unproved = take(
@@ -587,6 +587,34 @@ inline std::string flipped(std::string object, bool header = false) {
     return object;
 }
 
+// A PREPARE of the head wal(1) that ends its write or continues it, framed
+// independently as the fixtures are.
+inline std::string member_at(
+  std::string child,
+  std::uint64_t wal_position,
+  segment_context target,
+  std::uint64_t physical,
+  std::uint64_t position,
+  bool ends_write) {
+    const wal_prepare_expectation context{
+      wal_write_context::make(
+        wal(1), alignment(4096), runtime::file_position{wal_position})
+        .value(),
+      runtime::file_position{4096},
+      segment_write_context::make(
+        target,
+        alignment(4096),
+        model::segment_relative_end{physical},
+        runtime::file_position{position})
+        .value(),
+      runtime::file_position{4096},
+      model::range_routing_epoch::make(1).value(),
+      batch_expected()};
+    auto stamps = wal_stamps(context);
+    stamps.ends_write = ends_write;
+    return wal_wire(std::move(child), context, 32, stamps);
+}
+
 // What a head's scan makes of damage, read on past it as restart reads it:
 // damage below the end the head's intact PREPAREs prove certified is
 // corruption; at or past it the tail is uncertified. A damaged object's stamp
@@ -627,7 +655,7 @@ seastar::future<> proven_heads(
         struct proof_case final {
             const char* name;
             std::string tail;
-            wal_scan_stop stop;
+            log_scan_stop stop;
             std::uint64_t content_end, proven_end;
             // Content PREPAREs, then intact ones visited after the content.
             std::size_t content, survivals;
@@ -636,7 +664,7 @@ seastar::future<> proven_heads(
           proof_case{
             "one damaged object, nothing after it",
             flipped(at(4096, 4096)),
-            wal_scan_stop::corrupt,
+            log_scan_stop::corrupt,
             4096,
             4096,
             0,
@@ -644,7 +672,7 @@ seastar::future<> proven_heads(
           proof_case{
             "damage that hides its own length",
             flipped(at(4096, 4096), true),
-            wal_scan_stop::corrupt,
+            log_scan_stop::corrupt,
             4096,
             4096,
             0,
@@ -652,7 +680,7 @@ seastar::future<> proven_heads(
           proof_case{
             "two damaged objects",
             flipped(at(4096, 4096)) + flipped(at(8192, 4096)),
-            wal_scan_stop::corrupt,
+            log_scan_stop::corrupt,
             4096,
             4096,
             0,
@@ -660,7 +688,7 @@ seastar::future<> proven_heads(
           proof_case{
             "the stamp that would prove it is damaged too",
             flipped(at(4096, 4096)) + flipped(at(8192, 8192)),
-            wal_scan_stop::corrupt,
+            log_scan_stop::corrupt,
             4096,
             4096,
             0,
@@ -668,7 +696,7 @@ seastar::future<> proven_heads(
           proof_case{
             "a later unit proves it",
             flipped(at(4096, 4096)) + at(8192, 8192),
-            wal_scan_stop::corrupt,
+            log_scan_stop::corrupt,
             4096,
             8192,
             0,
@@ -676,7 +704,7 @@ seastar::future<> proven_heads(
           proof_case{
             "its write's members, then a later unit that proves it",
             flipped(at(4096, 4096, false)) + at(next, 4096) + at(8192, 8192),
-            wal_scan_stop::corrupt,
+            log_scan_stop::corrupt,
             4096,
             8192,
             0,
@@ -686,7 +714,7 @@ seastar::future<> proven_heads(
             "damaged",
             flipped(at(4096, 4096, false)) + at(next, 4096)
               + flipped(at(8192, 8192)),
-            wal_scan_stop::corrupt,
+            log_scan_stop::corrupt,
             4096,
             4096,
             0,
@@ -695,7 +723,7 @@ seastar::future<> proven_heads(
             "proof after damage in its own unit",
             flipped(at(4096, 4096)) + flipped(at(8192, 8192, false))
               + at(later, 8192),
-            wal_scan_stop::corrupt,
+            log_scan_stop::corrupt,
             4096,
             8192,
             0,
@@ -704,7 +732,7 @@ seastar::future<> proven_heads(
             "proof two units on",
             flipped(at(4096, 4096)) + flipped(at(8192, 8192, false))
               + flipped(at(later, 8192)) + at(12288, 12288),
-            wal_scan_stop::corrupt,
+            log_scan_stop::corrupt,
             4096,
             12288,
             0,
@@ -712,7 +740,7 @@ seastar::future<> proven_heads(
           proof_case{
             "a stamp that reaches only where the damage begins",
             at(4096, 4096) + flipped(at(8192, 8192)) + at(12288, 8192),
-            wal_scan_stop::corrupt,
+            log_scan_stop::corrupt,
             8192,
             8192,
             1,
@@ -720,7 +748,7 @@ seastar::future<> proven_heads(
           proof_case{
             "another incarnation's PREPARE in its place",
             stale(4096, 4096),
-            wal_scan_stop::foreign,
+            log_scan_stop::foreign,
             4096,
             4096,
             0,
@@ -728,7 +756,7 @@ seastar::future<> proven_heads(
           proof_case{
             "another incarnation's PREPARE, then proof",
             stale(4096, 4096) + at(8192, 8192),
-            wal_scan_stop::foreign,
+            log_scan_stop::foreign,
             4096,
             8192,
             0,
@@ -736,7 +764,7 @@ seastar::future<> proven_heads(
           proof_case{
             "another incarnation's stamp proves nothing",
             stale(4096, 4096) + stale(8192, 8192),
-            wal_scan_stop::foreign,
+            log_scan_stop::foreign,
             4096,
             4096,
             0,
@@ -776,6 +804,31 @@ seastar::future<> proven_heads(
               (co_await read_bytes(files, path, drive)) == bytes,
               "a head's scan changed its bytes");
         }
+        // A batch that was wrong as it was framed: the record is whole, so it
+        // is neither a tail nor the device's error.
+        auto batch = local_fixture::read("child_a1");
+        batch[batch.size() / 2] ^= 1;
+        co_await put_wal(
+          files,
+          spec,
+          wal(1),
+          local_fixture::read("wal_header")
+            + member_at(std::move(batch), 4096, segment(), 0, 4096, true),
+          drive);
+        const auto damaged = co_await scan(
+          files,
+          owner,
+          spec,
+          budget,
+          head_control(),
+          *catalog,
+          out,
+          drive,
+          std::nullopt,
+          proving);
+        require(
+          !damaged && damaged.error().code() == errc::corrupt_data,
+          "a damaged batch inside a whole record was not told as damage");
     } catch (...) {
         failed.observe(std::current_exception());
     }
@@ -783,32 +836,65 @@ seastar::future<> proven_heads(
     take(failed.outcome());
 }
 
-// A PREPARE of the head wal(1) that ends its write or continues it, framed
-// independently as the fixtures are.
-inline std::string member_at(
-  std::string child,
-  std::uint64_t wal_position,
-  segment_context target,
-  std::uint64_t physical,
-  std::uint64_t position,
-  bool ends_write) {
-    const wal_prepare_expectation context{
-      wal_write_context::make(
-        wal(1), alignment(4096), runtime::file_position{wal_position})
-        .value(),
-      runtime::file_position{4096},
-      segment_write_context::make(
-        target,
-        alignment(4096),
-        model::segment_relative_end{physical},
-        runtime::file_position{position})
-        .value(),
-      runtime::file_position{4096},
-      model::range_routing_epoch::make(1).value(),
-      batch_expected()};
-    auto stamps = wal_stamps(context);
-    stamps.ends_write = ends_write;
-    return wal_wire(std::move(child), context, 32, stamps);
+// A whole head of three writes, scanned once over a device that may not answer
+// as it should: `around` is called with the file's path before the scan and
+// after it. The scan gives all of it, or fails.
+template<typename Backend, typename Owner, typename Driver, typename Around>
+seastar::future<> misread_head(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  workload_budget& budget,
+  Driver drive,
+  Around around) {
+    co_await seed_targets(files, owner, spec, budget, drive);
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    const std::array specs{spec};
+    using catalog_type = local_wal_target_catalog<Backend, Owner>;
+    const std::array<typename catalog_type::entry, 2> entries{
+      {{descriptor(), segment_head()}, {descriptor_b(), segment_head_b()}}};
+    auto catalog = take(
+      catalog_type::make(
+        files, owner, specs, 0, entries, budget, limits(), work));
+    observed out;
+    runtime::first_failure failed;
+    try {
+        co_await put_wal(
+          files,
+          spec,
+          wal(1),
+          local_fixture::read("wal_header") + stamped_member(4096, 4096)
+            + stamped_member(8192, 4096) + stamped_member(12288, 8192),
+          drive);
+        const auto path = take(
+          take(local_paths::make(spec.root)).wal(0, wal(1)));
+        auto proving = scan_limits();
+        proving.prove = true;
+        around(path);
+        const auto scanned = co_await scan(
+          files,
+          owner,
+          spec,
+          budget,
+          head_control(),
+          *catalog,
+          out,
+          drive,
+          std::nullopt,
+          proving);
+        around(path);
+        if (scanned)
+            require(
+              scanned->complete && scanned->content_end
+                && scanned->content_end->position().value() == 16384
+                && scanned->prepares == 3,
+              "a scan gave a part of a head that is whole");
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    catalog.reset();
+    take(failed.outcome());
 }
 
 // A packed write is content only whole: a write that lost its last member ends
@@ -865,7 +951,7 @@ seastar::future<> packed_writes(
             && out.prepares[1].position == b1_at
             && out.prepares[1].target == segment_b()
             && out.prepares[2].position == a2_at && out.files.size() == 1
-            && out.files[0].stop == wal_scan_stop::end
+            && out.files[0].stop == log_scan_stop::end
             && out.files[0].content_end.value() == whole_end,
           "packed writes were not scanned whole and in order");
 
@@ -873,26 +959,26 @@ seastar::future<> packed_writes(
         damaged_b1[400] ^= 1;
         struct tail_case final {
             std::string bytes;
-            wal_scan_stop stop;
+            log_scan_stop stop;
             std::uint64_t content_end;
             std::size_t prepares;
         };
         const std::array tails{
           tail_case{
             header + a1 + std::string(8192, '\0'),
-            wal_scan_stop::torn,
+            log_scan_stop::torn,
             4096,
             0},
-          tail_case{header + a1, wal_scan_stop::torn, 4096, 0},
-          tail_case{header + a1 + damaged_b1, wal_scan_stop::corrupt, 4096, 0},
+          tail_case{header + a1, log_scan_stop::torn, 4096, 0},
+          tail_case{header + a1 + damaged_b1, log_scan_stop::corrupt, 4096, 0},
           tail_case{
             header + a1 + b1 + std::string(4096, '\0'),
-            wal_scan_stop::unwritten,
+            log_scan_stop::unwritten,
             a2_at,
             2},
           tail_case{
             header + a1 + b1 + a2_open + std::string(4096, '\0'),
-            wal_scan_stop::torn,
+            log_scan_stop::torn,
             a2_at,
             2}};
         for (const auto& tail : tails) {
@@ -963,7 +1049,7 @@ seastar::future<> packed_writes(
           cut.complete && cut.content_end
             && cut.content_end->position().value() == b1_at
             && out.prepares.empty() && out.files.size() == 1
-            && out.files[0].stop == wal_scan_stop::torn,
+            && out.files[0].stop == log_scan_stop::torn,
           "zeros inside a write after a cutoff were not a tear");
         // A head shorter than the cutoff inside it lost certified bytes: a
         // durable cutoff is never past the WAL's durable end. It is refused
@@ -1028,8 +1114,8 @@ seastar::future<> recycled_head(
                       + stale.substr(256);
     const auto path = take(take(local_paths::make(spec.root)).wal(0, wal(1)));
     for (const auto& [bytes, stop] :
-         {std::pair{head + stale, wal_scan_stop::foreign},
-          std::pair{head + torn, wal_scan_stop::corrupt}}) {
+         {std::pair{head + stale, log_scan_stop::foreign},
+          std::pair{head + torn, log_scan_stop::corrupt}}) {
         co_await put_wal(files, spec, wal(1), bytes, drive);
         auto result = take(
           co_await scan(
@@ -1073,13 +1159,13 @@ seastar::future<> rotated_chain(
       out.files.size() == 2 && out.files[0].incarnation == wal(1)
         && out.files[1].incarnation == wal(9) && out.files[0].sealed_end
         && out.files[0].sealed_end->value() == 16384
-        && out.files[0].stop == wal_scan_stop::end
+        && out.files[0].stop == log_scan_stop::end
         && out.files[0].slack.value() == 0,
       "chain not scanned in WAL order");
     require(
       result.content_end && result.content_end->incarnation() == wal(9)
         && result.content_end->position().value() == 4096
-        && out.files[1].stop == wal_scan_stop::end,
+        && out.files[1].stop == log_scan_stop::end,
       "empty head content end lost");
 
     co_await put_wal(
@@ -1140,7 +1226,7 @@ seastar::future<> rotated_chain(
     require(
       result.complete && result.verdict == wal_scan_verdict::corrupt
         && result.files == 1 && out.files.size() == 1
-        && out.files[0].stop == wal_scan_stop::corrupt
+        && out.files[0].stop == log_scan_stop::corrupt
         && out.files[0].content_end.value() == 8192 && !result.content_end,
       "damage in a sealed prefix not reported as corruption");
     co_await put_wal(
@@ -1154,7 +1240,7 @@ seastar::future<> rotated_chain(
         files, owner, spec, budget, chain_control(), targets, out, drive));
     require(
       result.verdict == wal_scan_verdict::corrupt
-        && out.files[0].stop == wal_scan_stop::unwritten,
+        && out.files[0].stop == log_scan_stop::unwritten,
       "zeroed certified bytes treated as an end");
     // Missing certified bytes reject before any content is scanned.
     co_await put_wal(
@@ -1217,7 +1303,7 @@ seastar::future<> target_resolution(
       co_await scan(
         files, owner, spec, budget, head_control(), counted, out, drive));
     require(
-      counted.lookups == 1 && out.files[0].stop == wal_scan_stop::foreign,
+      counted.lookups == 1 && out.files[0].stop == log_scan_stop::foreign,
       "foreign PREPARE reached target resolution");
 
     fixed_targets lost{{}, 0, errc::unavailable};

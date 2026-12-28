@@ -5,7 +5,10 @@ package(default_visibility = ["//visibility:private"])
 py_binary(
     name = "verify_format_fixtures",
     srcs = ["verify_format_fixtures.py"],
-    data = ["//src/codec/tests:format_fixture_data"],
+    data = [
+        "//src/codec/tests:format_fixture_data",
+        "//src/raft/tests:journal_fixture_data",
+    ],
     main = "verify_format_fixtures.py",
     visibility = ["//visibility:public"],
 )
@@ -17,7 +20,10 @@ py_test(
         "verify_format_fixtures.py",
         "verify_format_fixtures_test.py",
     ],
-    data = ["//src/codec/tests:format_fixture_data"],
+    data = [
+        "//src/codec/tests:format_fixture_data",
+        "//src/raft/tests:journal_fixture_data",
+    ],
     main = "verify_format_fixtures_test.py",
 )
 
@@ -459,6 +465,26 @@ py_test(
     ],
     data = ["//src/storage/tests:local_metadata_fixture_data"],
     main = "verify_local_metadata_fixtures_test.py",
+)
+
+# Needs Java on the host, and downloads the pinned checker.
+py_binary(
+    name = "run_tlc",
+    srcs = ["run_tlc.py"],
+    main = "run_tlc.py",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "run_tlc_test",
+    size = "small",
+    srcs = [
+        "run_tlc.py",
+        "run_tlc_test.py",
+    ],
+    data = ["//specs/journal:model"],
+    main = "run_tlc_test.py",
 )
 
 py_binary(

@@ -74,6 +74,7 @@ namespace kwaque::broker::detail {
 struct storage_refusal final {
     plan_refusal refusal;
     storage::local_engine_config configured;
+    raft::journal_config journal;
     byte_count memory;
     std::uint64_t soft_limit{0};
     std::uint64_t descriptors{0};
@@ -148,6 +149,11 @@ seastar::future<byte_count> application_state::observe_minimum_shard_memory() {
           host.nodename,
           host.machine);
     }
+    if (
+      const auto warned = validate_reactor_backend(
+        seastar::engine().get_backend_name(), configuration_->developer_mode);
+      !warned.empty())
+        log::broker().warn("{}", warned);
     const unsigned shard_count = seastar::this_smp_shard_count();
     KWAQUE_INVARIANT(
       invariant_id{"KQ-BROKER-REACTOR-SHARDS"},
@@ -400,8 +406,16 @@ seastar::future<> application_state::plan_storage() {
           + reserved.error().message());
     }
     const auto descriptors = shard_descriptors(soft, *reserved, shards);
+    const auto journal = journal_configuration(*configuration_, shards);
+    if (!journal) {
+        throw configuration_error(
+          "the metadata journal's configuration was refused: "
+          + error_text(journal.error()));
+    }
+    if (const auto refusal = journal_file_refusal(*journal))
+        throw configuration_error(*refusal);
     auto plan = plan_shard<production_fitting>(
-      cut, classes, configured, descriptors);
+      cut, classes, configured, *journal, descriptors);
     if (!plan) {
         const auto* short_of = std::get_if<plan_shortfall>(&plan.error());
         if (
@@ -411,7 +425,7 @@ seastar::future<> application_state::plan_storage() {
             // descriptors, so its manager prices the least.
             const auto least
               = co_await least_planned_descriptors<production_fitting>(
-                cut, classes, configured, descriptors, *short_of);
+                cut, classes, configured, *journal, descriptors, *short_of);
             least_holding searched{
               .least = std::nullopt,
               .bound = open_file_limit(
@@ -430,6 +444,7 @@ seastar::future<> application_state::plan_storage() {
               storage_refusal{
                 .refusal = plan.error(),
                 .configured = configured,
+                .journal = *journal,
                 .memory = memory,
                 .soft_limit = soft,
                 .descriptors = descriptors});
@@ -487,6 +502,7 @@ seastar::future<std::string> application_state::describe_storage_refusal(
         const auto least = co_await least_planned_memory<production_fitting>(
           cut,
           refused->configured,
+          refused->journal,
           refused->descriptors,
           byte_count{refused->memory.value() + 1},
           bound);
@@ -663,6 +679,26 @@ production_storage_context::cut_budgets(const shard_budget_limits& limits) {
       manager_cut(environment->resource_manager()), limits);
 }
 
+resource::workload_handle
+production_storage_context::workload(resource::workload_class of) {
+    return environment->resource_manager().acquire_workload(of);
+}
+
+seastar::future<> application_state::start_journal() {
+    stop_signal_->abort_source().check();
+    if (configuration_->storage.devices.empty()) {
+        log::broker().info("startup stage=journal state=skipped");
+        co_return;
+    }
+    co_await lifecycle_->start_step(
+      "journal",
+      [this] { return run_journal(); },
+      [this] { return close_journal(); });
+    log::broker().info(
+      "startup stage=journal state=ready shards={}",
+      seastar::this_smp_shard_count());
+}
+
 seastar::future<> application_state::start_storage() {
     stop_signal_->abort_source().check();
     if (configuration_->storage.devices.empty() || mode_) {
@@ -697,8 +733,8 @@ void tell_unsaid(const std::exception_ptr& failure) {
 }
 
 // Asks every shard's storage owner to abort once the owners are made and the
-// step has not ended. A request before they are made is seen by the step,
-// which checks the latch before it starts the engines.
+// step has not ended. A request before they are made is seen by the step, which
+// checks the latch before it does anything with them.
 seastar::future<> forward_storage_stop(
   stop_latch& latch,
   runtime::sharded_service<production_storage_shard>& owners) {
@@ -707,8 +743,7 @@ seastar::future<> forward_storage_stop(
 
 } // namespace
 
-seastar::future<> application_state::run_storage() {
-    auto& abort = stop_signal_->abort_source();
+seastar::future<> application_state::make_storage_owners() {
     const auto shards = seastar::this_smp_shard_count();
     storage_ = std::make_unique<storage_parts>();
     auto& parts = *storage_;
@@ -744,17 +779,20 @@ seastar::future<> application_state::run_storage() {
       configuration_->storage.devices.size());
     setup->unread = store_unread_;
     setup->configuration = storage_plan_->asked;
+    setup->journal = storage_plan_->journal;
     setup->limits = storage_plan_->limits;
     setup->shared = storage_plan_->shared;
     setup->period = storage_stall_judge.period;
     // Valid on every shard until admin stops, after storage. An operator
-    // command starts no admin and no storage stage.
-    setup->readiness = [reporter = admin_server_->reporter()](
-                         readiness_reason reason,
-                         bool held,
-                         readiness_devices devices) noexcept {
-        reporter(reason, held, devices);
-    };
+    // command starts no admin, and neither its journals nor any engine.
+    if (!mode_) {
+        setup->readiness = [reporter = admin_server_->reporter()](
+                             readiness_reason reason,
+                             bool held,
+                             readiness_devices devices) noexcept {
+            reporter(reason, held, devices);
+        };
+    }
     setup->view = device_view_of(
       *setup,
       [this](
@@ -768,19 +806,54 @@ seastar::future<> application_state::run_storage() {
     parts.owners
       = std::make_unique<runtime::sharded_service<production_storage_shard>>(
         seastar::default_smp_service_group());
+}
 
+seastar::future<> application_state::run_journal() {
+    co_await make_storage_owners();
+    co_await over_storage_owners([this](this auto) -> seastar::future<> {
+        auto& owners = *storage_->owners;
+        const auto& setup = *storage_->setup;
+        if (!mode_) {
+            co_await start_every_metadata(owners, setup);
+            co_return;
+        }
+        const auto made = co_await make_every_metadata(
+          owners, setup, [this](const unmade_journals& missing) {
+              return check_journal_room(missing);
+          });
+        // The store is whole once its journals are.
+        mode_report_.insert(
+          mode_report_.begin(),
+          store_was_made_ && made == 0 ? "store already initialized"
+                                       : "store initialized");
+    });
+}
+
+seastar::future<> application_state::run_storage() {
+    co_await over_storage_owners([this] {
+        return start_every_engine(*storage_->owners, *storage_->setup);
+    });
+}
+
+seastar::future<> application_state::over_storage_owners(
+  seastar::noncopyable_function<seastar::future<>()> work) {
+    auto& parts = *storage_;
     stop_latch latch;
-    latch.watch(abort);
+    latch.watch(stop_signal_->abort_source());
     auto forwarding = forward_storage_stop(latch, *parts.owners);
     std::exception_ptr failure;
     try {
         const production_storage_setup* shared = parts.setup.get();
-        co_await parts.owners->start(shared);
+        if (
+          parts.owners->state()
+          == runtime::sharded_service_state::constructed) {
+            co_await parts.owners->start(shared);
+        }
         latch.made = true;
         if (latch.requested) {
             throw seastar::abort_requested_exception{};
         }
-        co_await start_every_engine(*parts.owners, *parts.setup);
+        co_await work();
     } catch (...) {
         failure = std::current_exception();
     }
@@ -799,7 +872,7 @@ seastar::future<> application_state::run_storage() {
     try {
         std::rethrow_exception(failure);
     } catch (const storage_start_refused& refused) {
-        switch (refused.verdict().action) {
+        switch (answered(refused.verdict(), purpose()).action) {
         case start_action::damage:
             end_damaged(
               to_string(refused.verdict().reason),
@@ -807,7 +880,10 @@ seastar::future<> application_state::run_storage() {
               "the restart's verdict, which a second reading gives again");
         case start_action::not_configured:
             throw configuration_error(
-              std::string{"the storage start was refused: "} + refused.what());
+              std::string{
+                mode_ ? "the store was not initialized: "
+                      : "the storage start was refused: "}
+              + refused.what());
         default:
             throw;
         }
@@ -816,7 +892,7 @@ seastar::future<> application_state::run_storage() {
 
 seastar::future<> application_state::start_space() {
     stop_signal_->abort_source().check();
-    if (!storage_ || !storage_->owners) {
+    if (!storage_ || !storage_->owners || mode_) {
         log::broker().info("startup stage=space state=skipped");
         co_return;
     }
@@ -868,6 +944,14 @@ seastar::future<> application_state::stop_space() {
 }
 
 seastar::future<> application_state::stop_storage() {
+    if (!storage_ || !storage_->owners) {
+        co_return;
+    }
+    co_await storage_->owners->invoke_on_all(
+      [](production_storage_shard& shard) { return shard.stop_engine(); });
+}
+
+seastar::future<> application_state::close_journal() {
     std::exception_ptr failure;
     if (storage_ && storage_->owners) {
         try {

@@ -256,7 +256,8 @@ runtime::result<leased_engine<local_engine<Backend, Owner, Clock>>> engine_on(
        .metadata = budgets.metadata,
        .maintenance = budgets.maintenance,
        .recovery = *lease,
-       .shared = shared.value_or(budgets.shared)},
+       .shared = shared.value_or(budgets.shared),
+       .control_latch = seastar::make_lw_shared<device_latch>()},
       std::move(config));
     if (!engine) return runtime::failure(engine.error());
     return leased_engine<engine_type>{
@@ -10947,11 +10948,16 @@ seastar::future<bool> streamed_tail_cut(
                   std::move(starting));
                 lifecycle::succeeded(
                   "a start over a streamed tail", began.failure.outcome());
+                // What a crash leaves of the tail is its draw's. A slot found
+                // intact is written again, and counts as filled too where no
+                // footer covers it.
+                const auto all = segments * batches;
                 require(
                   began.state == engine_state::ready
-                    && began.materialized == segments * batches,
-                  "a start over lost tails was not ready, or did not fill "
-                  "every slot from the WAL");
+                    && began.materialized <= all && began.rewritten <= all
+                    && began.materialized + began.rewritten >= all,
+                  "a start over lost tails was not ready, or neither filled a "
+                  "slot from the WAL nor wrote it again");
             } catch (...) {
                 failed.observe(std::current_exception());
             }
@@ -13541,7 +13547,8 @@ seastar::future<> metadata_at_charge(
            .metadata = budgets.metadata,
            .maintenance = budgets.maintenance,
            .recovery = *lease,
-           .shared = budgets.shared},
+           .shared = budgets.shared,
+           .control_latch = seastar::make_lw_shared<device_latch>()},
           config);
         require(
           !made && made.error() == fit_refusal_error(*short_of),
@@ -14193,7 +14200,8 @@ void fit_beside_fitted_owners(
                .metadata = budgets.metadata,
                .maintenance = budgets.maintenance,
                .recovery = *lease,
-               .shared = budgets.shared},
+               .shared = budgets.shared,
+               .control_latch = seastar::make_lw_shared<device_latch>()},
               point.config);
             require(
               !refused && refused.error().code() == errc::resource_exhausted,

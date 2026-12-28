@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <ostream>
 #include <vector>
 
@@ -28,6 +29,7 @@ constexpr std::array every_call{
   start_call::probe,
   start_call::identity,
   start_call::contents,
+  start_call::journal,
   start_call::engine};
 constexpr start_verdict permission{
   start_action::not_configured, start_reason::permission};
@@ -80,11 +82,14 @@ TEST(StartVerdictTest, AFileFailureMeansTheSameAtEveryCall) {
 }
 
 // Every other code, at the calls before the store is read, at those that read
-// it, and at the engines: one row a code, and a code without one fails.
+// it, and at the journals and the engines: one row a code, and a code without
+// one fails.
 TEST(StartVerdictTest, EachCodeHasOneMeaningAtEachCall) {
     struct row final {
         errc code;
         start_verdict naming, reading, engine;
+        // Where a journal's meaning is not an engine's.
+        std::optional<start_verdict> journal{};
     };
     const std::vector<row> rows{
       {errc::permission_denied, permission, permission, permission},
@@ -101,7 +106,8 @@ TEST(StartVerdictTest, EachCodeHasOneMeaningAtEachCall) {
       // Whole bytes another build reads: refused, and never marked.
       {errc::unsupported_format, failed, unsupported, unsupported},
       {errc::invalid_argument, configuration, configuration, failed},
-      {errc::out_of_range, failed, failed, catalog},
+      // A catalog too long; fewer journal files than are in use.
+      {errc::out_of_range, failed, failed, catalog, configuration},
       {errc::invariant_violation, defect, defect, defect},
       {errc::resource_exhausted, failed, failed, failed},
       {errc::timed_out, failed, failed, failed},
@@ -121,12 +127,13 @@ TEST(StartVerdictTest, EachCodeHasOneMeaningAtEachCall) {
         EXPECT_EQ(
           std::ranges::count(rows, static_cast<errc>(value), &row::code), 1)
           << make_error_code(static_cast<errc>(value)).message();
-    for (const auto& [code, naming, reading, engine] : rows) {
+    for (const auto& [code, naming, reading, engine, journal] : rows) {
         const operation_error error{code, operation_kind::file};
         for (const auto at : every_call)
             EXPECT_EQ(
               start_error_action(error, at),
-              at == start_call::engine ? engine
+              at == start_call::engine    ? engine
+              : at == start_call::journal ? journal.value_or(engine)
               : at == start_call::identity || at == start_call::contents
                 ? reading
                 : naming)

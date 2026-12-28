@@ -754,8 +754,12 @@ seastar::future<local_bootstrap_outcome> initialize_walked(
                     }
                 }
                 if (spec.controls()) {
-                    for (auto leaf :
-                         {"wal", "checkpoints", "decisions", "deletions"}) {
+                    for (const std::string_view leaf :
+                         {std::string_view{"wal"},
+                          std::string_view{"checkpoints"},
+                          std::string_view{"decisions"},
+                          std::string_view{"deletions"},
+                          local_journal_directory}) {
                         created = co_await detail::ensure_local_directory(
                           files,
                           spec,

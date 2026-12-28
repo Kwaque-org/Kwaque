@@ -51,6 +51,8 @@ enum class operation_context_key : std::uint8_t {
     expected = 10,
     actual = 11,
     detail = 12,
+    // In a file, where the operation is of one.
+    position = 13,
 };
 
 struct operation_context_field final {

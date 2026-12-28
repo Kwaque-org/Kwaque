@@ -89,14 +89,30 @@ storage::local_storage_failure report(
     return made;
 }
 
+// Runs `told` on shard 1 with its stage.
+template<typename Told>
+seastar::future<> on_shard_one(const setup_type* shared, Told told) {
+    return seastar::smp::submit_to(
+      1, [shared, told = std::move(told)] { told(*shared->stages[1]); });
+}
+
 // Shard 1's engine is told `made` through its entry for its owners'
 // failures, which keeps the engine's order: what the stage then does is what
 // it does for the owner that met it.
 seastar::future<>
 reported(const setup_type* shared, storage::local_storage_failure made) {
-    return seastar::smp::submit_to(1, [shared, made = std::move(made)] {
-        storage::local_engine_test_access::failed(
-          *shared->stages[1]->engine(), made);
+    return on_shard_one(shared, [made = std::move(made)](auto& stage) {
+        storage::local_engine_test_access::failed(*stage.engine(), made);
+    });
+}
+
+// Shard 1's metadata journal ended for `why`.
+template<typename Failure>
+seastar::future<> journal_failed(const setup_type* shared, Failure why) {
+    return on_shard_one(shared, [why = std::move(why)](auto& stage) {
+        runtime::first_failure failure;
+        failure.observe(why);
+        stage.journal_failed(failure);
     });
 }
 
@@ -294,7 +310,31 @@ exercise(std::string scenario, std::filesystem::path directory) {
                     co_await reported(
                       shared,
                       report(local_storage_path::wal, file(detail::device_io)));
-                else if (scenario == "control")
+                else if (scenario == "journal")
+                    co_await journal_failed(shared, file(detail::device_io));
+                else if (scenario == "journal-memory")
+                    co_await journal_failed(
+                      shared,
+                      runtime::operation_error{
+                        errc::resource_exhausted,
+                        runtime::operation_kind::journal});
+                else if (scenario == "journal-unknown")
+                    co_await journal_failed(
+                      shared,
+                      std::make_exception_ptr(
+                        std::logic_error{"no failure of a journal's"}));
+                else if (scenario == "journal-stop") {
+                    co_await owners.request_abort();
+                    for (const auto own : {errc::aborted, errc::closed})
+                        co_await journal_failed(
+                          shared,
+                          runtime::operation_error{
+                            own, runtime::operation_kind::journal});
+                } else if (scenario == "journal-during-stop") {
+                    co_await owners.request_abort();
+                    say("stopping\n");
+                    co_await journal_failed(shared, file(detail::device_io));
+                } else if (scenario == "control")
                     co_await reported(
                       shared,
                       report(

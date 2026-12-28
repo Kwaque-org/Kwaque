@@ -9,6 +9,11 @@ exports_files(
     visibility = ["//src/broker:__pkg__"],
 )
 
+exports_files(
+    ["configuration.md"],
+    visibility = ["//src/config:__pkg__"],
+)
+
 # The guides shipped in the release package under docs/.
 filegroup(
     name = "package_docs",
