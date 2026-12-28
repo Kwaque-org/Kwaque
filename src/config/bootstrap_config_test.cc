@@ -600,8 +600,6 @@ constexpr std::array frozen_bounds{
     false,
     mebi},
   key_bounds{"metadata", "journal_retained_files", 8, 4, 64, false},
-  key_bounds{
-    "metadata", "snapshot_floor_bytes", 4 * mebi, mebi, 256 * mebi, false},
   key_bounds{"metadata", "pending_proposals", 1'024, 64, 65'536, false},
   key_bounds{
     "metadata", "pending_proposal_bytes", 4 * mebi, mebi, 64 * mebi, false},

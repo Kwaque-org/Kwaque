@@ -9,8 +9,11 @@
 #include "src/raft/group_log.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_batch.h"
+#include "src/raft/journal_format.h"
 #include "src/raft/journal_recovery.h"
 #include "src/raft/journal_types.h"
+#include "src/raft/snapshot_pages.h"
+#include "src/raft/snapshot_source.h"
 #include "src/runtime/deadlines.h"
 #include "src/runtime/error.h"
 #include "src/runtime/shard_affinity.h"
@@ -26,15 +29,18 @@
 #include <seastar/core/with_scheduling_group.hh>
 #include <seastar/coroutine/maybe_yield.hh>
 #include <seastar/util/critical_alloc_section.hh>
+#include <seastar/util/defer.hh>
 
 #include <boost/intrusive/list.hpp>
 
+#include <algorithm>
 #include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <new>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -65,6 +71,17 @@ concept log_machine = requires(Machine& machine, const log_command& command) {
     {
         machine.apply(command)
     } noexcept -> std::same_as<typename Machine::result_type>;
+} && requires(Machine& machine, group_id group, snapshot_pages& pages) {
+    // A walk over the group's state as it is now, for a snapshot. May throw
+    // what an allocation does.
+    { machine.walk(group) } -> std::same_as<std::unique_ptr<snapshot_source>>;
+    // About what a snapshot of it takes on the device now.
+    { machine.state_bytes(group) } noexcept -> std::same_as<byte_count>;
+    // Takes the group's state from a snapshot, at a start, before any of the
+    // group's commands: draws every page until there is no more.
+    {
+        machine.restore(group, pages)
+    } -> std::same_as<seastar::future<runtime::result<void>>>;
 };
 
 // How a proposal ended with no result.
@@ -151,9 +168,15 @@ public:
           "a driver was destroyed before its close ended");
     }
 
-    // For the read of the journal: applies every command it holds.
-    [[nodiscard]] static journal_apply replaying(Machine& machine) {
-        return
+    // For the read of the journal: gives every group its snapshot back, whose
+    // files `open` opens, and applies every command the journal holds.
+    [[nodiscard]] static journal_replay
+    replaying(Machine& machine, journal_opener open) {
+        return {
+          std::move(open),
+          [&machine](const group_log& group, snapshot_pages& pages) {
+              return machine.restore(group.id(), pages);
+          },
           [&machine](
             this auto,
             const group_log& group,
@@ -179,21 +202,21 @@ public:
                   co_await seastar::coroutine::maybe_yield();
               }
               co_return runtime::result<void>{};
-          };
+          }};
     }
 
     // Takes the groups over in a term that no life had before. Refuses the
     // journal if a group has any member but its replica on this broker: what it
-    // holds is then not known to be committed.
+    // holds is then not known to be committed; or if its machine was not given
+    // all of it.
     [[nodiscard]] runtime::result<void> start() {
         assert_current();
         const auto groups = log_->groups();
         for (const auto& group : groups)
-            if (!alone(*group))
-                return runtime::failure(
-                  runtime::operation_error{
-                    errc::unsupported_format,
-                    runtime::operation_kind::journal});
+            if (!alone(*group)) return failed(errc::unsupported_format);
+        for (const auto& group : groups)
+            if (group->applied() != group->last_index())
+                return failed(errc::invalid_argument);
         for (const auto& group : groups) {
             const auto replica = group->state()->replica;
             group->open_with(
@@ -208,6 +231,40 @@ public:
         return {};
     }
 
+    // Makes a group of which this replica is the only member, and answers it
+    // once it takes commands. Its machine is not told: it has no state yet.
+    [[nodiscard]] seastar::future<runtime::result<group_log_ptr>>
+    create(group_id id, replica_incarnation_id replica) {
+        assert_current();
+        const auto holder = proposals_.try_hold();
+        if (!holder || closing_ || !started_) co_return failed(errc::closed);
+        const voter_key self{broker_, replica};
+        auto group = log_->group(id);
+        if (!group) co_return runtime::failure(group.error());
+        if ((*group)->state() || (*group)->accepted_index() != log_index{})
+            co_return failed(errc::already_exists);
+        const auto members = group_configuration::make({.voters = {self}});
+        if (!members)
+            co_return failed(
+              to_errc(members.error()).value_or(errc::invalid_argument));
+        const auto entry = encode_configuration_entry(*members);
+        if (!entry) co_return failed(entry.error().code());
+        const journal_entry_view first{
+          term(), entry_kind::configuration, &*entry};
+        journal_batch batch;
+        batch.put_hard_state(
+          *group,
+          {.term = term(), .vote = self, .commit = {}, .replica = replica});
+        batch.append(*group, {&first, 1});
+        auto reported = batch.reported();
+        if (auto taken = co_await log_->write(batch); !taken)
+            co_return runtime::failure(taken.error());
+        if (auto durable = co_await std::move(reported); !durable)
+            co_return runtime::failure(durable.error());
+        (*group)->apply((*group)->last_index());
+        co_return std::move(*group);
+    }
+
     // Of every entry accepted in this life.
     [[nodiscard]] log_term term() const noexcept {
         return log_term{log_->start_number()};
@@ -219,10 +276,8 @@ public:
       command one,
       journal_lane lane,
       seastar::abort_source* abort = nullptr,
-      const runtime::deadlines_handle* deadlines = nullptr,
       std::optional<runtime::monotonic_time> deadline = std::nullopt) {
-        return drive(
-          std::move(one), std::nullopt, lane, abort, deadlines, deadline);
+        return drive(std::move(one), std::nullopt, lane, abort, deadline);
     }
     // For two different groups of the shard: nothing is applied between them.
     [[nodiscard]] seastar::future<answer> propose(
@@ -230,10 +285,41 @@ public:
       command other,
       journal_lane lane,
       seastar::abort_source* abort = nullptr,
-      const runtime::deadlines_handle* deadlines = nullptr,
       std::optional<runtime::monotonic_time> deadline = std::nullopt) {
-        return drive(
-          std::move(one), std::move(other), lane, abort, deadlines, deadline);
+        return drive(std::move(one), std::move(other), lane, abort, deadline);
+    }
+
+    // The group's state as of an entry above `above`, the last one of its
+    // record: waits for such a one to be applied. One is taken at a time.
+    [[nodiscard]] seastar::future<runtime::result<snapshot_point>>
+    take(group_log_ptr group, log_index above, seastar::abort_source& abort) {
+        assert_current();
+        const auto holder = proposals_.try_hold();
+        if (!holder || closing_ || !started_) co_return failed(errc::closed);
+        KWAQUE_INVARIANT(
+          invariant_id{"KQ-SINGLE-VOTER-TAKING"},
+          !taking_,
+          "two snapshots were taken at once");
+        if (auto now = reached(*group, above)) co_return std::move(*now);
+        taking wait{group, above, {}};
+        taking_ = &wait;
+        const auto left = seastar::defer(
+          [this]() noexcept { taking_ = nullptr; });
+        co_return co_await wait.waits.enlist(
+          takers_,
+          &abort,
+          static_cast<const runtime::deadlines_handle*>(nullptr),
+          std::nullopt);
+    }
+    // Of the shard's groups, what the one with the most state takes in a
+    // snapshot.
+    [[nodiscard]] byte_count largest_state() const noexcept {
+        assert_current();
+        byte_count most;
+        log_->each_group([&](const group_log_ptr& group) noexcept {
+            most = std::max(most, machine_->state_bytes(group->id()));
+        });
+        return most;
     }
 
     // Accepts nothing more. Every proposal accepted is written, applied and
@@ -245,6 +331,8 @@ public:
         auto ended = co_await log_->close();
         changed_.signal();
         co_await std::exchange(applier_, seastar::make_ready_future<>());
+        if (taking_)
+            static_cast<void>(taking_->waits.tell(failed(errc::closed)));
         co_await proposals_.close();
         closed_ = true;
         co_return ended;
@@ -294,6 +382,12 @@ private:
         std::array<log_index, 2> index;
         journal_batch batch;
     };
+    // Who waits for a snapshot's point.
+    struct taking final {
+        group_log_ptr group;
+        log_index above;
+        runtime::waiter<snapshot_point> waits;
+    };
     static_assert(
       sizeof(slot) - sizeof(journal_batch) <= 256
         && sizeof(slot) <= proposal_slot_bytes.value(),
@@ -327,7 +421,6 @@ private:
       std::optional<command> other,
       journal_lane lane,
       seastar::abort_source* abort,
-      const runtime::deadlines_handle* deadlines,
       std::optional<runtime::monotonic_time> deadline) {
         assert_current();
         const auto holder = proposals_.try_hold();
@@ -340,13 +433,13 @@ private:
             co_return refused(errc::resource_exhausted);
         }
         const auto taken = co_await log_->propose(
-          self.offered->batch, lane, abort, deadlines, deadline);
+          self.offered->batch, lane, abort, deadline);
         if (!taken)
             co_return std::unexpected(unresolved_proposal{taken.error()});
         // It may have been applied before this went on.
         if (self.told) co_return std::move(*self.told);
         auto told = co_await self.waits.enlist(
-          waiting_, abort, deadlines, deadline);
+          waiting_, abort, &log_->deadlines(), deadline);
         if (told) co_return std::move(*told);
         if (self.accepted) self.accepted->from = nullptr;
         co_return std::unexpected(
@@ -369,6 +462,10 @@ private:
             auto& oldest = accepted_.front();
             const auto durable = co_await oldest.batch.reported();
             finish(oldest, durable ? applied(oldest) : unresolved(durable));
+            // Told, it is there until its caller goes on.
+            if (taking_ && taking_->waits.waiting())
+                if (auto now = reached(*taking_->group, taking_->above))
+                    static_cast<void>(taking_->waits.tell(std::move(*now)));
             co_await seastar::coroutine::maybe_yield();
         }
     }
@@ -379,10 +476,38 @@ private:
     }
     [[nodiscard]] answer applied(slot& of) noexcept {
         seastar::memory::scoped_critical_alloc_section whole;
-        results given{machine_->apply(of.placed(of.first, 0))};
-        if (of.second)
-            given.second.emplace(machine_->apply(of.placed(*of.second, 1)));
+        results given{applied(of, of.first, 0)};
+        if (of.second) given.second.emplace(applied(of, *of.second, 1));
         return given;
+    }
+    [[nodiscard]] result_type
+    applied(slot& of, command& what, std::size_t i) noexcept {
+        auto given = machine_->apply(of.placed(what, i));
+        what.group->apply(of.index[i]);
+        return given;
+    }
+    // The group's state, if the last entry applied is one to take it at.
+    [[nodiscard]] std::optional<runtime::result<snapshot_point>>
+    reached(const group_log& group, log_index above) noexcept {
+        const auto at = group.applied();
+        if (at <= above) return std::nullopt;
+        const auto link = group.chain_before(log_index{at.value() + 1}).known;
+        const auto configuration = group.configuration_at(at);
+        if (!link || !configuration) return std::nullopt;
+        try {
+            return snapshot_point{
+              {group.id(), at, link->term, link->chain},
+              **configuration,
+              machine_->walk(group.id()),
+              machine_->state_bytes(group.id())};
+        } catch (const std::bad_alloc&) {
+            return failed(errc::resource_exhausted);
+        }
+    }
+    [[nodiscard]] static std::unexpected<runtime::operation_error>
+    failed(errc code) noexcept {
+        return runtime::failure(
+          runtime::operation_error{code, runtime::operation_kind::journal});
     }
     void finish(slot& of, answer given) noexcept {
         if (auto* asks = std::exchange(of.from, nullptr)) {
@@ -407,6 +532,11 @@ private:
     boost::intrusive::
       list<runtime::waiter<answer>, boost::intrusive::constant_time_size<false>>
         waiting_;
+    boost::intrusive::list<
+      runtime::waiter<snapshot_point>,
+      boost::intrusive::constant_time_size<false>>
+      takers_;
+    taking* taking_{nullptr};
     seastar::condition_variable changed_;
     seastar::future<> applier_{seastar::make_ready_future<>()};
     seastar::gate proposals_;

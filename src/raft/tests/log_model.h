@@ -97,6 +97,20 @@ public:
     [[nodiscard]] const stated_entry& entry(std::uint64_t index) const {
         return log_[index - first_].stated;
     }
+    // What the entries retained take in a record.
+    [[nodiscard]] std::uint64_t bytes() const {
+        std::uint64_t total = 0;
+        for (const auto& held : log_)
+            total += journal_entry_bytes(held.stated.data.size());
+        return total;
+    }
+    // Every entry retained.
+    [[nodiscard]] std::vector<stated_entry> entries() const {
+        std::vector<stated_entry> all;
+        for (const auto& held : log_)
+            all.push_back(held.stated);
+        return all;
+    }
     [[nodiscard]] const std::optional<hard_state>& state() const noexcept {
         return state_;
     }

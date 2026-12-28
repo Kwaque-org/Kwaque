@@ -43,6 +43,26 @@ struct parsed_journal_name final {
 [[nodiscard]] std::optional<parsed_journal_name>
   parse_journal_name(std::string_view);
 
+// One file of a group's snapshot, which lies beside the journal's own. Its name
+// says whose it is and as of what index, so that a start can tell which ones a
+// marker names, and so that nothing done to the files of a replica that left
+// meets those of the next one.
+struct snapshot_file final {
+    group_replica of;
+    log_index last_index;
+    std::uint32_t ordinal;
+    bool operator==(const snapshot_file&) const = default;
+};
+[[nodiscard]] runtime::file_name snapshot_file_name(const snapshot_file&);
+struct parsed_snapshot_name final {
+    snapshot_file file;
+    // Under the name it had until it was whole.
+    bool temporary;
+    bool operator==(const parsed_snapshot_name&) const = default;
+};
+[[nodiscard]] std::optional<parsed_snapshot_name>
+  parse_snapshot_name(std::string_view);
+
 // The most a file's first write takes in a journal of `groups` groups, whatever
 // they come to hold.
 [[nodiscard]] std::uint64_t

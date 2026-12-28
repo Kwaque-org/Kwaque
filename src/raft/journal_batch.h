@@ -52,6 +52,14 @@ public:
     // Entries from `first` on. They replace the group's entries from it up.
     void append_at(
       group_log_ptr, log_index first, std::span<const journal_entry_view>);
+    // The group's whole retained log again, as it was read from `first` on when
+    // its entries had been replaced `replacements` times. It is taken only if
+    // the log is still that one.
+    void carry(
+      group_log_ptr,
+      log_index first,
+      std::span<const journal_entry_view>,
+      std::uint64_t replacements);
     void put_hard_state(group_log_ptr, hard_state);
     void mark_snapshot(group_log_ptr, snapshot_marker);
     void compact(group_log_ptr, log_index index);

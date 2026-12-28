@@ -39,18 +39,9 @@ std::unexpected<runtime::operation_error> refused(errc code) noexcept {
     return runtime::failure(
       runtime::operation_error{code, runtime::operation_kind::journal});
 }
-constexpr log_index next(log_index index) noexcept {
-    return log_index{index.value() + 1};
-}
 // The last index of all leaves none to go on at, and no journal writes it.
 constexpr bool goes_on(log_index index) noexcept {
     return index.value() != std::numeric_limits<std::uint64_t>::max();
-}
-constexpr log_index previous(log_index index) noexcept {
-    return log_index{index.value() - 1};
-}
-constexpr std::uint32_t low(std::uint64_t sequence) noexcept {
-    return static_cast<std::uint32_t>(sequence);
 }
 constexpr const codec::immutable_object_digest no_digest{
   codec::content_digest{}};
@@ -240,13 +231,13 @@ public:
       recovered_journal& into,
       const journal_reading& how,
       storage::workload_budget& budget,
-      journal_apply* apply,
+      journal_replay* replay,
       codec::cooperative_work& work,
       byte_count piece) noexcept
       : into_(into)
       , how_(how)
       , budget_(budget)
-      , apply_(apply)
+      , replay_(replay)
       , work_(work)
       , piece_(piece)
       , unit_(how.config.alignment.bytes().value()) {}
@@ -310,6 +301,8 @@ private:
         // replaced, and that is lost.
         bool other_past{false};
         bool differs{false};
+        // Its machine did not get the state that its entries go on from.
+        std::optional<snapshot_damage> unloaded;
     };
 
     struct head_format;
@@ -341,6 +334,10 @@ private:
     seastar::future<runtime::result<bool>> begins_late_enough(std::uint32_t);
     seastar::future<runtime::result<void>> look_at_seals(std::size_t start);
     [[nodiscard]] runtime::result<void> restore_groups();
+    seastar::future<runtime::result<void>> load_snapshots();
+    // One group's, or where it is not what the head names.
+    seastar::future<runtime::result<std::optional<snapshot_damage>>>
+    load_snapshot(facts&, const group_log&);
     seastar::future<runtime::result<void>> pass_over(std::size_t at);
     seastar::future<runtime::result<void>>
     take(decoded_journal_record&, const journal_use&);
@@ -368,7 +365,7 @@ private:
     recovered_journal& into_;
     const journal_reading& how_;
     storage::workload_budget& budget_;
-    journal_apply* apply_;
+    journal_replay* replay_;
     codec::cooperative_work& work_;
     byte_count piece_;
     std::uint64_t unit_;
@@ -431,6 +428,8 @@ seastar::future<runtime::result<void>> journal_reader::read() {
     if (!start) co_return runtime::failure(start.error());
     if (auto looked = co_await look_at_seals(*start); !looked) co_return looked;
     if (auto restored = restore_groups(); !restored) co_return restored;
+    if (replay_)
+        if (auto loaded = co_await load_snapshots(); !loaded) co_return loaded;
     for (auto at = *start; at != into_.state_.run.size(); ++at)
         if (auto passed = co_await pass_over(at); !passed) co_return passed;
     judge(*start);
@@ -785,9 +784,7 @@ journal_reader::read_footers(std::uint32_t file) {
     std::ranges::sort(found, {}, [](const said& one) {
         return std::pair{one.number, one.end};
     });
-    into_.footers_.clear();
-    for (const auto& one : found)
-        into_.footers_.push_back(one.place);
+    std::ranges::transform(found, into_.footers_.begin(), &said::place);
     co_return read;
 }
 
@@ -1160,6 +1157,69 @@ journal_reader::take(decoded_journal_record& record, const journal_use& use) {
     co_return runtime::result<void>{};
 }
 
+seastar::future<runtime::result<void>> journal_reader::load_snapshots() {
+    for (auto& [id, of] : facts_) {
+        if (!of.snapshot) continue;
+        auto& group = groups_.at(id);
+        const auto damage = co_await load_snapshot(of, *group.log);
+        if (!damage) co_return runtime::failure(damage.error());
+        group.unloaded = *damage;
+    }
+    co_return runtime::result<void>{};
+}
+
+seastar::future<runtime::result<std::optional<snapshot_damage>>>
+journal_reader::load_snapshot(facts& of, const group_log& log) {
+    auto& held = *of.snapshot;
+    std::optional<entry_chain> chain;
+    if (of.snapshot_chain)
+        chain = held.chain;
+    else if (held.snapshot.last_index == previous(of.first))
+        chain = of.prior_chain;
+    snapshot_pages pages{
+      {log.id(), of.state.replica},
+      held.snapshot,
+      replay_->open,
+      budget_,
+      work_};
+    std::optional<snapshot_damage> damage;
+    runtime::first_failure failed;
+    try {
+        failed.observe(co_await pages.open(chain));
+        if (!failed.failed()) {
+            // Where the head does not state it, the log is held to it.
+            held.chain = pages.identity().chain;
+            of.snapshot_chain = true;
+            if (pages.configuration() != held.configuration) {
+                damage = pages.at();
+            } else {
+                failed.observe(co_await replay_->restore(log, pages));
+                KWAQUE_INVARIANT(
+                  invariant_id{"KQ-SNAPSHOT-DRAWN"},
+                  failed.failed() || pages.ended(),
+                  "a machine took a part of its snapshot for the whole");
+            }
+        }
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    if (pages.damage()) damage = pages.damage();
+    const auto at = pages.at();
+    co_await pages.close();
+    if (damage) co_return damage;
+    if (!failed.failed()) co_return std::nullopt;
+    const auto why = storage::detail::settled(failed);
+    switch (why.error().code()) {
+    case errc::corrupt_data:
+    case errc::malformed_data:
+    case errc::wrong_context:
+        // What the pages hold is no state of the group's.
+        co_return at;
+    default:
+        co_return runtime::failure(why.error());
+    }
+}
+
 seastar::future<runtime::result<entry_chain>>
 journal_reader::chain_before(const group_log& log, log_index index) {
     const auto* held = log.records().at_or_before(index);
@@ -1167,7 +1227,7 @@ journal_reader::chain_before(const group_log& log, log_index index) {
     const auto place = held->value;
     if (from == index) co_return place.before;
     const auto& run = into_.state_.run;
-    const auto& use = run[place.file - low(run.front().sequence)];
+    const auto& use = run[place_in_run(place, run.front().sequence)];
     const auto size = record_read_size::of(
       budget_,
       place.position.value(),
@@ -1214,11 +1274,16 @@ runtime::result<journal_change> journal_reader::change_of(
     journal_change change{group.log, appended_entries{from, views_}};
     change.first = from;
     change.chain = entries.chain();
+    auto unpadded = journal_entries_record_bytes;
+    for (const auto& entry : entries.entries())
+        unpadded += journal_entry_bytes(entry.head.bytes);
     change.records.push_back(
       std::make_unique<record_history::place>(
         from,
         record_place{
-          .file = low(use.sequence),
+          .file = sequence_end(use.sequence),
+          .padding = static_cast<std::uint16_t>(
+            extent.size().value() - unpadded),
           .bytes = static_cast<std::uint32_t>(extent.size().value()),
           .position = extent.begin(),
           .before = before}));
@@ -1306,7 +1371,7 @@ seastar::future<runtime::result<void>> journal_reader::take_entries(
     // Its chain at the points that must agree with what is known of them.
     const auto snapshot = log.snapshot() ? log.snapshot()->snapshot.last_index
                                          : log_index{};
-    std::array points{snapshot, apply_ ? group.applied : log_index{}};
+    std::array points{snapshot, replay_ ? group.applied : log_index{}};
     std::ranges::sort(points);
     std::array<std::optional<entry_chain>, 2> at_points;
     auto chain = before;
@@ -1341,7 +1406,7 @@ seastar::future<runtime::result<void>> journal_reader::take_entries(
     for (std::size_t i = 0; i != points.size(); ++i) {
         if (!at_points[i]) continue;
         if (points[i] == snapshot) group.snapshot_chain = at_points[i];
-        if (points[i] == group.applied && apply_) {
+        if (points[i] == group.applied && replay_) {
             if (group.applied_chain && *group.applied_chain != *at_points[i])
                 group.differs = true;
             group.applied_chain = at_points[i];
@@ -1354,9 +1419,11 @@ seastar::future<runtime::result<void>> journal_reader::take_entries(
     held = byte_count{held.value() - dropped.value()};
     if (held > how_.config.history_bytes)
         co_return refused(errc::resource_exhausted);
-    if (apply_ && last > group.applied && !group.differs) {
+    if (replay_ && last > group.applied && !group.differs && !group.unloaded) {
         const auto onward = std::max(from, next(group.applied));
-        if (auto applied = co_await (*apply_)(log, onward, entries); !applied)
+        if (
+          auto applied = co_await replay_->apply(log, onward, entries);
+          !applied)
             co_return applied;
         group.applied = last;
         group.applied_chain = entries.chain();
@@ -1399,12 +1466,13 @@ void journal_reader::judge_group(
         else
             log.snapshot_chain(*there);
     }
+    told.snapshot = group.unloaded;
     told.lost
-      = told.lost || !whole || group.differs
-        || (apply_ && log.last_index() < group.applied)
+      = told.lost || !whole || group.differs || group.unloaded
+        || (replay_ && log.last_index() < group.applied)
         || (whole && !is_sound(log.summary()))
         || (how_.terms_are_numbers && of.last_term.value() > report().start_number);
-    log.restored();
+    log.restored(replay_ ? log.last_index() : previous(log.first_index()));
     report().groups.push_back(told);
     into_.state_.groups.emplace(id, group.log);
 }
@@ -1472,7 +1540,7 @@ void journal_reader::judge(std::size_t start) {
                 needed = std::min(
                   needed,
                   run.front().sequence
-                    + (first->value.file - low(run.front().sequence)));
+                    + place_in_run(first->value, run.front().sequence));
     if (!lost) {
         const auto unneeded = [&](const journal_damage& one) {
             return one.sequence < needed;
@@ -1588,9 +1656,11 @@ runtime::result<storage::workload_charge> journal_reading_charge(
     const auto bytes = journal_reader::held_bytes(budget, config);
     if (!bytes) return runtime::failure(bytes.error());
     const auto held = storage::reservation_units(budget, *bytes);
-    for (const auto* part : {&reader, &object, &reread, &held})
+    // The snapshots come before the log, each read alone.
+    const auto snapshot = snapshot_pages::charge(budget);
+    for (const auto* part : {&reader, &object, &reread, &held, &snapshot})
         if (!*part) return runtime::failure(part->error());
-    return *reader + *object + *reread + *held;
+    return storage::either({*reader + *object + *reread, *snapshot}) + *held;
 }
 
 seastar::future<runtime::result<std::unique_ptr<recovered_journal>>>
@@ -1598,7 +1668,7 @@ read_journal(
   std::vector<journal_file> files,
   journal_reading how,
   storage::workload_budget& budget,
-  journal_apply* apply,
+  journal_replay* replay,
   codec::cooperative_work& work) {
     std::unique_ptr<recovered_journal> found;
     runtime::first_failure failed;
@@ -1626,7 +1696,7 @@ read_journal(
             failed.observe(held);
         } else {
             found->held_ = std::move(*held);
-            journal_reader reader{*found, how, budget, apply, work, *piece};
+            journal_reader reader{*found, how, budget, replay, work, *piece};
             failed.observe(co_await reader.read());
         }
     } catch (...) {

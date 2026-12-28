@@ -21,7 +21,6 @@ kwaque:
     ring_size: 256
     journal_file_bytes: 16777216
     journal_retained_files: 8
-    snapshot_floor_bytes: 4194304
     pending_proposals: 1024
     pending_proposal_bytes: 4194304
     cohort_bytes: 1048576

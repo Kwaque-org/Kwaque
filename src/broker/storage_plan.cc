@@ -193,8 +193,9 @@ journal_file_refusal(const raft::journal_config& journal) {
            + std::to_string(journal.file_bytes.value())
            + " and has to be at least " + std::to_string(mebibytes * 1_MiB)
            + ": a file holds what " + std::to_string(journal.groups)
-           + " metadata groups of a shard write when it is begun, and four "
-             "writes of metadata.cohort_bytes, "
+           + " metadata groups of a shard write when it is begun and when the "
+             "oldest one is given back, and four writes of "
+             "metadata.cohort_bytes, "
            + std::to_string(journal.cohort_bytes.value());
 }
 

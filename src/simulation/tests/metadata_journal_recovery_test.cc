@@ -72,7 +72,7 @@ SEASTAR_TEST_CASE(journal_torn_last_write) {
         log->append_in(2, {1, 1});
         const auto before = log->model;
         log->append(4, {command(1, 77, 3'800)});
-        end(*shard);
+        cut_off(*shard);
         const auto writes = shard->scan(0);
         const auto at = writes.back().front().position;
         const auto whole = shard->bytes(0, at, unit);
@@ -117,7 +117,7 @@ SEASTAR_TEST_CASE(journal_takes_a_write_whole) {
         both.append(one->group, log_index{2}, {command(1, 1)});
         both.append(other->group, log_index{2}, {command(1, 2)});
         must(shard->write(both));
-        end(*shard);
+        cut_off(*shard);
         const auto writes = shard->scan(0);
         const auto& last = writes.back();
         BOOST_REQUIRE_EQUAL(last.size(), 2U);
@@ -243,7 +243,7 @@ SEASTAR_TEST_CASE(journal_residue_never_returns) {
                   both.append(log->group, log_index{2}, {command(1, 1, size)});
                   both.append(other->group, log_index{2}, {command(1, 2)});
                   must(shard->write(both));
-                  end(*shard);
+                  cut_off(*shard);
                   const auto writes = shard->scan(0);
                   const auto& last = writes.back();
                   BOOST_REQUIRE_EQUAL(last.size(), 2U);
@@ -335,7 +335,7 @@ SEASTAR_TEST_CASE(journal_seals_a_file_once_its_successor_is_durable) {
             log->rejoin();
             fill_file(*shard, *log);
             const auto before = log->model;
-            end(*shard);
+            cut_off(*shard);
             // Nothing but the first write of the new file was issued.
             const auto oldest = shard->scan(0), head = shard->scan(1);
             const auto& seal = find(oldest, of_kind<journal_seal>());
@@ -605,7 +605,7 @@ namespace {
 // has no seal, and the first block of the batches beside it never came.
 void cut_short(fake_shard& shard, twin& log) {
     fill_file(shard, log);
-    end(shard);
+    cut_off(shard);
     const auto left = shard.scan(0), head = shard.scan(1);
     shard.put(
       0, find(left, of_kind<journal_seal>()).position, std::string(unit, '\0'));
@@ -740,6 +740,7 @@ SEASTAR_TEST_CASE(journal_chains_on_any_shards) {
                   with.root,
                   with.owner_of(i),
                   with.manager,
+                  with.deadlines,
                   with.drive,
                   config,
                   {.free_files = 3, .number = i}};

@@ -356,12 +356,19 @@ private:
         const auto before = answered_;
         if (const auto why = take_reports(); why && !down() && !failed())
             throw broken{"refused", "a report: " + why->render()};
-        if (answered_ == before) return;
-        // What was durable when this write was issued is certified by it.
+        // What was durable when a write was issued is certified by it, and by a
+        // footer everything that was answered.
+        const auto footers = shard_->log->statistics().certified;
+        if (std::exchange(footers_, footers) != footers)
+            certified(answered_);
+        else if (answered_ != before)
+            certified(before);
+    }
+    void certified(std::size_t states) {
         states_.erase(
           states_.begin(),
-          states_.begin() + static_cast<std::ptrdiff_t>(before));
-        answered_ -= before;
+          states_.begin() + static_cast<std::ptrdiff_t>(states));
+        answered_ -= states;
     }
     // Those of the oldest accepted calls, until one is not there or fails.
     std::optional<runtime::operation_error> take_reports() {
@@ -732,20 +739,16 @@ private:
     void carry(std::uint32_t group) {
         const auto& now = accepted()[group];
         if (!now || busy(group) || now->last() < now->first()) return;
-        std::vector<stated_entry> entries;
+        const auto entries = now->entries();
         std::uint64_t bytes = 0;
-        for (auto at = now->first(); at <= now->last(); ++at) {
-            entries.push_back(now->entry(at));
-            bytes += entries.back().data.size() + 64;
-        }
+        for (const auto& entry : entries)
+            bytes += entry.data.size() + 64;
         if (bytes > batch_bytes || !roomy()) return;
         auto made = std::make_unique<call>(journal_durability::now);
-        const auto first = now->first();
-        made->staged.append(handle(group), log_index{first}, entries);
-        made->changes.emplace_back(
-          group, changed([first, entries](log_model& of) {
-              of.append(first, entries);
-          }));
+        made->staged.carry(handle(group), log_index{now->first()}, entries);
+        // Of what is durable: it is refused behind anything that is not.
+        made->on_durable = true;
+        made->changes.emplace_back(group, changed([](log_model&) {}));
         send(std::move(made));
     }
 
@@ -1085,7 +1088,7 @@ private:
         }
         states_.clear();
         states_.push_back(std::move(*now));
-        answered_ = 0;
+        answered_ = footers_ = 0;
         check(true);
         if (damaged_ || !history_.header.kept()) return;
         for (std::uint32_t file = 0; file != file_count; ++file)
@@ -1187,6 +1190,8 @@ private:
     // write or a footer certifies, and which of them is the last answered.
     std::deque<groups> states_;
     std::size_t answered_{0};
+    // The certificates of this life.
+    std::uint64_t footers_{0};
     // Every state each group had.
     std::array<std::vector<group_ptr>, group_count> ever_;
     std::uint8_t replicas_{9};

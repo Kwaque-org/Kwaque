@@ -110,6 +110,14 @@ void journal_batch::append_at(
   std::span<const journal_entry_view> entries) {
     changes_.emplace_back(std::move(group), appended_entries{first, entries});
 }
+void journal_batch::carry(
+  group_log_ptr group,
+  log_index first,
+  std::span<const journal_entry_view> entries,
+  std::uint64_t replacements) {
+    changes_.emplace_back(
+      std::move(group), appended_entries{first, entries, replacements});
+}
 void journal_batch::put_hard_state(group_log_ptr group, hard_state state) {
     changes_.emplace_back(std::move(group), state);
 }

@@ -4,6 +4,7 @@
 #include "src/raft/tests/journal_contract.h"
 #include "src/raft/tests/journal_harness.h"
 #include "src/resource/resource_manager.h"
+#include "src/runtime/deadline_wheel.h"
 #include "src/runtime/deadlines.h"
 #include "src/runtime/fault.h"
 #include "src/runtime/file.h"
@@ -23,6 +24,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -53,7 +55,15 @@ struct power final {
     fake_file_system* files;
     // The device change that is in flight when the power goes.
     std::optional<std::uint64_t> cut;
+    // Or how many events of the device go by before it does, whatever they are:
+    // an end of a write, a new name, a name gone.
+    std::optional<std::uint64_t> events;
     bool down{false};
+
+    [[nodiscard]] bool due() const {
+        return !down
+               && ((cut && device_changes(*files) >= *cut) || events == 0U);
+    }
 };
 // A fixed stream of numbers: what a case draws from is replayed by its seed.
 class numbers final {
@@ -86,9 +96,7 @@ struct power_driver final {
     // to run.
     seastar::future<bool> step() const {
         co_await runtime::testing::drain_reactor_tasks();
-        if (
-          supply->cut && !supply->down
-          && device_changes(*supply->files) >= *supply->cut) {
+        if (supply->due()) {
             supply->down = true;
             must(co_await drive.lifecycle(supply->files->crash()));
             co_return true;
@@ -96,6 +104,7 @@ struct power_driver final {
         if (events().pending_events() == 0) co_return false;
         simulation::testing::scheduler_driver_detail::run_next_batch(
           events(), 1);
+        if (supply->events) --*supply->events;
         co_await runtime::testing::drain_reactor_tasks();
         co_return true;
     }
@@ -138,7 +147,7 @@ struct simulated final {
       const journal_config& config = small_journal(),
       journal_options options = {}) const {
         return std::make_unique<fake_shard>(
-          files, root, owner, manager, drive, config, options);
+          files, root, owner, manager, deadlines, drive, config, options);
     }
     // Another shard of the same store.
     [[nodiscard]] storage::local_store_context
@@ -231,11 +240,10 @@ struct proposal final {
       fake_shard& shard,
       journal_lane lane = journal_lane::ordinary,
       seastar::abort_source* abort = nullptr,
-      const runtime::deadlines_handle* deadlines = nullptr,
       std::optional<runtime::monotonic_time> deadline = std::nullopt) {
         reported.emplace(batch.batch.reported());
         accepted.emplace(
-          shard.log->propose(batch.batch, lane, abort, deadlines, deadline));
+          shard.log->propose(batch.batch, lane, abort, deadline));
     }
     void write(fake_shard& shard) {
         reported.emplace(batch.batch.reported());
@@ -312,6 +320,23 @@ inline void fill_file(fake_shard& shard, twin& log) {
     while (shard.log->statistics().cuts == cuts)
         fill(log);
 }
+// Lets time go by, and what falls due in it happen.
+inline void pass(const simulated& with, std::chrono::nanoseconds span) {
+    struct alarm final : runtime::wheel_entry {
+        alarm() noexcept
+          : wheel_entry([](runtime::wheel_entry& entry) noexcept {
+              static_cast<alarm&>(entry).rung = true;
+          }) {}
+        bool rung{false};
+    } until;
+    const auto at = *with.deadlines.now().checked_add(
+      runtime::duration_of(span));
+    BOOST_REQUIRE(
+      with.deadlines.arm(until, at, runtime::deadline_wheel::precision::exact)
+      == runtime::deadline_wheel::insertion::linked);
+    while (!until.rung)
+        with.drive.step().get();
+}
 // Lets what the journal does beside its writes end.
 inline void idle(const simulated& with, fake_shard& shard, std::size_t free) {
     settle();
@@ -324,9 +349,24 @@ inline void end(fake_shard& shard) {
     must(shard.close());
     shard.log.reset();
 }
+// The same before anything certified its last write, as the death of its
+// process leaves it.
+inline void cut_off(fake_shard& shard) {
+    const auto at = journal_records_end(
+      shard.config.file_bytes, byte_count{unit});
+    const auto bytes = journal_footers * unit;
+    const auto files = 1 + shard.options.free_files;
+    std::vector<std::string> footers;
+    for (std::uint32_t file = 0; file != files; ++file)
+        footers.push_back(shard.bytes(file, at, bytes));
+    end(shard);
+    for (std::uint32_t file = 0; file != files; ++file)
+        shard.put(file, at, footers[file]);
+}
 inline void power_back(const simulated& with, fake_shard& shard) {
     shard.end();
     with.drive.supply->cut.reset();
+    with.drive.supply->events.reset();
     with.drive.supply->down = false;
     with.files.power_on();
 }
@@ -338,9 +378,9 @@ inline void lose_power(const simulated& with, fake_shard& shard) {
 
 // What a start would say, with nothing written by the read.
 inline journal_report judged(
-  const simulated& with, fake_shard& shard, journal_apply* apply = nullptr) {
+  const simulated& with, fake_shard& shard, journal_replay* replay = nullptr) {
     const auto before = device_changes(with.files);
-    const auto found = must(shard.read(apply));
+    const auto found = must(shard.read(replay));
     auto report = found->report();
     shard.done(found->close());
     found->release();

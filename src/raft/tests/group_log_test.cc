@@ -80,7 +80,8 @@ public:
         change.records_begun = 1;
         change.records[0]->from = change.first;
         change.records[0]->value = {
-          record.file,
+          static_cast<std::uint16_t>(record.file),
+          0,
           record.bytes,
           runtime::file_position{record.position},
           chain(record.first - 1)};

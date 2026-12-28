@@ -277,7 +277,7 @@ struct journal_cost {
                     const auto& devices,
                     resource::resource_manager& manager,
                     auto,
-                    auto&) -> seastar::future<> {
+                    auto& timer) -> seastar::future<> {
                       co_await seastar::async([&] {
                           auto config = small_journal();
                           config.files = 8;
@@ -288,6 +288,7 @@ struct journal_cost {
                             devices[0].root,
                             devices[0].shard_owner(0).value(),
                             manager,
+                            runtime::deadlines_handle{timer.deadlines()},
                             {},
                             config,
                             {.free_files = 7}};

@@ -6,6 +6,7 @@
 #include "src/raft/journal_files.h"
 #include "src/raft/journal_format.h"
 #include "src/raft/journal_types.h"
+#include "src/raft/snapshot_pages.h"
 #include "src/runtime/error.h"
 #include "src/runtime/file.h"
 #include "src/runtime/file_position.h"
@@ -17,6 +18,7 @@
 #include <seastar/core/future.hh>
 #include <seastar/util/noncopyable_function.hh>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -84,8 +86,10 @@ struct recovered_group final {
     // Where the journal says that the log ends.
     log_point end;
     std::optional<missing_entries> missing;
-    // It lost something: entries, or what its log or its snapshot must agree
-    // with.
+    // Where the files of its snapshot are not what its marker names.
+    std::optional<snapshot_damage> snapshot;
+    // It lost something: entries, its snapshot, or what its log or its snapshot
+    // must agree with.
     bool lost{false};
 };
 
@@ -132,6 +136,19 @@ using journal_apply
   = seastar::noncopyable_function<seastar::future<runtime::result<void>>(
     const group_log&, log_index from, journal_entries&)>;
 
+// What gives every group's state back to its machine as the journal is read.
+struct journal_replay final {
+    // Opens the snapshots' files.
+    journal_opener open;
+    // Gives a group its newest snapshot, before any of its entries: it draws
+    // every page. That the bytes are other than were written is told by an
+    // error of corrupt, malformed or misplaced data; any other ends the start.
+    seastar::noncopyable_function<seastar::future<runtime::result<void>>(
+      const group_log&, snapshot_pages&)>
+      restore;
+    journal_apply apply;
+};
+
 struct journal_reading final {
     storage::local_store_context owner;
     journal_config config;
@@ -152,8 +169,9 @@ public:
     [[nodiscard]] const journal_state& state() const noexcept { return state_; }
     // Whether the file before the head was left without its seal.
     [[nodiscard]] bool seal_missing() const noexcept { return seal_missing_; }
+
     // The head's footers by their place, those that say least first.
-    [[nodiscard]] const std::vector<std::uint32_t>&
+    [[nodiscard]] const std::array<std::uint32_t, journal_footers>&
     footers_by_age() const noexcept {
         return footers_;
     }
@@ -169,11 +187,12 @@ private:
       std::vector<journal_file>,
       journal_reading,
       storage::workload_budget&,
-      journal_apply*,
+      journal_replay*,
       codec::cooperative_work&);
     journal_report report_;
     journal_state state_;
-    std::vector<std::uint32_t> footers_;
+
+    std::array<std::uint32_t, journal_footers> footers_{};
     std::optional<storage::workload_reservation> held_;
     bool seal_missing_{false};
 };
@@ -191,15 +210,16 @@ journal_reading_charge(const storage::workload_budget&, const journal_config&);
   codec::cooperative_work&);
 
 // Reads a journal of these files, and changes none. Takes them whatever comes
-// of it. An error says nothing of the journal: a read that failed, a record of
-// a newer build, an abort, or the budget.
+// of it. Without a `replay` the log alone is judged, and no snapshot is read.
+// An error says nothing of the journal: a read that failed, a record of a newer
+// build, an abort, or the budget.
 [[nodiscard]] seastar::future<
   runtime::result<std::unique_ptr<recovered_journal>>>
 read_journal(
   std::vector<journal_file> files,
   journal_reading,
   storage::workload_budget&,
-  journal_apply* apply,
+  journal_replay* replay,
   codec::cooperative_work&);
 
 // Makes a sound journal's head one that can be gone on in, each step durable

@@ -560,6 +560,12 @@ bool is_sound(const group_summary& of) noexcept { return valid(of); }
 
 namespace detail {
 static_assert(
+  journal_entries_record_bytes
+  == journal_record_overhead.value() + entries_head_bytes);
+static_assert(
+  journal_entry_bytes(9)
+  == detail::entry_head_bytes + padded(std::uint64_t{9}));
+static_assert(
   journal_file_header_bytes.value()
   == journal_record_overhead.value() + fixed_payload_bytes(kind::file_header));
 static_assert(

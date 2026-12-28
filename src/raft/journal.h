@@ -11,6 +11,7 @@
 #include "src/raft/journal_room.h"
 #include "src/raft/journal_types.h"
 #include "src/raft/record_read.h"
+#include "src/runtime/deadline_wheel.h"
 #include "src/runtime/deadlines.h"
 #include "src/runtime/error.h"
 #include "src/runtime/file.h"
@@ -52,6 +53,18 @@ enum class journal_lane : std::uint8_t {
 };
 inline constexpr std::size_t journal_lanes = 2;
 
+// What a journal needs given back before its proposals would wait for it.
+struct journal_needs final {
+    // Half its files are in use or more: the entries that hold the oldest are
+    // to lie elsewhere, or in a snapshot.
+    bool oldest_file{false};
+    // Half of what the groups' histories may hold is taken.
+    bool histories{false};
+
+    [[nodiscard]] bool any() const noexcept { return oldest_file || histories; }
+    bool operator==(const journal_needs&) const = default;
+};
+
 // The freeing commands accepted and not yet applied, beside the others.
 inline constexpr std::uint32_t freeing_proposals = 256;
 inline constexpr byte_count freeing_proposal_bytes{1_MiB};
@@ -66,6 +79,8 @@ struct journal_statistics final {
     std::uint64_t batches{0}, records{0}, entries{0};
     // Files begun, and files given back that are zeros again.
     std::uint64_t cuts{0}, zeroed{0};
+    // Quiet seconds, and closes, that a footer certified.
+    std::uint64_t certified{0};
 };
 
 struct journal_entry final {
@@ -109,6 +124,11 @@ struct journal_read final {
 // no group's first entry lies in it, and is written over with zeros before it
 // is used again. None of that makes, renames or unlinks a file, allocates a
 // block or flushes one.
+//
+// A write proves the ones before it durable, and the last one nobody: damage to
+// it would read as what a crash leaves. So a second after a report that nothing
+// follows, and at a close, a footer of the head says how far the file is
+// durable. It takes no room of the log's.
 class journal final : public runtime::shard_affine {
 public:
     struct providers final {
@@ -120,6 +140,8 @@ public:
         storage::device_latch_ptr latch;
         // Of the commit path. The files given back are zeroed in the budget's.
         seastar::scheduling_group commits;
+        // The shard's, which outlive the journal.
+        runtime::deadlines_handle deadlines;
         storage::zero_chunk_ptr zeros;
         // An incarnation never used before, for a file's next use.
         seastar::noncopyable_function<journal_incarnation_id() noexcept> mint;
@@ -130,6 +152,9 @@ public:
         seastar::noncopyable_function<void(
           const runtime::first_failure&) noexcept>
           failed{};
+        // Told as a proposal finds no room in the files or in the histories,
+        // and once there is room for it again, whether it still waits or not.
+        seastar::noncopyable_function<void(bool held) noexcept> held_back{};
     };
 
     // What make() reserves for the journal's life.
@@ -141,6 +166,12 @@ public:
     // the two more that a start repairs the head with, and one publication.
     [[nodiscard]] static runtime::result<storage::workload_charge>
     charge(const storage::workload_budget&, const journal_config&);
+    // What entries() holds of a budget for a record of that many bytes,
+    // wherever it begins.
+    [[nodiscard]] static runtime::result<storage::workload_charge> read_charge(
+      const storage::workload_budget&,
+      const journal_config&,
+      byte_count record);
     // The least history_bytes a journal runs with: twice what the entries of
     // every slot can take, so that half of it is never all theirs, beside what
     // a group at rest holds.
@@ -177,6 +208,12 @@ public:
     [[nodiscard]] runtime::result<group_log_ptr> group(group_id);
     // The groups the journal holds, in order, at the time of the call.
     [[nodiscard]] std::vector<group_log_ptr> groups() const;
+    // Shows each of them, in order, to a visitor that changes none.
+    template<typename Visitor>
+    void each_group(Visitor&& show) const {
+        for (const auto& [id, group] : groups_)
+            if (group->state()) show(group);
+    }
 
     // Waits for units, then for room in the files and the histories, in the
     // proposal's lane, and answers once the batch is accepted. A deadline, an
@@ -188,7 +225,6 @@ public:
       journal_batch&,
       journal_lane,
       seastar::abort_source* abort = nullptr,
-      const runtime::deadlines_handle* deadlines = nullptr,
       std::optional<runtime::monotonic_time> deadline = std::nullopt);
     // Accepts a batch of a group's own at once: a hard state, a snapshot's
     // marker, a compaction, its cleaning, or entries at a given index. It takes
@@ -218,6 +254,34 @@ public:
     [[nodiscard]] std::uint64_t start_number() const noexcept {
         return start_number_;
     }
+    // The shard's.
+    [[nodiscard]] const runtime::deadlines_handle& deadlines() const noexcept {
+        return providers_.deadlines;
+    }
+    // What is to be given back now, a thing at a time: nothing while a file is
+    // begun, one given back is still to be zeroed or places given up are still
+    // to be dropped, since the last free file holds the records of one such
+    // thing only.
+    [[nodiscard]] journal_needs needs() const noexcept;
+    // Called where needs() may have become another, or the journal ended.
+    void
+    on_need(seastar::noncopyable_function<void() noexcept> changed) noexcept {
+        need_changed_ = std::move(changed);
+    }
+    // Whether a write is in flight or due, whose report comes by itself.
+    [[nodiscard]] bool writes() const noexcept {
+        return !writing_.empty() || write_due();
+    }
+    // Whether the group's first entry lies in the oldest file in use.
+    [[nodiscard]] bool holds_oldest(const group_log& group) const noexcept {
+        return run_.size() > 1 && needs(group, run_.front());
+    }
+    // The most that the entries of a group may take to be carried. Every group
+    // carried or snapshotted once fits the least of the files, which was made
+    // for a smaller one than is asked for now if it is in use since: those that
+    // are carried take half of it, and none more than its share of the whole
+    // less the block that its write may leave open.
+    [[nodiscard]] std::uint64_t carried_most() const noexcept;
     // The files in use, and those that the next ones are taken from.
     [[nodiscard]] std::size_t files_in_use() const noexcept {
         return run_.size();
@@ -240,6 +304,10 @@ private:
           : batch(&of) {}
         journal_batch* batch;
     };
+    // Of a batch: its records' bytes, and what the histories are charged.
+    struct room_wanted final {
+        std::uint64_t bytes, places;
+    };
     using lane_waits = boost::intrusive::
       list<lane_wait, boost::intrusive::constant_time_size<false>>;
     struct lane final {
@@ -251,6 +319,9 @@ private:
         // the histories may hold with it.
         std::uint64_t least_units{0}, history_limit{0};
         std::uint32_t files_kept{0};
+        // What there was no room for last, until there is again: whether or not
+        // anyone still waits for it.
+        std::optional<room_wanted> short_of{};
     };
     using batches = boost::intrusive::list<
       journal_batch,
@@ -260,6 +331,19 @@ private:
           boost::intrusive::link_mode<boost::intrusive::normal_link>>,
         &journal_batch::link_>,
       boost::intrusive::constant_time_size<false>>;
+
+    // The quiet second on the shard's deadline wheel.
+    struct quiet_entry final : runtime::wheel_entry {
+        explicit quiet_entry(journal& owner) noexcept
+          : wheel_entry(&ended)
+          , of(&owner) {}
+        static void ended(runtime::wheel_entry& entry) noexcept {
+            auto& of = *static_cast<quiet_entry&>(entry).of;
+            of.quiet_due_ = true;
+            of.changed_.signal();
+        }
+        journal* of;
+    };
 
     // A file held against being given back while something of it is read.
     class pin final {
@@ -328,11 +412,16 @@ private:
 
     [[nodiscard]] runtime::result<void> prepare(journal_batch&);
     [[nodiscard]] static runtime::result<void> check(journal_batch&) noexcept;
-    [[nodiscard]] bool
-    has_room(const journal_batch&, const lane&) const noexcept;
+    [[nodiscard]] static room_wanted wanted_by(const journal_batch&) noexcept;
+    [[nodiscard]] bool has_room(room_wanted, const lane&) const noexcept;
     void accept(journal_batch&) noexcept;
     // Accepts what waits in the lanes and has room now.
     void admit_waiting() noexcept;
+    // Says whether proposals are held back, where that is news.
+    void tell_waiting() noexcept;
+    void tell_need() noexcept {
+        if (need_changed_ && (needs().any() || !admits())) need_changed_();
+    }
     void end_waiting() noexcept;
     void recount_room() noexcept;
 
@@ -342,6 +431,15 @@ private:
     seastar::future<> run();
     [[nodiscard]] bool write_due() const noexcept;
     seastar::future<> write_next(codec::cooperative_work&);
+    // Whether the last write is to be certified now.
+    [[nodiscard]] bool certificate_due() const noexcept {
+        return uncertified_ && (quiet_due_ || closing_);
+    }
+    // Writes the head's footer that says least over: how far the file is
+    // durable. Nothing else is being written by this fiber.
+    seastar::future<> certify();
+    // Counts the quiet second from now, unless a write follows at once.
+    void expect_quiet() noexcept;
     // Begins a free file and makes it the head. The file it leaves is to be
     // sealed beside the next write.
     seastar::future<runtime::result<void>> cut(codec::cooperative_work&);
@@ -421,6 +519,13 @@ private:
     // From a new head's choice until the file it follows is sealed. Nothing
     // proves the new one before that, so no file is given back meanwhile.
     bool cutting_{false};
+    // The head's that says least: a start's all say the same, and a new head's
+    // nothing, and from there on they are written over in turn.
+    std::uint32_t footer_{0};
+    // Something was reported that nothing on the device certifies, and nothing
+    // was written for a second since.
+    bool uncertified_{false}, quiet_due_{false};
+    quiet_entry quiet_{*this};
     // A group whose first entry lay in the oldest file when it was last asked.
     group_log_ptr holds_oldest_;
     std::map<group_id, group_log_ptr> groups_;
@@ -451,6 +556,8 @@ private:
     // the budget holds.
     runtime::unit_queue reading_{1};
     bool started_{false}, accepting_{false}, closing_{false}, closed_{false};
+    seastar::noncopyable_function<void() noexcept> need_changed_;
+    bool told_waiting_{false};
 };
 
 } // namespace kwaque::raft

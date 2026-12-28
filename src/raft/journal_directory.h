@@ -5,6 +5,7 @@
 #include "src/codec/cooperative.h"
 #include "src/raft/journal_files.h"
 #include "src/raft/journal_recovery.h"
+#include "src/raft/snapshot_pages.h"
 #include "src/runtime/error.h"
 #include "src/runtime/file.h"
 #include "src/runtime/file_error.h"
@@ -29,9 +30,11 @@
 
 namespace kwaque::raft {
 
-// The directory that holds a shard's journal and nothing else. A journal that
-// runs changes no name in it; what does is here: its making, and a start that
-// finds the set to be of another number or size than the one asked for.
+// The directory that holds a shard's journal, its groups' snapshots and nothing
+// else. A journal that runs changes no name in it but those of the snapshots;
+// what else does is here: its making, a start that finds the set to be of
+// another number or size than the one asked for, and the removal of the
+// snapshots' files that no marker names.
 template<runtime::file_system_backend Backend>
 class journal_directory final {
 public:
@@ -54,12 +57,12 @@ public:
     ~journal_directory() = default;
 
     // Opens the files of the set, for a read that changes nothing: a name that
-    // is not the journal's is refused (unsupported_format) and told by
-    // unknown(). Holds the handles of `budget`, for the set and for a repair,
-    // until release(), if it is not refused. With more files than are asked
-    // for, those in use and enough of the others stay; where the first are too
-    // many, it is refused (out_of_range), and least_files() says how many would
-    // do.
+    // is neither the journal's nor a snapshot's is refused (unsupported_format)
+    // and told by unknown(). Holds the handles of `budget`, for the set and for
+    // a repair, until release(), if it is not refused. With more files than are
+    // asked for, those in use and enough of the others stay; where the first
+    // are too many, it is refused (out_of_range), and least_files() says how
+    // many would do.
     seastar::future<runtime::result<std::vector<journal_file>>>
     open(storage::workload_budget& budget, codec::cooperative_work& work) {
         std::vector<journal_file> opened;
@@ -94,6 +97,43 @@ public:
     }
     [[nodiscard]] std::uint32_t least_files() const noexcept {
         return least_files_;
+    }
+
+    // Opens any of its files to be read, for as long as this is there.
+    [[nodiscard]] journal_opener reader() {
+        return [this](runtime::file_name name) {
+            return files_.open(
+              path_of(name), {.access = runtime::file_access::read_only});
+        };
+    }
+
+    // Unlinks every file of a snapshot that no group's newest marker names, and
+    // what an interrupted publication left: of a journal that repair() was done
+    // with, and is refused before it, since a marker that is not durable yet
+    // names nothing after the next power loss, and the files of the one before
+    // it would be gone. One that stays without failing the device is left for a
+    // later start, and counted. The names are not durable before fit() ends.
+    seastar::future<runtime::result<std::uint32_t>>
+    sweep(const journal_state& state, codec::cooperative_work& work) {
+        if (state.start_number == 0)
+            co_return runtime::failure(
+              storage::detail::path_error(errc::invalid_argument));
+        std::uint32_t left = 0;
+        const auto swept = co_await each_name(
+          work,
+          [&](this auto, const runtime::directory_entry& entry)
+            -> seastar::future<runtime::result<void>> {
+              const auto name = parse_snapshot_name(entry.name.value());
+              if (!name || (!name->temporary && names(state, name->file)))
+                  co_return runtime::result<void>{};
+              const auto gone = co_await unlink(entry.name);
+              if (gone) co_return gone;
+              if (storage::fails_device(gone.error())) co_return gone;
+              ++left;
+              co_return runtime::result<void>{};
+          });
+        if (!swept) co_return runtime::failure(swept.error());
+        co_return left;
     }
 
     // repair_journal() with the handles it asks for.
@@ -281,19 +321,67 @@ private:
             files_, root_, path_, runtime::file_kind::directory, work);
           !there)
             co_return there;
-        const auto listed = co_await files_.list(path_, {});
-        if (!listed) co_return runtime::failure(listed.error());
-        for (const auto& entry : listed->entries()) {
-            const auto name = parse_journal_name(entry.name.value());
-            if (!name || entry.kind != runtime::file_kind::regular) {
-                unknown_ = entry.name;
-                co_return runtime::failure(
-                  storage::detail::path_error(errc::unsupported_format));
-            }
-            (name->temporary ? leftover_ : present_).push_back(name->number);
-        }
+        const auto listed = co_await each_name(
+          work, [this](const runtime::directory_entry& entry) {
+              return seastar::make_ready_future<runtime::result<void>>(
+                sort(entry));
+          });
         std::ranges::sort(present_);
-        co_return runtime::result<void>{};
+        co_return listed;
+    }
+    runtime::result<void> sort(const runtime::directory_entry& entry) {
+        const bool regular = entry.kind == runtime::file_kind::regular;
+        if (
+          const auto name = parse_journal_name(entry.name.value());
+          name && regular) {
+            (name->temporary ? leftover_ : present_).push_back(name->number);
+            return {};
+        }
+        if (regular && parse_snapshot_name(entry.name.value())) return {};
+        unknown_ = entry.name;
+        return runtime::failure(
+          storage::detail::path_error(errc::unsupported_format));
+    }
+    // Shows `see` every name, some at a time: a group with much state has many.
+    template<typename See>
+    seastar::future<runtime::result<void>>
+    each_name(codec::cooperative_work& work, See see) {
+        auto opened = co_await files_.open_directory(path_);
+        if (!opened) co_return runtime::failure(opened.error());
+        auto cursor = std::move(*opened);
+        runtime::first_failure failed;
+        try {
+            for (bool end = false; !end && !failed.failed();) {
+                failed.observe(co_await storage::detail::path_checkpoint(work));
+                if (failed.failed()) break;
+                const auto page = co_await cursor.next({});
+                failed.observe(page);
+                if (failed.failed()) break;
+                end = page->end();
+                for (const auto& entry : page->entries()) {
+                    failed.observe(co_await see(entry));
+                    if (failed.failed()) break;
+                }
+            }
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        try {
+            failed.observe(co_await cursor.close());
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        co_return storage::detail::settled(failed);
+    }
+    // Whether the newest marker of the file's group names it.
+    [[nodiscard]] static bool
+    names(const journal_state& state, const snapshot_file& file) noexcept {
+        const auto group = state.groups.find(file.of.group);
+        if (group == state.groups.end() || group->second->replica() != file.of)
+            return false;
+        const auto& newest = group->second->snapshot();
+        return newest && newest->snapshot.last_index == file.last_index
+               && file.ordinal < newest->snapshot.file_count;
     }
     seastar::future<runtime::result<journal_file>>
     open_file(std::uint32_t number, bool synchronous) {

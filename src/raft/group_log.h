@@ -35,14 +35,25 @@ struct log_point final {
 // overwrite may have replaced its last entries: the next record says where it
 // ends.
 struct record_place final {
-    // The low half of its file's sequence: the files in use are one short run.
-    std::uint32_t file{0};
+    // The end of its file's sequence: the files in use are one short run.
+    std::uint16_t file{0};
+    // The zeros behind its entries, where it ended its write.
+    std::uint16_t padding{0};
     // Of the whole record, its padding included.
     std::uint32_t bytes{0};
     runtime::file_position position;
     // The group's chain before the entry it is held from.
     entry_chain before{empty_chain};
 };
+[[nodiscard]] constexpr std::uint16_t
+sequence_end(std::uint64_t sequence) noexcept {
+    return static_cast<std::uint16_t>(sequence);
+}
+// The place in the run of files whose first has `sequence`.
+[[nodiscard]] constexpr std::size_t
+place_in_run(const record_place& of, std::uint64_t sequence) noexcept {
+    return static_cast<std::uint16_t>(of.file - sequence_end(sequence));
+}
 using record_history = log_history<record_place>;
 using term_history = log_history<log_term>;
 using configuration_history = log_history<group_configuration>;
@@ -78,6 +89,10 @@ struct appended_entries final {
     // None for the index after the last one the group has accepted by then.
     std::optional<log_index> first;
     std::span<const journal_entry_view> entries;
+    // Of a carry: the group's whole retained log once more, which changes where
+    // its entries lie and nothing else. The group's count of replacements when
+    // they were read.
+    std::optional<std::uint64_t> carried{};
 };
 // Kept apart, since few changes are one.
 using marked_snapshot = std::unique_ptr<snapshot_marker>;
@@ -98,6 +113,12 @@ struct journal_change final
     journal_change(group_log_ptr of, kinds change) noexcept
       : group(std::move(of))
       , what(std::move(change)) {}
+
+    // Whether it only says again what the log has.
+    [[nodiscard]] bool carries() const noexcept {
+        const auto* append = std::get_if<appended_entries>(&what);
+        return append && append->carried;
+    }
 
     group_log_ptr group;
     kinds what;
@@ -184,6 +205,10 @@ public:
     // the snapshot's last entry on. Valid until the group's next report.
     [[nodiscard]] log_answer<const group_configuration*>
       configuration_at(log_index) const noexcept;
+    // Whose state it has.
+    [[nodiscard]] group_replica replica() const noexcept {
+        return {id(), state()->replica};
+    }
     // The newest durable one.
     [[nodiscard]] const std::optional<durable_snapshot>&
     snapshot() const noexcept {
@@ -199,6 +224,17 @@ public:
     [[nodiscard]] log_index accepted_index() const noexcept {
         return accepted_.last;
     }
+    // Whether nothing that was accepted is still on its way.
+    [[nodiscard]] bool at_rest() const noexcept { return pending_.empty(); }
+    // The last entry that the group's machine was given: all before it were.
+    [[nodiscard]] log_index applied() const noexcept { return applied_; }
+    // It is given the next one, which is durable.
+    void apply(log_index) noexcept;
+    // What the entries retained take in their records, with those beside them
+    // that left the log in the first one's; counted until it is above `most`.
+    [[nodiscard]] std::uint64_t retained(std::uint64_t most) const noexcept;
+    // What the places in its histories are charged.
+    [[nodiscard]] byte_count histories() const noexcept { return histories_; }
 
     // The hard state that the next change accepted, of any kind, opens with:
     // both are durable or neither is.
@@ -277,8 +313,9 @@ public:
     void snapshot_chain(entry_chain chain) noexcept {
         snapshot_->chain = chain;
     }
-    // At last, whatever the log then is may be gone on from.
-    void restored() noexcept;
+    // At last, whatever the log then is may be gone on from. Its machine has
+    // the entries up to `applied`.
+    void restored(log_index applied) noexcept;
 
 private:
     // The group as it will be once everything accepted is durable.
@@ -299,8 +336,8 @@ private:
     advance(accepted&, const journal_change&) const noexcept;
     [[nodiscard]] static runtime::result<void>
     take(accepted&, const hard_state&) noexcept;
-    [[nodiscard]] static runtime::result<void>
-    take(accepted&, const appended_entries&) noexcept;
+    [[nodiscard]] runtime::result<void>
+    take(accepted&, const appended_entries&) const noexcept;
     [[nodiscard]] runtime::result<void>
     take(accepted&, const marked_snapshot&) const noexcept;
     [[nodiscard]] runtime::result<void>
@@ -312,6 +349,14 @@ private:
     [[nodiscard]] std::optional<std::pair<log_point, entry_chain>>
     anchor(const accepted&, log_index index) const noexcept;
     void truncate(log_index from, byte_count& freed) noexcept;
+    // Places that come into the histories, or leave them.
+    void hold(byte_count more) noexcept {
+        histories_ = byte_count{histories_.value() + more.value()};
+    }
+    void drop(byte_count less, byte_count& freed) noexcept {
+        histories_ = byte_count{histories_.value() - less.value()};
+        freed = byte_count{freed.value() + less.value()};
+    }
     // Durable entries, in place of those from their first index on.
     void take_durable(journal_change&, byte_count& freed) noexcept;
 
@@ -333,6 +378,8 @@ private:
     record_history records_;
     term_history terms_;
     configuration_history configurations_;
+    byte_count histories_;
+    log_index applied_;
     std::uint64_t replacements_{0};
     std::optional<entry_chain> encoded_;
 

@@ -431,12 +431,7 @@ SEASTAR_TEST_CASE(journal_ends_by_side) {
                                std::optional<runtime::monotonic_time> until) {
             auto made = std::make_unique<proposal>();
             made->batch.append(group, std::nullopt, {command(1, 99)});
-            made->offer(
-              *shard,
-              journal_lane::ordinary,
-              abort,
-              until ? &with.deadlines : nullptr,
-              until);
+            made->offer(*shard, journal_lane::ordinary, abort, until);
             settle();
             return made;
         };
@@ -803,7 +798,6 @@ SEASTAR_TEST_CASE(journal_leaving_a_lane_lets_the_next_by) {
           *shard,
           journal_lane::ordinary,
           nullptr,
-          &with.deadlines,
           with.deadlines.now()
             .checked_add(runtime::monotonic_duration{1'000'000})
             .value());
@@ -1334,6 +1328,7 @@ SEASTAR_TEST_CASE(journal_refused_leaves_the_files_open) {
                .owner = with.owner,
                .latch = shard->latch,
                .commits = seastar::current_scheduling_group(),
+               .deadlines = with.deadlines,
                .zeros = shard->zeros,
                .mint = [&]() noexcept { return shard->incarnation(); }},
               of,

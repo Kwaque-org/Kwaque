@@ -94,6 +94,7 @@ test_suite(
         ":engine_history_test",
         ":journal_history_test",
         ":journal_recovery_fuzz_cases_test",
+        ":journal_stage_history_test",
         ":journal_trace_test",
         ":local_append_test",
         ":local_engine_test",
@@ -104,10 +105,14 @@ test_suite(
         ":local_segment_reader_test",
         ":local_segment_writer_test",
         ":local_store_test",
+        ":metadata_journal_carry_test",
         ":metadata_journal_damage_test",
         ":metadata_journal_failure_test",
         ":metadata_journal_files_test",
+        ":metadata_journal_quiet_test",
+        ":metadata_journal_reclaim_test",
         ":metadata_journal_recovery_test",
+        ":metadata_journal_snapshot_test",
         ":metadata_journal_test",
         ":single_voter_test",
         ":storage_completion_test",
@@ -1517,6 +1522,7 @@ kwaque_cc_library(
         "//src/base",
         "//src/raft/tests:journal_contract",
         "//src/resource:resource_manager",
+        "//src/runtime:deadline_wheel",
         "//src/runtime:deadlines",
         "//src/runtime:fault_api",
         "//src/runtime:file",
@@ -1526,6 +1532,27 @@ kwaque_cc_library(
         "//src/simulation:fake_file_test_support",
         "//src/simulation:scheduler_driver",
         "//src/storage:local_types",
+        "@boost//:test.so",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "journal_stage",
+    testonly = True,
+    hdrs = ["journal_stage.h"],
+    deps = [
+        ":journal_simulation",
+        "//src/base",
+        "//src/raft:group_log",
+        "//src/raft:group_snapshots",
+        "//src/raft:journal",
+        "//src/raft:journal_files",
+        "//src/raft:single_voter",
+        "//src/raft/tests:journal_contract",
+        "//src/raft/tests:journal_machine",
+        "//src/runtime:first_failure",
+        "//src/simulation:fake_file",
         "@boost//:test.so",
         "@seastar",
     ],
@@ -1642,6 +1669,62 @@ kwaque_cc_seastar_test(
     ],
 )
 
+kwaque_cc_library(
+    name = "journal_stage_run",
+    testonly = True,
+    srcs = ["journal_stage_run.cc"],
+    hdrs = ["journal_stage_run.h"],
+    deps = [
+        ":journal_simulation",
+        ":journal_stage",
+        ":local_store_fixture",
+        "//src/base",
+        "//src/base:error",
+        "//src/raft:group_log",
+        "//src/raft:journal",
+        "//src/raft:journal_files",
+        "//src/raft/tests:journal_contract",
+        "//src/raft/tests:journal_machine",
+        "//src/runtime:file",
+        "//src/simulation:fake_file",
+        "//src/simulation:fake_file_test_support",
+        "//src/simulation:scheduler_driver",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "journal_stage_history_test",
+    timeout = "long",
+    srcs = ["journal_stage_history_test.cc"],
+    memory = "512MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":journal_simulation",
+        ":journal_stage_run",
+        "//src/runtime/testing:allocation_failures",
+    ],
+)
+
+kwaque_cc_fuzz_test(
+    name = "journal_stage_fuzz",
+    srcs = ["journal_stage_fuzz.cc"],
+    args = [
+        "-max_len=200",
+        "-rss_limit_mb=1024",
+    ],
+    corpus = glob(["testdata/journal_stage_fuzz_corpus/*.bin"]),
+    tags = [
+        "fuzz-campaign",
+        "resources:cpu:1",
+        "resources:memory:1024",
+    ],
+    deps = [
+        ":journal_stage_run",
+        "//src/runtime/testing:fuzz_verdict",
+        "//src/runtime/testing:seastar_fuzz",
+    ],
+)
+
 kwaque_cc_fuzz_test(
     name = "journal_history_fuzz",
     srcs = ["journal_history_fuzz.cc"],
@@ -1751,6 +1834,27 @@ kwaque_cc_seastar_test(
 )
 
 kwaque_cc_seastar_test(
+    name = "metadata_journal_carry_test",
+    timeout = "moderate",
+    srcs = ["metadata_journal_carry_test.cc"],
+    memory = "512MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":journal_simulation",
+        ":local_store_fixture",
+        "//src/base",
+        "//src/base:error",
+        "//src/raft:group_log",
+        "//src/raft:journal",
+        "//src/raft:journal_files",
+        "//src/raft:journal_format",
+        "//src/raft:journal_recovery",
+        "//src/raft/tests:journal_contract",
+        "//src/simulation:fake_file",
+    ],
+)
+
+kwaque_cc_seastar_test(
     name = "metadata_journal_damage_test",
     timeout = "moderate",
     srcs = ["metadata_journal_damage_test.cc"],
@@ -1776,6 +1880,55 @@ kwaque_cc_seastar_test(
 )
 
 kwaque_cc_seastar_test(
+    name = "metadata_journal_quiet_test",
+    timeout = "moderate",
+    srcs = ["metadata_journal_quiet_test.cc"],
+    memory = "512MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":journal_simulation",
+        ":local_store_fixture",
+        "//src/base",
+        "//src/base:error",
+        "//src/raft:group_log",
+        "//src/raft:journal",
+        "//src/raft:journal_files",
+        "//src/raft:journal_format",
+        "//src/raft:journal_recovery",
+        "//src/raft/tests:journal_contract",
+        "//src/runtime:fault_api",
+        "//src/runtime:file_error",
+        "//src/simulation:fake_file",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "metadata_journal_reclaim_test",
+    timeout = "moderate",
+    srcs = ["metadata_journal_reclaim_test.cc"],
+    memory = "512MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":journal_simulation",
+        ":journal_stage",
+        ":local_store_fixture",
+        "//src/base",
+        "//src/base:error",
+        "//src/raft:group_log",
+        "//src/raft:group_snapshots",
+        "//src/raft:journal",
+        "//src/raft:journal_files",
+        "//src/raft:journal_recovery",
+        "//src/raft/tests:journal_contract",
+        "//src/raft/tests:journal_machine",
+        "//src/runtime:file",
+        "//src/runtime/testing:allocation_failures",
+        "//src/simulation:fake_file",
+        "//src/simulation:fake_file_test_support",
+    ],
+)
+
+kwaque_cc_seastar_test(
     name = "metadata_journal_recovery_test",
     timeout = "moderate",
     srcs = ["metadata_journal_recovery_test.cc"],
@@ -1797,6 +1950,39 @@ kwaque_cc_seastar_test(
         "//src/runtime:fault_api",
         "//src/simulation:fake_file",
         "//src/simulation:fault_schedule",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "metadata_journal_snapshot_test",
+    timeout = "moderate",
+    srcs = ["metadata_journal_snapshot_test.cc"],
+    memory = "512MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":journal_simulation",
+        ":journal_stage",
+        ":local_store_fixture",
+        "//src/base",
+        "//src/base:error",
+        "//src/bytes:allocation_profile",
+        "//src/codec:cooperative",
+        "//src/codec:limits",
+        "//src/raft:group_log",
+        "//src/raft:group_snapshots",
+        "//src/raft:journal",
+        "//src/raft:journal_files",
+        "//src/raft:journal_recovery",
+        "//src/raft:snapshot_format",
+        "//src/raft:snapshot_source",
+        "//src/raft/tests:journal_contract",
+        "//src/raft/tests:journal_machine",
+        "//src/runtime:fault_api",
+        "//src/runtime:file",
+        "//src/runtime:file_error",
+        "//src/runtime/testing:allocation_failures",
+        "//src/simulation:fake_file",
+        "//src/simulation:fake_file_test_support",
     ],
 )
 

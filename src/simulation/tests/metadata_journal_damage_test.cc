@@ -62,7 +62,7 @@ SEASTAR_TEST_CASE(journal_damage_in_each_structure) {
         // Behind the head's first write.
         for (unsigned i = 0; i != 3; ++i)
             rests->append_in(rests->model.last() + 1, {1});
-        end(*shard);
+        cut_off(*shard);
         BOOST_REQUIRE(judged(with, *shard).verdict == journal_verdict::sound);
         BOOST_REQUIRE_EQUAL(judged(with, *shard).files.size(), 3U);
         const auto oldest = shard->scan(0), middle = shard->scan(1),
@@ -343,22 +343,16 @@ SEASTAR_TEST_CASE(journal_applies_an_entry_once) {
             entries.push_back(command(1, i, 32));
         log->append(2, entries);
         // At a snapshot inside a record: what it holds is not applied again.
-        log->snapshot(500);
+        log->snapshot_laid(500);
         auto other = made(*shard, 0);
         fill_file(*shard, *other);
-        const auto again = [&](std::uint64_t from) {
-            std::vector<stated_entry> all;
-            for (auto i = from; i <= log->model.last(); ++i)
-                all.push_back(log->model.entry(i));
-            log->append(from, all);
-        };
-        again(1);
+        log->carry();
         log->append(1302, {command(1, 9000), command(1, 9001)});
         end(*shard);
 
         std::vector<std::uint64_t> applied;
         std::string wrong;
-        journal_apply apply{
+        auto apply = shard->replaying(
           [&](const group_log& of, log_index from, journal_entries& held)
             -> seastar::future<runtime::result<void>> {
               if (of.id() != vnode(1)) co_return runtime::result<void>{};
@@ -373,7 +367,7 @@ SEASTAR_TEST_CASE(journal_applies_an_entry_once) {
                   applied.push_back(i);
               }
               co_return runtime::result<void>{};
-          }};
+          });
         const auto told = judged(with, *shard, &apply);
         BOOST_CHECK_MESSAGE(
           told.verdict == journal_verdict::sound, rendered(told));
@@ -400,6 +394,47 @@ SEASTAR_TEST_CASE(journal_applies_an_entry_once) {
     });
 }
 
+// A marker names its snapshot by the root page's digest. What that page says of
+// the group has to be what the log says too: its configuration, and the chain
+// of the entries that it holds, whether the head has the marker or only a
+// summary that says no chain.
+SEASTAR_TEST_CASE(journal_of_another_logs_snapshot) {
+    enum class other { nothing, configuration, chain };
+    for (const auto wrong :
+         {other::nothing, other::configuration, other::chain})
+        for (const bool in_the_head : {true, false})
+            co_await simulate([wrong, in_the_head](const simulated& with) {
+                auto shard = with.journal(short_files(), all_files());
+                auto log = made(*shard, 0);
+                log->append_in(2, {1, 1, 1});
+                const auto marker = log->model.taken(3);
+                auto laid = marker;
+                if (wrong == other::configuration)
+                    laid.configuration = voters({9});
+                if (wrong == other::chain) laid.chain = log->model.chain(4);
+                auto named = marker;
+                named.snapshot
+                  = shard->laid(laid, std::string(64, 's')).snapshot;
+                log->mark(named);
+                if (!in_the_head) fill_file(*shard, *log);
+                end(*shard);
+                auto replay = shard->replaying([](
+                                                 const group_log&,
+                                                 log_index,
+                                                 journal_entries&) {
+                    return seastar::make_ready_future<runtime::result<void>>();
+                });
+                const auto told = judged(with, *shard, &replay);
+                BOOST_CHECK_MESSAGE(
+                  told.verdict
+                    == (wrong == other::nothing ? journal_verdict::sound : journal_verdict::lost),
+                  static_cast<int>(wrong) << ": " << rendered(told));
+                // The log alone does not say so.
+                BOOST_CHECK(
+                  judged(with, *shard).verdict == journal_verdict::sound);
+            });
+}
+
 // A group that left and came again as another replica: what it was before is
 // not applied, although its entries are still in the files.
 SEASTAR_TEST_CASE(journal_applies_one_replica) {
@@ -416,13 +451,13 @@ SEASTAR_TEST_CASE(journal_applies_one_replica) {
         must(shard->write(other));
         end(*shard);
         std::vector<std::uint64_t> applied;
-        journal_apply apply{
+        auto apply = shard->replaying(
           [&](const group_log&, log_index from, journal_entries& held)
             -> seastar::future<runtime::result<void>> {
               for (auto i = from.value(); i <= held.last_index().value(); ++i)
                   applied.push_back(i);
               co_return runtime::result<void>{};
-          }};
+          });
         const auto told = judged(with, *shard, &apply);
         BOOST_CHECK_MESSAGE(
           told.verdict == journal_verdict::sound, rendered(told));
@@ -551,7 +586,7 @@ SEASTAR_TEST_CASE(journal_shapes_of_a_tail) {
         one->rejoin();
         one->append_in(2, {1});
         one->append_in(3, {1});
-        end(*shard);
+        cut_off(*shard);
         // Two writes, each with zeros behind it that belong to it.
         shard->flip(0, at + 150);
         shard->flip(0, at + unit + 150);
@@ -568,7 +603,7 @@ SEASTAR_TEST_CASE(journal_shapes_of_a_tail) {
         both.append(one->group, log_index{2}, {command(1, 1)});
         both.append(other->group, log_index{2}, {command(1, 2)});
         must(shard->write(both));
-        end(*shard);
+        cut_off(*shard);
         const auto writes = shard->scan(0);
         const auto& write = writes.back();
         BOOST_REQUIRE_EQUAL(write.size(), 2U);
@@ -686,6 +721,7 @@ SEASTAR_TEST_CASE(journal_of_another_kind) {
               with.root,
               with.owner_of(1),
               with.manager,
+              with.deadlines,
               with.drive,
               short_files(),
               {.free_files = 1, .number = 1}};
@@ -865,13 +901,13 @@ SEASTAR_TEST_CASE(journal_loses_nothing_with_a_summary) {
         auto rests = made(*shard, 1), log = made(*shard, 0);
         const auto release = [&] {
             const auto last = log->model.last();
-            log->snapshot(last - 1);
+            log->snapshot_laid(last - 1);
             log->compact(last - 1);
         };
         fill_file(*shard, *log);
         rests->append_in(2, {1, 1});
         rests->append_in(4, {1});
-        rests->snapshot(1);
+        rests->snapshot_laid(1);
         rests->compact(1);
         release();
         fill_file(*shard, *log);
@@ -884,13 +920,13 @@ SEASTAR_TEST_CASE(journal_loses_nothing_with_a_summary) {
         BOOST_REQUIRE_EQUAL(before.files.front().sequence, 2U);
         const auto oldest = shard->scan(1);
         std::uint64_t applied = 0;
-        journal_apply apply{
+        auto apply = shard->replaying(
           [&](const group_log& of, log_index from, journal_entries& held)
             -> seastar::future<runtime::result<void>> {
               if (of.id() == vnode(1))
                   applied += held.last_index().value() - from.value() + 1;
               co_return runtime::result<void>{};
-          }};
+          });
         const auto was = shard->bytes(1, 0, unit);
         for (const std::size_t nth : {0U, 1U})
             for (const bool zeroed : {false, true}) {
@@ -904,7 +940,7 @@ SEASTAR_TEST_CASE(journal_loses_nothing_with_a_summary) {
                     shard->flip(1, at);
                 applied = 0;
                 for (auto* with_apply :
-                     {static_cast<journal_apply*>(nullptr), &apply}) {
+                     {static_cast<journal_replay*>(nullptr), &apply}) {
                     const auto told = judged(with, *shard, with_apply);
                     BOOST_CHECK_MESSAGE(
                       told.verdict == journal_verdict::sound, rendered(told));
@@ -1143,7 +1179,7 @@ SEASTAR_TEST_CASE(journal_of_a_length_past_its_file) {
         log->append_in(2, {1, 1});
         const auto before = log->model;
         log->append_in(4, {1});
-        end(*shard);
+        cut_off(*shard);
         const auto at = shard->scan(0).back().front().position;
         auto bytes = shard->bytes(0, at, unit);
         namespace envelope = codec::testing::envelope_fixture;
@@ -1262,7 +1298,7 @@ SEASTAR_TEST_CASE(journal_group_that_comes_and_goes) {
         group.release();
         end(*shard);
         std::vector<std::uint64_t> applied;
-        journal_apply apply{
+        auto apply = shard->replaying(
           [&](const group_log& of, log_index from, journal_entries& held)
             -> seastar::future<runtime::result<void>> {
               if (of.id() == vnode(1))
@@ -1270,7 +1306,7 @@ SEASTAR_TEST_CASE(journal_group_that_comes_and_goes) {
                        ++i)
                       applied.push_back(i);
               co_return runtime::result<void>{};
-          }};
+          });
         const auto whole = judged(with, *shard, &apply);
         BOOST_CHECK_MESSAGE(
           whole.verdict == journal_verdict::sound, rendered(whole));
@@ -1301,11 +1337,11 @@ SEASTAR_TEST_CASE(journal_ends_below_what_was_applied) {
         const std::vector again{log->model.entry(2), log->model.entry(3)};
         log->append(2, again);
         end(*shard);
-        journal_apply apply{
+        auto apply = shard->replaying(
           [](const group_log&, log_index, journal_entries&)
             -> seastar::future<runtime::result<void>> {
               co_return runtime::result<void>{};
-          }};
+          });
         BOOST_CHECK(judged(with, *shard).verdict == journal_verdict::sound);
         BOOST_CHECK(
           judged(with, *shard, &apply).verdict == journal_verdict::lost);

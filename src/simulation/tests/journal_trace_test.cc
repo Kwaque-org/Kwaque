@@ -94,9 +94,11 @@ private:
                 for (auto steps = draw(4); steps != 0 && step(); --steps) {
                 }
             // Room for what comes: the groups' records, and two files free.
-            if (shard_->log->files_free() < 3) mark();
+            if (shard_->log->files_free() < 3) reclaim();
         }
         settle();
+        // The certificate of the last write may be what a crash was to come in.
+        with_.drive.supply->cut.reset();
         must(shard_->close());
         pending_.clear();
         trace_.stopped();
@@ -239,6 +241,13 @@ private:
             crash();
         return true;
     }
+    // Until every batch accepted is reported.
+    void settle_accepted() {
+        const auto lives = crashes_;
+        while (lives == crashes_ && !pending_.empty()
+               && pending_.front()->batch != 0 && step()) {
+        }
+    }
     void settle() {
         const auto lives = crashes_;
         while (!pending_.empty() && lives == crashes_)
@@ -298,10 +307,13 @@ private:
             if (!handle(group)->state()) return create(group);
         const auto lives = crashes_;
         for (; count != 0 && lives == crashes_; --count) {
-            const auto open = std::ranges::to<std::vector>(
-              std::views::iota(0U, journal_trace::groups)
-              | std::views::filter(
-                [this](auto group) { return !waits(group); }));
+            // The last two mostly rest, so that one entry of theirs is what
+            // holds a file.
+            std::vector<std::uint32_t> open;
+            for (std::uint32_t group = 0; group != journal_trace::groups;
+                 ++group)
+                if (!waits(group) && (group < 4 || draw(40) == 0))
+                    open.push_back(group);
             const auto which = draw(5);
             if (open.empty() || (which == 0 && open.size() < 2)) {
                 step();
@@ -381,26 +393,84 @@ private:
     // Snapshots of both groups, each a write of its own.
     void mark() {
         for (std::uint32_t group = 0; group != journal_trace::groups; ++group) {
-            settle();
-            if (!handle(group)->state() || opens_[group]) continue;
-            auto& model = models_[group];
-            if (model.last() < model.first()) continue;
-            const auto marker = model.taken(model.last());
-            auto made = std::make_unique<call>();
-            made->staged.batch.mark_snapshot(handle(group), marker);
-            made->staged.batch.compact(
-              handle(group), marker.snapshot.last_index);
-            made->batch = trace_.marked(group + 1, model.last());
-            made->reported.emplace(made->staged.batch.reported());
-            auto& of = *made;
-            pending_.push_back(std::move(made));
-            of.taken.emplace(shard_->log->write(of.staged.batch));
-            model.mark(marker);
-            model.compact(model.last());
-            journal_simulation::settle();
-            follow();
+            settle_accepted();
+            mark(group);
         }
         settle();
+    }
+    void mark(std::uint32_t group) {
+        auto& model = models_[group];
+        if (!handle(group)->state() || model.last() < model.first()) return;
+        // The hard state that opens its log goes with it.
+        opens_[group] = false;
+        const auto marker = model.taken(model.last());
+        auto made = std::make_unique<call>();
+        made->staged.batch.mark_snapshot(handle(group), marker);
+        made->staged.batch.compact(handle(group), marker.snapshot.last_index);
+        made->batch = trace_.marked(group + 1, model.last());
+        write(std::move(made));
+        model.mark(marker);
+        model.compact(model.last());
+        follow();
+    }
+    // A group's own batch, accepted as it is called.
+    void write(std::unique_ptr<call> made) {
+        made->reported.emplace(made->staged.batch.reported());
+        auto& of = *made;
+        // Before the proposals that wait for the room it gives back.
+        pending_.insert(
+          std::ranges::find(
+            pending_, 0U, [](const auto& one) { return one->batch; }),
+          std::move(made));
+        of.taken.emplace(shard_->log->write(of.staged.batch));
+        journal_simulation::settle();
+    }
+    // The groups whose first entries lie in the oldest file give it up, those
+    // with one entry carried and the others in a snapshot, as long as the
+    // journal says that it needs that.
+    void reclaim() {
+        const auto lives = crashes_;
+        for (std::uint32_t group = 0; group != journal_trace::groups; ++group) {
+            settle_accepted();
+            if (lives != crashes_) return;
+            const auto& log = *shard_->log;
+            if (!log.needs().oldest_file || !log.holds_oldest(*handle(group)))
+                continue;
+            // With the hard state that opens its log an entry of a block would
+            // take two.
+            if (
+              models_[group].last() == models_[group].first() && !opens_[group])
+                carry(group);
+            else
+                mark(group);
+        }
+        settle();
+    }
+    void carry(std::uint32_t group) {
+        const auto held = handle(group);
+        const auto& model = models_[group];
+        trace_.reads(group + 1);
+        auto made = std::make_unique<call>();
+        made->kind = "carry";
+        made->staged.carry(held, log_index{model.first()}, model.entries());
+        // The group may go on before what was read is written.
+        if (draw(3) == 0 && pending_.empty()) {
+            const auto lives = crashes_;
+            append("single", {group}, journal_lane::ordinary);
+            follow();
+            if (lives != crashes_) return;
+            if (held->accepted_index().value() != model.first()) {
+                const auto taken = shard_->log->write(made->staged.batch).get();
+                BOOST_REQUIRE(
+                  !taken && taken.error().code() == errc::invalid_argument);
+                trace_.dropped(group + 1);
+                return;
+            }
+        }
+        made->batch = trace_.carried(
+          {group + 1, model.last(), *model.term(model.last())});
+        write(std::move(made));
+        follow();
     }
 
     void crash(std::uint64_t within = 5) {
@@ -499,7 +569,7 @@ SEASTAR_THREAD_TEST_CASE(journal_traces_as_written) {
     const auto* directory = std::getenv("TEST_SRCDIR");
     const auto* workspace = std::getenv("TEST_WORKSPACE");
     BOOST_REQUIRE(directory && workspace);
-    for (const std::uint64_t seed : {107U, 114U, 117U}) {
+    for (const std::uint64_t seed : {347U, 391U, 576U}) {
         const auto module = traced(seed, rounds_of(seed));
         keep(seed, module);
 #if !defined(SEASTAR_SHUFFLE_TASK_QUEUE)

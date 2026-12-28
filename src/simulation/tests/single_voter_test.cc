@@ -96,6 +96,20 @@ public:
         return done;
     }
 
+    std::unique_ptr<snapshot_source> walk(group_id) {
+        throw std::logic_error("no case here takes a snapshot");
+    }
+    [[nodiscard]] byte_count state_bytes(group_id) const noexcept { return {}; }
+    // What one holds is not looked at.
+    seastar::future<runtime::result<void>>
+    restore(group_id, snapshot_pages& pages) {
+        for (;;) {
+            const auto page = co_await pages.next();
+            if (!page) co_return runtime::failure(page.error());
+            if (!*page) co_return runtime::result<void>{};
+        }
+    }
+
     std::uint64_t now{1000}, accepted{0};
     // What was accepted, whatever became of it, and what was applied.
     std::vector<applied_command> placed, applied;
@@ -116,7 +130,9 @@ public:
       : with(on)
       , shard(on.journal(config, all_files())) {
         create(*shard, groups);
-        drive();
+        // What each begins with is applied by a start.
+        must(shard->close());
+        start();
     }
     ~stage() {
         if (now) static_cast<void>(close());
@@ -138,9 +154,9 @@ public:
     // The machine of a new life has what its start applied.
     void start() {
         state = machine{};
-        auto apply = driver::replaying(state);
+        auto replay = driver::replaying(state, shard->opener());
         shard->log.reset();
-        shard->open(&apply);
+        shard->open(&replay);
         drive();
     }
     void restart() {
@@ -187,7 +203,6 @@ public:
           command_to(group, name, size),
           journal_lane::ordinary,
           abort,
-          &with.deadlines,
           deadline);
     }
     seastar::future<driver::answer>
@@ -245,6 +260,25 @@ SEASTAR_THREAD_TEST_CASE(a_command_is_stamped_applied_and_answered) {
         on.restart();
         BOOST_CHECK(on.state.applied == before);
         sound(on.state);
+    }).get();
+}
+
+// A journal whose commands its machine was not given has none that it may go on
+// from.
+SEASTAR_THREAD_TEST_CASE(a_machine_without_its_groups_is_refused) {
+    simulate([](const simulated& with) {
+        auto shard = with.journal(short_files(), all_files());
+        shard->create(0);
+        machine state;
+        driver now{
+          state,
+          *shard->log,
+          voter(7).broker,
+          seastar::current_scheduling_group()};
+        const auto started = now.start();
+        BOOST_REQUIRE(!started);
+        BOOST_CHECK(started.error().code() == errc::invalid_argument);
+        must(shard->close());
     }).get();
 }
 
@@ -736,7 +770,8 @@ SEASTAR_THREAD_TEST_CASE(a_compacted_log_is_applied_from_its_first_entry) {
               {{on.now->term().value(),
                 entry_kind::command,
                 on.state.texts[i]}});
-        const auto marker = model.taken(6);
+        const auto marker = on.shard->laid(
+          model.taken(6), std::string(64, 's'));
         staged_batch taken;
         taken.batch.mark_snapshot(group, marker);
         taken.batch.compact(group, marker.snapshot.last_index);

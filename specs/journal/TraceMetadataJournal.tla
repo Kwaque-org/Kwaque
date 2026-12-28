@@ -58,6 +58,12 @@ Marked ==
        IN /\ n \in 1..Settled(g)
           /\ Accept(Own("taken", g, Line.at, s.ids[n], <<>>))
     /\ UNCHANGED <<files, set, phase, found, owners, bounds>>
+\* A group's log is read, while the journal needs its oldest file back and that
+\* log is what holds it; then it is written once more, or the group went on and it
+\* is not.
+Carried == \/ Is("reads") /\ ReadCarry(Line.g)
+           \/ Is("carry") /\ AppendCarry(Line.g) /\ Len(all') = Len(all) + 1
+           \/ Is("dropped") /\ AppendCarry(Line.g) /\ UNCHANGED all
 Answered == /\ Is("answered") /\ Running /\ UNCHANGED vars
             /\ \E j \in 1..answered : cur[j] = Line.v
 
@@ -115,7 +121,7 @@ ASSUME TLCSet(1, 0)
 Taken_ == /\ next' = next + 1
           /\ IF next > TLCGet(1) THEN TLCSet(1, next) /\ PrintT(<<"taken", next>>) ELSE TRUE
 TraceInit == Init /\ next = 1
-TraceNext == \/ (Accepted \/ Marked \/ Answered \/ Sealing \/ Asked \/ Done \/ Ends \/ Starts) /\ Taken_
+TraceNext == \/ (Accepted \/ Marked \/ Carried \/ Answered \/ Sealing \/ Asked \/ Done \/ Ends \/ Starts) /\ Taken_
              \/ next <= Len(Lines) /\ Silent /\ UNCHANGED next
 TraceSpec == TraceInit /\ [][TraceNext]_<<vars, next>>
 NotTaken == next <= Len(Lines)

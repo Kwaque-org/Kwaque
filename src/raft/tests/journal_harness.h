@@ -7,6 +7,7 @@
 #include "src/bytes/fragmented_buffer_parser.h"
 #include "src/codec/cooperative.h"
 #include "src/codec/limits.h"
+#include "src/codec/xxh3.h"
 #include "src/raft/group_log.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_batch.h"
@@ -15,8 +16,11 @@
 #include "src/raft/journal_format.h"
 #include "src/raft/journal_recovery.h"
 #include "src/raft/journal_types.h"
+#include "src/raft/snapshot_format.h"
+#include "src/raft/snapshot_pages.h"
 #include "src/resource/resource_manager.h"
 #include "src/resource/workload_class.h"
+#include "src/runtime/deadlines.h"
 #include "src/runtime/file.h"
 #include "src/storage/device_latch.h"
 #include "src/storage/local_types.h"
@@ -161,20 +165,33 @@ public:
       group_log_ptr group,
       std::optional<log_index> first,
       const std::vector<stated_entry>& entries) {
-        auto& views = views_.emplace_back();
-        for (const auto& entry : entries) {
-            data_.push_back(bytes_of(entry.data));
-            views.push_back({log_term{entry.term}, entry.kind, &data_.back()});
-        }
+        const auto& views = viewed(entries);
         if (first)
             batch.append_at(std::move(group), *first, views);
         else
             batch.append(std::move(group), views);
     }
+    // The group's whole log again, read from `first` on.
+    void carry(
+      const group_log_ptr& group,
+      log_index first,
+      const std::vector<stated_entry>& entries) {
+        batch.carry(group, first, viewed(entries), group->replacements());
+    }
 
     journal_batch batch;
 
 private:
+    const std::vector<journal_entry_view>&
+    viewed(const std::vector<stated_entry>& entries) {
+        auto& views = views_.emplace_back();
+        for (const auto& entry : entries) {
+            data_.push_back(bytes_of(entry.data));
+            views.push_back({log_term{entry.term}, entry.kind, &data_.back()});
+        }
+        return views;
+    }
+
     std::deque<bytes::fragmented_buffer> data_;
     std::deque<std::vector<journal_entry_view>> views_;
 };
@@ -218,6 +235,10 @@ inline std::string rendered(const journal_report& of) {
         if (!group.lost) continue;
         text += "; group " + std::to_string(group.id.number)
                 + " lost, to end at " + std::to_string(group.end.index.value());
+        if (group.snapshot)
+            text += ", its snapshot not whole in file "
+                    + std::to_string(group.snapshot->file) + " at "
+                    + std::to_string(group.snapshot->position.value());
         if (group.missing)
             text += ", missing " + std::to_string(group.missing->first.value())
                     + " to " + std::to_string(group.missing->last.value());
@@ -250,6 +271,7 @@ public:
       const runtime::file_path& root,
       storage::local_store_context owner,
       resource::resource_manager& manager,
+      runtime::deadlines_handle deadlines,
       Driver drive,
       journal_config config = small_journal(),
       journal_options options = {})
@@ -264,6 +286,7 @@ public:
             .value())
       , owner_(owner)
       , manager_(manager)
+      , deadlines_(deadlines)
       , latch(seastar::make_lw_shared<storage::device_latch>()) {
         cut_budgets();
         free_at_start_.reserve(journal_files_max);
@@ -292,18 +315,18 @@ public:
     }
     // What a start reads, with nothing changed. Its files stay open.
     runtime::result<std::unique_ptr<recovered_journal>>
-    read(journal_apply* apply = nullptr) {
+    read(journal_replay* replay = nullptr) {
         auto from = names();
-        return read(from, apply);
+        return read(from, replay);
     }
     runtime::result<std::unique_ptr<recovered_journal>>
-    read(directory& from, journal_apply* apply = nullptr) {
-        return read_as(from, reading(), apply);
+    read(directory& from, journal_replay* replay = nullptr) {
+        return read_as(from, reading(), replay);
     }
     runtime::result<std::unique_ptr<recovered_journal>> read_as(
-      directory& from, journal_reading how, journal_apply* apply = nullptr) {
+      directory& from, journal_reading how, journal_replay* replay = nullptr) {
         seastar::abort_source never;
-        return done(reading_as(from, std::move(how), apply, never));
+        return done(reading_as(from, std::move(how), replay, never));
     }
     seastar::future<runtime::result<std::unique_ptr<recovered_journal>>>
     reading_with(directory& from, seastar::abort_source& stop) {
@@ -311,11 +334,11 @@ public:
     }
     // A start: a read that must find the journal sound, its repair, and the
     // journal that goes on.
-    void open(journal_apply* apply = nullptr) { must(start(apply)); }
+    void open(journal_replay* replay = nullptr) { must(start(replay)); }
     // One that fails leaves no file open and no journal.
-    runtime::result<void> start(journal_apply* apply = nullptr) {
+    runtime::result<void> start(journal_replay* replay = nullptr) {
         auto from = names();
-        auto found = read(from, apply);
+        auto found = read(from, replay);
         if (!found) return runtime::failure(found.error());
         if ((*found)->report().verdict != journal_verdict::sound) {
             done((*found)->close());
@@ -323,7 +346,13 @@ public:
               "a start refuses the journal: " + rendered((*found)->report()),
               std::source_location::current());
         }
-        auto gone_on = go_on(from, **found);
+        runtime::result<void> gone_on;
+        try {
+            gone_on = go_on(from, **found);
+        } catch (const std::bad_alloc&) {
+            gone_on = runtime::failure(
+              storage::detail::path_error(errc::resource_exhausted));
+        }
         if (!gone_on) {
             done((*found)->close());
             return gone_on;
@@ -347,6 +376,9 @@ public:
           storage::largest_chargeable(*budget, config.alignment.bytes()));
         if (auto repaired = done(from.repair(found, *zeros, work)); !repaired)
             return repaired;
+        const auto swept = done(from.sweep(found.state(), work));
+        if (!swept) return runtime::failure(swept.error());
+        unswept = *swept;
         const auto fitted = done(from.fit(found.state(), *zeros, piece, work));
         if (!fitted) return runtime::failure(fitted.error());
         unmade = *fitted;
@@ -361,13 +393,15 @@ public:
            .owner = owner_,
            .latch = latch,
            .commits = seastar::current_scheduling_group(),
+           .deadlines = deadlines_,
            .zeros = zeros,
            .mint = [this]() noexcept { return incarnation(); },
            .failed =
              [this](const runtime::first_failure& why) noexcept {
                  ++failures_told;
                  if (on_failure) on_failure(why);
-             }},
+             },
+           .held_back = [this](bool held) noexcept { told_waiting = held; }},
           config,
           found.state());
         if (!made) return runtime::failure(made.error());
@@ -480,6 +514,13 @@ public:
     [[nodiscard]] const runtime::file_path& directory_path() const noexcept {
         return path_;
     }
+    [[nodiscard]] const runtime::file_path& root_path() const noexcept {
+        return root_;
+    }
+    [[nodiscard]] Files& files() noexcept { return files_; }
+    [[nodiscard]] const storage::local_store_context& owner() const noexcept {
+        return owner_;
+    }
     // One that no use of a file had.
     [[nodiscard]] journal_incarnation_id incarnation() noexcept {
         std::array<std::uint8_t, journal_incarnation_id::width> bytes{};
@@ -488,6 +529,82 @@ public:
         for (std::size_t i = 0; i != 8; ++i)
             bytes[i] = static_cast<std::uint8_t>(minted_ >> (8 * i));
         return *journal_incarnation_id::make(bytes);
+    }
+
+    [[nodiscard]] journal_opener opener() {
+        return [this](runtime::file_name name) {
+            return files_.open(
+              storage::local_child_path(path_, name).value(),
+              {.access = runtime::file_access::read_only});
+        };
+    }
+    // A start's replay that draws every page of a snapshot and gives the
+    // entries to `apply`.
+    [[nodiscard]] journal_replay replaying(journal_apply apply) {
+        return {
+          opener(),
+          [](const group_log&, snapshot_pages& pages)
+            -> seastar::future<runtime::result<void>> {
+              for (;;) {
+                  const auto page = co_await pages.next();
+                  if (!page) co_return runtime::failure(page.error());
+                  if (!*page) co_return runtime::result<void>{};
+              }
+          },
+          std::move(apply)};
+    }
+    // The files of a snapshot that says `state` of its group, a page each of
+    // the group's own and of as many more, durable at once, and a marker that
+    // names them.
+    snapshot_marker
+    laid(snapshot_marker of, const std::string& state, std::uint32_t more = 0) {
+        seastar::abort_source never;
+        codec::cooperative_work work{codec::limits::defaults(), never};
+        const snapshot_identity at{
+          of.group, of.snapshot.last_index, of.snapshot.last_term, of.chain};
+        std::string whole;
+        for (std::uint32_t page = 0; page != 1 + more; ++page)
+            whole += text_of(
+              must(encode_snapshot_page(
+                     at,
+                     {.objects = page == 0 ? snapshot_class::group_state
+                                           : snapshot_class::ranges,
+                      .place = {0, page},
+                      .count = 1,
+                      .width = static_cast<std::uint32_t>(state.size()),
+                      .first = page == 0 ? 0U : page - 1U},
+                     bytes_of(state),
+                     work,
+                     byte_count{1_MiB},
+                     bytes::charge)
+                     .get()));
+        const auto size = must(snapshot_root_bytes(of.configuration, 1));
+        codec::xxh3_128_hasher digest;
+        digest.update(whole.data(), whole.size());
+        const snapshot_root root{
+          of.configuration,
+          {{2 + more,
+            byte_count{whole.size() + size.value()},
+            codec::immutable_object_digest{std::move(digest).final()}}}};
+        const auto last = must(
+          encode_snapshot_root(at, root, work, byte_count{1_MiB}, bytes::charge)
+            .get());
+        whole += text_of(last.bytes);
+        auto file = must(done(files_.open(
+          storage::local_child_path(
+            path_,
+            snapshot_file_name(
+              {{of.group, voter(7).replica}, at.last_index, 0}))
+            .value(),
+          {.access = runtime::file_access::read_write,
+           .create = true,
+           .truncate = true,
+           .synchronous = true})));
+        must(done(file.write(runtime::file_position{}, bytes_of(whole))));
+        must(done(file.close()));
+        must(done(files_.sync_directory(path_)));
+        of.snapshot = last.reference;
+        return of;
     }
 
     // The bytes of a file, and other ones put there, durable at once.
@@ -609,22 +726,23 @@ public:
     journal_options options;
     std::unique_ptr<storage::workload_budget> budget, reads;
     storage::zero_chunk_ptr zeros;
-    // Of the last start, and the files it could not make.
+    // Of the last start, the files it could not make, and those of snapshots
+    // that it could not unlink.
     journal_report report;
-    std::uint32_t unmade{0};
+    std::uint32_t unmade{0}, unswept{0};
 
 private:
     seastar::future<runtime::result<std::unique_ptr<recovered_journal>>>
     reading_as(
       directory& from,
       journal_reading how,
-      journal_apply* apply,
+      journal_replay* replay,
       seastar::abort_source& stop) {
         codec::cooperative_work work{codec::limits::defaults(), stop};
         auto opened = co_await from.open(*budget, work);
         if (!opened) co_return runtime::failure(opened.error());
         co_return co_await read_journal(
-          std::move(*opened), std::move(how), *budget, apply, work);
+          std::move(*opened), std::move(how), *budget, replay, work);
     }
     // Of what the journal's configuration asks for.
     void cut_budgets() {
@@ -746,6 +864,7 @@ private:
     runtime::file_path root_, path_;
     storage::local_store_context owner_;
     resource::resource_manager& manager_;
+    runtime::deadlines_handle deadlines_;
     std::uint64_t minted_{0};
     std::vector<std::uint32_t> free_at_start_;
     bool closed_{false};
@@ -755,6 +874,8 @@ public:
     // How often its journals told their owner of a failure, and what is done
     // about it.
     unsigned failures_told{0};
+    // Whether they said that a proposal waits for room.
+    bool told_waiting{false};
     seastar::noncopyable_function<void(const runtime::first_failure&) noexcept>
       on_failure;
     std::unique_ptr<journal> log;

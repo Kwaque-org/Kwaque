@@ -35,6 +35,12 @@ using operator_request_id
 // Entries count from index 1 in terms from 1; index 0 stands before the first.
 using log_index = kwaque::detail::strong_count<detail::log_index_tag>;
 using log_term = kwaque::detail::strong_count<detail::log_term_tag>;
+[[nodiscard]] constexpr log_index next(log_index index) noexcept {
+    return log_index{index.value() + 1};
+}
+[[nodiscard]] constexpr log_index previous(log_index index) noexcept {
+    return log_index{index.value() - 1};
+}
 
 // The digest of a group's log up to an entry: that of the entry before it, the
 // entry's index, its head and its data. It depends on the entries alone, not on
@@ -56,6 +62,14 @@ struct group_id final {
              ? group.number < vnode_groups_max
              : group.kind == group_kind::shard_catalog;
 }
+
+// One replica of a group on its store. A group's number may be another
+// replica's once this one left.
+struct group_replica final {
+    group_id group;
+    replica_incarnation_id replica;
+    bool operator==(const group_replica&) const = default;
+};
 
 struct voter_key final {
     model::broker_id broker;

@@ -151,6 +151,27 @@ kwaque_cc_library(
 )
 
 kwaque_cc_library(
+    name = "journal_machine",
+    testonly = True,
+    hdrs = ["journal_machine.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/simulation/tests:__pkg__",
+    ],
+    deps = [
+        ":journal_contract",
+        "//src/base",
+        "//src/bytes:fragmented_buffer",
+        "//src/raft:journal_types",
+        "//src/raft:single_voter",
+        "//src/raft:snapshot_format",
+        "//src/raft:snapshot_pages",
+        "//src/raft:snapshot_source",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
     name = "journal_contract",
     testonly = True,
     hdrs = [
@@ -174,6 +195,7 @@ kwaque_cc_library(
         "//src/codec:error",
         "//src/codec:integer",
         "//src/codec:limits",
+        "//src/codec:xxh3",
         "//src/model:identity",
         "//src/raft:group_log",
         "//src/raft:journal",
@@ -181,8 +203,11 @@ kwaque_cc_library(
         "//src/raft:journal_format",
         "//src/raft:journal_recovery",
         "//src/raft:journal_types",
+        "//src/raft:snapshot_format",
+        "//src/raft:snapshot_pages",
         "//src/resource:resource_manager",
         "//src/resource:workload_class",
+        "//src/runtime:deadlines",
         "//src/runtime:error",
         "//src/runtime:file",
         "//src/runtime:file_position",

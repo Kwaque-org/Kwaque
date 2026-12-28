@@ -551,6 +551,14 @@ public:
         if (engine_) {
             answer.owed = engine_->space_owed(
               std::span<const std::uint64_t>{setup_->pool_filesystems});
+            if (metadata_owes_) {
+                const auto pool = std::ranges::find(
+                                    setup_->pool_filesystems,
+                                    specs_[control_].directory.device)
+                                  - setup_->pool_filesystems.begin();
+                auto& sum = answer.owed[static_cast<std::size_t>(pool)];
+                sum = sum.checked_add(metadata_owes_()).value_or(sum);
+            }
             if (const auto* placement = engine_->placement()) {
                 const auto now = clock_type::now();
                 for (std::size_t i = 0; i != devices_.count; ++i)
@@ -561,6 +569,14 @@ public:
             }
         }
         return answer;
+    }
+    // What the next snapshot of the shard's metadata may take of the control
+    // device, asked with every sample: its owner's to say while it runs. No
+    // segment is promised that room.
+    void metadata_owes(
+      seastar::noncopyable_function<byte_count() noexcept> bytes) noexcept {
+        assert_current();
+        metadata_owes_ = std::move(bytes);
     }
     // Its shares, a pool each.
     void
@@ -1156,6 +1172,7 @@ private:
     // The ordinal of the device that holds the control records and the WAL.
     std::size_t control_{0};
     storage::device_latch_ptr control_latch_;
+    seastar::noncopyable_function<byte_count() noexcept> metadata_owes_;
     storage_devices devices_;
     // Declared before the engine, which is destroyed first.
     shard_budgets budgets_;

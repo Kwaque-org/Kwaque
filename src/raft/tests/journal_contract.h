@@ -79,6 +79,17 @@ public:
         check();
     }
     void snapshot(std::uint64_t index) { mark(model.taken(index)); }
+    // The same, of files that a start can read.
+    void snapshot_laid(std::uint64_t index) {
+        mark(shard_.laid(model.taken(index), std::string(64, 's')));
+    }
+    // The whole log once more, which changes nothing that can be asked of it.
+    void carry() {
+        staged_batch batch;
+        batch.carry(group, log_index{model.first()}, model.entries());
+        must(shard_.write(batch));
+        check();
+    }
     void compact(std::uint64_t index) {
         staged_batch batch;
         batch.batch.compact(group, log_index{index});
@@ -374,6 +385,61 @@ void installed_snapshots(Shard& shard) {
     made.append_in(1001, {4, 4});
 }
 
+// A log carried forward is the same log in one place: whatever its records were
+// before, with or without a snapshot below it, and of more entries than a
+// record holds.
+template<typename Shard>
+void carried_logs(Shard& shard) {
+    twin log{shard, 1};
+    log.create(10, {configured(1, voters({7}))});
+    log.carry();
+    for (std::uint64_t term = 2; term != 7; ++term) {
+        log.append_in(log.model.last() + 1, {term, term});
+        log.append(
+          log.model.last() + 1,
+          {configured(term, voters({static_cast<std::uint8_t>(term)}))});
+    }
+    // Where a record ends, below what a snapshot holds.
+    log.snapshot(10);
+    log.compact(4);
+    const auto replaced = log.group->replacements();
+    BOOST_CHECK_GT(log.group->records().size(), 1U);
+    log.carry();
+    // Of entries retained.
+    const auto records = [&] {
+        std::size_t count = 0;
+        for (const auto* at = log.group->first_record(); at != nullptr;
+             at = log.group->records().after(at->from))
+            ++count;
+        return count;
+    };
+    // One place for them all, and what each record took is what they take.
+    const auto rests = [&] {
+        BOOST_CHECK_EQUAL(records(), 1U);
+        BOOST_CHECK_EQUAL(log.group->retained(1_MiB), log.model.bytes());
+        BOOST_CHECK_GT(log.group->retained(0), 0U);
+    };
+    rests();
+    if (!shard.options.restarts)
+        BOOST_CHECK_EQUAL(log.group->replacements(), replaced);
+    log.compact(10);
+    log.carry();
+    rests();
+    log.append_in(log.model.last() + 1, {7});
+    log.carry();
+    rests();
+    log.snapshot(log.model.last());
+    log.compact(log.model.last());
+    std::vector<stated_entry> many;
+    for (std::uint64_t i = 0; i != 1300; ++i)
+        many.push_back(command(7, i, 32 + i % 9));
+    log.append(log.model.last() + 1, many);
+    log.carry();
+    BOOST_CHECK_EQUAL(records(), 2U);
+    BOOST_CHECK_EQUAL(log.group->retained(1_MiB), log.model.bytes());
+    log.append_in(log.model.last() + 1, {8});
+}
+
 // What a group does not take leaves it as it was.
 template<typename Shard>
 void refused_changes(Shard& shard) {
@@ -562,6 +628,12 @@ void random_logs(
               log.model.snapshot()
               && log.model.snapshot()->snapshot.last_index.value() >= first)
                 log.compact(log.model.snapshot()->snapshot.last_index.value());
+            break;
+        case 2:
+            if (
+              last >= first
+              && log.model.bytes() < shard.config.cohort_bytes.value() / 2)
+                log.carry();
             break;
         default: {
             // After the last entry, inside the log, or over all of it but what

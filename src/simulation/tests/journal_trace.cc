@@ -112,6 +112,19 @@ journal_trace::marked(std::uint32_t group, std::uint64_t index) noexcept {
         true});
     return batch;
 }
+void journal_trace::reads(std::uint32_t group) noexcept {
+    events_.emplace_back(told{step("reads", field("g", group))});
+}
+std::uint32_t journal_trace::carried(entry last) noexcept {
+    const auto batch = ++batches_;
+    events_.emplace_back(
+      batch_accepted{
+        batch, step("carry", field("g", last.group)), {last}, false});
+    return batch;
+}
+void journal_trace::dropped(std::uint32_t group) noexcept {
+    events_.emplace_back(told{step("dropped", field("g", group))});
+}
 void journal_trace::answered(std::uint32_t batch) noexcept {
     events_.emplace_back(batch_answered{batch});
 }
@@ -138,6 +151,10 @@ void journal_trace::on(const batch_accepted& of) {
             of_entry_.insert_or_assign(
               {one.group, one.index, one.term}, of.batch);
     waiting_.push_back(of);
+}
+void journal_trace::on(const told& of) {
+    tell_accepted(waiting_.size());
+    say(of.line);
 }
 void journal_trace::on(const batch_answered& of) {
     tell_accepted(waiting_.size());
@@ -364,7 +381,7 @@ void journal_trace::lost_power() {
     durable_ = std::move(now);
     open_.clear();
     head_.reset();
-    starting_ = true;
+    starting_ = aside_ = true;
 }
 void journal_trace::died(const std::function<bool()>& given) {
     follow();
@@ -393,16 +410,16 @@ void journal_trace::died(const std::function<bool()>& given) {
     say(step("dies", field("given", "{" + all + "}")));
     open_ = std::move(left);
     head_.reset();
-    starting_ = true;
+    starting_ = aside_ = true;
 }
 void journal_trace::leave_readable() {
     for (const auto& one : open_)
         with_.lay_readable(shard_.path(one.file), one.position, one.data);
 }
 void journal_trace::damage(std::uint32_t file, std::uint64_t block) {
-    aside_ = true;
+    const bool was = std::exchange(aside_, true);
     shard_.flip(file, block * unit + 8);
-    aside_ = false;
+    aside_ = was;
     say(step("damage", field("f", file + 1) + field("b", block)));
     durable_[file].replace(
       block * unit, unit, visible(file).substr(block * unit, unit));
@@ -424,6 +441,7 @@ journal_trace::held() const {
 
 void journal_trace::read(const journal_report& report) {
     follow();
+    aside_ = false;
     const bool refused = report.verdict != journal_verdict::sound;
     auto fields = field("refused", refused ? "TRUE" : "FALSE");
     if (!refused) {

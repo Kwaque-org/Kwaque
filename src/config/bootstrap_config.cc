@@ -625,10 +625,6 @@ decode_metadata(const YAML::Node& settings) {
         integer_bounds{.minimum = 4, .maximum = 64},
         &metadata.journal_retained_files},
       std::tuple{
-        "snapshot_floor_bytes",
-        integer_bounds{.minimum = 1_MiB, .maximum = 256_MiB},
-        &metadata.snapshot_floor_bytes},
-      std::tuple{
         "pending_proposals",
         integer_bounds{.minimum = 64, .maximum = 65'536},
         &metadata.pending_proposals},
@@ -1171,7 +1167,6 @@ std::string render_config(const bootstrap_config& configuration) {
     add(
       "metadata.journal_retained_files",
       number(metadata.journal_retained_files));
-    add("metadata.snapshot_floor_bytes", number(metadata.snapshot_floor_bytes));
     add("metadata.pending_proposals", number(metadata.pending_proposals));
     add(
       "metadata.pending_proposal_bytes",

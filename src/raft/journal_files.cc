@@ -1,9 +1,14 @@
 #include "src/raft/journal_files.h"
 
 #include "src/base/invariant.h"
+#include "src/storage/local_paths.h"
 
+#include <array>
 #include <charconv>
+#include <cstddef>
+#include <format>
 #include <string>
+#include <utility>
 
 namespace kwaque::raft {
 namespace {
@@ -46,6 +51,83 @@ std::optional<parsed_journal_name> parse_journal_name(std::string_view name) {
       || std::string{name_prefix} + std::string{name} != name_of(number))
         return std::nullopt;
     return parsed_journal_name{number, temporary};
+}
+
+namespace {
+constexpr std::string_view snapshot_prefix{"snapshot-"};
+constexpr std::size_t replica_digits = 2 * replica_incarnation_id::width;
+constexpr std::size_t snapshot_name_bytes = snapshot_prefix.size() + 1 + 1 + 8
+                                            + 1 + replica_digits + 1 + 16 + 1
+                                            + 4;
+
+std::optional<std::uint64_t> hexadecimal(std::string_view text) noexcept {
+    std::uint64_t value = 0;
+    const auto* end = text.data() + text.size();
+    const auto read = std::from_chars(text.data(), end, value, 16);
+    if (read.ec != std::errc{} || read.ptr != end) return std::nullopt;
+    return value;
+}
+std::optional<replica_incarnation_id>
+replica_of(std::string_view digits) noexcept {
+    std::array<std::uint8_t, replica_incarnation_id::width> bytes{};
+    for (std::size_t i = 0; i != bytes.size(); ++i) {
+        const auto byte = hexadecimal(digits.substr(2 * i, 2));
+        if (!byte) return std::nullopt;
+        bytes[i] = static_cast<std::uint8_t>(*byte);
+    }
+    const auto made = replica_incarnation_id::make(bytes);
+    return made ? std::optional{*made} : std::nullopt;
+}
+} // namespace
+
+runtime::file_name snapshot_file_name(const snapshot_file& of) {
+    KWAQUE_INVARIANT(
+      invariant_id{"KQ-SNAPSHOT-NAME"},
+      is_valid(of.of.group) && !of.of.replica.is_nil()
+        && of.last_index.value() != 0 && of.ordinal < snapshot_files_max,
+      "a snapshot file of no snapshot was named");
+    std::string replica;
+    for (const auto byte : of.of.replica.bytes())
+        replica += std::format("{:02x}", static_cast<unsigned>(byte));
+    return runtime::file_name::make(
+             std::format(
+               "{}{:x}-{:08x}-{}-{:016x}-{:04x}",
+               snapshot_prefix,
+               static_cast<unsigned>(of.of.group.kind),
+               of.of.group.number,
+               replica,
+               of.last_index.value(),
+               of.ordinal))
+      .value();
+}
+
+std::optional<parsed_snapshot_name> parse_snapshot_name(std::string_view name) {
+    if (!name.starts_with(snapshot_prefix) || name.size() < snapshot_name_bytes)
+        return std::nullopt;
+    const auto base = name.substr(0, snapshot_name_bytes);
+    // Its fields, each of a width of its own behind the one before it.
+    std::size_t at = snapshot_prefix.size();
+    const auto field = [&](std::size_t width) {
+        return base.substr(std::exchange(at, at + width + 1), width);
+    };
+    const auto kind = hexadecimal(field(1)), number = hexadecimal(field(8));
+    const auto replica = replica_of(field(replica_digits));
+    const auto index = hexadecimal(field(16)), ordinal = hexadecimal(field(4));
+    if (!kind || !number || !replica || !index || !ordinal) return std::nullopt;
+    const snapshot_file file{
+      {{static_cast<group_kind>(*kind), static_cast<std::uint32_t>(*number)},
+       *replica},
+      log_index{*index},
+      static_cast<std::uint32_t>(*ordinal)};
+    if (
+      !is_valid(file.of.group) || *index == 0 || *ordinal >= snapshot_files_max)
+        return std::nullopt;
+    // One spelling a file.
+    const auto whole = snapshot_file_name(file);
+    if (whole.value() != base) return std::nullopt;
+    if (name.size() == base.size()) return parsed_snapshot_name{file, false};
+    if (!storage::parse_local_temporary_name(name, whole)) return std::nullopt;
+    return parsed_snapshot_name{file, true};
 }
 
 std::uint64_t journal_first_write_max(

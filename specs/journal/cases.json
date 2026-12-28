@@ -1118,7 +1118,7 @@
       {
         "name": "answered-before-durable",
         "why": "A batch is answered while its write is in flight.",
-        "trace": "run-117",
+        "trace": "run-391",
         "at": "\"ended\", w \\|-> \"cohort\"",
         "change": "drop",
         "refused": "\"answered\""
@@ -1126,7 +1126,7 @@
       {
         "name": "answered-before-seal",
         "why": "A new file's batches are answered before the seal that names it is durable.",
-        "trace": "run-107",
+        "trace": "run-347",
         "after": "is \\|-> \"first\"",
         "at": "\"ended\", w \\|-> \"seal\"",
         "change": "drop",
@@ -1135,7 +1135,7 @@
       {
         "name": "written-before-accepted",
         "why": "A write takes a batch that nobody was told of.",
-        "trace": "run-117",
+        "trace": "run-391",
         "at": "\"accept\"",
         "change": "drop",
         "refused": "\"cohort\""
@@ -1143,7 +1143,7 @@
       {
         "name": "written-twice",
         "why": "The same write is issued again.",
-        "trace": "run-117",
+        "trace": "run-391",
         "after": "\"answered\"",
         "at": "\"cohort\"",
         "change": "repeat",
@@ -1152,7 +1152,7 @@
       {
         "name": "exchanged",
         "why": "Two steps in the other order.",
-        "trace": "run-107",
+        "trace": "run-391",
         "after": "is \\|-> \"first\"",
         "at": "\"ended\", w \\|-> \"first\"",
         "change": "swap",
@@ -1161,7 +1161,7 @@
       {
         "name": "begun-before-durable",
         "why": "Batches follow a file's first write before it is durable.",
-        "trace": "run-107",
+        "trace": "run-391",
         "at": "\"ended\", w \\|-> \"first\"",
         "change": "drop",
         "refused": "\"cohort\""
@@ -1169,7 +1169,7 @@
       {
         "name": "sealed-before-begun",
         "why": "The old file's seal goes out beside the first write of the next.",
-        "trace": "run-107",
+        "trace": "run-391",
         "at": "\"ended\", w \\|-> \"first\"",
         "change": [
           "\"ended\", w |-> \"first\", f |-> 2, b |-> 0",
@@ -1180,7 +1180,7 @@
       {
         "name": "other-stamp",
         "why": "A write certifies less than was durable.",
-        "trace": "run-117",
+        "trace": "run-391",
         "after": "\"answered\"",
         "at": "\"cohort\"",
         "change": [
@@ -1192,7 +1192,7 @@
       {
         "name": "residue-left",
         "why": "A start leaves behind the log's end what a crash cut short.",
-        "trace": "run-107",
+        "trace": "run-347",
         "after": "\"dies\"",
         "at": "\"flush\"",
         "change": [
@@ -1204,7 +1204,7 @@
       {
         "name": "seal-before-head-flushed",
         "why": "A start names a head that the next crash can take.",
-        "trace": "run-117",
+        "trace": "run-391",
         "after": "is \\|-> \"first\"",
         "at": "\"flush\"",
         "change": "drop",
@@ -1213,7 +1213,7 @@
       {
         "name": "left-without-seal",
         "why": "A start serves two files of which the first has no seal.",
-        "trace": "run-117",
+        "trace": "run-391",
         "at": "is \\|-> \"seal\"",
         "change": "drop",
         "refused": "\"ended\", w \\|-> \"seal\""
@@ -1221,7 +1221,7 @@
       {
         "name": "footer-before-seal-flushed",
         "why": "A start writes its number before the seal it read is durable.",
-        "trace": "run-117",
+        "trace": "run-391",
         "after": "is \\|-> \"seal\"",
         "at": "\"flush\"",
         "change": "drop",
@@ -1230,7 +1230,7 @@
       {
         "name": "served-without-footer",
         "why": "A start serves with one footer that does not hold its number.",
-        "trace": "run-117",
+        "trace": "run-391",
         "after": "is \\|-> \"seal\"",
         "at": "\"footer\", f \\|-> 2, b \\|-> 127",
         "change": "drop",
@@ -1239,7 +1239,7 @@
       {
         "name": "front-before-body",
         "why": "A freed file begins with zeros while the rest is not zeroed.",
-        "trace": "run-117",
+        "trace": "run-347",
         "at": "\"ended\", w \\|-> \"body\"",
         "change": "drop",
         "refused": "\"zeros\", w \\|-> \"front\""
@@ -1247,31 +1247,31 @@
       {
         "name": "other-content",
         "why": "A start takes less than is there.",
-        "trace": "run-107",
+        "trace": "run-347",
         "after": "\"dies\"",
         "at": "\"read\"",
         "change": [
-          "end |-> 3",
-          "end |-> 2"
+          "end |-> 11",
+          "end |-> 10"
         ],
         "refused": "\"read\""
       },
       {
         "name": "other-entries",
         "why": "A start serves a group with one entry fewer.",
-        "trace": "run-117",
+        "trace": "run-391",
         "after": "is \\|-> \"seal\"",
         "at": "\"serve\"",
         "change": [
-          "5, 24, 21, 111",
-          "5, 24, 20, 111"
+          "27, 111, 26, 111",
+          "27, 111, 25, 111"
         ],
         "refused": "\"serve\""
       },
       {
         "name": "kept-and-never-written",
         "why": "A power loss leaves a block that nobody was writing.",
-        "trace": "run-114",
+        "trace": "run-391",
         "at": "\"power\"",
         "change": [
           "fates |-> <<",
@@ -1282,7 +1282,7 @@
       {
         "name": "damage-served",
         "why": "A start goes on with a file that has lost what was durable.",
-        "trace": "run-117",
+        "trace": "run-391",
         "at": "refused \\|-> TRUE",
         "change": [
           "TRUE",
@@ -1293,19 +1293,72 @@
       {
         "name": "damage-not-told",
         "why": "A start refuses files that nothing damaged.",
-        "trace": "run-114",
+        "trace": "run-391",
         "at": "\"damage\"",
         "change": "drop",
         "refused": "refused \\|-> TRUE"
       },
       {
+        "name": "certified-too-much",
+        "why": "A quiet second certifies a block that nobody wrote.",
+        "trace": "run-391",
+        "at": "\"footer\", f \\|-> 1, b \\|-> 126, no \\|-> 2, end \\|-> 3",
+        "change": [
+          "end |-> 3",
+          "end |-> 4"
+        ],
+        "refused": "\"footer\", f \\|-> 1, b \\|-> 126"
+      },
+      {
+        "name": "certified-out-of-turn",
+        "why": "A quiet second writes over a footer that says more than another.",
+        "trace": "run-391",
+        "at": "\"footer\", f \\|-> 1, b \\|-> 126, no \\|-> 2, end \\|-> 3",
+        "change": [
+          "b |-> 126",
+          "b |-> 127"
+        ],
+        "refused": "end \\|-> 3"
+      },
+      {
+        "name": "carried-for-nothing",
+        "why": "A group is read that does not hold the oldest file.",
+        "trace": "run-347",
+        "at": "\"reads\"",
+        "change": [
+          "g |-> 5",
+          "g |-> 4"
+        ],
+        "refused": "\"reads\""
+      },
+      {
+        "name": "carried-after-it-went-on",
+        "why": "What was read is written although the group has more by then.",
+        "trace": "run-576",
+        "at": "\"dropped\"",
+        "change": [
+          "\"dropped\"",
+          "\"carry\""
+        ],
+        "refused": "\"carry\""
+      },
+      {
+        "name": "freed-before-carried",
+        "why": "A file goes while the only other copy of its entries is in flight.",
+        "trace": "run-347",
+        "after": "\"carry\"",
+        "at": "\"ended\", w \\|-> \"cohort\"",
+        "change": "drop",
+        "refused": "\"zeros\", w \\|-> \"name\""
+      },
+      {
         "name": "value-left-out",
         "why": "The model chooses what a step does not tell.",
-        "trace": "run-117",
+        "trace": "run-391",
         "after": "is \\|-> \"first\"",
         "at": "\"read\"",
         "change": [
-          ", end |-> 1",
+          ", end |-> 2",
           ""
         ]
       }

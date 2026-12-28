@@ -20,7 +20,6 @@
 "ring_size"
 "journal_file_bytes"
 "journal_retained_files"
-"snapshot_floor_bytes"
 "pending_proposals"
 "pending_proposal_bytes"
 "cohort_bytes"

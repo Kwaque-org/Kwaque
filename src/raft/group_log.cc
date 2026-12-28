@@ -16,12 +16,6 @@ std::unexpected<runtime::operation_error> refused() noexcept {
       runtime::operation_error{
         errc::invalid_argument, runtime::operation_kind::journal});
 }
-constexpr log_index next(log_index index) noexcept {
-    return log_index{index.value() + 1};
-}
-constexpr log_index previous(log_index index) noexcept {
-    return log_index{index.value() - 1};
-}
 constexpr log_index every_index{std::numeric_limits<std::uint64_t>::max()};
 
 void add(byte_count& to, byte_count more) noexcept {
@@ -68,7 +62,8 @@ log_point group_log::durable() const noexcept {
     if (replacing_ != 0) {
         for (const auto& change : pending_) {
             if (std::holds_alternative<appended_entries>(change.what)) {
-                if (change.replaces)
+                // What is carried stays where it was until that is reported.
+                if (change.replaces && !change.carries())
                     index = std::min(index, previous(change.first));
             } else if (
               const auto* marker = std::get_if<marked_snapshot>(&change.what);
@@ -124,14 +119,44 @@ group_log::take(accepted& view, const hard_state& state) noexcept {
     return {};
 }
 
+void group_log::apply(log_index index) noexcept {
+    KWAQUE_INVARIANT(
+      invariant_id{"KQ-GROUP-LOG-APPLIED"},
+      index == next(applied_) && index <= last_,
+      "a machine was given an entry twice, past a gap or before it was "
+      "durable");
+    applied_ = index;
+}
+
+std::uint64_t group_log::retained(std::uint64_t most) const noexcept {
+    std::uint64_t bytes = 0;
+    for (const auto* record = first_record(); record && bytes <= most;
+         record = records_.after(record->from))
+        bytes += record->value.bytes - record->value.padding
+                 - journal_entries_record_bytes;
+    return bytes;
+}
+
 runtime::result<void>
-group_log::take(accepted& view, const appended_entries& append) noexcept {
+group_log::take(accepted& view, const appended_entries& append) const noexcept {
     const auto& entries = append.entries;
     const auto first = append.first.value_or(next(view.last));
     if (
       entries.empty() || entries.back().term > view.state->term
       || first.value() > every_index.value() - entries.size())
         return refused();
+    if (append.carried) {
+        // It has to be the log it was read from, whole, and with nothing on its
+        // way that replaces some of it or goes on past it.
+        if (
+          *append.carried != replacements_ || first != view.first
+          || first.value() + entries.size() != next(view.last).value()
+          || view.kept != view.last)
+            return refused();
+        return {};
+    }
+    // What a snapshot holds was committed.
+    if (first <= view.snapshot.index) return refused();
     // Its caller cannot tell what was accepted before it.
     if (first > view.last && entries.front().term < view.last_term)
         return refused();
@@ -212,7 +237,7 @@ chain_source group_log::chain_before(log_index first) const noexcept {
     // An accepted change says it before the log does, the latest first.
     for (const auto& change : std::views::reverse(pending_)) {
         if (std::holds_alternative<appended_entries>(change.what)) {
-            if (before >= change.first) return {};
+            if (before >= change.first && !change.carries()) return {};
         } else if (
           const auto* marker = std::get_if<marked_snapshot>(&change.what);
           marker && (*marker)->kind == snapshot_marker_kind::installed) {
@@ -291,13 +316,12 @@ void group_log::accept(journal_change& change) noexcept {
 }
 
 void group_log::truncate(log_index from, byte_count& freed) noexcept {
-    records_.truncate_new(from, [&freed](const auto&) noexcept {
-        add(freed, record_place_charge);
-    });
+    records_.truncate_new(
+      from, [&](const auto&) noexcept { drop(record_place_charge, freed); });
     terms_.truncate_new(
-      from, [&freed](const auto&) noexcept { add(freed, term_place_charge); });
-    configurations_.truncate_new(from, [&freed](const auto& gone) noexcept {
-        add(freed, configuration_place_charge(gone.value));
+      from, [&](const auto&) noexcept { drop(term_place_charge, freed); });
+    configurations_.truncate_new(from, [&](const auto& gone) noexcept {
+        drop(configuration_place_charge(gone.value), freed);
     });
 }
 
@@ -305,7 +329,7 @@ void group_log::take_durable(
   journal_change& change, byte_count& freed) noexcept {
     const auto& entries = std::get<appended_entries>(change.what).entries;
     if (change.replaces) {
-        if (change.first <= last_) ++replacements_;
+        if (change.first <= last_ && !change.carries()) ++replacements_;
         truncate(change.first, freed);
     }
     // The first retained entry's term always has a place of its own: whatever
@@ -318,16 +342,22 @@ void group_log::take_durable(
         add(freed, term_place_charge);
         ++place;
     }
-    for (; place != change.terms.end(); ++place)
+    for (; place != change.terms.end(); ++place) {
+        hold(term_place_charge);
         terms_.add(std::move(*place));
-    for (std::size_t i = 0; i != change.records.size(); ++i) {
-        if (i < change.records_begun)
-            records_.add(std::move(change.records[i]));
-        else
-            add(freed, record_place_charge);
     }
-    for (auto& configured : change.configurations)
+    for (std::size_t i = 0; i != change.records.size(); ++i) {
+        if (i < change.records_begun) {
+            hold(record_place_charge);
+            records_.add(std::move(change.records[i]));
+        } else {
+            add(freed, record_place_charge);
+        }
+    }
+    for (auto& configured : change.configurations) {
+        hold(configuration_place_charge(configured->value));
         configurations_.add(std::move(configured));
+    }
     last_ = log_index{change.first.value() + entries.size() - 1};
     last_term_ = entries.back().term;
     last_chain_ = change.chain;
@@ -360,10 +390,12 @@ byte_count group_log::settle(journal_change& change) noexcept {
                   ++replacements_;
                   truncate(next(at), freed);
                   configurations_.truncate_new(
-                    at, [&freed](const auto& gone) noexcept {
-                        add(freed, configuration_place_charge(gone.value));
+                    at, [&](const auto& gone) noexcept {
+                        drop(configuration_place_charge(gone.value), freed);
                     });
                   change.configurations.front()->from = at;
+                  hold(configuration_place_charge(
+                    change.configurations.front()->value));
                   configurations_.add(std::move(change.configurations.front()));
                   first_ = next(at);
                   last_ = at;
@@ -429,6 +461,7 @@ void group_log::restore(
     // last index on.
     if (configuration) {
         configuration->from = last_;
+        hold(configuration_place_charge(configuration->value));
         configurations_.add(std::move(configuration));
     }
 }
@@ -459,7 +492,8 @@ byte_count group_log::cut_back(
     return freed;
 }
 
-void group_log::restored() noexcept {
+void group_log::restored(log_index applied) noexcept {
+    applied_ = applied;
     accepted_ = {
       .state = state_,
       .first = first_,
@@ -479,14 +513,14 @@ void group_log::abandon(journal_change& change) noexcept {
 }
 
 bool group_log::trim(std::size_t most, byte_count& freed) noexcept {
-    const auto record = [&freed](const auto&) noexcept {
-        add(freed, record_place_charge);
+    const auto record = [&](const auto&) noexcept {
+        drop(record_place_charge, freed);
     };
-    const auto term = [&freed](const auto&) noexcept {
-        add(freed, term_place_charge);
+    const auto term = [&](const auto&) noexcept {
+        drop(term_place_charge, freed);
     };
-    const auto configured = [&freed](const auto& gone) noexcept {
-        add(freed, configuration_place_charge(gone.value));
+    const auto configured = [&](const auto& gone) noexcept {
+        drop(configuration_place_charge(gone.value), freed);
     };
     if (!state_) {
         const bool records = records_.drop_before(every_index, most, record);

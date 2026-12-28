@@ -46,6 +46,12 @@ public:
     std::uint32_t
     accepted(const char* kind, std::vector<entry> entries) noexcept;
     std::uint32_t marked(std::uint32_t group, std::uint64_t index) noexcept;
+    // A group's retained log is read, to be written once more; then that is
+    // accepted, up to its last entry as `last` says, or refused because the
+    // group is no longer what was read.
+    void reads(std::uint32_t group) noexcept;
+    std::uint32_t carried(entry last) noexcept;
+    void dropped(std::uint32_t group) noexcept;
     void answered(std::uint32_t batch) noexcept;
     // Whether no write that was followed has taken the batch yet.
     [[nodiscard]] bool waits(std::uint32_t batch) const noexcept {
@@ -108,12 +114,17 @@ private:
     struct batch_answered final {
         std::uint32_t batch;
     };
+    // A step that is told as it is, behind every batch accepted before it.
+    struct told final {
+        std::string line;
+    };
     using event = std::variant<
       write_asked,
       write_ended,
       flush_ended,
       batch_accepted,
-      batch_answered>;
+      batch_answered,
+      told>;
     // A write whose bytes a power loss may take in part.
     struct open_write final {
         std::uint32_t file;
@@ -131,6 +142,7 @@ private:
     void on(const flush_ended&);
     void on(const batch_accepted&);
     void on(const batch_answered&);
+    void on(const told&);
     void say(std::string line) { lines_.push_back(std::move(line)); }
     // Batches are told where the write that takes them begins: one accepted
     // while a write is made ready, and not in it, was accepted behind it.
@@ -162,7 +174,8 @@ private:
     // The file that a start goes on in, and where its content ends, until it
     // is flushed.
     std::optional<std::pair<std::uint32_t, std::uint64_t>> head_;
-    // Whether what is written is no step of the journal's.
+    // Whether what is written is no step of the journal's: damage, or what is
+    // asked of a device that is gone.
     bool aside_{false};
 };
 

@@ -2,6 +2,7 @@
 #include "src/broker/native_store_test_support.h"
 #include "src/raft/tests/journal_contract.h"
 #include "src/raft/tests/journal_harness.h"
+#include "src/runtime/deadlines.h"
 #include "src/runtime/production/file.h"
 #include "src/runtime/testing/test_directory.h"
 
@@ -40,13 +41,14 @@ seastar::future<> on_journal(Case of, bool restarts = true) {
                 const auto& devices,
                 resource::resource_manager& manager,
                 auto drive,
-                auto&) -> seastar::future<> {
+                auto& timer) -> seastar::future<> {
                   co_await seastar::async([&] {
                       native_shard shard{
                         files,
                         devices[0].root,
                         devices[0].shard_owner(0).value(),
                         manager,
+                        runtime::deadlines_handle{timer.deadlines()},
                         drive,
                         small_journal(),
                         // The device's own answer to every restart.
@@ -79,6 +81,10 @@ SEASTAR_TEST_CASE(metadata_journal_native_configurations_by_index) {
 SEASTAR_TEST_CASE(metadata_journal_native_installed_snapshots) {
     return on_journal(
       [](native_shard& shard) { contract::installed_snapshots(shard); });
+}
+SEASTAR_TEST_CASE(metadata_journal_native_carried_logs) {
+    return on_journal(
+      [](native_shard& shard) { contract::carried_logs(shard); });
 }
 SEASTAR_TEST_CASE(metadata_journal_native_refused_changes) {
     return on_journal(

@@ -506,20 +506,46 @@ kwaque_cc_library(
 )
 
 kwaque_cc_library(
-    name = "storage_pressure",
-    srcs = ["storage_pressure.cc"],
-    hdrs = ["storage_pressure.h"],
+    name = "pressure_episodes",
+    srcs = ["pressure_episodes.cc"],
+    hdrs = ["pressure_episodes.h"],
     deps = [
-        ":storage_actions",
-        "//src/base:logging",
         "//src/base:readiness",
         "//src/runtime:deadline_wheel",
         "//src/runtime:deadlines",
         "//src/runtime:shard_affinity",
         "//src/runtime:time",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
+    name = "journal_pressure",
+    srcs = ["journal_pressure.cc"],
+    hdrs = ["journal_pressure.h"],
+    deps = [
+        ":pressure_episodes",
+        "//src/base:logging",
+        "//src/base:readiness",
+        "//src/runtime:deadline_wheel",
+        "//src/runtime:deadlines",
+        "//src/runtime:shard_affinity",
+    ],
+)
+
+kwaque_cc_library(
+    name = "storage_pressure",
+    srcs = ["storage_pressure.cc"],
+    hdrs = ["storage_pressure.h"],
+    deps = [
+        ":pressure_episodes",
+        ":storage_actions",
+        "//src/base:logging",
+        "//src/base:readiness",
+        "//src/runtime:deadlines",
+        "//src/runtime:shard_affinity",
         "//src/storage:local_append",
         "//src/storage:segment_lifecycle",
-        "@seastar",
     ],
 )
 
@@ -538,6 +564,23 @@ kwaque_cc_library(
         "//src/storage:metrics",
         "//src/storage:space_sampler",
         "@seastar",
+    ],
+)
+
+kwaque_cc_seastar_gtest(
+    name = "journal_pressure_test",
+    srcs = [
+        "journal_pressure_test.cc",
+        "log_capture_test_support.h",
+    ],
+    memory = "256MiB",
+    deps = [
+        ":journal_pressure",
+        ":pressure_episodes",
+        "//src/base:readiness",
+        "//src/runtime:deadlines",
+        "//src/runtime:time",
+        "//src/runtime/testing/contracts:hand_alarm",
     ],
 )
 
@@ -1445,6 +1488,7 @@ kwaque_cc_benchmark(
         "//src/resource:resource_manager",
         "//src/resource:resource_registry",
         "//src/resource:workload_class",
+        "//src/runtime:deadlines",
         "//src/runtime:file",
         "//src/runtime/production:clocks",
         "//src/runtime/production:file",
@@ -1478,6 +1522,7 @@ kwaque_cc_seastar_test(
         "//src/resource:resource_manager",
         "//src/resource:resource_registry",
         "//src/resource:workload_class",
+        "//src/runtime:deadlines",
         "//src/runtime:file",
         "//src/runtime/production:clocks",
         "//src/runtime/production:file",

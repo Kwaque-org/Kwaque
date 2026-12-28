@@ -46,6 +46,8 @@ inline constexpr byte_count journal_file_header_bytes{248};
 inline constexpr byte_count journal_summary_bytes_max{2384};
 // What an entry takes in its record beside its data and the zeros after that.
 inline constexpr std::uint64_t journal_entry_head_bytes = 16;
+// What a record of entries takes beside them and its padding.
+inline constexpr std::uint64_t journal_entries_record_bytes = 136;
 
 enum class journal_record_kind : std::uint16_t {
     file_header = 1,
@@ -254,6 +256,12 @@ struct journal_stamps final {
     bool operator==(const journal_stamps&) const = default;
 };
 
+// What entries take in a record: their heads, and their data rounded up to
+// eight bytes each.
+[[nodiscard]] constexpr std::uint64_t
+journal_entry_bytes(std::uint64_t data) noexcept {
+    return journal_entry_head_bytes + (data + 7) / 8 * 8;
+}
 // What a record takes at `position`, its padding included.
 [[nodiscard]] codec::result<byte_count> journal_record_bytes(
   const journal_fixed_record&,
