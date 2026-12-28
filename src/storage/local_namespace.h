@@ -12,6 +12,8 @@ enum class local_entry_kind : std::uint8_t {
     broker_file,
     store,
     control,
+    // The shard's control reserve: zeros, no record.
+    reserve,
     wal,
     segment_directory,
     descriptor,

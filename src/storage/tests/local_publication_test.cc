@@ -48,6 +48,7 @@ SEASTAR_TEST_CASE(local_publication_and_bounded_discovery_use_real_files) {
                     (directory.get_path() / "store").string()));
                 co_await kwaque::storage::testing::publication_contract::run(
                   files, budget, root, driver{});
+                co_await measured_streams(files, budget, root, driver{});
                 co_await walk(files, root, driver{});
                 auto link = directory.get_path() / "link";
                 std::filesystem::create_directory_symlink(

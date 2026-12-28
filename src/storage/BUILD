@@ -32,6 +32,7 @@ kwaque_cc_library(
     name = "format_internal",
     srcs = ["format_internal.cc"],
     hdrs = ["format_internal.h"],
+    visibility = ["//src/raft:__pkg__"],
     deps = [
         ":encoded_batch",
         ":format_size",
@@ -119,6 +120,7 @@ kwaque_cc_library(
     name = "page_internal",
     srcs = ["page_internal.cc"],
     hdrs = ["page_internal.h"],
+    visibility = ["//src/raft:__pkg__"],
     deps = [
         ":format_context",
         ":format_internal",
@@ -337,6 +339,8 @@ kwaque_cc_library(
     hdrs = ["format_context.h"],
     visibility = [
         "//src/broker:__pkg__",
+        "//src/raft:__pkg__",
+        "//src/raft/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
     deps = [
@@ -353,7 +357,10 @@ kwaque_cc_library(
     name = "format_size",
     srcs = ["format_size.cc"],
     hdrs = ["format_size.h"],
-    visibility = ["//src/storage/tests:__pkg__"],
+    visibility = [
+        "//src/raft:__pkg__",
+        "//src/storage/tests:__pkg__",
+    ],
     deps = [
         ":format_context",
         "//src/base",
@@ -503,7 +510,11 @@ kwaque_cc_library(
     name = "local_types",
     srcs = ["local_types.cc"],
     hdrs = ["local_types.h"],
-    visibility = ["//src/storage/tests:__pkg__"],
+    visibility = [
+        "//src/raft:__pkg__",
+        "//src/raft/tests:__pkg__",
+        "//src/storage/tests:__pkg__",
+    ],
     deps = [
         ":format_context",
         ":page_ref",
@@ -1350,7 +1361,10 @@ kwaque_cc_library(
 kwaque_cc_library(
     name = "device_latch",
     hdrs = ["device_latch.h"],
-    visibility = ["//src/storage/tests:__pkg__"],
+    visibility = [
+        "//src/simulation/tests:__pkg__",
+        "//src/storage/tests:__pkg__",
+    ],
     deps = [
         ":device_placement",
         ":local_paths",

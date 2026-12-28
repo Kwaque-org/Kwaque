@@ -667,6 +667,7 @@ kwaque_cc_library(
         "storage_metadata_fixture.h",
         "wal_test_support.h",
     ],
+    visibility = ["//src/raft/tests:__pkg__"],
     deps = [
         "//src/base",
         "//src/base:error",
@@ -1243,7 +1244,10 @@ kwaque_cc_library(
         "local_metadata_fixture.h",
         "local_metadata_fixture_cases.h",
     ],
-    deps = ["//src/base:error"],
+    deps = [
+        "//src/base:error",
+        "//src/codec/tests:format_fixture",
+    ],
 )
 
 kwaque_cc_library(
@@ -1336,6 +1340,7 @@ kwaque_cc_library(
         "//src/runtime:first_failure",
         "//src/storage:local_control",
         "//src/storage:local_metadata",
+        "//src/storage:local_namespace",
         "//src/storage:local_paths",
         "//src/storage:local_publication",
         "//src/storage:local_store_bootstrap",
@@ -1698,6 +1703,7 @@ kwaque_cc_test(
         "//src/storage:local_metadata",
         "//src/storage:local_namespace",
         "//src/storage:local_paths",
+        "//src/storage:local_store_config",
         "//src/storage:local_types",
     ],
 )

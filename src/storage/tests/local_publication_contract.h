@@ -3,10 +3,17 @@
 #include "src/runtime/testing/contracts/file_system_contract.h"
 #include "src/storage/local_publication.h"
 
+#include <seastar/core/coroutine.hh>
+#include <seastar/core/future.hh>
+#include <seastar/util/alloc_failure_injector.hh>
+
 #include <array>
+#include <cstdint>
 #include <exception>
+#include <new>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <type_traits>
@@ -208,6 +215,313 @@ seastar::future<> run(
       budget.snapshot().tasks == 0 && budget.snapshot().handles == 0
         && budget.snapshot().bytes == 0,
       "publication leaked admission");
+}
+
+// What a measured writer makes of an append that failed.
+enum class after_failure : std::uint8_t { returns_it, deaf, its_own, throws };
+// Writes `pages` of 4 KiB, each of one letter, and reports `off` bytes more
+// than it wrote.
+struct measured_pages final {
+    unsigned pages;
+    int off{0};
+    after_failure then{after_failure::returns_it};
+    seastar::future<runtime::result<byte_count>>
+    operator()(local_publication_stream& stream, codec::cooperative_work&) {
+        for (unsigned page = 0; page != pages; ++page) {
+            const auto before = stream.written();
+            auto done = co_await stream.append(
+              payload(static_cast<char>('a' + page)));
+            if (done) continue;
+            require(
+              stream.written() == before, "a refused append counted its bytes");
+            auto after = co_await stream.append(payload('z'));
+            require(
+              !after && after.error().code() == errc::closed,
+              "a stream went on after a failed append");
+            switch (then) {
+            case after_failure::returns_it:
+                co_return runtime::failure(done.error());
+            case after_failure::deaf:
+                co_return stream.written();
+            case after_failure::its_own:
+                co_return runtime::failure(detail::path_error(errc::aborted));
+            case after_failure::throws:
+                throw std::runtime_error("a measured writer gave up");
+            }
+        }
+        co_return byte_count{static_cast<std::uint64_t>(
+          static_cast<std::int64_t>(stream.written().value()) + off)};
+    }
+};
+// How a writer can lose a page without saying so.
+enum class page_lost : std::uint8_t {
+    // It begins a second append before the first ended, and minds neither.
+    overlapped,
+    // It swallows the failure of the append's own allocation.
+    unallocated,
+    // It throws, though every append succeeded.
+    abandoned
+};
+struct careless_pages final {
+    page_lost how;
+    seastar::future<runtime::result<byte_count>>
+    operator()(local_publication_stream& stream, codec::cooperative_work&) {
+        take(co_await stream.append(payload('a')));
+        if (how == page_lost::abandoned)
+            throw std::runtime_error("a measured writer gave up");
+        if (how == page_lost::overlapped) {
+            auto first = stream.append(payload('b'));
+            require(!first.available(), "an append ended before it was waited");
+            static_cast<void>(co_await stream.append(payload('c')));
+            static_cast<void>(co_await std::move(first));
+        }
+#if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
+        if (how == page_lost::unallocated) {
+            auto page = payload('b');
+            auto& injector = seastar::memory::local_failure_injector();
+            std::optional<seastar::future<runtime::result<void>>> lost;
+            injector.fail_after(0);
+            try {
+                lost.emplace(stream.append(std::move(page)));
+            } catch (const std::bad_alloc&) {
+            }
+            const bool injected = injector.failed();
+            injector.cancel();
+            require(injected, "an append allocated nothing");
+            try {
+                if (lost) static_cast<void>(co_await std::move(*lost));
+            } catch (const std::bad_alloc&) {
+            }
+        }
+#endif
+        co_return stream.written();
+    }
+};
+
+template<runtime::file_system_backend Files>
+local_file_publisher<Files> measured_publisher(
+  Files& files,
+  workload_budget& budget,
+  const runtime::file_path& root,
+  std::string_view name) {
+    return local_file_publisher<Files>{
+      files,
+      budget,
+      {owner(),
+       root,
+       root,
+       take(runtime::file_name::make(std::string{name})),
+       runtime::file_rename_policy::no_replace,
+       {}}};
+}
+
+template<runtime::file_system_backend Files, typename Driver>
+seastar::future<> careless_writers(
+  Files& files,
+  runtime::file_path root,
+  workload_budget& budget,
+  Driver drive) {
+    for (const auto how :
+         {page_lost::overlapped,
+          page_lost::unallocated,
+          page_lost::abandoned}) {
+#if !defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
+        if (how == page_lost::unallocated) continue;
+#endif
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        auto publisher = measured_publisher(
+          files, budget, root, "measured-careless");
+        auto made = co_await drive.lifecycle(publisher.publish_stream(
+          {owner(), generation(1), {}},
+          careless_pages{how},
+          byte_count{64_KiB},
+          byte_count{64_KiB},
+          work));
+        take(co_await drive.lifecycle(publisher.close()));
+        require(
+          (how == page_lost::abandoned
+             ? made.failure.exception() != nullptr
+             : made.failure.error()
+                 && made.failure.error()->code() == errc::closed)
+            && made.disposition == local_publication_disposition::untouched,
+          "a file was published without a page its writer lost");
+    }
+}
+
+#if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
+// Every allocation of the publication's own admission fails once, and the next
+// attempt finds nothing of the last.
+template<runtime::file_system_backend Files, typename Driver>
+seastar::future<> measured_admission(
+  Files& files,
+  runtime::file_path root,
+  workload_budget& budget,
+  Driver drive) {
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    auto& injector = seastar::memory::local_failure_injector();
+    bool completed = false;
+    unsigned failures = 0;
+    for (unsigned allocation = 0; allocation != 128 && !completed;
+         ++allocation) {
+        auto publisher = measured_publisher(
+          files, budget, root, "measured-" + std::to_string(allocation));
+        const local_publication_request request{owner(), generation(1), {}};
+        std::optional<seastar::future<local_publication_outcome>> pending;
+        std::exception_ptr exception;
+        injector.fail_after(allocation);
+        try {
+            pending.emplace(publisher.publish_stream(
+              request,
+              measured_pages{2},
+              byte_count{64_KiB},
+              byte_count{64_KiB},
+              work));
+        } catch (...) {
+            exception = std::current_exception();
+        }
+        const bool injected = injector.failed();
+        injector.cancel();
+        bool durable = false;
+        if (pending) {
+            try {
+                auto made = co_await drive.lifecycle(std::move(*pending));
+                durable = made.disposition
+                          == local_publication_disposition::durable;
+                require(
+                  injected || !made.failure.failed(),
+                  "an unfaulted publication failed");
+            } catch (...) {
+                exception = std::current_exception();
+            }
+        }
+        take(co_await drive.lifecycle(publisher.close()));
+        if (exception) {
+            require(injected, "an unrelated exception");
+            try {
+                std::rethrow_exception(exception);
+            } catch (const std::bad_alloc&) {
+            }
+        }
+        require(
+          budget.snapshot().tasks == 0 && budget.snapshot().bytes == 0,
+          "a failed admission kept its grant");
+        failures += injected;
+        completed = !injected && durable;
+    }
+    require(
+      completed && failures != 0, "the admission sweep did not reach its end");
+}
+#endif
+
+// A stream whose writer says how long the file became.
+template<runtime::file_system_backend Files, typename Driver>
+seastar::future<> measured_streams(
+  Files& files,
+  workload_budget& budget,
+  runtime::file_path root,
+  Driver drive) {
+    struct trial final {
+        std::string_view name;
+        measured_pages writer;
+        std::uint64_t most;
+        std::optional<errc> refused;
+    };
+    const std::array trials{
+      trial{"measured-short", {3}, 64_KiB, std::nullopt},
+      trial{"measured-full", {4}, 16_KiB, std::nullopt},
+      trial{"measured-more", {3, 1}, 64_KiB, errc::io_failure},
+      trial{"measured-less", {3, -1}, 64_KiB, errc::io_failure},
+      trial{"measured-past", {4}, 16_KiB - 1, errc::out_of_range},
+      trial{"measured-none", {0}, 64_KiB, errc::invalid_argument},
+      trial{
+        "measured-deaf",
+        {4, 0, after_failure::deaf},
+        16_KiB - 1,
+        errc::out_of_range},
+      trial{
+        "measured-own",
+        {4, 0, after_failure::its_own},
+        16_KiB - 1,
+        errc::out_of_range},
+      trial{
+        "measured-thrown",
+        {4, 0, after_failure::throws},
+        16_KiB - 1,
+        errc::out_of_range}};
+    for (const auto& input : trials) {
+        const auto name = take(
+          runtime::file_name::make(std::string{input.name}));
+        const auto path = take(local_child_path(root, name));
+        seastar::abort_source abort;
+        codec::cooperative_work work{codec::limits::defaults(), abort};
+        local_file_publisher<Files> publisher{
+          files,
+          budget,
+          {owner(),
+           root,
+           root,
+           name,
+           runtime::file_rename_policy::no_replace,
+           {}}};
+        runtime::first_failure failed;
+        try {
+            auto made = co_await drive.lifecycle(publisher.publish_stream(
+              {owner(), generation(1), {}},
+              measured_pages{input.writer},
+              byte_count{input.most},
+              byte_count{64_KiB},
+              work));
+            const auto visible = take(
+              co_await drive.lifecycle(files.exists(path)));
+            const auto temporary = take(local_child_path(
+              root, take(local_temporary_name(name, generation(1), 0))));
+            require(
+              !take(co_await drive.lifecycle(files.exists(temporary))),
+              "a measured stream left its temporary");
+            if (input.refused) {
+                require(
+                  made.failure.error()
+                    && made.failure.error()->code() == *input.refused
+                    && made.disposition
+                         == local_publication_disposition::untouched
+                    && !visible,
+                  "a measured stream of another length was published");
+            } else {
+                take(made.failure.outcome());
+                require(
+                  made.disposition == local_publication_disposition::durable
+                    && visible,
+                  "a measured stream was not published");
+                auto file = take(
+                  co_await drive.lifecycle(files.open(path, {})));
+                runtime::first_failure read;
+                try {
+                    require(
+                      take(co_await drive.lifecycle(file.size()))
+                        == input.writer.pages * std::uint64_t{4_KiB},
+                      "a measured stream has another length than its writer's");
+                } catch (...) {
+                    read.observe(std::current_exception());
+                }
+                read.observe(co_await drive.lifecycle(file.close()));
+                take(read.outcome());
+            }
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        take(co_await drive.lifecycle(publisher.close()));
+        take(failed.outcome());
+    }
+    co_await careless_writers(files, root, budget, drive);
+#if defined(SEASTAR_ENABLE_ALLOC_FAILURE_INJECTION)
+    co_await measured_admission(files, root, budget, drive);
+#endif
+    require(
+      budget.snapshot().tasks == 0 && budget.snapshot().handles == 0
+        && budget.snapshot().bytes == 0,
+      "a measured stream leaked admission");
 }
 
 template<runtime::file_system_backend Files, typename Driver>

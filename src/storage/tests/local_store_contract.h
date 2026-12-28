@@ -4,6 +4,7 @@
 #include "src/base/units.h"
 #include "src/bytes/allocation_profile.h"
 #include "src/storage/local_control.h"
+#include "src/storage/local_namespace.h"
 #include "src/storage/tests/local_metadata_fixture.h"
 #include "src/storage/tests/local_publication_contract.h"
 #include "src/storage/tests/local_store_walks.h"
@@ -710,6 +711,53 @@ seastar::future<> exercise(
           report.state == state && report.place == place,
           "a store was not classified, or not by the file at fault");
     };
+    // What the journal's directory holds is the journal's to judge: storage
+    // makes it, and neither enters nor misses it.
+    {
+        const auto place = [&](const runtime::file_path& in, const char* name) {
+            return take(
+              local_child_path(in, take(runtime::file_name::make(name))));
+        };
+        const auto shard = take(
+          runtime::file_path::make(
+            control_path.value().substr(0, control_path.value().rfind('/'))));
+        const auto journal = take(local_child_path(
+          shard, take(runtime::file_name::make(local_journal_directory))));
+        require(
+          take(co_await drive.lifecycle(files.exists(journal))),
+          "the initialization made no directory for the journal");
+        for (const auto* name :
+             {"journal-00",
+              "snapshot-v0000-0000000000000006-000",
+              "journal-01.tmp-0000000000000001-00",
+              "planted"})
+            co_await write_bytes(
+              files, place(journal, name), std::string(4096, 'j'), drive);
+        co_await inspected(local_store_state::existing, std::nullopt);
+        unsigned entered = 0;
+        auto visit = [&](const local_namespace_entry& entry) {
+            if (entry.path.value().starts_with(journal.value() + "/"))
+                ++entered;
+            return seastar::make_ready_future<runtime::result<bool>>(true);
+        };
+        take(
+          co_await drive.lifecycle(walk_local_namespace(
+            files, ownership, spec, budget, limits(), work, visit)));
+        require(entered == 0, "the walk entered the journal's directory");
+        for (const auto* name :
+             {"journal-00",
+              "snapshot-v0000-0000000000000006-000",
+              "journal-01.tmp-0000000000000001-00",
+              "planted"})
+            take(
+              co_await drive.lifecycle(
+                files.remove_file(place(journal, name))));
+        take(co_await drive.lifecycle(files.remove_directory(journal)));
+        co_await inspected(local_store_state::existing, std::nullopt);
+        co_await write_bytes(files, journal, std::string(4096, 'j'), drive);
+        co_await inspected(local_store_state::corrupt, journal);
+        take(co_await drive.lifecycle(files.remove_file(journal)));
+    }
     for (const std::size_t kept : {recorded.size(), std::size_t{16}}) {
         auto damaged = recorded.substr(0, kept);
         damaged.back() = static_cast<char>(damaged.back() ^ 1);

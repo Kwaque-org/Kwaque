@@ -10947,11 +10947,16 @@ seastar::future<bool> streamed_tail_cut(
                   std::move(starting));
                 lifecycle::succeeded(
                   "a start over a streamed tail", began.failure.outcome());
+                // What a crash leaves of the tail is its draw's. A slot found
+                // intact is written again, and counts as filled too where no
+                // footer covers it.
+                const auto all = segments * batches;
                 require(
                   began.state == engine_state::ready
-                    && began.materialized == segments * batches,
-                  "a start over lost tails was not ready, or did not fill "
-                  "every slot from the WAL");
+                    && began.materialized <= all && began.rewritten <= all
+                    && began.materialized + began.rewritten >= all,
+                  "a start over lost tails was not ready, or neither filled a "
+                  "slot from the WAL nor wrote it again");
             } catch (...) {
                 failed.observe(std::current_exception());
             }

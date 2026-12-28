@@ -958,6 +958,7 @@ kwaque_cc_seastar_test(
         "//src/simulation:fake_file_test_support",
         "//src/simulation:fault_schedule",
         "//src/simulation:scheduler_driver",
+        "//src/storage:device_latch",
         "//src/storage:device_placement",
         "//src/storage:local_paths",
         "//src/storage:local_publication",

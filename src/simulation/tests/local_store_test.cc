@@ -662,6 +662,36 @@ SEASTAR_TEST_CASE(local_store_adds_a_device_only_by_explicit_intent) {
               take(again.failure.outcome());
               BOOST_CHECK(!again.mutation_attempted);
           }
+          {
+              // The journal is the control device's: a device of data alone
+              // is given no place for one, and may hold none.
+              const auto shard = [](const local_device_spec& spec) {
+                  return take(
+                    runtime::file_path::make(
+                      spec.root.value() + "/shards/00000000"));
+              };
+              const auto journal = [&shard](const local_device_spec& spec) {
+                  return take(local_child_path(
+                    shard(spec),
+                    take(runtime::file_name::make(local_journal_directory))));
+              };
+              BOOST_CHECK(
+                take(co_await drive.lifecycle(files.exists(shard(b)))));
+              BOOST_CHECK(
+                take(co_await drive.lifecycle(files.exists(journal(a)))));
+              BOOST_CHECK(
+                !take(co_await drive.lifecycle(files.exists(journal(b)))));
+              take(
+                co_await drive.lifecycle(files.create_directories(journal(b))));
+              const auto strange = co_await open(
+                owns_grown, grown, local_store_intent::must_exist);
+              BOOST_CHECK(strange.failure.failed());
+              BOOST_CHECK(!strange.mutation_attempted);
+              BOOST_CHECK(
+                strange.reports[0].state == local_store_state::existing);
+              BOOST_CHECK(
+                strange.reports[1].state != local_store_state::existing);
+          }
       });
 }
 
@@ -1807,6 +1837,110 @@ seastar::future<std::size_t> publication_history(
     co_return steps;
 }
 } // namespace
+
+// A new file whose writer knows its length only at the end, cut after each
+// effect: a start finds nothing under its name, or all of it.
+namespace {
+struct five_pages final {
+    seastar::future<runtime::result<byte_count>>
+    operator()(local_publication_stream& stream, codec::cooperative_work&) {
+        for (char page = 'a'; page != 'f'; ++page) {
+            auto done = co_await stream.append(
+              storage::testing::publication_contract::payload(page));
+            if (!done) co_return runtime::failure(done.error());
+        }
+        co_return stream.written();
+    }
+};
+seastar::future<std::size_t> measured_history(
+  environment& env,
+  workload_budget& budget,
+  simulation::testing::scheduler_driver drive,
+  std::optional<std::size_t> cut) {
+    namespace contract = storage::testing::publication_contract;
+    auto& files = env.file_system();
+    const auto spec = specification(
+      take(runtime::file_path::make("/kwaque/store")), {1, 1});
+    co_await seed_initial(files, spec, drive);
+    const auto control = take(take(local_paths::make(spec.root)).control(0));
+    const auto parent = take(
+      runtime::file_path::make(
+        control.value().substr(0, control.value().rfind('/'))));
+    const auto name = take(runtime::file_name::make("measured"));
+    const auto path = take(local_child_path(parent, name));
+    const auto owner = take(spec.shard_owner(0));
+    std::string whole;
+    for (char page = 'a'; page != 'f'; ++page)
+        whole.append(4096, page);
+    seastar::abort_source abort;
+    codec::cooperative_work work{codec::limits::defaults(), abort};
+    local_file_publisher<fake_file_system> publisher{
+      files,
+      budget,
+      {owner,
+       spec.root,
+       parent,
+       name,
+       runtime::file_rename_policy::no_replace,
+       {}}};
+    auto pending = publisher.publish_stream(
+      {owner, contract::generation(1), {}},
+      five_pages{},
+      byte_count{64_KiB},
+      byte_count{64_KiB},
+      work);
+    std::size_t steps = 0;
+    while ((!cut || steps < *cut) && steps < 512) {
+        if (
+          co_await history_step(env.event_scheduler(), pending)
+          != history_boundary::stepped)
+            break;
+        ++steps;
+    }
+    require(steps < 512, "publication history exceeded its event bound");
+    take(co_await drive.lifecycle(files.crash()));
+    const auto made = co_await drive.lifecycle(std::move(pending));
+    require(
+      cut || !made.failure.failed(), "a whole measured publication failed");
+    const bool durable = !made.failure.failed();
+    static_cast<void>(co_await drive.lifecycle(publisher.close()));
+    files.power_on();
+    if (take(co_await drive.lifecycle(files.exists(path))))
+        require(
+          (co_await read_bytes(files, path, drive)) == whole,
+          "a crash left part of a measured file under its name");
+    else
+        require(!durable, "a crash took a durable measured file");
+    co_return steps;
+}
+} // namespace
+
+SEASTAR_TEST_CASE(measured_publication_crashes_at_each_scheduled_boundary) {
+    for (unsigned mask = 0; mask != 8; ++mask) {
+        const fake_crash_policy policy{
+          .data_percent = static_cast<std::uint8_t>((mask & 1U) ? 100 : 0),
+          .namespace_percent = static_cast<std::uint8_t>((mask & 2U) ? 100 : 0),
+          .eof_percent = static_cast<std::uint8_t>((mask & 4U) ? 100 : 0)};
+        std::size_t count = 0;
+        co_await with_store_environment(
+          config({.crash = policy}),
+          [&](auto& env, auto& budget, auto drive) -> seastar::future<> {
+              count = co_await measured_history(env, budget, drive, {});
+          });
+        require(count != 0 && count < 512, "history had no effect boundaries");
+        for (std::size_t cut = 0; cut <= count; ++cut) {
+            BOOST_TEST_CONTEXT("survival=" << mask << " cut=" << cut) {
+                co_await with_store_environment(
+                  config({.crash = policy}),
+                  [cut](
+                    auto& env, auto& budget, auto drive) -> seastar::future<> {
+                      static_cast<void>(
+                        co_await measured_history(env, budget, drive, cut));
+                  });
+            }
+        }
+    }
+}
 
 SEASTAR_TEST_CASE(local_publication_oracle_rejects_lost_and_mixed_images) {
     const auto old = storage::testing::local_fixture::read("control_empty");

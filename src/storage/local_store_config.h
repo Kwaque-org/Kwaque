@@ -22,6 +22,10 @@ inline constexpr std::size_t maximum_broker_entries = 8;
 // Made by mkfs at a file system's root, so at a device mounted at its root:
 // admitted at every root, whatever it is, and never entered.
 inline constexpr std::string_view local_lost_and_found_name{"lost+found"};
+// In each control shard's directory: the metadata journal's files, which are
+// the journal's to name and to judge. Storage makes the directory and never
+// enters it, and a store without it is whole.
+inline constexpr std::string_view local_journal_directory{"metadata"};
 struct local_directory_identity final {
     std::uint64_t device, inode;
     bool operator==(const local_directory_identity&) const = default;

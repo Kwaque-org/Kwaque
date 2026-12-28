@@ -7,8 +7,6 @@
 #include "src/storage/format_internal.h"
 #include "src/storage/page_ref.h"
 
-#include <seastar/core/deleter.hh>
-
 #include <algorithm>
 #include <array>
 #include <exception>
@@ -275,6 +273,15 @@ seastar::future<codec::result<T>> decode_pinned(
     co_return std::move(**output);
 }
 
+// The builder of a page's tail of exactly `bytes`: one allocation, admitted
+// with its bookkeeping before it is made.
+[[nodiscard]] codec::result<bytes::fragmented_buffer_builder> admit_page_tail(
+  byte_count bytes,
+  const codec::limits&,
+  byte_count remaining,
+  bytes::allocation_charge_fn,
+  codec::field_context);
+
 // One bounded allocation. The caller reserves borrowed entries; this helper
 // admits the complete new tail and bookkeeping.
 template<std::size_t Width, typename Entry, typename Write>
@@ -293,35 +300,8 @@ seastar::future<codec::result<bytes::fragmented_buffer>> encode_entries(
     std::optional<bytes::fragmented_buffer> output;
     try {
         do {
-            if (!charge || entries.size() > 64_KiB / Width) {
+            if (entries.size() > 64_KiB / Width) {
                 failed = page_error(errc::invalid_argument, c);
-                break;
-            }
-            const byte_count size{entries.size() * Width};
-            const auto backing = charge(size);
-            const auto descriptor = charge(
-              byte_count{bytes::fragmented_buffer::fragment_descriptor_size()});
-            const auto control = charge(
-              byte_count{sizeof(seastar::free_deleter_impl)});
-            if (
-              backing < size
-              || descriptor < byte_count{bytes::fragmented_buffer::
-                                           fragment_descriptor_size()}
-              || control < byte_count{sizeof(seastar::free_deleter_impl)}) {
-                failed = page_error(errc::invalid_argument, c);
-                break;
-            }
-            if (
-              !work.policy().validate_allocation(backing)
-              || !work.policy().validate_allocation(descriptor)
-              || !work.policy().validate_allocation(control)
-              || backing > work.policy().config().max_retained_bytes
-              || !work.policy().remaining_operation_bytes(
-                {.staged_output = backing,
-                 .payload_bookkeeping
-                 = byte_count{descriptor.value() + control.value()}},
-                remaining)) {
-                failed = page_error(errc::resource_exhausted, c);
                 break;
             }
             if (
@@ -335,14 +315,17 @@ seastar::future<codec::result<bytes::fragmented_buffer>> encode_entries(
                 failed = ready.error();
                 break;
             }
-            builder.emplace(
-              bytes::fragmented_buffer_builder_config{
-                .initial_fragment_bytes = size,
-                .max_fragment_bytes = size,
-                .max_total_bytes = size,
-                .max_retained_bytes = size,
-                .max_fragments = 1});
-            builder->reserve_fragments(item_count{1}).value();
+            auto admitted = admit_page_tail(
+              byte_count{entries.size() * Width},
+              work.policy(),
+              remaining,
+              charge,
+              c);
+            if (!admitted) {
+                failed = admitted.error();
+                break;
+            }
+            builder.emplace(std::move(*admitted));
             for (const auto& entry : entries) {
                 if (
                   auto ready = co_await work.admit(
