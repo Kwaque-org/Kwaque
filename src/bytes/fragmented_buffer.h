@@ -313,6 +313,12 @@ public:
     // chunks.
     [[nodiscard]] fragmented_buffer copy() const;
 
+    // Writes `with` over the bytes from `offset` on, which lie in one fragment;
+    // false, with nothing written, if they do not. For what is known only once
+    // the rest is made: its owner's alone, before any share or export of it.
+    [[nodiscard]] bool
+    overwrite(byte_count offset, std::span<const char> with) noexcept;
+
     // Fragments emptied by the adjustment are dropped.
     [[nodiscard]] result<void> trim_front(byte_count bytes);
     [[nodiscard]] result<void> trim_back(byte_count bytes);

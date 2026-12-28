@@ -243,14 +243,14 @@ Proven(row, end) ==
        THEN Greatest({FirstBlocks} \cup stamps(End - 1) \cup {row[b].end : b \in Signed(row)})
        ELSE Greatest({FirstBlocks} \cup stamps(end - 1))
 \* How the head ends, for whoever must tell a write a crash cut short from
-\* one that was damaged.
+\* one that was damaged. What was being written reaches as far as anything is
+\* there, and one block past a record that does not end its write.
 TailOf(row, end) ==
-    LET rest == end..(End - 1)
-        others == (end + 1)..Smaller(end + CohortBlocks - 1, End - 1)
-        partly == \E b \in others : row[b].k \in {"zero", "torn"}
-    IN IF \A b \in rest : row[b].k = "zero" THEN "unwritten"
-       ELSE IF row[end].k \in {"zero", "torn"} THEN "torn"
-       ELSE IF Intact(row, end) /\ row[end].s = end /\ partly THEN "torn"
+    LET there == {b \in end..(End - 1) : row[b].k # "zero"}
+        claimed == {b + 1 : b \in {c \in there : Intact(row, c) /\ ~row[c].z}}
+        upto == Smaller(Greatest(there \cup claimed), End - 1)
+    IN IF there = {} THEN "unwritten"
+       ELSE IF \E b \in end..upto : row[b].k \in {"zero", "torn"} THEN "torn"
        ELSE "damaged"
 
 \* The files that join f without a gap, oldest first.
@@ -285,10 +285,12 @@ Take(need, s, i, v, g) ==
 RECURSIVE TakeAll(_, _, _, _, _)
 TakeAll(need, s, i, c, g) ==
     IF c = <<>> THEN s ELSE TakeAll(need, Take(need, s, i, Head(c), g), i + 1, Tail(c), g)
+\* Which block of a pair holds a group's entry.
+PartOf(o, g) == Cardinality({h \in 1..g : o.e[h].i > 0})
 Pass(need, s, r, g) ==
     LET o == all[r.v]
     IN IF o.e[g].i > 0
-       THEN IF o.k = "pair" /\ r.part # g THEN s
+       THEN IF o.k = "pair" /\ r.part # PartOf(o, g) THEN s
             ELSE [Take(need, s, o.e[g].i, r.v, g) EXCEPT !.term = o.e[g].t]
        ELSE IF o.g # g THEN s
        ELSE CASE o.k = "carry" -> TakeAll(need, s, o.at, o.c, g)
@@ -432,10 +434,11 @@ May(kind) == /\ kind \in Kinds
 \* terms are above Elsewhere from then on.
 Elsewhere == 100
 Term(s) == life + (IF s.term > Elsewhere THEN Elsewhere ELSE 0)
-Propose(kind, S, e) ==
-    /\ Running /\ May(kind) /\ HasRoom(kind, Cardinality(S))
+Offer(kind, S, e) ==
+    /\ Running /\ HasRoom(kind, Cardinality(S))
     /\ Accept(Entries(kind, S, e))
     /\ UNCHANGED <<files, set, phase, found, owners, bounds>>
+Propose(kind, S, e) == May(kind) /\ Offer(kind, S, e)
 NextEntry(g) == LET s == Now(g) IN [i |-> LastIndex(s) + 1, p |-> Tip(s), t |-> Term(s)]
 Single(g) == Propose("single", {g}, [h \in {g} |-> NextEntry(h)])
 Freeing(g) == Propose("freeing", {g}, [h \in {g} |-> NextEntry(h)])
@@ -497,15 +500,16 @@ CohortDone ==
 (* A cut: a free file's first write, then the old file's seal beside the    *)
 (* new one's first cohort. Nothing in the new file is answered before both. *)
 SealOf(old, end) == Write("seal", old, end, <<Seal(page[old][0].id, seqno')>>)
-IssueFirst ==
-    /\ Running /\ Waiting /\ Idle /\ cut = NoCut /\ ~Fits(pos, Wanted) /\ free # {}
+Begin(f) ==
+    /\ Running /\ Waiting /\ Idle /\ cut = NoCut /\ ~Fits(pos, Wanted) /\ f \in free
     /\ seqno' = seqno + 1 /\ use' = crashes /\ pos' = FirstBlocks
     /\ cut' = [old |-> Last(run), end |-> pos]
-    /\ LET f == Least(free)
-       IN /\ fly' = fly \cup {Write("first", f, 0, First(<<seqno', use'>>, pos, issued, life))}
-                        \cup (IF Keeps("seal_after_first") THEN {} ELSE {SealOf(Last(run), pos)})
-          /\ run' = Append(run, f) /\ free' = free \ {f}
+    /\ fly' = fly \cup {Write("first", f, 0, First(<<seqno', use'>>, pos, issued, life))}
+                  \cup (IF Keeps("seal_after_first") THEN {} ELSE {SealOf(Last(run), pos)})
+    /\ run' = Append(run, f) /\ free' = free \ {f}
     /\ UNCHANGED <<disk, page, log, dirty, retiring, phase, found, owners, bounds>>
+\* Which of them does not matter: they are all zeros.
+IssueFirst == free # {} /\ Begin(Least(free))
 FirstDone ==
     /\ Running
     /\ \E w \in fly :
@@ -641,9 +645,8 @@ Unlike(a, b) == {<<f, x>> \in Files \X Cells : a[f][x] # b[f][x]}
 Short(old, new) == IF {"zero", "torn"} \cap {old.k, new.k} # {} THEN Torn ELSE Bad
 Fates == IF CrashKeeps THEN {"kept"}
          ELSE {"kept", "lost", "short"} \cup (IF Garbles THEN {"garbled"} ELSE {})
-PowerLoss ==
-    /\ \E fate \in [Unlike(Target, disk) -> Fates] :
-         disk' = [f \in Files |-> [b \in Cells |->
+LosePower(fate) ==
+    /\ disk' = [f \in Files |-> [b \in Cells |->
                     IF <<f, b>> \notin DOMAIN fate THEN disk[f][b]
                     ELSE CASE fate[<<f, b>>] = "kept" -> Target[f][b]
                          []   fate[<<f, b>>] = "lost" -> disk[f][b]
@@ -651,23 +654,23 @@ PowerLoss ==
                          []   OTHER -> Short(disk[f][b], Target[f][b])]]
     /\ page' = disk'
     /\ Stop
+PowerLoss == \E fate \in [Unlike(Target, disk) -> Fates] : LosePower(fate)
 \* The process dies: any part of what it was writing may be there for a start to
 \* read back, and nothing says that it is durable.
-ProcessDeath ==
-    /\ ~CrashKeeps
-    /\ \E given \in SUBSET Unlike(Target, page) :
-         page' = [f \in Files |-> [b \in Cells |->
+Die(given) ==
+    /\ page' = [f \in Files |-> [b \in Cells |->
                     IF <<f, b>> \in given THEN Target[f][b] ELSE page[f][b]]]
     /\ UNCHANGED disk
     /\ Stop
+ProcessDeath == ~CrashKeeps /\ \E given \in SUBSET Unlike(Target, page) : Die(given)
 \* A durable block no longer reads back as it was written.
-Damage ==
+Strike(f, b, as) ==
     /\ phase = "down" /\ damage < MaxDamage /\ damage' = damage + 1 /\ hurt' = TRUE
-    /\ \E f \in Files, b \in Cells, as \in {Bad, Zero} :
-        /\ page[f][b] = disk[f][b] /\ disk[f][b] # as
-        /\ disk' = [disk EXCEPT ![f][b] = as] /\ page' = [page EXCEPT ![f][b] = as]
+    /\ page[f][b] = disk[f][b] /\ disk[f][b] # as
+    /\ disk' = [disk EXCEPT ![f][b] = as] /\ page' = [page EXCEPT ![f][b] = as]
     /\ found' = Find(page')
     /\ UNCHANGED <<fly, log, set, phase, owners, crashes>>
+Damage == \E f \in Files, b \in Cells, as \in {Bad, Zero} : Strike(f, b, as)
 
 -----------------------------------------------------------------------------
 (* A start. It reads, repairs the head it goes on in, and only then serves: *)

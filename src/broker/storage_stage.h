@@ -326,6 +326,7 @@ public:
               "no configured device holds shard " + std::to_string(shard_)
               + "'s control record");
         control_ = static_cast<std::size_t>(control - specs_.begin());
+        control_latch_ = seastar::make_lw_shared<storage::device_latch>();
         auto made = engine_type::make(
           typename engine_type::providers{
             .files = context_->file_system(),
@@ -339,7 +340,8 @@ public:
             .metadata = *budgets_.metadata,
             .maintenance = *budgets_.maintenance,
             .recovery = *budgets_.lease,
-            .shared = setup_->shared},
+            .shared = setup_->shared,
+            .control_latch = control_latch_},
           *setup_->configuration);
         if (!made)
             throw storage_start_failed(
@@ -492,6 +494,18 @@ public:
         assert_current();
         return engine_.get();
     }
+    // What the shard's owners on the control device share, the engine's and the
+    // metadata journal's.
+    [[nodiscard]] const storage::device_latch_ptr&
+    control_latch() const noexcept {
+        assert_current();
+        return control_latch_;
+    }
+    // The first failure of the shard's metadata journal, as the journal tells
+    // it: the end of the process, but for what its own stop ends.
+    void journal_failed(const runtime::first_failure& why) noexcept {
+        failed({storage::local_storage_path::journal, std::nullopt, why});
+    }
     // Whether its stop was asked for: its start, if it runs, ends at its next
     // step.
     [[nodiscard]] bool stopping() const noexcept {
@@ -588,19 +602,17 @@ private:
         storage_shard* stage{nullptr};
     };
 
-    // The engine's failures sink: one action for the report. A WAL's or a
-    // control record's is its control device's.
+    // The engine's failures sink: one action for the report. One of the shard's
+    // logs is its control device's.
     void failed(const storage::local_storage_failure& report) noexcept {
         assert_current();
         const auto verdict = storage_failure_action(
           report, devices_, stopping_);
         const auto error = storage::detail::recognized(report.failure);
-        const bool wal_side = report.path == storage::local_storage_path::wal
-                              || report.path
-                                   == storage::local_storage_path::control;
         const auto ordinal = report.device ? devices_.find(*report.device)
-                             : wal_side    ? std::optional{control_}
-                                           : std::nullopt;
+                             : storage::is_shard_log(report.path)
+                               ? std::optional{control_}
+                               : std::nullopt;
         switch (verdict.action) {
         case storage_action::none:
             return;
@@ -1143,6 +1155,7 @@ private:
     std::vector<storage::local_device_spec> specs_;
     // The ordinal of the device that holds the control records and the WAL.
     std::size_t control_{0};
+    storage::device_latch_ptr control_latch_;
     storage_devices devices_;
     // Declared before the engine, which is destroyed first.
     shard_budgets budgets_;

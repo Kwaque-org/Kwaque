@@ -471,6 +471,26 @@ TEST(FragmentedBuffer, CopyIsDeepAndIndependent) {
     EXPECT_TRUE(large_source->content_equals(chunked));
 }
 
+TEST(FragmentedBuffer, OverwriteStaysInsideOneFragment) {
+    auto buffer = fragmented({"0123", "456789", "abcdefgh"});
+    const auto put = [&buffer](std::uint64_t at, std::string_view with) {
+        return buffer.overwrite(byte_count{at}, with);
+    };
+    EXPECT_TRUE(put(1, "XY"));
+    EXPECT_TRUE(put(4, "456ZZZ"));
+    EXPECT_TRUE(put(17, "!"));
+    EXPECT_TRUE(buffer.content_equals("0XY3456ZZZabcdefg!"));
+    // Across a boundary, past the end, or nowhere: nothing is written.
+    EXPECT_FALSE(put(3, "??"));
+    EXPECT_FALSE(put(17, "??"));
+    EXPECT_FALSE(put(18, "?"));
+    EXPECT_FALSE(put(40, "?"));
+    EXPECT_TRUE(put(18, ""));
+    EXPECT_TRUE(buffer.content_equals("0XY3456ZZZabcdefg!"));
+    EXPECT_EQ(buffer.fragment_count(), 3U);
+    EXPECT_FALSE(fragmented_buffer{}.overwrite(byte_count{}, {"?", 1}));
+}
+
 TEST(FragmentedBuffer, TrimSequenceAcrossFourFragments) {
     auto buffer = fragmented({"0123", "456789", "abcdefgh", "ijklmnopqr"});
     EXPECT_EQ(buffer.fragment_count(), 4U);

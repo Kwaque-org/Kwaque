@@ -497,6 +497,21 @@ result<void> fragmented_buffer::trim_front(byte_count bytes) {
     return {};
 }
 
+bool fragmented_buffer::overwrite(
+  byte_count offset, std::span<const char> with) noexcept {
+    auto at = offset.value();
+    for (auto& fragment : fragments_) {
+        const std::uint64_t size = fragment.storage.size();
+        if (at < size) {
+            if (with.size() > size - at) return false;
+            std::ranges::copy(with, fragment.storage.get_write() + at);
+            return true;
+        }
+        at -= size;
+    }
+    return at == 0 && with.empty();
+}
+
 result<void> fragmented_buffer::trim_back(byte_count bytes) {
     if (bytes > size_) {
         return failure(errc::out_of_range);

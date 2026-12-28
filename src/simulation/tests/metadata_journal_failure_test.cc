@@ -1,0 +1,371 @@
+#include "src/base/units.h"
+#include "src/raft/group_log.h"
+#include "src/raft/journal.h"
+#include "src/raft/journal_batch.h"
+#include "src/raft/tests/journal_contract.h"
+#include "src/raft/tests/journal_harness.h"
+#include "src/runtime/error.h"
+#include "src/runtime/fault.h"
+#include "src/runtime/testing/allocation_failures.h"
+#include "src/simulation/fake_file.h"
+#include "src/simulation/tests/journal_simulation.h"
+#include "src/simulation/tests/local_store_fixture.h"
+#include "src/storage/device_placement.h"
+
+#include <seastar/testing/thread_test_case.hh>
+
+#include <boost/test/unit_test.hpp>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+// How a journal ends when its device or its memory fails under it: its owner is
+// told once, before anybody else, nothing more is written, and a start goes on
+// from the last whole write.
+namespace {
+using namespace kwaque;
+using namespace kwaque::raft;
+using namespace kwaque::raft::testing;
+using namespace kwaque::raft::testing::journal_simulation;
+using runtime::builtin_fault_point;
+using runtime::fault_action;
+using runtime::file_failure_detail;
+
+struct failure_kind final {
+    fault_action action;
+    file_failure_detail detail;
+};
+constexpr std::array kinds{
+  failure_kind{
+    fault_action::file_failure_before_effect, file_failure_detail::device_io},
+  failure_kind{
+    fault_action::file_failure_after_prefix, file_failure_detail::device_io},
+  failure_kind{
+    fault_action::file_failure_after_effect, file_failure_detail::device_io},
+  failure_kind{
+    fault_action::file_failure_before_effect, file_failure_detail::read_only},
+  failure_kind{
+    fault_action::file_failure_before_effect, file_failure_detail::device_gone},
+  failure_kind{
+    fault_action::file_failure_before_effect, file_failure_detail::no_space}};
+
+fixture::environment_options failing(
+  const failure_kind& kind,
+  std::uint64_t nth,
+  std::optional<std::uint64_t> object = std::nullopt) {
+    fixture::environment_options options{.long_run = true};
+    options.faults.push_back(
+      fixture::fault_at(
+        1,
+        builtin_fault_point::file_write,
+        object ? std::optional{runtime::fault_object_key::from_u64(*object)}
+               : std::nullopt,
+        nth,
+        kind.action,
+        kind.detail));
+    return options;
+}
+
+// One write in flight and two whole ones behind it, of 60 KB an entry.
+constexpr std::uint64_t in_a_write = 4;
+proposals three_writes(fake_shard& shard, const group_log_ptr& group) {
+    proposals offers;
+    offers.push_back(offered(shard, group, 1, 60'000));
+    settle();
+    for (std::uint64_t i = 0; i != 2 * in_a_write; ++i)
+        offers.push_back(offered(shard, group, i + 2, 60'000));
+    settle();
+    return offers;
+}
+void release(proposals& offers) {
+    for (auto& offer : offers)
+        offer->batch.batch.release_units();
+}
+} // namespace
+
+SEASTAR_THREAD_TEST_CASE(a_failed_write_is_told_before_any_answer) {
+    std::uint64_t before = 0;
+    simulate([&before](const simulated& with) {
+        auto shard = with.journal(short_files(), all_files());
+        const auto group = shard->create(0);
+        before = with.occurrences(
+          builtin_fault_point::file_write, shard->path());
+        auto offers = three_writes(*shard, group);
+        const auto writes = shard->log->statistics().writes;
+        for (auto& offer : offers)
+            must(report(*shard, *offer));
+        // The case is what it says.
+        BOOST_REQUIRE_EQUAL(shard->log->statistics().writes, writes + 3);
+        release(offers);
+    }).get();
+    // Each of the large ones goes to the device as two requests.
+    for (std::uint64_t nth = 1; nth != 6; ++nth)
+        for (const auto& kind : kinds)
+            simulate(
+              [&](const simulated& with) {
+                  auto shard = with.journal(short_files(), all_files());
+                  const auto group = shard->create(0);
+                  auto offers = three_writes(*shard, group);
+                  const std::uint64_t durable
+                    = nth == 1 ? 0 : 1 + (nth - 2) / 2 * in_a_write;
+                  // A device with no room is not one that failed.
+                  const bool of_the_device = kind.detail
+                                             != file_failure_detail::no_space;
+                  std::uint64_t writes = 0, answered = 0;
+                  shard->on_failure =
+                    [&](const runtime::first_failure& why) noexcept {
+                        BOOST_CHECK(
+                          why.error()
+                          && storage::fails_device(*why.error())
+                               == of_the_device);
+                        writes = with.submitted(fake_submission_kind::write);
+                        for (auto i = durable; i != offers.size(); ++i)
+                            answered += offers[i]->is_reported() ? 1 : 0;
+                    };
+                  for (std::uint64_t i = 0; i != offers.size(); ++i) {
+                      const auto told = report(*shard, *offers[i]);
+                      BOOST_CHECK_EQUAL(told.has_value(), i < durable);
+                  }
+                  BOOST_CHECK_EQUAL(shard->failures_told, 1U);
+                  BOOST_CHECK_EQUAL(answered, 0U);
+                  BOOST_CHECK_EQUAL(
+                    shard->latch->failure().has_value(), of_the_device);
+                  auto late = offered(*shard, group, 50);
+                  settle();
+                  BOOST_CHECK(late->refusal() == errc::closed);
+                  BOOST_CHECK(!shard->close());
+                  BOOST_CHECK_EQUAL(shard->failures_told, 1U);
+                  BOOST_CHECK_EQUAL(
+                    with.submitted(fake_submission_kind::write), writes);
+                  release(offers);
+                  shard->end();
+                  shard->open();
+                  const auto found = must(shard->log->group(vnode(0)));
+                  // The configuration, and what was durable; or the write
+                  // of which only the end was not told.
+                  const auto last = found->last_index().value();
+                  const auto whole = nth == 1 ? 1 : in_a_write;
+                  BOOST_CHECK(
+                    last == 1 + durable
+                    || (kind.action == fault_action::file_failure_after_effect && last == 1 + durable + whole));
+              },
+              failing(kind, before + nth))
+              .get();
+}
+
+// A file is left by two more writes: the first one of the next file, and the
+// seal beside the first batches there. If either fails, those batches are not
+// answered.
+SEASTAR_THREAD_TEST_CASE(a_failed_cut_is_told) {
+    // The file as the device knows it, and the write of it.
+    struct place final {
+        std::uint64_t object, nth;
+    };
+    std::array<place, 2> writes{};
+    const auto run = [&](const simulated& with, bool fails) {
+        auto shard = with.journal(short_files(), all_files());
+        auto log = made(*shard, 0);
+        const auto count = [&](std::uint32_t file) {
+            return with.occurrences(
+              builtin_fault_point::file_write, shard->path(file));
+        };
+        const auto object = [&](std::uint32_t file) {
+            return with.object_of(shard->path(file)).value();
+        };
+        if (!fails) writes[0] = {object(1), count(1) + 1};
+        std::uint64_t answered = log->model.last();
+        for (std::uint64_t seed = 1;
+             shard->log->files_in_use() == 1 && !shard->log->failure().failed();
+             ++seed) {
+            auto offer = offered(*shard, log->group, seed, 60'000);
+            const auto told = report(*shard, *offer);
+            offer->batch.batch.release_units();
+            if (told) ++answered;
+            BOOST_CHECK_EQUAL(
+              told.has_value(), !shard->log->failure().failed());
+        }
+        if (!fails) writes[1] = {object(0), count(0)};
+        BOOST_CHECK_EQUAL(shard->failures_told, fails ? 1U : 0U);
+        if (!fails) return;
+        shard->end();
+        shard->open();
+        const auto found = must(shard->log->group(vnode(0)));
+        BOOST_CHECK_GE(found->last_index().value(), answered);
+        BOOST_CHECK_LE(found->last_index().value(), answered + 1);
+    };
+    simulate([&](const simulated& with) { run(with, false); }).get();
+    for (const auto& at : writes)
+        for (const auto& kind : kinds)
+            simulate(
+              [&](const simulated& with) { run(with, true); },
+              failing(kind, at.nth, at.object))
+              .get();
+}
+
+// A file given back whose zeroing fails is the device's failure like any other:
+// each of its three writes, with nobody waiting for one.
+SEASTAR_THREAD_TEST_CASE(a_failed_zeroing_is_told) {
+    std::uint64_t before = 0, last = 0;
+    const auto run = [&](const simulated& with, bool fails) {
+        auto shard = with.journal(short_files(), all_files());
+        auto log = made(*shard, 0);
+        fill_file(*shard, *log);
+        settle();
+        const auto writes = [&] {
+            return with.occurrences(
+              builtin_fault_point::file_write, shard->path());
+        };
+        if (!fails) before = writes();
+        const auto marker = log->model.taken(log->model.last() - 1);
+        staged_batch gives_back;
+        gives_back.batch.mark_snapshot(log->group, marker);
+        gives_back.batch.compact(log->group, marker.snapshot.last_index);
+        must(shard->write(gives_back));
+        while (with.drive.step().get()) {
+        }
+        BOOST_CHECK_EQUAL(shard->failures_told, fails ? 1U : 0U);
+        if (fails) {
+            BOOST_CHECK(shard->log->failure().failed());
+            auto late = offered(*shard, log->group, 50);
+            settle();
+            BOOST_CHECK(late->refusal() == errc::closed);
+            shard->end();
+            shard->open();
+            while (with.drive.step().get()) {
+            }
+            BOOST_CHECK_EQUAL(shard->failures_told, 1U);
+        } else {
+            last = writes();
+        }
+        BOOST_CHECK_EQUAL(shard->log->files_free(), 3U);
+    };
+    simulate([&](const simulated& with) { run(with, false); }).get();
+    BOOST_REQUIRE_GE(last, before + 3);
+    for (const auto nth : {before + 1, before + 2, last})
+        simulate(
+          [&](const simulated& with) { run(with, true); },
+          failing(kinds[0], nth))
+          .get();
+}
+
+// Nor is anything written after it by the writer, which may be beginning a file
+// just then, for commands that wait for no file to be zeroed.
+SEASTAR_THREAD_TEST_CASE(a_failed_zeroing_stops_the_writer) {
+    std::uint64_t beside = 0;
+    // Writes that take no two times alike, so that either is told first.
+    const auto uneven = [](fixture::environment_options options) {
+        options.write_latency = {{}, runtime::monotonic_duration{1000}};
+        return options;
+    };
+    // How full the head is as the file before it is given back.
+    for (std::uint64_t room = 0; room != 5; ++room) {
+        std::uint64_t object = 0, before = 0, last = 0;
+        const auto run = [&](const simulated& with, bool fails) {
+            auto shard = with.journal(short_files(), all_files());
+            auto log = made(*shard, 0);
+            fill_file(*shard, *log);
+            const auto entries = log->model.last();
+            for (auto more = entries - 2 - room; more != 0; --more)
+                fill(*log);
+            // One entry more than a file takes after its first write.
+            if (shard->log->files_in_use() != 2) return;
+            const auto count = [&] {
+                return with.occurrences(
+                  builtin_fault_point::file_write, shard->path());
+            };
+            if (!fails) {
+                object = with.object_of(shard->path()).value();
+                before = count();
+            }
+            std::uint64_t writes = 0;
+            shard->on_failure = [&](const runtime::first_failure&) noexcept {
+                writes = with.submitted(fake_submission_kind::write);
+                beside += shard->log->files_in_use() == 2 ? 1 : 0;
+            };
+            staged_batch gives_back;
+            const auto marker = log->model.taken(log->model.last() - 1);
+            gives_back.batch.mark_snapshot(log->group, marker);
+            gives_back.batch.compact(log->group, marker.snapshot.last_index);
+            auto taken = shard->log->write(gives_back.batch);
+            auto told = gives_back.batch.reported();
+            proposals offers;
+            for (std::uint64_t i = 0; i != 6; ++i)
+                offers.push_back(offered(
+                  *shard, log->group, i + 1, 60'000, journal_lane::freeing));
+            while (with.drive.step().get()) {
+            }
+            must(taken.get());
+            must(told.get());
+            if (!fails) last = count();
+            BOOST_CHECK_EQUAL(shard->failures_told, fails ? 1U : 0U);
+            if (fails)
+                BOOST_CHECK_EQUAL(
+                  with.submitted(fake_submission_kind::write), writes);
+            release(offers);
+            shard->end();
+        };
+        simulate(
+          [&](const simulated& with) { run(with, false); },
+          uneven({.long_run = true}))
+          .get();
+        for (auto nth = before + 1; nth <= last; ++nth)
+            simulate(
+              [&](const simulated& with) { run(with, true); },
+              uneven(failing(kinds.back(), nth, object)))
+              .get();
+    }
+    BOOST_CHECK_GT(beside, 0U);
+}
+
+// What ends with the journal's own close is no failure of it: neither a zeroing
+// that is stopped, nor a proposal that waits.
+SEASTAR_THREAD_TEST_CASE(a_close_is_not_told) {
+    simulate([](const simulated& with) {
+        auto shard = with.journal(short_files(), all_files());
+        auto log = made(*shard, 0);
+        fill_file(*shard, *log);
+        const auto marker = log->model.taken(log->model.last() - 1);
+        staged_batch gives_back;
+        gives_back.batch.mark_snapshot(log->group, marker);
+        gives_back.batch.compact(log->group, marker.snapshot.last_index);
+        must(shard->write(gives_back));
+        BOOST_CHECK_LT(shard->log->files_free(), 3U);
+        must(shard->close());
+        BOOST_CHECK_EQUAL(shard->failures_told, 0U);
+    }).get();
+}
+
+// Memory refused to what was accepted ends the journal, and is told as what it
+// is: no device failed.
+SEASTAR_THREAD_TEST_CASE(refused_memory_is_told_as_no_failure_of_the_device) {
+    if (!runtime::testing::allocation_failures_available) return;
+    std::uint64_t ended = 0;
+    for (std::uint64_t at = 0, points = 1; at < points; ++at)
+        simulate([&](const simulated& with) {
+            auto shard = with.journal(short_files(), all_files());
+            const auto group = shard->create(0);
+            auto offer = std::make_unique<proposal>();
+            offer->batch.append(group, std::nullopt, {command(1, 1)});
+            offer->offer(*shard);
+            runtime::testing::allocation_window window{at};
+            window.open();
+            while (with.drive.step().get()) {
+            }
+            window.close();
+            points = window.points();
+            const auto told = report(*shard, *offer);
+            BOOST_CHECK_EQUAL(shard->failures_told, told ? 0U : 1U);
+            if (!told) {
+                ++ended;
+                BOOST_CHECK(told.error().code() == errc::resource_exhausted);
+                BOOST_CHECK(!shard->latch->failure());
+            }
+            offer->batch.batch.release_units();
+            static_cast<void>(shard->close());
+        }).get();
+    BOOST_CHECK_GT(ended, 0U);
+}

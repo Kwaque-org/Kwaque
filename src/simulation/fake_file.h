@@ -199,6 +199,19 @@ enum class fake_failed_flush : std::uint8_t {
     revert,
 };
 
+// One thing asked of the device, or its end as whoever asked is told it. Only
+// what succeeded ends.
+struct fake_device_step final {
+    enum class kind : std::uint8_t { write_asked, write_ended, flush_ended };
+    kind what;
+    fake_object_id file;
+    std::uint64_t position{0};
+    // Of a write that is asked: its bytes, for the time of the call.
+    std::span<const char> data{};
+    // Of one that ends: how many bytes it wrote.
+    std::size_t written{0};
+};
+
 struct fake_file_system_config final {
     [[nodiscard]] std::uint64_t required_events() const noexcept {
         return static_cast<std::uint64_t>(maximum_pending_operations) * 3U
@@ -1098,6 +1111,9 @@ private:
     seastar::noncopyable_function<void(
       fake_object_id, std::uint64_t, std::size_t) noexcept>
       read_observer_;
+    // The steps by which files' bytes become durable, in order.
+    seastar::noncopyable_function<void(const fake_device_step&) noexcept>
+      step_observer_;
 };
 
 static_assert(!std::is_move_constructible_v<fake_file_system>);

@@ -599,6 +599,14 @@ public:
         filesystem.assert_current();
         filesystem.write_observer_ = std::move(observer);
     }
+    // The steps by which files' bytes become durable, in their order.
+    static void observe_steps(
+      fake_file_system& filesystem,
+      seastar::noncopyable_function<void(const fake_device_step&) noexcept>
+        observer) {
+        filesystem.assert_current();
+        filesystem.step_observer_ = std::move(observer);
+    }
     // The same for every native read, as asked.
     static void observe_reads(
       fake_file_system& filesystem,

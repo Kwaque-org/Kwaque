@@ -359,7 +359,7 @@ seastar::future<runtime::result<void>> journal::start() {
           try {
               return run();
           } catch (...) {
-              failure_.observe(std::current_exception());
+              fail(std::current_exception());
               running_.set_value();
               return seastar::make_ready_future<>();
           }
@@ -370,7 +370,7 @@ seastar::future<runtime::result<void>> journal::start() {
           try {
               return zero_files();
           } catch (...) {
-              failure_.observe(std::current_exception());
+              fail(std::current_exception());
               changed_.signal();
               return seastar::make_ready_future<>();
           }
@@ -393,9 +393,9 @@ seastar::future<runtime::result<void>> journal::close() {
     co_await operations_.close();
     for (auto& file : files_) {
         try {
-            failure_.observe(co_await file.file.close());
+            fail(co_await file.file.close());
         } catch (...) {
-            failure_.observe(std::current_exception());
+            fail(std::current_exception());
         }
     }
     closed_ = true;
@@ -613,7 +613,7 @@ seastar::future<runtime::result<void>> journal::write(journal_batch& batch) {
         if (auto read = co_await read_chain(*unread); !read) {
             // What was called behind this batch goes on from it, and the log
             // cannot.
-            failure_.observe(read.error());
+            fail(read.error());
             changed_.signal();
             co_return read;
         }
@@ -651,7 +651,7 @@ seastar::future<> journal::run() {
             if (write_due() && (free_.empty() && !head_takes_next())) {
                 // It waits for a file that is being zeroed or read.
                 if (out_of_files())
-                    failure_.observe(journal_error(errc::resource_exhausted));
+                    fail(journal_error(errc::resource_exhausted));
                 else
                     co_await changed_.when();
             } else if (write_due()) {
@@ -665,7 +665,7 @@ seastar::future<> journal::run() {
             }
         }
     } catch (...) {
-        failure_.observe(std::current_exception());
+        fail(std::current_exception());
     }
     if (failure_.failed()) {
         end_waiting();
@@ -691,7 +691,7 @@ bool journal::out_of_files() const noexcept {
 seastar::future<> journal::write_next(codec::cooperative_work& work) {
     if (!head_takes_next()) {
         if (const auto begun = co_await cut(work); !begun) {
-            failure_.observe(begun);
+            fail(begun);
             co_return;
         }
     }
@@ -718,9 +718,11 @@ seastar::future<> journal::write_next(codec::cooperative_work& work) {
     }
     auto data = co_await encode(here.padded(bytes), work);
     if (!data) {
-        failure_.observe(data.error());
+        fail(data.error());
         co_return;
     }
+    // The zeroing beside it may have failed since.
+    if (failure_.failed()) co_return;
     const auto size = data->size();
     // Room is counted from here on as if the write were done: nothing else goes
     // where it does.
@@ -741,8 +743,8 @@ seastar::future<> journal::write_next(codec::cooperative_work& work) {
             left.end,
             left.end);
       });
-    failure_.observe(written);
-    failure_.observe(sealed);
+    fail(written);
+    fail(sealed);
     cutting_ = false;
     if (failure_.failed()) co_return;
     ++statistics_.writes;
@@ -754,11 +756,16 @@ seastar::future<> journal::write_next(codec::cooperative_work& work) {
     while (auto* change = unchained_on_write()) {
         const auto told = co_await chain_in_write(*change, work);
         if (!told) {
-            failure_.observe(told.error());
+            fail(told.error());
             co_return;
         }
         change->previous = *told;
         --unchained_;
+    }
+    // Another owner of the device's may have met its failure since.
+    if (auto proof = storage::latch_proof(providers_.latch); !proof) {
+        fail(proof);
+        co_return;
     }
     report();
     admit_waiting();
@@ -938,7 +945,7 @@ seastar::future<> journal::zero_files() {
                 if (
                   !stop_zeroing_.abort_requested()
                   || zeroed.error().code() != errc::aborted)
-                    failure_.observe(zeroed);
+                    fail(zeroed);
                 break;
             }
             free_.push_back(dirty_.front());
@@ -948,7 +955,7 @@ seastar::future<> journal::zero_files() {
             changed_.signal();
         }
     } catch (...) {
-        failure_.observe(std::current_exception());
+        fail(std::current_exception());
     }
     // The writer may wait for a file that will not come.
     changed_.signal();

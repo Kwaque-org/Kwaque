@@ -306,7 +306,8 @@ struct local_detached final {
 };
 
 // Where a storage failure arose: the WAL; one segment owner's writer; the
-// control record, which the checkpoint owner publishes through; a segment's
+// control record, which the checkpoint owner publishes through; the metadata
+// journal, on the same device; a segment's
 // committed data, found not to be what a barrier made durable there: its
 // checksums fail, or its bytes are not what they say; or the append owner's
 // own work, which ended in a way no operation expects.
@@ -314,9 +315,17 @@ enum class local_storage_path : std::uint8_t {
     wal,
     segment,
     control,
+    journal,
     damage,
     internal,
 };
+// The shard's logs of what it promised, all on the control device: a failure of
+// one leaves nothing that the shard can prove.
+[[nodiscard]] constexpr bool is_shard_log(local_storage_path path) noexcept {
+    return path == local_storage_path::wal
+           || path == local_storage_path::control
+           || path == local_storage_path::journal;
+}
 struct local_storage_failure final {
     local_storage_path path;
     // The segment, for a segment failure, and for damage when its finder
@@ -482,7 +491,8 @@ void merge_failure(
 // group and for WAL-placed ones only when a sync is asked: when the WAL moves
 // to a new file, at its retained limit, when the WAL fails, and when the
 // attachment quiesces or the owner closes. No timer syncs anything.
-// Providers outlive close(), which precedes closing them.
+// Providers outlive close(), which precedes closing them. `wal_latch` is that
+// of the WAL's device where others share it before this owner is made.
 template<
   runtime::file_system_backend Backend,
   typename Owner,
@@ -500,7 +510,8 @@ public:
       wal_type& writer,
       local_append_config config,
       local_failure_sink sink = {},
-      local_retention_sink pressure = {}) {
+      local_retention_sink pressure = {},
+      device_latch_ptr wal_latch = {}) {
         if (auto valid = config.validate(); !valid)
             return runtime::failure(valid.error());
         const auto owned = owned_charge(budget, config);
@@ -513,9 +524,8 @@ public:
                 return runtime::failure(held.error());
         auto held = budget.try_reserve(own);
         if (!held) return runtime::failure(held.error());
-        device_latch_ptr wal_latch;
         try {
-            wal_latch = seastar::make_lw_shared<device_latch>();
+            if (!wal_latch) wal_latch = seastar::make_lw_shared<device_latch>();
         } catch (const std::bad_alloc&) {
             return runtime::failure(error(errc::resource_exhausted));
         }

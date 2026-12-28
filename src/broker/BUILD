@@ -1427,6 +1427,37 @@ kwaque_cc_seastar_test(
     ],
 )
 
+kwaque_cc_benchmark(
+    name = "journal_bench",
+    srcs = [
+        "journal_bench.cc",
+        "native_store_test_support.h",
+    ],
+    memory = "512MiB",
+    deps = [
+        ":device_lock_test_support",
+        ":storage_directories",
+        "//src/base",
+        "//src/raft:group_log",
+        "//src/raft:journal",
+        "//src/raft/tests:journal_contract",
+        "//src/resource:resource_config",
+        "//src/resource:resource_manager",
+        "//src/resource:resource_registry",
+        "//src/resource:workload_class",
+        "//src/runtime:file",
+        "//src/runtime/production:clocks",
+        "//src/runtime/production:file",
+        "//src/runtime/testing:reactor_tasks",
+        "//src/runtime/testing:test_directory",
+        "//src/runtime/testing/contracts:native_shard_timer",
+        "//src/storage:local_store_config",
+        "//src/storage:workload_budget",
+        "//src/storage/tests:engine_budgets",
+        "//src/storage/tests:local_store_contract",
+    ],
+)
+
 kwaque_cc_seastar_test(
     name = "metadata_journal_test",
     timeout = "moderate",

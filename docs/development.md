@@ -401,6 +401,24 @@ any other answer, and refuses a model with a rule, an invariant or a property th
 no case breaks. `--logs` keeps the checker's output, with the steps that lead to a
 violation.
 
+A model also holds runs of the code that implements it, under `traces/`: the steps
+that a test observed on its simulated device and told its callers, one a line. The
+checker must find a behaviour of the model that takes every step of a run, and must
+refuse the altered copies of it that `cases.json` lists, each at the step it names.
+A test keeps the checked-in runs true to the code. After a change to the order of
+steps, write them anew and ask the model:
+
+```bash
+runs="$(mktemp -d)"
+bazel build //src/simulation/tests:journal_trace_test
+TEST_SRCDIR="${PWD%/*}" TEST_WORKSPACE="${PWD##*/}" KWAQUE_TRACES="${runs}" \
+  bazel-bin/src/simulation/tests/journal_trace_test -- -c1 -m512M
+python3 tools/run_tlc.py --traces "${runs}"
+```
+
+A run that the model refuses is reported with the first step it does not allow.
+`KWAQUE_SWEEP_OFFSET` picks other random runs.
+
 A change to a protocol's order of steps changes its model first. CI checks the
 models when they, the driver or the workflow change.
 
@@ -454,7 +472,7 @@ hooks.
 | `src/model` | Records, batches, identities and positions, and their codecs. |
 | `src/storage` | The storage engine: the write-ahead log, segments, checkpoints, recovery, devices and space. |
 | `src/protocol` | The control codecs over the Protocol Buffers schemas. |
-| `src/raft` | The metadata journal: the records of its files and of snapshots, the log of each group a shard holds, the writer that makes them durable, and the start that reads its files and repairs the last one. The broker does not open one yet. |
+| `src/raft` | The metadata journal: the records of its files and of snapshots, the log of each group a shard holds, the writer that makes them durable, the start that reads its files and repairs the last one, and the driver that applies what a group of one voter committed. The broker does not open one yet. |
 | `src/metadata`, `src/cluster`, `src/replication`, `src/range`, `src/consumer`, `src/cloud`, `src/security` | Packages reserved for components not yet built; each holds only its `BUILD` file. |
 | `docs/` | The guides: getting started, installation, configuration, operations, troubleshooting, development and the protocol boundary. |
 | `proto/` | Versioned Protocol Buffers control schemas and their generated-code consumers. |

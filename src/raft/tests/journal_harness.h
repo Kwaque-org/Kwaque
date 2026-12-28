@@ -236,6 +236,8 @@ struct journal_options final {
     bool restarts{false};
     // Whether the case lays the files itself, and starts on them.
     bool existing{false};
+    // Whether its first start is the case's to make.
+    bool rests{false};
 };
 
 template<typename Files, typename Driver>
@@ -270,7 +272,7 @@ public:
             return;
         }
         make();
-        open();
+        if (!options.rests) open();
     }
     ~shard_journal() {
         if (!log || closed_) return;
@@ -360,7 +362,12 @@ public:
            .latch = latch,
            .commits = seastar::current_scheduling_group(),
            .zeros = zeros,
-           .mint = [this]() noexcept { return incarnation(); }},
+           .mint = [this]() noexcept { return incarnation(); },
+           .failed =
+             [this](const runtime::first_failure& why) noexcept {
+                 ++failures_told;
+                 if (on_failure) on_failure(why);
+             }},
           config,
           found.state());
         if (!made) return runtime::failure(made.error());
@@ -425,6 +432,13 @@ public:
     seastar::future<runtime::result<void>> closing() {
         closed_ = true;
         return log->close();
+    }
+
+    // By whoever drives it.
+    runtime::result<void>
+    closed_by(seastar::future<runtime::result<void>> closing) {
+        closed_ = true;
+        return done(std::move(closing));
     }
 
     template<typename T>
@@ -547,6 +561,17 @@ public:
         put(number, at, std::string(1, byte));
     }
 
+    // The records of one write that lies at `at` in the file `use`, which only
+    // a file's first write tells itself. A footer certifies what was written
+    // before it elsewhere.
+    written decoded(
+      bytes::fragmented_buffer data,
+      std::uint64_t at,
+      std::optional<journal_incarnation_id> use) {
+        written into;
+        static_cast<void>(scan_write(std::move(data), at, use, into, false));
+        return into;
+    }
     // Every write a file holds from its first block to the first one that was
     // never written, at most `most` of them, decoded from the device.
     std::vector<written>
@@ -679,7 +704,8 @@ private:
       bytes::fragmented_buffer data,
       std::uint64_t at,
       std::optional<journal_incarnation_id>& use,
-      written& into) {
+      written& into,
+      bool in_place = true) {
         seastar::abort_source never;
         codec::cooperative_work work{codec::limits::defaults(), never};
         bytes::fragmented_buffer_parser input{std::move(data)};
@@ -702,7 +728,7 @@ private:
             use = record.file;
             const auto size = record.extent.size();
             // Nothing in a write is certain but what was durable before it.
-            if (record.stamps.certified_end.value() != at)
+            if (in_place && record.stamps.certified_end.value() != at)
                 throw std::runtime_error(
                   "a record does not certify the start of its write");
             into.push_back(
@@ -726,6 +752,11 @@ private:
 
 public:
     storage::device_latch_ptr latch;
+    // How often its journals told their owner of a failure, and what is done
+    // about it.
+    unsigned failures_told{0};
+    seastar::noncopyable_function<void(const runtime::first_failure&) noexcept>
+      on_failure;
     std::unique_ptr<journal> log;
 };
 

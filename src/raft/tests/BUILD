@@ -142,6 +142,14 @@ kwaque_cc_seastar_gtest(
     ],
 )
 
+# The calls of a history alone, which every driver of one reads.
+kwaque_cc_library(
+    name = "journal_history",
+    testonly = True,
+    hdrs = ["journal_history.h"],
+    visibility = ["//src/simulation/tests:__pkg__"],
+)
+
 kwaque_cc_library(
     name = "journal_contract",
     testonly = True,

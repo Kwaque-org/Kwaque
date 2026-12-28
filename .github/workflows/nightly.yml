@@ -158,11 +158,42 @@ jobs:
           --test_env=KWAQUE_SWEEP_OFFSET="${SWEEP_OFFSET}"
           //src/storage/suites:storage_scale_tests
           //src/broker:storage_plan_test
+          //src/simulation/tests:journal_trace_test
       - name: Retain failed test diagnostics
         if: failure() && steps.tests.outcome == 'failure'
         uses: ./.github/actions/retain-logs
         with:
           name: nightly-${{ github.job }}-${{ github.run_attempt }}
+      # New runs of the metadata journal each night, which its model must allow.
+      # The job above built the binary that writes them.
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Write tonight's runs of the metadata journal
+        env:
+          KWAQUE_SWEEP_OFFSET: ${{ github.run_number }}
+          KWAQUE_TRACES: ${{ runner.temp }}/runs
+        run: |
+          mkdir -p "${KWAQUE_TRACES}"
+          bazel-bin/src/simulation/tests/journal_trace_test \
+            --run_test=journal_traces_at_random -- -c1 -m512M --overprovisioned
+      - name: Ask the model whether it allows them
+        id: runs
+        run: >-
+          python3 tools/run_tlc.py --traces="${RUNNER_TEMP}/runs"
+          --logs="${RUNNER_TEMP}/runs-logs"
+      - name: Keep the runs it refused
+        if: failure() && steps.runs.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nightly-runs-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/runs
+            ${{ runner.temp }}/runs-logs
+          retention-days: 30
+          if-no-files-found: error
 
   models:
     name: Protocol models, larger sizes and random walks

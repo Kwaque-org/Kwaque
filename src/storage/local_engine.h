@@ -296,6 +296,9 @@ public:
         // (local_engine_fitting::fit_start()), and `recovery` must hold the
         // start it was fitted for.
         byte_count shared;
+        // The control device's, where an owner beside the engine has files
+        // there: none of them gives a proof after another met its failure.
+        device_latch_ptr control_latch{};
     };
     // Told on the shard, each after the owner that reports it is
     // consistent. None may throw. `checkpoints` is told every checkpoint that
@@ -678,6 +681,7 @@ private:
       : files_(given.files)
       , ownership_(given.ownership)
       , devices_(given.devices)
+      , control_latch_(std::move(given.control_latch))
       , control_spec_(given.control)
       , unread_(given.unread)
       , shard_(given.shard)
@@ -1414,7 +1418,8 @@ private:
                           return;
                       }
               told(held);
-          });
+          },
+          control_latch_);
         if (!append) co_return runtime::failure(append.error());
         append_ = std::move(*append);
         append_->retry_pressure(deadlines);
@@ -2452,6 +2457,7 @@ private:
         switch (failure.path) {
         case local_storage_path::wal:
         case local_storage_path::control:
+        case local_storage_path::journal:
         case local_storage_path::internal:
             if (!failed_.failed()) failed_ = failure.failure;
             break;
@@ -2563,6 +2569,7 @@ private:
     Backend& files_;
     Owner& ownership_;
     std::span<const local_device_spec> devices_;
+    device_latch_ptr control_latch_;
     const local_device_spec& control_spec_;
     std::span<const engine_unread_device> unread_;
     // The store's devices: those above, and each unread one whose identity is

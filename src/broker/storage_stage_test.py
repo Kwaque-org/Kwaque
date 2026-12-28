@@ -122,6 +122,28 @@ class StorageStageTest(unittest.TestCase):
         self.assertNotIn("path=", line)
         self.assertEqual(crash_reports(directory), [])
 
+    def test_a_metadata_journal_failure_ends_with_status_one(self) -> None:
+        for scenario in ("journal", "journal-during-stop"):
+            with self.subTest(scenario=scenario):
+                directory, line = self.ended(scenario, 1, "journal")
+                self.assertIn("cause=device status=1", line)
+                self.assertIn(f"device=0 path={directory / 'store'}", line)
+                self.assertEqual(crash_reports(directory), [])
+
+    def test_memory_refused_to_the_metadata_journal_blames_no_device(self) -> None:
+        directory, line = self.ended("journal-memory", 1, "journal")
+        self.assertIn("cause=process status=1", line)
+        self.assertNotIn("device=", line)
+        self.assertEqual(crash_reports(directory), [])
+
+    def test_a_metadata_journal_ending_by_no_known_failure_is_a_defect(self) -> None:
+        directory, line = self.ended("journal-unknown", -signal.SIGABRT, "journal")
+        self.assertIn("cause=defect status=SIGABRT", line)
+        self.assertEqual(len(crash_reports(directory)), 1)
+
+    def test_the_stop_of_the_metadata_journal_ends_nothing(self) -> None:
+        self.survived("journal-stop")
+
     def test_an_internal_failure_takes_the_invariant_path(self) -> None:
         directory, line = self.ended("internal", -signal.SIGABRT, "internal")
         self.assertIn("cause=defect status=SIGABRT", line)

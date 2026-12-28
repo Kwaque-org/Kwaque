@@ -27,7 +27,10 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -51,6 +54,23 @@ struct power final {
     // The device change that is in flight when the power goes.
     std::optional<std::uint64_t> cut;
     bool down{false};
+};
+// A fixed stream of numbers: what a case draws from is replayed by its seed.
+class numbers final {
+public:
+    explicit numbers(std::uint64_t seed)
+      : state_(seed) {}
+    std::uint64_t operator()() {
+        state_ += 0x9E3779B97F4A7C15;
+        auto z = state_;
+        z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9;
+        z = (z ^ (z >> 27U)) * 0x94D049BB133111EB;
+        return z ^ (z >> 31U);
+    }
+    std::uint64_t below(std::uint64_t most) { return (*this)() % most; }
+
+private:
+    std::uint64_t state_;
 };
 // Runs the device an event at a time, once nothing runs without it. When the
 // power goes the operation waited for goes on, on a device that refuses
@@ -144,6 +164,30 @@ struct simulated final {
         return must(
           fake_file_test_access::lookup(
             files, must(fake_file_test_access::resolve(files, of.value()))));
+    }
+    // What a file reads as, durable or not, asked of the device itself.
+    [[nodiscard]] std::string visible(const runtime::file_path& of) const {
+        const auto at = must(fake_file_test_access::resolve(files, of.value()));
+        std::string text(
+          must(fake_file_test_access::visible_size(files, at)), '\0');
+        for (std::uint64_t from = 0; from != text.size(); from += 4096)
+            static_cast<void>(must(
+              fake_file_test_access::read(
+                files,
+                at,
+                from,
+                std::as_writable_bytes(std::span{text}.subspan(from, 4096)))));
+        return text;
+    }
+    // Puts bytes in a file's cache, where they may be read and are not durable.
+    void lay_readable(
+      const runtime::file_path& of,
+      std::uint64_t position,
+      std::string_view data) const {
+        const auto at = must(fake_file_test_access::resolve(files, of.value()));
+        static_cast<void>(must(
+          fake_file_test_access::write(
+            files, at, position, std::as_bytes(std::span{data}))));
     }
     // Pages of the journal's file that a power loss would take.
     [[nodiscard]] std::size_t volatile_pages(const fake_shard& shard) const {

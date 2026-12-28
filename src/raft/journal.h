@@ -123,6 +123,13 @@ public:
         storage::zero_chunk_ptr zeros;
         // An incarnation never used before, for a file's next use.
         seastar::noncopyable_function<journal_incarnation_id() noexcept> mint;
+        // Told the first failure once, when nothing more is accepted or
+        // written and before anybody who waits is answered. The log is then of
+        // no more use to its process: what a failed write left on the device
+        // is for a start to find out. It may close the journal, not destroy it.
+        seastar::noncopyable_function<void(
+          const runtime::first_failure&) noexcept>
+          failed{};
     };
 
     // What make() reserves for the journal's life.
@@ -305,6 +312,18 @@ private:
     }
     [[nodiscard]] bool admits() const noexcept {
         return accepting_ && !closing_ && !failure_.failed();
+    }
+
+    // Every failure ends the journal, and the first one is told, once nothing
+    // more is asked of the device.
+    template<typename Failure>
+    void fail(Failure&& why) noexcept {
+        if (failure_.failed()) return;
+        failure_.observe(std::forward<Failure>(why));
+        if (!failure_.failed()) return;
+        stop_zeroing_.request_abort();
+        given_back_.signal();
+        if (providers_.failed) providers_.failed(failure_);
     }
 
     [[nodiscard]] runtime::result<void> prepare(journal_batch&);

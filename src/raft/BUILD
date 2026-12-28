@@ -270,6 +270,35 @@ kwaque_cc_library(
 )
 
 kwaque_cc_library(
+    name = "single_voter",
+    hdrs = ["single_voter.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/simulation/tests:__pkg__",
+    ],
+    deps = [
+        ":group_log",
+        ":journal",
+        ":journal_format",
+        ":journal_recovery",
+        ":journal_types",
+        "//src/base",
+        "//src/base:error",
+        "//src/base:invariant",
+        "//src/bytes:fragmented_buffer",
+        "//src/model:identity",
+        "//src/model:outcome",
+        "//src/runtime:deadlines",
+        "//src/runtime:error",
+        "//src/runtime:shard_affinity",
+        "//src/runtime:time",
+        "//src/runtime:waiting",
+        "@boost//:intrusive",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_library(
     name = "snapshot_format",
     srcs = ["snapshot_format.cc"],
     hdrs = ["snapshot_format.h"],

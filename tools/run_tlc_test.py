@@ -6,7 +6,11 @@ import hashlib
 import io
 import json
 import os
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -31,6 +35,45 @@ Lower == x < 2
 Reached == <>(x = 3)
 ====
 """
+RUN = r"""---- MODULE CountTrace ----
+EXTENDS Count, CountRun
+VARIABLE next
+ASSUME TLCSet(1, 0)
+Take == /\ next <= Len(Lines) /\ Lines[next].is = "step" /\ Step
+        /\ ("x" \in DOMAIN Lines[next] => Lines[next].x = x') /\ next' = next + 1
+        /\ IF next > TLCGet(1) THEN TLCSet(1, next) /\ PrintT(<<"taken", next>>) ELSE TRUE
+TraceSpec == Init /\ next = 1 /\ [][Take]_<<x, next>>
+NotTaken == next <= Len(Lines)
+====
+"""
+STEPS = """---- MODULE CountRun ----
+EXTENDS Sequences
+Lines == <<
+  [is |-> "step", x |-> 1],
+  [is |-> "step", x |-> 2],
+  [is |-> "step", x |-> 3]
+>>
+====
+"""
+TRACES = {
+    "module": "CountTrace",
+    "holder": "CountRun",
+    "specification": "TraceSpec",
+    "taken": "NotTaken",
+    "constants": {"Limit": 5, "Stops": False, "Asserts": False, "Omitted": []},
+    "altered": [
+        {"name": "dropped", "why": "-", "trace": "run", "after": "x .-> 1",
+         "at": "step", "change": "drop", "refused": "x .-> 3"},
+        {"name": "repeated", "why": "-", "trace": "run", "at": "x .-> 2",
+         "change": "repeat", "refused": "x .-> 2"},
+        {"name": "swapped", "why": "-", "trace": "run", "at": "x .-> 1",
+         "change": "swap", "refused": "x .-> 2"},
+        {"name": "replaced", "why": "-", "trace": "run", "at": "x .-> 3",
+         "change": ["3", "4"], "refused": "x .-> 4"},
+        {"name": "untold", "why": "-", "trace": "run", "at": "x .-> 3",
+         "change": [", x |-> 3", ""]},
+    ],
+}  # fmt: skip
 DOCUMENT = {
     "module": "Count",
     "rules_in": "Count",
@@ -85,6 +128,12 @@ class ModelTest(unittest.TestCase):
         )
         patch.start()
         self.addCleanup(patch.stop)
+
+    def write_traces(self, **changes: object) -> None:
+        (self.model / "CountTrace.tla").write_text(RUN)
+        (self.model / "traces").mkdir(exist_ok=True)
+        (self.model / "traces/run.tla").write_text(STEPS)
+        self.write(edited(traces={**json.loads(json.dumps(TRACES)), **changes}))
 
     def write(self, document: dict) -> None:
         (self.model / "cases.json").write_text(json.dumps(document))
@@ -278,6 +327,98 @@ class JudgeTest(ModelTest):
         )
 
 
+class TraceTest(ModelTest):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_traces()
+
+    def test_a_copy_is_changed_at_the_step_it_names(self) -> None:
+        for name, steps, refused in (
+            ("trace-run", [1, 2, 3], None),
+            ("dropped", [1, 3], 2),
+            ("repeated", [1, 2, 2, 3], 3),
+            ("swapped", [2, 1, 3], 1),
+            ("replaced", [1, 2, 4], 3),
+        ):
+            with self.subTest(trace=name):
+                trace = self.case(name).trace
+                body = ",\n".join(f'  [is |-> "step", x |-> {x}]' for x in steps)
+                head, foot = STEPS.split("<<\n")[0], "\n>>\n====\n"
+                self.assertEqual(trace.text, f"{head}<<\n{body}{foot}")
+                self.assertEqual(trace.refused, refused)
+        self.assertEqual(self.case("untold").trace.steps[2], '  [is |-> "step"]')
+
+    def test_a_copy_that_does_not_change_or_match_is_refused(self) -> None:
+        good = TRACES["altered"][0]
+        for change in (
+            {"at": "x .-> 7"},
+            {"after": "x .-> 3"},
+            {"refused": "x .-> 1"},
+            {"change": "burn"},
+            {"change": ["9", "8"]},
+            {"change": ["2", "2"]},
+            {"trace": "walk"},
+            {"tier": "change"},
+        ):
+            with self.subTest(change=change):
+                self.write_traces(altered=[{**good, **change}])
+                with self.assertRaises(run_tlc.ModelError):
+                    run_tlc.load_model(self.model)
+        self.write_traces()
+        (self.model / "traces/run.tla").write_text(STEPS.replace("  [", "["))
+        with self.assertRaises(run_tlc.ModelError):
+            run_tlc.load_model(self.model)
+
+    def test_only_given_traces_are_checked(self) -> None:
+        given = self.root / "given"
+        given.mkdir()
+        with self.assertRaises(run_tlc.ModelError):
+            run_tlc.load_model(self.model, given)
+        (given / "night.tla").write_text(STEPS)
+        cases = run_tlc.load_model(self.model, given).cases
+        self.assertEqual([case.name for case in cases], ["trace-night"])
+
+    def test_a_model_without_traces_has_none_to_check(self) -> None:
+        self.write(DOCUMENT)
+        given = self.root / "given"
+        given.mkdir()
+        (given / "night.tla").write_text(STEPS)
+        self.assertEqual(run_tlc.load_model(self.model, given).cases, ())
+
+    def test_every_state_of_a_run_keeps_the_invariants(self) -> None:
+        self.write_traces(invariants=["Lower"])
+        case = self.case("trace-run")
+        self.assertEqual(case.checks, ("NotTaken", "Lower"))
+        broken = '<<"taken", 1>>\nError: Invariant Lower is violated.\n'
+        problem = run_tlc.judge(case, 12, broken)
+        self.assertEqual(problem, "after step 1 of 3 the model breaks Lower")
+
+    def test_the_step_refused_is_the_answer(self) -> None:
+        stuck = "Error: Deadlock reached.\n"
+        over = "Error: Invariant NotTaken is violated.\n"
+
+        def taken(count: int) -> str:
+            return "".join(f'<<"taken", {n + 1}>>\n' for n in range(count))
+
+        for name, code, output, passes in (
+            ("trace-run", 12, taken(3) + over, True),
+            ("trace-run", 12, taken(2) + over, False),
+            ("trace-run", 11, taken(2) + stuck, False),
+            ("trace-run", 0, taken(3), False),
+            ("trace-run", 75, taken(3), False),
+            ("dropped", 11, taken(1) + stuck, True),
+            ("dropped", 11, stuck, False),
+            ("dropped", 11, taken(1), False),
+            ("dropped", 12, taken(2) + over, False),
+            ("dropped", 75, taken(1) + stuck, False),
+        ):
+            with self.subTest(trace=name, code=code, output=output):
+                problem = run_tlc.judge(self.case(name), code, output)
+                self.assertEqual(problem is None, passes, problem)
+        problem = run_tlc.judge(self.case("trace-run"), 11, taken(1) + stuck)
+        self.assertIn('refuses step 2 of 3: [is |-> "step", x |-> 2]', problem)
+
+
 class CheckerTest(ModelTest):
     def test_only_the_pinned_checker_is_used(self) -> None:
         jar = self.root / "other.jar"
@@ -374,6 +515,41 @@ class RealCheckerTest(ModelTest):
     def test_each_kind_of_case_passes(self) -> None:
         code, output = self.check(*(case["name"] for case in DOCUMENT["cases"]))
         self.assertEqual(code, 0, output)
+
+    def test_a_run_is_allowed_and_its_altered_copies_refused(self) -> None:
+        self.write_traces()
+        names = ["trace-run", *(entry["name"] for entry in TRACES["altered"])]
+        code, output = self.check(*names)
+        self.assertEqual(code, 0, output)
+        (entry,) = [e for e in TRACES["altered"] if e["name"] == "replaced"]
+        entry = {k: v for k, v in entry.items() if k != "refused"}
+        self.write_traces(altered=[entry])
+        code, output = self.check("replaced")
+        self.assertEqual(code, 1, output)
+        self.assertIn("refuses step 3 of 3", output)
+
+    def test_a_driver_that_is_stopped_ends_its_checkers(self) -> None:
+        self.write_traces()
+        # A checker that would never end.
+        (self.model / "CountTrace.tla").write_text(
+            RUN.replace("[][Take]", "[][x' = x + 1 /\\ UNCHANGED next]")
+        )
+        jar = run_tlc.pinned_jar(None, REPOSITORY / ".cache/tlc")
+        driver = subprocess.Popen(
+            [sys.executable, REPOSITORY / "tools/run_tlc.py", "--jar", jar]
+            + ["--case", "trace-run"],
+            env={**os.environ, "TMPDIR": str(self.root)},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(driver.kill)
+        while not list(self.root.glob("kwaque-tlc-*/states")):
+            self.assertIsNone(driver.poll())
+            time.sleep(0.05)
+        time.sleep(1)
+        driver.terminate()
+        self.assertEqual(driver.wait(timeout=20), 128 + signal.SIGTERM)
+        self.assertEqual(list(self.root.glob("kwaque-tlc-*")), [])
 
     def test_each_kind_of_wrong_answer_fails(self) -> None:
         for name, constants, message in (

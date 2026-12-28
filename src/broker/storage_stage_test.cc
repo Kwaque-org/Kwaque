@@ -474,6 +474,33 @@ SEASTAR_TEST_CASE(storage_stage_applies_a_device_told_during_the_start) {
       });
 }
 
+// The latch that the stage lends an owner beside the engine is the one that the
+// engine's own owners keep their failures in and look at before a proof.
+SEASTAR_TEST_CASE(storage_stage_shares_the_control_devices_latch) {
+    co_await with_stage(
+      [](
+        setup_type& setup,
+        std::vector<test_context>& contexts) -> seastar::future<> {
+          const auto ended = co_await run_stage(
+            setup,
+            contexts,
+            [](storage_owner&) { return seastar::make_ready_future<>(); },
+            false,
+            [](storage_owner& owners) {
+                return owners.invoke_on_all([](stage_type& shard) {
+                    const auto& lent = shard.control_latch();
+                    require(
+                      lent
+                        && lent
+                             == shard.engine()->append()->held_device_latch(
+                               device(store_device)),
+                      "the engine keeps a latch of its own");
+                });
+            });
+          if (ended) std::rethrow_exception(ended);
+      });
+}
+
 // One told while this shard's engine stops is applied at once: what the stop
 // still drains is proved there no more.
 SEASTAR_TEST_CASE(storage_stage_applies_a_device_told_during_the_stop) {

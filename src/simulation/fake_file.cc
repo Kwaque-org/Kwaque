@@ -682,6 +682,11 @@ public:
         }
         if (owner_->write_observer_)
             owner_->write_observer_(object_, position, length);
+        tell(
+          {.what = fake_device_step::kind::write_asked,
+           .file = object_,
+           .position = position,
+           .data = {static_cast<const char*>(buffer), length}});
         return owner_
           ->submit_file_operation(
             pending_kind::write,
@@ -694,10 +699,16 @@ public:
             intent,
             generation_,
             handle_)
-          .then([](runtime::result<pending_value> outcome) {
+          .then([this, position](runtime::result<pending_value> outcome) {
               auto value = native_value(std::move(outcome));
-              return static_cast<std::size_t>(
+              const auto written = static_cast<std::size_t>(
                 std::get<byte_count>(value).value());
+              tell(
+                {.what = fake_device_step::kind::write_ended,
+                 .file = object_,
+                 .position = position,
+                 .written = written});
+              return written;
           });
     }
 
@@ -799,8 +810,14 @@ public:
                   std::make_error_code(std::errc::operation_canceled)));
             return seastar::make_ready_future<>();
         }
-        return void_operation(
+        auto flushed = void_operation(
           pending_kind::flush, runtime::builtin_fault_point::file_flush, 0);
+        // Unobserved, it takes no task more.
+        if (!owner_->step_observer_) return flushed;
+        return std::move(flushed).then([this] {
+            tell(
+              {.what = fake_device_step::kind::flush_ended, .file = object_});
+        });
     }
 
     seastar::future<struct stat> stat() final {
@@ -973,6 +990,10 @@ private:
     static seastar::future<T> closed() {
         return seastar::make_exception_future<T>(std::system_error(
           std::make_error_code(std::errc::bad_file_descriptor)));
+    }
+
+    void tell(const fake_device_step& step) const noexcept {
+        if (owner_->step_observer_) owner_->step_observer_(step);
     }
 
     seastar::future<> void_operation(

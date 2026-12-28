@@ -6,6 +6,10 @@ one, and every invariant, property and rule of a model has a case that breaks
 it, so a check that could not fail is itself an error. Each night the cases that
 leave a rule out are run with the rule kept, where the same property must hold: so
 the rule is what broke it.
+
+A model may have traces: runs of the code written down as steps of the model. The
+model must allow each one whole, and must refuse altered copies of them at the step
+that the case names.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -32,6 +37,7 @@ JAR_BYTES = 2_274_532
 SUCCESS = 0
 SAFETY = 12
 LIVENESS = 13
+DEADLOCK = 11
 # What TLC's other exit codes mean; none is ever an answer.
 FAILURES = {
     1: "the command line was refused",
@@ -46,10 +52,30 @@ FAILURES = {
     255: "the checker threw an exception",
 }
 TIERS = ("change", "nightly")
+# The checkers at work, which end with the driver.
+RUNNING: set[subprocess.Popen] = set()
+# A trace has a step a line.
+STEP = re.compile(r"^  \[.*$", re.MULTILINE)
 
 
 class ModelError(Exception):
     """A model directory, a case or the checker is not what it must be."""
+
+
+@dataclass(frozen=True)
+class Trace:
+    """A run of the code: a behaviour of the model takes all of its steps, or is
+    stopped before the step numbered `refused`."""
+
+    module: str  # what is checked,
+    holder: str  # and the module it reads the steps from
+    taken: str  # What the whole run violates, and nothing else.
+    text: str
+    refused: int | None = None
+
+    @property
+    def steps(self) -> list[str]:
+        return STEP.findall(self.text)
 
 
 @dataclass(frozen=True)
@@ -63,9 +89,12 @@ class Case:
     temporal: bool
     simulate: dict = field(default_factory=dict)
     specification: str | None = None
+    trace: Trace | None = None
 
     @property
     def expected(self) -> int:
+        if self.trace and self.trace.refused is not None:
+            return DEADLOCK
         if self.violates is None:
             return SUCCESS
         return LIVENESS if self.temporal else SAFETY
@@ -138,7 +167,91 @@ def kept_rules(cases: list[Case]) -> list[Case]:
     ]
 
 
-def load_model(directory: Path) -> Model:
+def altered(name: str, text: str, entry: dict) -> tuple[str, int | None]:
+    """The trace changed at the first step that `at` finds after `after`, and the
+    number of the first later step that `refused` finds, or None."""
+    lines = STEP.findall(text)
+
+    def find(pattern: str, start: int) -> int:
+        for index in range(start, len(lines)):
+            if re.search(pattern, lines[index]):
+                return index
+        raise ModelError(f"{name}: no step has {pattern!r} from step {start + 1} on")
+
+    begin = find(entry["after"], 0) + 1 if "after" in entry else 0
+    at = find(entry["at"], begin)
+    change, value = entry["change"], None
+    if isinstance(change, list):
+        change, value = "replace", change
+    if change == "drop":
+        del lines[at]
+    elif change == "repeat":
+        lines.insert(at, lines[at])
+        at += 1
+    elif change == "swap":
+        lines[at], lines[at + 1] = lines[at + 1], lines[at]
+    elif change == "replace":
+        old, new = value
+        if old not in lines[at] or old == new:
+            raise ModelError(f"{name}: {lines[at]!r} does not change")
+        lines[at] = lines[at].replace(old, new, 1)
+    else:
+        raise ModelError(f"{name}: unknown change {change!r}")
+    first, last = STEP.search(text), text.rindex(STEP.findall(text)[-1])
+    body = ",\n".join(line.removesuffix(",") for line in lines)
+    whole = text[: first.start()] + body + text[text.index("\n", last) :]
+    refused = entry.get("refused")
+    return whole, None if refused is None else find(refused, at) + 1
+
+
+def trace_cases(directory: Path, document: dict, given: Path | None) -> list[Case]:
+    """The traces in the model's directory and their altered copies, or only
+    those in the directory `given`."""
+
+    def case(name: str, why: str, text: str, refused: int | None = None) -> Case:
+        return Case(
+            name=name,
+            why=why,
+            tier="change",
+            constants=document["constants"],
+            checks=(document["taken"], *document.get("invariants", ())),
+            violates=document["taken"],
+            temporal=False,
+            specification=document["specification"],
+            trace=Trace(
+                document["module"], document["holder"], document["taken"], text, refused
+            ),
+        )
+
+    texts = {
+        path.stem: path.read_text(encoding="utf-8")
+        for path in sorted((given or directory / "traces").glob("*.tla"))
+    }
+    if not texts or not all(STEP.search(text) for text in texts.values()):
+        raise ModelError(
+            f"no trace in {given or directory / 'traces'}, or an empty one"
+        )
+    cases = [
+        case(f"trace-{name}", "A run of the code.", text)
+        for name, text in texts.items()
+    ]
+    if given:
+        return cases
+    for entry in document["altered"]:
+        name = entry["name"]
+        if unknown := set(entry) - {
+            "name", "why", "trace", "after", "at", "change", "refused",
+        }:  # fmt: skip
+            raise ModelError(f"{name}: unknown keys {sorted(unknown)}")
+        if entry["trace"] not in texts:
+            raise ModelError(f"{name}: no trace named {entry['trace']}")
+        cases.append(
+            case(name, entry["why"], *altered(name, texts[entry["trace"]], entry))
+        )
+    return cases
+
+
+def load_model(directory: Path, traces: Path | None = None) -> Model:
     document = json.loads((directory / "cases.json").read_text(encoding="utf-8"))
     invariants = tuple(document["invariants"])
     properties = tuple(document["properties"])
@@ -184,10 +297,18 @@ def load_model(directory: Path) -> Model:
             )
         )
     cases += kept_rules(cases)
+    runs = (
+        trace_cases(directory, document["traces"], traces)
+        if "traces" in document
+        else []
+    )
+    cases = runs if traces else cases + runs
     names = [case.name for case in cases]
+    if traces:
+        return Model(directory, "", "", "", None, tuple(cases))
     if duplicates := {name for name in names if names.count(name) > 1}:
         raise ModelError(f"cases named twice: {sorted(duplicates)}")
-    broken = {case.violates for case in cases}
+    broken = {case.violates for case in cases if not case.trace}
     if unbroken := (set(invariants) | set(properties)) - broken:
         raise ModelError(f"no case breaks {sorted(unbroken)}")
     omitted = {
@@ -230,8 +351,30 @@ def configuration(model: Model, case: Case) -> str:
     )
 
 
+def judge_trace(trace: Trace, code: int, output: str) -> str | None:
+    """None when the model allowed the run, or refused the step it must."""
+    # The model says each step it takes for the first time.
+    taken = max(
+        map(int, re.findall(r'^<<"taken", (\d+)>>', output, re.MULTILINE)), default=0
+    )
+    steps = trace.steps
+    if code == DEADLOCK and "Error: Deadlock reached." in output and taken < len(steps):
+        if trace.refused == taken + 1:
+            return None
+        where = f"the model refuses step {taken + 1} of {len(steps)}: {steps[taken].strip()}"
+        return where if trace.refused is None else f"{where}, not step {trace.refused}"
+    broken = re.findall(r"^Error: Invariant (\w+) is violated", output, re.MULTILINE)
+    if code == SAFETY and broken and broken != [trace.taken]:
+        return f"after step {taken} of {len(steps)} the model breaks {broken[0]}"
+    if code == SAFETY and broken and taken == len(steps):
+        return None if trace.refused is None else "the model allows every step"
+    return f"TLC ended with {code}: {FAILURES.get(code, 'an unexpected answer')}"
+
+
 def judge(case: Case, code: int, output: str) -> str | None:
     """None when TLC answered what the case must get, or what is wrong."""
+    if case.trace:
+        return judge_trace(case.trace, code, output)
     if code != case.expected:
         answer = {
             SUCCESS: "no violation",
@@ -349,19 +492,27 @@ def run_case(
         shutil.copyfile(jar, root / "jar/tla2tools.jar")
         for module in model.directory.glob("*.tla"):
             shutil.copyfile(module, root / "model" / module.name)
+        if case.trace:
+            (root / f"model/{case.trace.holder}.tla").write_text(
+                case.trace.text, encoding="utf-8"
+            )
         (root / "model/case.cfg").write_text(
             configuration(model, case), encoding="utf-8"
         )
+        heap = "1g" if case.trace else options.heap
         command = [
             "java",
             "-XX:+UseParallelGC",
             f"-Djava.io.tmpdir={root / 'tmp'}",
-            *([f"-Xmx{options.heap}"] if options.heap else []),
+            *([f"-Xmx{heap}"] if heap else []),
+            # A run is long, and the model folds over all of it.
+            *(["-Xss64m"] if case.trace else []),
             "-cp",
             str(root / "jar/tla2tools.jar"),
             "tlc2.TLC",
             "-workers",
-            str(options.workers),
+            # One takes a trace's steps in their order.
+            "1" if case.trace else str(options.workers),
             "-metadir",
             str(root / "states"),
             "-lncheck",
@@ -376,21 +527,29 @@ def run_case(
                 str(case.simulate["depth"]),
                 *(["-seed", str(options.seed)] if options.seed is not None else []),
             ]
-        command += ["-config", "case.cfg", f"{model.module}.tla"]
+        command += [
+            "-config",
+            "case.cfg",
+            f"{case.trace.module if case.trace else model.module}.tla",
+        ]
         began = time.monotonic()
         # The class path comes from the command alone.
         environment = {k: v for k, v in os.environ.items() if k != "CLASSPATH"}
-        ended = subprocess.run(
+        with subprocess.Popen(
             command,
             cwd=root / "model",
             env=environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=options.timeout,
-            check=False,
-        )
-        return ended.returncode, ended.stdout, time.monotonic() - began
+        ) as checker:
+            RUNNING.add(checker)
+            try:
+                output, _ = checker.communicate(timeout=options.timeout)
+            finally:
+                checker.kill()
+                RUNNING.discard(checker)
+        return checker.returncode, output, time.monotonic() - began
 
 
 def arguments(argv: list[str] | None) -> argparse.Namespace:
@@ -398,6 +557,9 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--specs", type=Path, default=Path("specs"))
     parser.add_argument("--tier", choices=TIERS, default="change")
     parser.add_argument("--case", action="append", default=[], metavar="NAME")
+    parser.add_argument(
+        "--traces", type=Path, help="check only the traces in this directory"
+    )
     parser.add_argument("--jar", type=Path, help="a copy of the pinned checker")
     parser.add_argument("--workers", default="auto")
     parser.add_argument("--heap", help="the checker's largest heap, such as 4g")
@@ -420,7 +582,8 @@ def main(argv: list[str] | None = None) -> int:
     specs = root / options.specs
     try:
         models = [
-            load_model(path.parent) for path in sorted(specs.glob("*/cases.json"))
+            load_model(path.parent, options.traces)
+            for path in sorted(specs.glob("*/cases.json"))
         ]
         if not models:
             raise ModelError(f"no model under {specs}")
@@ -448,21 +611,36 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if options.logs:
         options.logs.mkdir(parents=True, exist_ok=True)
-    # Stopped, it ends its checker and removes the states it wrote, which are large.
-    signal.signal(signal.SIGTERM, lambda number, _: sys.exit(128 + number))
-    failed = []
-    for model, case in selected:
+
+    # Stopped, it ends its checkers and removes the states they wrote, which are
+    # large.
+    def stop(number: int, _: object) -> None:
+        for checker in list(RUNNING):
+            checker.kill()
+        sys.exit(128 + number)
+
+    signal.signal(signal.SIGTERM, stop)
+
+    def answer_of(selection: tuple[Model, Case]) -> tuple[str, float, str | None]:
+        model, case = selection
         try:
             code, output, seconds = run_case(model, case, jar, options)
-            problem = judge(case, code, output)
+            return output, seconds, judge(case, code, output)
         except subprocess.TimeoutExpired as expired:
             said = expired.stdout or b""
             output = said if isinstance(said, str) else said.decode(errors="replace")
-            seconds = options.timeout
             problem = f"no answer in {options.timeout:.0f} s"
+            return output, options.timeout, problem
+
+    failed = []
+
+    def tell(case: Case, output: str, seconds: float, problem: str | None) -> None:
         if options.logs:
             (options.logs / f"{case.name}.log").write_text(output, encoding="utf-8")
         answer = f"breaks {case.violates}" if case.violates else "holds"
+        if case.trace:
+            refused = case.trace.refused
+            answer = "allowed" if refused is None else f"refused at step {refused}"
         print(
             f"{'FAIL' if problem else 'ok':4} {case.name:32} {answer:32}"
             f" {states(output):>10} states {seconds:7.1f} s",
@@ -470,7 +648,25 @@ def main(argv: list[str] | None = None) -> int:
         )
         if problem:
             failed.append(case.name)
-            print(f"{case.name}: {problem}\n{explanation(output)}", flush=True)
+            # The run says more than the states the model went through.
+            told = (
+                "" if case.trace and "refuses step" in problem else explanation(output)
+            )
+            print(f"{case.name}: {problem}\n{told}", flush=True)
+
+    for selection in selected:
+        if not selection[1].trace:
+            tell(selection[1], *answer_of(selection))
+    # A trace has one state at a time, so its checker uses one processor.
+    runs = [selection for selection in selected if selection[1].trace]
+    with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
+        answers = [pool.submit(answer_of, run) for run in runs]
+        try:
+            for (_, case), answer in zip(runs, answers, strict=True):
+                tell(case, *answer.result())
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
     print(f"{len(selected) - len(failed)} of {len(selected)} cases as expected")
     if failed:
         print(f"failed: {', '.join(failed)}", file=sys.stderr)

@@ -92,6 +92,9 @@ test_suite(
         ":engine_history_damage_test",
         ":engine_history_start_test",
         ":engine_history_test",
+        ":journal_history_test",
+        ":journal_recovery_fuzz_cases_test",
+        ":journal_trace_test",
         ":local_append_test",
         ":local_engine_test",
         ":local_publication_test",
@@ -101,6 +104,12 @@ test_suite(
         ":local_segment_reader_test",
         ":local_segment_writer_test",
         ":local_store_test",
+        ":metadata_journal_damage_test",
+        ":metadata_journal_failure_test",
+        ":metadata_journal_files_test",
+        ":metadata_journal_recovery_test",
+        ":metadata_journal_test",
+        ":single_voter_test",
         ":storage_completion_test",
         ":storage_history_fuzz_cases_test",
         ":storage_recovery_fuzz_cases_test",
@@ -109,12 +118,14 @@ test_suite(
     visibility = ["//src/storage/suites:__pkg__"],
 )
 
-# The store a fixed history leaves, and the engine on the checked-in store image.
+# The store a fixed history leaves, the engine on the checked-in store image, and
+# the journal's runs that its model allows.
 test_suite(
     name = "storage_golden_tests",
     tags = ["manual"],
     tests = [
         ":engine_golden_test",
+        ":journal_trace_test",
     ],
     visibility = ["//src/storage/suites:__pkg__"],
 )
@@ -126,6 +137,7 @@ test_suite(
     tests = [
         ":engine_allocation_test",
         ":engine_churn_test",
+        ":journal_history_allocation_test",
         ":local_engine_scale_test",
     ],
     visibility = ["//src/storage/suites:__pkg__"],
@@ -1520,6 +1532,138 @@ kwaque_cc_library(
 )
 
 kwaque_cc_library(
+    name = "journal_history_run",
+    testonly = True,
+    srcs = ["journal_history_run.cc"],
+    hdrs = ["journal_history_run.h"],
+    deps = [
+        ":journal_simulation",
+        ":local_store_fixture",
+        "//src/base",
+        "//src/base:error",
+        "//src/codec:cooperative",
+        "//src/codec:digest",
+        "//src/raft:group_log",
+        "//src/raft:journal",
+        "//src/raft:journal_files",
+        "//src/raft:journal_recovery",
+        "//src/raft/tests:journal_contract",
+        "//src/raft/tests:journal_history",
+        "//src/runtime:fault_api",
+        "//src/runtime:file_error",
+        "//src/simulation:fake_file",
+        "//src/simulation:scheduler_driver",
+        "@seastar",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "single_voter_test",
+    timeout = "moderate",
+    srcs = ["single_voter_test.cc"],
+    memory = "512MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":journal_simulation",
+        "//src/base",
+        "//src/model:outcome",
+        "//src/raft:group_log",
+        "//src/raft:journal",
+        "//src/raft:journal_recovery",
+        "//src/raft:journal_types",
+        "//src/raft:single_voter",
+        "//src/raft/tests:journal_contract",
+        "//src/runtime:error",
+        "//src/runtime/testing:allocation_failures",
+        "//src/simulation:fake_file",
+    ],
+)
+
+kwaque_cc_library(
+    name = "journal_trace",
+    testonly = True,
+    srcs = ["journal_trace.cc"],
+    hdrs = ["journal_trace.h"],
+    deps = [
+        ":journal_simulation",
+        "//src/raft:journal_files",
+        "//src/raft:journal_format",
+        "//src/raft:journal_recovery",
+        "//src/raft:journal_types",
+        "//src/raft/tests:journal_contract",
+        "//src/simulation:fake_file",
+        "//src/simulation:fake_file_test_support",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "journal_trace_test",
+    timeout = "moderate",
+    srcs = ["journal_trace_test.cc"],
+    data = ["//specs/journal:traces"],
+    memory = "512MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":journal_simulation",
+        ":journal_trace",
+        "//src/base",
+        "//src/raft:group_log",
+        "//src/raft:journal",
+        "//src/raft:journal_format",
+        "//src/raft/tests:journal_contract",
+        "//src/simulation:fake_file",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "journal_history_test",
+    timeout = "long",
+    srcs = ["journal_history_test.cc"],
+    memory = "512MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":journal_history_run",
+        ":journal_simulation",
+        "//src/raft/tests:journal_history",
+        "//src/runtime/testing:allocation_failures",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "journal_history_allocation_test",
+    timeout = "long",
+    srcs = ["journal_history_allocation_test.cc"],
+    memory = "512MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":journal_history_run",
+        "//src/raft/tests:journal_history",
+        "//src/runtime/testing:allocation_failures",
+    ],
+)
+
+kwaque_cc_fuzz_test(
+    name = "journal_history_fuzz",
+    srcs = ["journal_history_fuzz.cc"],
+    args = [
+        "-max_len=200",
+        "-rss_limit_mb=1024",
+    ],
+    corpus = glob(["testdata/journal_history_fuzz_corpus/*.bin"]),
+    tags = [
+        "fuzz-campaign",
+        "resources:cpu:1",
+        "resources:memory:1024",
+    ],
+    deps = [
+        ":journal_history_run",
+        "//src/raft/tests:journal_history",
+        "//src/runtime/testing:fuzz_verdict",
+        "//src/runtime/testing:seastar_fuzz",
+    ],
+)
+
+kwaque_cc_library(
     name = "journal_recovery_fuzz_cases",
     testonly = True,
     srcs = ["journal_recovery_fuzz_cases.cc"],
@@ -1582,6 +1726,27 @@ kwaque_cc_seastar_test(
         "//src/runtime:fault_api",
         "//src/runtime/testing:allocation_failures",
         "//src/simulation:fake_file",
+    ],
+)
+
+kwaque_cc_seastar_test(
+    name = "metadata_journal_failure_test",
+    timeout = "moderate",
+    srcs = ["metadata_journal_failure_test.cc"],
+    memory = "512MiB",
+    tags = ["simulated_storage"],
+    deps = [
+        ":journal_simulation",
+        ":local_store_fixture",
+        "//src/base",
+        "//src/raft:group_log",
+        "//src/raft:journal",
+        "//src/raft/tests:journal_contract",
+        "//src/runtime:error",
+        "//src/runtime:fault_api",
+        "//src/runtime/testing:allocation_failures",
+        "//src/simulation:fake_file",
+        "//src/storage:device_placement",
     ],
 )
 
