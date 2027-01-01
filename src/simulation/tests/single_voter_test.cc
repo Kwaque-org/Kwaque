@@ -60,9 +60,31 @@ std::uint64_t number_of(std::string_view from) {
     return value;
 }
 
+// What each command is given, counted for as long as anybody holds it.
+class counted_grant final {
+public:
+    counted_grant() noexcept = default;
+    explicit counted_grant(std::uint64_t& held) noexcept
+      : held_(&held) {
+        ++held;
+    }
+    counted_grant(counted_grant&& other) noexcept
+      : held_(std::exchange(other.held_, nullptr)) {}
+    counted_grant& operator=(counted_grant&&) = delete;
+    counted_grant(const counted_grant&) = delete;
+    counted_grant& operator=(const counted_grant&) = delete;
+    ~counted_grant() {
+        if (held_) --*held_;
+    }
+
+private:
+    std::uint64_t* held_{nullptr};
+};
+
 class machine final {
 public:
     using result_type = applied_command;
+    using grant_type = counted_grant;
     static constexpr std::size_t stamp_at = 24;
 
     void stamp(const log_command& of) noexcept {
@@ -137,6 +159,8 @@ public:
     }
     ~stage() {
         if (now) static_cast<void>(close());
+        // Whatever became of a command, what it was given went with it.
+        BOOST_CHECK_EQUAL(granted, 0U);
     }
 
     void drive() {
@@ -180,7 +204,10 @@ public:
     command_to(std::uint32_t group, std::uint64_t name, std::size_t size = 40) {
         std::string text(size, 'x');
         put_number(text, name);
-        return {must(shard->log->group(vnode(group))), bytes_of(text)};
+        return {
+          must(shard->log->group(vnode(group))),
+          bytes_of(text),
+          counted_grant{granted}};
     }
     // One that must end with no result, and so.
     void
@@ -206,16 +233,10 @@ public:
           abort,
           deadline);
     }
-    seastar::future<driver::answer>
-    propose_pair(std::uint64_t name, std::size_t size = 40) {
-        return now->propose(
-          command_to(0, name, size),
-          command_to(1, name, size),
-          journal_lane::ordinary);
-    }
 
     const simulated& with;
     std::unique_ptr<fake_shard> shard;
+    std::uint64_t granted{0};
     machine state;
     std::optional<driver> now;
 };
@@ -248,15 +269,17 @@ SEASTAR_THREAD_TEST_CASE(a_command_is_stamped_applied_and_answered) {
         stage on{with};
         const auto one = on.shard->done(on.propose(0, 11));
         BOOST_REQUIRE(one);
-        BOOST_CHECK_EQUAL(one->first.name, 11U);
-        BOOST_CHECK_EQUAL(one->first.index, 2U);
-        BOOST_CHECK_EQUAL(one->first.stamp, 1000U);
-        // The clock stands still, and the stamps do not.
-        const auto pair = on.shard->done(on.propose_pair(12));
-        BOOST_REQUIRE(pair && pair->second);
-        BOOST_CHECK_EQUAL(pair->first.stamp, 1001U);
-        BOOST_CHECK_EQUAL(pair->second->group, 1U);
-        BOOST_CHECK_EQUAL(pair->second->stamp, 1000U);
+        BOOST_CHECK_EQUAL(one->name, 11U);
+        BOOST_CHECK_EQUAL(one->index, 2U);
+        BOOST_CHECK_EQUAL(one->stamp, 1000U);
+        // The clock stands still, and the stamps of a group do not.
+        const auto next = on.shard->done(on.propose(0, 12));
+        BOOST_REQUIRE(next);
+        BOOST_CHECK_EQUAL(next->stamp, 1001U);
+        const auto other = on.shard->done(on.propose(1, 12));
+        BOOST_REQUIRE(other);
+        BOOST_CHECK_EQUAL(other->group, 1U);
+        BOOST_CHECK_EQUAL(other->stamp, 1000U);
         const auto before = on.state.applied;
         on.restart();
         BOOST_CHECK(on.state.applied == before);
@@ -340,6 +363,7 @@ SEASTAR_THREAD_TEST_CASE(deadline_each_side) {
           auto expires = on.propose(1, 6, 40, nullptr, soon);
           settle();
           BOOST_CHECK_EQUAL(on.state.accepted, 4U);
+          BOOST_CHECK_EQUAL(on.granted, 6U);
           BOOST_CHECK(!gone.available() && !expires.available());
           gives_up.request_abort();
           leaves.request_abort();
@@ -349,12 +373,15 @@ SEASTAR_THREAD_TEST_CASE(deadline_each_side) {
             outcome(gone.get()) == proposer_outcome::aborted_before_acceptance);
           BOOST_CHECK(
             outcome(left.get()) == proposer_outcome::aborted_after_acceptance);
+          // One that left after it was accepted still has to be applied.
+          BOOST_CHECK_EQUAL(on.granted, 5U);
           on.ends(
             std::move(expires), proposer_outcome::timed_out_before_acceptance);
           const auto told = on.shard->done(std::move(late));
           BOOST_CHECK(
             outcome(told) == proposer_outcome::timed_out_after_acceptance);
           BOOST_CHECK(on.state.applied.empty());
+          BOOST_CHECK_EQUAL(on.granted, 4U);
           on.applied(std::move(writing));
           on.applied(std::move(more));
           must(on.close());
@@ -382,7 +409,6 @@ SEASTAR_THREAD_TEST_CASE(accept_or_nothing) {
         std::uint64_t name = 100, refused = 0;
         for (std::uint64_t point = 0;; ++point) {
             auto one = on.command_to(0, name);
-            auto other = on.command_to(1, name);
             const auto index = one.group->accepted_index();
             const auto held = on.shard->log->history_held();
             const auto accepted = on.state.accepted;
@@ -392,10 +418,8 @@ SEASTAR_THREAD_TEST_CASE(accept_or_nothing) {
                 runtime::testing::allocation_window window{point};
                 window.open();
                 try {
-                    asked.emplace(on.now->propose(
-                      std::move(one),
-                      std::move(other),
-                      journal_lane::ordinary));
+                    asked.emplace(
+                      on.now->propose(std::move(one), journal_lane::ordinary));
                 } catch (const std::bad_alloc&) {
                 }
                 window.close();
@@ -406,9 +430,11 @@ SEASTAR_THREAD_TEST_CASE(accept_or_nothing) {
                 break;
             }
             ++refused;
+            if (on.state.accepted == accepted && !asked)
+                BOOST_CHECK_EQUAL(on.granted, 0U);
             if (on.state.accepted != accepted) {
                 // It failed past acceptance, where only the answer is left.
-                BOOST_CHECK_EQUAL(on.state.accepted, accepted + 2);
+                BOOST_CHECK_EQUAL(on.state.accepted, accepted + 1);
                 static_cast<void>(on.shard->done(std::move(*asked)));
             } else {
                 if (asked) {
@@ -426,10 +452,11 @@ SEASTAR_THREAD_TEST_CASE(accept_or_nothing) {
                 const auto group = must(on.shard->log->group(vnode(0)));
                 BOOST_CHECK(group->accepted_index() == index);
                 BOOST_CHECK(on.shard->log->history_held() == held);
+                BOOST_CHECK_EQUAL(on.granted, 0U);
             }
-            const auto next = on.shard->done(on.propose_pair(++name));
+            const auto next = on.shard->done(on.propose(0, ++name));
             BOOST_REQUIRE(next);
-            BOOST_CHECK_EQUAL(next->first.name, name);
+            BOOST_CHECK_EQUAL(next->name, name);
             ++name;
         }
         BOOST_CHECK_GT(refused, 5U);
@@ -457,7 +484,7 @@ SEASTAR_THREAD_TEST_CASE(stop_in_the_middle) {
             const auto told = asked[i].get();
             if (i < accepted) {
                 BOOST_REQUIRE(told);
-                BOOST_CHECK_EQUAL(told->first.name, i + 1);
+                BOOST_CHECK_EQUAL(told->name, i + 1);
             } else {
                 BOOST_CHECK(
                   outcome(told) == proposer_outcome::closed_before_acceptance);
@@ -570,9 +597,31 @@ void lose_the_next_write(const simulated& with) {
 }
 } // namespace
 
-// Two commands proposed together are found together, whatever the crash, and
-// are applied with nothing between them.
-SEASTAR_THREAD_TEST_CASE(pair_all_or_none) {
+// Commands of many groups that are proposed in one turn share a write; one that
+// is proposed once another's write is under way takes the next.
+SEASTAR_THREAD_TEST_CASE(one_turn_one_write) {
+    simulate([](const simulated& with) {
+        stage on{with, short_files(), 4};
+        const auto writes = [&on] {
+            return on.shard->log->statistics().writes;
+        };
+        for (const bool apart : {false, true}) {
+            const auto before = writes();
+            std::vector<seastar::future<driver::answer>> asked;
+            for (std::uint32_t group = 0; group != 4; ++group) {
+                asked.push_back(on.propose(group, 1));
+                if (apart) journal_simulation::settle();
+            }
+            for (auto& one : asked)
+                on.applied(std::move(one));
+            BOOST_CHECK_EQUAL(writes() - before, apart ? 2U : 1U);
+        }
+    }).get();
+}
+
+// Whatever the crash, a group finds the first of its commands, those answered
+// among them, and nothing is promised of two groups together.
+SEASTAR_THREAD_TEST_CASE(a_crash_keeps_what_was_answered) {
     std::uint64_t lost = 0, cuts = 0;
     // Sizes that leave the forming write, or the file, a record short of room.
     for (const std::size_t size : {40UL, 31'000UL, 60'000UL})
@@ -582,44 +631,36 @@ SEASTAR_THREAD_TEST_CASE(pair_all_or_none) {
                 simulate(
                   [&](const simulated& with) {
                       stage on{with, short_files(), 3};
-                      // The head is left while the pairs are written.
+                      // The head is left while they are written.
                       if (size == 60'000UL)
                           for (std::uint64_t name = 100; name != 112; ++name)
                               on.applied(on.propose(2, name, size));
                       std::vector<seastar::future<driver::answer>> asked;
                       with.drive.supply->cut = device_changes(with.files) + cut;
-                      for (std::uint64_t name = 1; name != 9; name += 2) {
-                          asked.push_back(on.propose_pair(name, size));
-                          asked.push_back(on.propose(2, name + 1));
-                      }
-                      std::uint64_t answered = 0;
-                      for (auto& one : asked) {
-                          const auto told = on.shard->done(std::move(one));
-                          if (told) answered = told->first.name;
-                      }
-                      const auto& all = on.state.applied;
-                      for (std::size_t i = 0; i != all.size(); ++i)
-                          if (all[i].group == 0) {
-                              BOOST_REQUIRE_LT(i + 1, all.size());
-                              BOOST_CHECK_EQUAL(all[i + 1].group, 1U);
-                              BOOST_CHECK_EQUAL(all[i + 1].name, all[i].name);
-                          }
+                      for (std::uint64_t name = 1; name != 5; ++name)
+                          for (const std::uint32_t group : {0U, 1U})
+                              asked.push_back(on.propose(group, name, size));
+                      std::array<std::uint64_t, 2> answered{};
+                      for (auto& one : asked)
+                          if (const auto told = on.shard->done(std::move(one)))
+                              answered.at(told->group) = told->name;
                       went = with.drive.supply->down ? 1 : 0;
                       cuts += went;
                       on.crashed();
-                      const auto found = names(on.state, 0);
-                      BOOST_CHECK(found == names(on.state, 1));
-                      // The first ones of those proposed, the answered among
-                      // them.
-                      for (std::size_t i = 0; i != found.size(); ++i)
-                          BOOST_CHECK_EQUAL(found[i], 2 * i + 1);
-                      BOOST_CHECK_GE(2 * found.size(), answered);
-                      lost += found.size() != 4 ? 1 : 0;
+                      for (const std::uint32_t group : {0U, 1U}) {
+                          const auto held = names(on.state, group);
+                          for (std::size_t i = 0; i != held.size(); ++i)
+                              BOOST_CHECK_EQUAL(held[i], i + 1);
+                          BOOST_CHECK_GE(held.size(), answered.at(group));
+
+                          lost += held.size() != 4 ? 1 : 0;
+                      }
+
                       sound(on.state);
                   },
                   keeping(percent))
                   .get();
-    BOOST_TEST_MESSAGE(cuts << " cuts, " << lost << " lost a pair");
+    BOOST_TEST_MESSAGE(cuts << " cuts, " << lost << " lost a command");
     BOOST_CHECK_GT(cuts, 30U);
     BOOST_CHECK_GT(lost, 10U);
 }

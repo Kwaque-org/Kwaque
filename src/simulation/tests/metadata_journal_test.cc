@@ -1419,7 +1419,7 @@ SEASTAR_TEST_CASE(journal_records_shared_by_batches) {
         for (std::uint64_t part = 0; part != 3; ++part) {
             auto& entries = parts.emplace_back();
             for (std::uint64_t i = 0; i != 600; ++i)
-                entries.push_back(command(1, 1000 * part + i, 32));
+                entries.push_back(command(1, 1000 * part + i, 40));
             batches.push_back(std::make_unique<proposal>());
             batches.back()->batch.append(log.group, std::nullopt, entries);
             batches.back()->offer(*shard);
@@ -1541,7 +1541,7 @@ void random_flight(const simulated& with, std::uint64_t seed, unsigned steps) {
             auto term = *log.model.term(at - 1) + draw(2);
             std::vector<stated_entry> entries;
             for (auto count = 1 + draw(9); count != 0; --count) {
-                entries.push_back(command(term, ++made, 32 + draw(64)));
+                entries.push_back(command(term, ++made, 40 + draw(64)));
                 term += draw(4) == 0 ? 1 : 0;
             }
             flying next{

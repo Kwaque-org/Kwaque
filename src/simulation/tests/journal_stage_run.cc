@@ -40,8 +40,8 @@ enum class act : std::uint8_t {
     large,
     // `a` % 8 + 1 large ones.
     burst,
-    // One in this group and the next.
-    pair,
+    // One in this group and one in the next, in one turn.
+    beside,
     // Of the lane that frees space.
     freeing,
     // `a` % 16 + 1 events of the device.
@@ -61,13 +61,13 @@ enum class act : std::uint8_t {
     // The power goes `a` + 256 * (`b` % 4) events from now.
     crash
 };
-constexpr std::array acts{act::small,   act::small, act::small,   act::middle,
-                          act::middle,  act::large, act::large,   act::large,
-                          act::burst,   act::burst, act::burst,   act::burst,
-                          act::pair,    act::pair,  act::freeing, act::freeing,
-                          act::advance, act::pass,  act::settle,  act::settle,
-                          act::fill,    act::empty, act::hold,    act::let_go,
-                          act::restart, act::crash, act::crash,   act::crash};
+constexpr std::array acts{act::small,   act::small,  act::small,   act::middle,
+                          act::middle,  act::large,  act::large,   act::large,
+                          act::burst,   act::burst,  act::burst,   act::burst,
+                          act::beside,  act::beside, act::freeing, act::freeing,
+                          act::advance, act::pass,   act::settle,  act::settle,
+                          act::fill,    act::empty,  act::hold,    act::let_go,
+                          act::restart, act::crash,  act::crash,   act::crash};
 
 struct header final {
     std::uint32_t files, groups;
@@ -113,7 +113,7 @@ private:
         std::uint64_t at{0};
     };
     struct asked final {
-        std::vector<std::uint32_t> groups;
+        std::uint32_t group;
         answer told;
     };
 
@@ -166,21 +166,21 @@ private:
         const auto group = a % how_.groups;
         switch (what) {
         case act::small:
-            return ask({group}, b, 40);
+            return ask(group, b, 40);
         case act::middle:
-            return ask({group}, b, 12'000);
+            return ask(group, b, 12'000);
         case act::large:
-            return ask({group}, b, 60'000);
+            return ask(group, b, 60'000);
         case act::burst:
             for (unsigned i = 0; i != a % 8U + 1; ++i)
-                ask({b % how_.groups}, a + i, 60'000);
+                ask(b % how_.groups, a + i, 60'000);
             return;
-        case act::pair:
-            if (how_.groups != 1)
-                ask({group, (group + 1) % how_.groups}, b, 2'000);
+        case act::beside:
+            ask(group, b, 2'000, journal_lane::ordinary, false);
+            if (how_.groups != 1) ask((group + 1) % how_.groups, b, 2'000);
             return;
         case act::freeing:
-            return ask({group}, b, 4'000, journal_lane::freeing);
+            return ask(group, b, 4'000, journal_lane::freeing);
         case act::advance:
             for (unsigned i = 0; i != a % 16U + 1 && step(); ++i) {
             }
@@ -234,8 +234,7 @@ private:
                 return true;
             }
             ++report_.answered;
-            answered(one.groups[0], told->first);
-            if (told->second) answered(one.groups[1], *told->second);
+            answered(one.group, *told);
             return true;
         });
     }
@@ -249,22 +248,19 @@ private:
     }
 
     void ask(
-      std::vector<std::uint32_t> groups,
+      std::uint32_t group,
       std::uint64_t key,
       std::size_t bytes,
-      journal_lane lane = journal_lane::ordinary) {
+      journal_lane lane = journal_lane::ordinary,
+      bool settles = true) {
         if (asked_.size() == 64) return;
-        std::vector<journal_stage::driver::command> commands;
-        for (const auto group : groups)
-            commands.push_back(
-              {on_->group(group),
-               bytes_of(table_machine::setting(key, ++value_, bytes))});
-        auto told = commands.size() == 1
-                      ? on_->now->propose(std::move(commands[0]), lane)
-                      : on_->now->propose(
-                          std::move(commands[0]), std::move(commands[1]), lane);
-        asked_.push_back({std::move(groups), std::move(told)});
-        journal_simulation::settle();
+        asked_.push_back(
+          {group,
+           on_->now->propose(
+             {on_->group(group),
+              bytes_of(table_machine::setting(key, ++value_, bytes))},
+             lane)});
+        if (settles) journal_simulation::settle();
     }
 
     void pass(std::uint64_t seconds) {

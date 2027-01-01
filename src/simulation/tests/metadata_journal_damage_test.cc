@@ -344,7 +344,7 @@ SEASTAR_TEST_CASE(journal_applies_an_entry_once) {
         auto log = made(*shard, 1);
         std::vector<stated_entry> entries;
         for (std::uint64_t i = 0; i != 1300; ++i)
-            entries.push_back(command(1, i, 32));
+            entries.push_back(command(1, i, 40));
         log->append(2, entries);
         // At a snapshot inside a record: what it holds is not applied again.
         log->snapshot_laid(500);

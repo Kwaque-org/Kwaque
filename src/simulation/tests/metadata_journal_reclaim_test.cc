@@ -217,7 +217,7 @@ SEASTAR_THREAD_TEST_CASE(reclamation_cut_everywhere) {
                   std::erase_if(told, [&](auto& one) {
                       if (!one.available()) return false;
                       if (const auto done = one.get(); done)
-                          answered[vnode(0)] = done->first;
+                          answered[vnode(0)] = *done;
                       return true;
                   });
               }
@@ -226,7 +226,7 @@ SEASTAR_THREAD_TEST_CASE(reclamation_cut_everywhere) {
               on.crashed();
               for (auto& one : told)
                   if (const auto done = one.get(); done)
-                      answered[vnode(0)] = done->first;
+                      answered[vnode(0)] = *done;
               must(on.start());
               for (const auto& [id, commands] : answered)
                   BOOST_CHECK_MESSAGE(
@@ -565,7 +565,7 @@ SEASTAR_THREAD_TEST_CASE(a_small_shard_reclaims_by_memory) {
               for (std::uint64_t i = 0; i != commands * 64 / busy; ++i) {
                   answers told;
                   for (std::uint32_t one = 0; one != busy; ++one)
-                      told.push_back(on.propose(next++ % 64, i, 32));
+                      told.push_back(on.propose(next++ % 64, i, 40));
                   all_applied(on, std::move(told));
                   highest = std::max(
                     highest, on.shard->log->history_held().value());

@@ -6,11 +6,19 @@
 #include "src/broker/pressure_episodes.h"
 #include "src/broker/shard_metadata.h"
 #include "src/codec/cooperative.h"
+#include "src/codec/limits.h"
+#include "src/metadata/apply.h"
+#include "src/metadata/producer_expiry.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_charge.h"
+#include "src/raft/journal_directory.h"
 #include "src/raft/journal_files.h"
+#include "src/raft/journal_recovery.h"
+#include "src/raft/journal_types.h"
+#include "src/raft/single_voter.h"
 #include "src/raft/tests/journal_harness.h"
 #include "src/resource/workload_class.h"
+#include "src/runtime/cross_shard.h"
 #include "src/runtime/error.h"
 #include "src/runtime/file.h"
 #include "src/runtime/first_failure.h"
@@ -22,12 +30,18 @@
 #include "src/storage/local_types.h"
 #include "src/storage/workload_budget.h"
 
+#include <seastar/core/abort_source.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/scheduling.hh>
 #include <seastar/core/shared_ptr.hh>
+#include <seastar/core/smp.hh>
+#include <seastar/util/critical_alloc_section.hh>
+#include <seastar/util/later.hh>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <source_location>
@@ -41,15 +55,44 @@ namespace journal_simulation = raft::testing::journal_simulation;
 using journal_simulation::simulated;
 using raft::testing::must;
 
+// The shards of such a store, whose calls to each other run where they are
+// made.
+class shards_of_one final {
+public:
+    // All of them the default one: these calls stay on their shard.
+    [[nodiscard]] static metadata::service_groups lanes() {
+        const auto one = seastar::default_smp_service_group();
+        return {one, one, one, one, one, {64, 64, 64, 64, 64}};
+    }
+    shards_of_one(std::uint32_t here, std::uint32_t count) noexcept
+      : here_(here)
+      , count_(count) {}
+    [[nodiscard]] unsigned current() const noexcept { return here_; }
+    [[nodiscard]] unsigned count() const noexcept { return count_; }
+    template<typename Func, typename... Args>
+    auto invoke_on(
+      seastar::shard_id, seastar::smp_service_group, Func func, Args... args) {
+        return runtime::detail::invoke_inline(
+          runtime::detail::bind_arguments(std::move(func), std::move(args)...));
+    }
+
+private:
+    std::uint32_t here_, count_;
+};
+
 // Every shard's metadata of one store, on one simulated device and one reactor
 // shard, as the broker composes and starts them.
 class metadata_store final {
 public:
-    using metadata_type = broker::shard_metadata<fake_file_system>;
+    using metadata_type
+      = broker::shard_metadata<fake_file_system, shards_of_one>;
     struct part final {
-        std::unique_ptr<storage::workload_budget> budget;
+        std::unique_ptr<storage::workload_budget> budget, state;
         storage::device_latch_ptr latch;
+        std::unique_ptr<shards_of_one> calls;
         std::unique_ptr<metadata_type> metadata;
+        // What its last read told.
+        broker::metadata_read found;
         // Failures told, and whether a start ever ran on the shard's store.
         unsigned failures{0};
         bool started{false};
@@ -84,9 +127,11 @@ public:
         config.groups = groups.value_or((ring + shards - 1) / shards + 1);
         // Three shards' journals fit one shard's memory.
         config.pending_proposal_bytes = byte_count{512_KiB};
-        config.history_bytes = raft::journal::least_history(config);
+        config.history_bytes = byte_count{
+          raft::journal::least_history(config).value() + spare_history.value()};
         if (parts.size() < shards) parts.resize(shards);
         shards_ = shards;
+        services.at.assign(shards, nullptr);
         for (auto& one : parts) {
             one.latch = seastar::make_lw_shared<storage::device_latch>();
             const auto cut = [this](storage::workload_budget_limits limits) {
@@ -107,6 +152,8 @@ public:
               {static_cast<std::uint32_t>(held.tasks),
                held.bytes,
                static_cast<std::uint32_t>(held.handles)});
+            one.state.reset();
+            one.state = cut({1, state_bytes, 1});
         }
     }
 
@@ -133,6 +180,7 @@ public:
     metadata_type& open(std::uint32_t shard) {
         auto& one = parts.at(shard);
         end(shard);
+        one.calls = std::make_unique<shards_of_one>(shard, shards_);
         one.metadata = std::make_unique<metadata_type>(
           typename metadata_type::providers{
             .files = &with.files,
@@ -140,8 +188,12 @@ public:
             .directory = directory(shard),
             .owner = owner(shard),
             .shards = shards_,
+            .maximum_batch = maximum_batch,
             .config = config,
             .budget = one.budget.get(),
+            .state = one.state.get(),
+            .low_on_memory =
+              []() noexcept { return reads_left == 0 || reads_left-- == 0; },
             .latch = one.latch,
             .commits = seastar::current_scheduling_group(),
             .deadlines = with.deadlines,
@@ -160,16 +212,67 @@ public:
               [&one](const runtime::first_failure&) noexcept {
                   ++one.failures;
               },
+            .decided =
+              [this](
+                raft::log_index at, const metadata::decision& what) noexcept {
+                  const seastar::memory::scoped_critical_alloc_section aside;
+                  decided.emplace_back(at, what);
+              },
+            .producer_expiration = producer_expiration,
+            .producers_used =
+              [this](std::vector<metadata::idle_producer> asked) {
+                  // As from other shards.
+                  return seastar::yield().then(
+                    [this, asked = std::move(asked)] {
+                        return used ? used(asked)
+                                    : runtime::result<
+                                        metadata::producer_expiry::in_use>{};
+                    });
+              },
             .readiness = &readiness,
-            .control = 1});
+            .control = 1,
+            .calls = one.calls.get(),
+            .others = &services,
+            .groups = shards_of_one::lanes(),
+            .runs = seastar::current_scheduling_group(),
+            .topic_defaults
+            = model::topic_policy::make(model::standard_topic_policy).value(),
+            .empty_segment_takes = [](byte_count segment) { return segment; }});
         return *one.metadata;
     }
     [[nodiscard]] metadata_type& at(std::uint32_t shard) {
         return *parts.at(shard).metadata;
     }
+    // Reads the shard's journal into another machine, with none serving, and
+    // changes nothing.
+    template<typename Machine>
+    raft::journal_report read_into(std::uint32_t shard, Machine& machine) {
+        end(shard);
+        auto& one = parts.at(shard);
+        const raft::journal_reading reading{owner(shard), config, true};
+        raft::journal_directory<fake_file_system> files{
+          with.files, with.root, directory(shard), one.latch, reading};
+        seastar::abort_source never;
+        codec::cooperative_work work{codec::limits::defaults(), never};
+        auto opened = must(done(files.open(*one.budget, work)));
+        auto replay = raft::single_voter<Machine>::replaying(
+          machine, files.reader());
+        const auto found = must(done(
+          raft::read_journal(
+            std::move(opened), reading, *one.budget, &replay, work)));
+        with.drive.lifecycle(found->close()).get();
+        return found->report();
+    }
     // What the shard's read says, in a new life.
     std::optional<broker::metadata_refusal> read(std::uint32_t shard) {
-        return done(open(shard).read());
+        auto refused = done(open(shard).read());
+        if (!refused) note(shard);
+        return refused;
+    }
+    // What a shard's read told, of one that was read by itself.
+    void note(std::uint32_t shard) {
+        const seastar::memory::scoped_critical_alloc_section aside;
+        parts.at(shard).found = at(shard).found();
     }
     // Every shard's read, and then every shard's journal made that has none.
     void make() {
@@ -183,10 +286,31 @@ public:
     void serve() {
         for (std::uint32_t shard = 0; shard != shards_; ++shard)
             accept(read(shard));
+        for (std::uint32_t shard = 0; shard != shards_; ++shard)
+            go_on(shard);
+        for (std::uint32_t shard = 0; shard != shards_; ++shard)
+            at(shard).open();
+    }
+    // One that was read, by what the others' last reads told: what one that was
+    // not read would have, where that is all that matters of it.
+    void go_on(std::uint32_t shard) {
+        accept(done(at(shard).serve(found())));
+        parts[shard].started = true;
+    }
+    [[nodiscard]] std::vector<broker::metadata_read> found() const {
+        std::vector<broker::metadata_read> all;
         for (std::uint32_t shard = 0; shard != shards_; ++shard) {
-            accept(done(at(shard).serve()));
-            parts[shard].started = true;
+            auto one = parts[shard].found;
+            one.vnodes.clear();
+            for (const auto& id : broker::groups_of(
+                   {.shard = shard,
+                    .shards = shards_,
+                    .ring_size = config.ring_size}))
+                if (id.kind == raft::group_kind::vnode)
+                    one.vnodes.push_back(id.number);
+            all.push_back(std::move(one));
         }
+        return all;
     }
     static void accept(const std::optional<broker::metadata_refusal>& refused) {
         if (refused)
@@ -242,6 +366,15 @@ public:
 
     const simulated& with;
     raft::journal_config config;
+    // Of every shard's groups, from the next lay_out() on.
+    byte_count state_bytes{256_KiB};
+    byte_count maximum_batch{1'052'672};
+    // Above the least of its histories, for every shard's journal from then on.
+    byte_count spare_history;
+    // Records and snapshots that a read is given before its shard has little
+    // memory left.
+    static inline std::uint64_t reads_left{UINT64_MAX};
+    typename metadata_type::service::peers services;
     std::vector<part> parts;
     // Held and let go, in turn.
     std::vector<bool> ceilings;
@@ -250,6 +383,14 @@ public:
           ceilings.push_back(held);
       }};
     static inline runtime::wall_time clock{1'767'225'600'000'000'001};
+    runtime::monotonic_duration producer_expiration{
+      runtime::duration_of(std::chrono::hours{24})};
+    // Of producers that the state has not heard of, those that some shard has.
+    std::function<runtime::result<metadata::producer_expiry::in_use>(
+      std::span<const metadata::idle_producer>)>
+      used;
+    // Told by any shard, in all its lives.
+    std::vector<std::pair<raft::log_index, metadata::decision>> decided;
 
 private:
     storage::local_paths paths_;

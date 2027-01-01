@@ -2,17 +2,28 @@
 #include "src/base/units.h"
 #include "src/broker/log_capture_test_support.h"
 #include "src/broker/metadata_start.h"
+#include "src/broker/shard_metadata.h"
 #include "src/broker/start_verdict.h"
 #include "src/bytes/fragmented_buffer.h"
+#include "src/codec/xxh3.h"
+#include "src/metadata/apply.h"
 #include "src/metadata/commands.h"
+#include "src/metadata/group_machine.h"
 #include "src/metadata/objects.h"
 #include "src/model/identity.h"
+#include "src/model/outcome.h"
+#include "src/model/served_time.h"
+#include "src/raft/group_log.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_files.h"
+#include "src/raft/journal_recovery.h"
 #include "src/raft/journal_types.h"
+#include "src/raft/single_voter.h"
+#include "src/raft/snapshot_pages.h"
 #include "src/raft/snapshot_source.h"
 #include "src/raft/tests/journal_contract.h"
 #include "src/raft/tests/journal_harness.h"
+#include "src/raft/tests/journal_machine.h"
 #include "src/runtime/fault.h"
 #include "src/runtime/file.h"
 #include "src/runtime/testing/allocation_failures.h"
@@ -24,12 +35,14 @@
 #include "src/simulation/tests/local_store_fixture.h"
 #include "src/simulation/tests/shard_metadata_store.h"
 #include "src/storage/local_paths.h"
+#include "src/storage/workload_budget.h"
 
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/scheduling.hh>
 #include <seastar/core/thread.hh>
 #include <seastar/testing/test_case.hh>
+#include <seastar/util/defer.hh>
 
 #include <boost/test/unit_test.hpp>
 
@@ -37,6 +50,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
+#include <map>
+#include <memory>
 #include <new>
 #include <optional>
 #include <string>
@@ -71,6 +87,8 @@ constexpr start_verdict missing{start_action::damage, start_reason::missing};
 constexpr start_verdict groups{start_action::damage, start_reason::groups};
 constexpr start_verdict newer{
   start_action::not_configured, start_reason::unsupported_format};
+constexpr start_verdict refused_command{
+  start_action::not_configured, start_reason::refused_command};
 
 // The refusal is that verdict, and its text says each of these.
 void refused(
@@ -101,18 +119,67 @@ states(metadata_store& store, std::uint32_t shard, std::uint32_t shards) {
     }
     return found;
 }
-// The first command of a vnode that is not 0, as one with this identity.
-std::string vnode_command(
-  const metadata_store& store, std::uint32_t vnode, std::uint8_t id) {
+// A command that any group takes at any time.
+std::string tick(std::uint8_t id = 1, std::uint64_t at = 1) {
     return raft::testing::text_of(must(
       metadata::encode_command(
         {.id = raft::testing::numbered<model::command_id>(id),
-         .proposed_at = runtime::wall_time{5},
+         .proposed_at = model::served_time{at},
+         .wall_at = metadata_store::clock,
+         .body = metadata::tick{}})));
+}
+// The first command of a vnode that is not 0.
+std::string vnode_command(
+  const metadata_store& store, std::uint32_t vnode, std::uint64_t at) {
+    return raft::testing::text_of(must(
+      metadata::encode_command(
+        {.id = raft::testing::numbered<model::command_id>(5),
+         .proposed_at = model::served_time{at},
+         .wall_at = {},
          .body = metadata::vnode_bootstrap{
            vnode,
            {store.with.owner.cluster(),
             store.config.ring_size,
             std::nullopt}}})));
+}
+constexpr raft::group_id vnode(std::uint32_t number) {
+    return {raft::group_kind::vnode, number};
+}
+constexpr raft::group_id catalog(std::uint32_t shard) {
+    return {raft::group_kind::shard_catalog, shard};
+}
+using driver = metadata_store::metadata_type::driver;
+seastar::future<driver::answer> propose(
+  metadata_store::metadata_type& one,
+  raft::group_id group,
+  const std::string& wire,
+  raft::journal_lane lane = raft::journal_lane::ordinary) {
+    return one.groups()->propose(
+      {must(one.log()->group(group)), raft::testing::bytes_of(wire)}, lane);
+}
+bool applied(const driver::answer& told) {
+    return told
+           && *told == metadata::command_verdict{metadata::command_answer{}};
+}
+bool ends_applied(
+  metadata_store& store, seastar::future<driver::answer>& answer) {
+    const auto told = store.done(std::move(answer));
+    return applied(told);
+}
+// Puts a command in a group's log as no proposer does: its machine is not asked
+// of it before the next start reads it.
+void write_past(
+  metadata_store& store, raft::group_id id, const std::string& wire) {
+    auto& log = *store.at(0).log();
+    const auto group = must(log.group(id));
+    raft::testing::staged_batch batch;
+    batch.append(
+      group,
+      std::nullopt,
+      {{log.start_number(), raft::entry_kind::command, wire}});
+    auto reported = batch.batch.reported();
+    must(store.done(log.write(batch.batch)));
+    must(store.done(std::move(reported)));
 }
 const model::tenant_id& tenant(const metadata::group_state& vnode_zero) {
     const auto& tenant
@@ -406,6 +473,202 @@ SEASTAR_TEST_CASE(shard_metadata_larger_than_its_memory) {
     });
 }
 
+// A shard that runs low on memory ends its read, wherever in it that is, and
+// says how much of the metadata it had read; nothing is changed.
+SEASTAR_TEST_CASE(shard_metadata_read_ends_before_the_memory_does) {
+    return simulate([](const simulated& with) {
+        metadata_store store{with, 1, 8};
+        store.make();
+        store.serve();
+        auto told = propose(store.at(0), vnode(2), tick());
+        BOOST_CHECK(ends_applied(store, told));
+        BOOST_CHECK(
+          store.done(store.at(0).snapshots()->write(
+            must(store.at(0).log()->group(vnode(2)))))
+          == raft::snapshot_end::marked);
+        must(store.close(0));
+        const auto writes = with.submitted(
+          simulation::fake_submission_kind::write);
+        std::uint64_t left = 0, held = 0;
+        const auto restored = seastar::defer(
+          []() noexcept { metadata_store::reads_left = UINT64_MAX; });
+        for (;; ++left) {
+            metadata_store::reads_left = left;
+            const auto what = store.read(0);
+            if (!what) break;
+            refused(
+              what,
+              {start_action::not_configured, start_reason::budget},
+              {"the metadata settings and the memory",
+               std::to_string(store.at(0).machine().state().held().value())
+                 + " bytes of it were read"});
+            const auto now = store.at(0).machine().state().held().value();
+            // The snapshot comes first, and is not begun either.
+            BOOST_CHECK(left != 0 || now == 0);
+            BOOST_CHECK_GE(now, held);
+            held = now;
+        }
+        BOOST_CHECK_GT(left, 1U);
+        BOOST_CHECK_GT(held, 0U);
+        BOOST_CHECK_EQUAL(
+          with.submitted(simulation::fake_submission_kind::write), writes);
+    });
+}
+
+// A store whose metadata has come to hold more than the shard has for it serves
+// all the same as long as its journal has histories to spare, and is whole
+// again at the next start with enough; with too little even so the read says
+// it, and changes nothing.
+SEASTAR_TEST_CASE(shard_metadata_state_over_its_bound_serves) {
+    return simulate([](const simulated& with) {
+        metadata_store store{with, 1, 32};
+        store.make();
+        const auto at_rest = metadata::group_machine::at_rest(33);
+        const auto overhead = must(
+          storage::reservation_cost(*store.parts[0].state, {}));
+        const auto serves = [&](std::uint64_t state, std::uint64_t spare) {
+            store.end();
+            store.state_bytes = byte_count{state};
+            store.spare_history = byte_count{spare};
+            store.lay_out(1, 32);
+            store.accept(store.read(0));
+            return store.at(0).memory();
+        };
+        std::uint64_t left_to_histories = 0;
+        const auto goes_on = [&] {
+            store.go_on(0);
+            left_to_histories = store.at(0).log()->history_limit().value();
+            auto ticks = propose(store.at(0), vnode(3), tick());
+            BOOST_CHECK(ends_applied(store, ticks));
+            const auto held = store.parts[0].budget->snapshot();
+            const auto& state = store.at(0).machine().state();
+            BOOST_CHECK(state.held() == at_rest);
+            BOOST_CHECK(state.promised() == byte_count{});
+            must(store.close(0));
+            return held;
+        };
+        const auto enough = 2 * at_rest.value(), plenty = enough;
+        const auto usual = serves(enough, plenty);
+        BOOST_CHECK(usual.fits() && usual.held == at_rest);
+        BOOST_CHECK_EQUAL(
+          usual.most.value(), enough + plenty - 2 * overhead.value());
+        const auto whole = goes_on();
+
+        // What it lacks, to the byte.
+        const auto little = at_rest.value() / 2 + overhead.value();
+        const auto lacks = at_rest.value() - at_rest.value() / 2;
+        const auto over = serves(little, lacks + overhead.value());
+        BOOST_CHECK(over.fits() && over.most == at_rest);
+        const auto taken = goes_on();
+        // What the state took, the histories do without: nothing is held twice.
+        BOOST_CHECK_EQUAL(
+          taken.bytes, whole.bytes - plenty + lacks + overhead.value());
+        BOOST_CHECK_EQUAL(taken.tasks, whole.tasks + 1);
+
+        // Where there is more, room for what makes some is taken too.
+        BOOST_CHECK(serves(little, plenty).fits());
+        const auto roomy = goes_on();
+        const auto bound = little - overhead.value();
+        BOOST_CHECK_EQUAL(
+          left_to_histories,
+          store.config.history_bytes.value() - lacks - bound / 16
+            - overhead.value());
+        BOOST_CHECK_EQUAL(roomy.bytes, whole.bytes);
+        BOOST_CHECK_EQUAL(roomy.tasks, whole.tasks + 1);
+
+        const auto writes = with.submitted(
+          simulation::fake_submission_kind::write);
+        const auto refused = serves(little, lacks + overhead.value() - 1);
+        BOOST_CHECK(!refused.fits());
+        BOOST_CHECK_EQUAL(refused.most.value(), at_rest.value() - 1);
+        BOOST_CHECK_EQUAL(
+          with.submitted(simulation::fake_submission_kind::write), writes);
+
+        BOOST_CHECK(serves(enough, plenty).fits());
+        BOOST_CHECK_EQUAL(goes_on().tasks, whole.tasks);
+
+        // One that is near its bound and not above it takes nothing.
+        BOOST_CHECK(serves(at_rest.value() + overhead.value(), plenty).fits());
+        BOOST_CHECK(store.at(0).machine().state().near());
+        BOOST_CHECK_EQUAL(goes_on().tasks, whole.tasks);
+    });
+}
+
+// A start that takes from the histories more than they have to spare for
+// what they hold goes on: they give it back before a command is accepted.
+SEASTAR_TEST_CASE(shard_metadata_histories_give_back_what_a_start_took) {
+    return simulate([](const simulated& with) {
+        metadata_store store{with, 1, 32};
+        store.make();
+        const auto at_rest = metadata::group_machine::at_rest(33).value();
+        const auto lay_out = [&](std::uint64_t state, std::uint64_t spare) {
+            store.end();
+            store.config.pending_proposals = 64;
+            store.state_bytes = byte_count{state};
+            store.spare_history = byte_count{spare};
+            store.lay_out(1, 32);
+        };
+        lay_out(2 * at_rest, 1_MiB);
+        store.serve();
+        // More than the histories have to have at the least.
+        const auto least = raft::journal::least_history(store.config).value();
+        while (store.at(0).log()->history_held().value() < least + at_rest) {
+            std::vector<seastar::future<driver::answer>> asked;
+            for (std::uint32_t i = 0; i != 64; ++i)
+                asked.push_back(propose(store.at(0), vnode(i % 32), tick()));
+            for (auto& one : asked)
+                BOOST_REQUIRE(ends_applied(store, one));
+        }
+        const auto held = store.at(0).log()->history_held().value();
+        must(store.close(0));
+
+        const auto overhead = must(
+          storage::reservation_cost(*store.parts[0].state, {}));
+        const auto left = held + 256 - (at_rest - at_rest / 4);
+        lay_out(overhead.value() + at_rest / 4, held + 256 - least);
+        metadata::group_machine other{
+          []() noexcept { return runtime::monotonic_time{}; },
+          byte_count{1_MiB}};
+        // Each group has a term beside its records.
+        const auto came_with = store.read_into(0, other).records
+                                 * raft::record_place_charge.value()
+                               + 33 * raft::term_place_charge.value();
+        store.accept(store.read(0));
+        BOOST_REQUIRE(store.at(0).memory().fits());
+        store.go_on(0);
+        auto told = propose(store.at(0), vnode(3), tick());
+        BOOST_CHECK(ends_applied(store, told));
+        BOOST_CHECK_GT(came_with, left);
+        BOOST_CHECK_LE(store.at(0).log()->history_held().value(), left);
+        must(store.close(0));
+    });
+}
+
+// Whoever names no tenant is the one that the store was made with, whichever
+// shard is asked and whatever became of the process.
+SEASTAR_TEST_CASE(shard_metadata_default_tenant_is_every_shards) {
+    for (const auto shards : {1U, 2U, 4U})
+        co_await simulate([shards](const simulated& with) {
+            metadata_store store{with, shards, 8};
+            store.make();
+            store.serve();
+            const auto recorded = tenant(states(store, 0, shards).front());
+            BOOST_CHECK(!recorded.is_nil());
+            const auto told = [&] {
+                for (std::uint32_t shard = 0; shard != shards; ++shard) {
+                    BOOST_CHECK(store.at(shard).default_tenant() == recorded);
+                    BOOST_CHECK_EQUAL(
+                      store.at(shard).recorded_tenant().has_value(),
+                      shard == 0);
+                }
+            };
+            told();
+            store.lose_power();
+            store.serve();
+            told();
+        });
+}
+
 // The ring is what the store was made with, whatever the configuration came to
 // say, and a start that differs changes nothing.
 SEASTAR_TEST_CASE(shard_metadata_ring_is_the_stores) {
@@ -484,34 +747,72 @@ SEASTAR_TEST_CASE(shard_metadata_groups_are_the_shards) {
     });
 }
 
-// What a newer build proposed is not known to be anything here, and what no
-// build proposes is damage.
+// A command that this build refuses was committed as it stands, so its bytes
+// are no damage: the start ends, and leaves everything to a build that takes
+// it.
 SEASTAR_TEST_CASE(shard_metadata_commands_are_known) {
-    for (const bool known : {false, true})
-        co_await simulate([known](const simulated& with) {
+    struct row final {
+        const char* said;
+        std::string wire;
+        start_verdict verdict;
+    };
+    return simulate([](const simulated& with) {
+        auto unknown = tick(5, 9);
+        unknown[0] = 99;
+        auto newer_version = tick(5, 9);
+        newer_version[2] = 2;
+        auto garbled = tick(5, 9);
+        garbled[6] = 1;
+        std::vector<row> rows{
+          {"that this build does not know", unknown, newer},
+          {"that this build does not know", newer_version, newer},
+          {"that is not of its kind's bytes", garbled, refused_command},
+          {"that is stamped no later than the one before it",
+           tick(5, 1),
+           refused_command}};
+        {
+            const metadata_store any{with, 1, 4};
+            rows.push_back(
+              {"that is another group's",
+               vnode_command(any, 1, 9),
+               refused_command});
+            rows.push_back(
+              {"that makes its group again",
+               vnode_command(any, 2, 9),
+               refused_command});
+        }
+        for (const auto& [said, wire, verdict] : rows) {
             metadata_store store{with, 1, 4};
-            store.make();
+            store.parts[0].started = false;
+            if (store.read(0)) store.make();
             store.serve();
-            // Vnode 2's own first command once more, or one of another kind.
-            auto wire = vnode_command(store, 2, 5);
-            if (!known) wire[0] = 9;
-            auto& driver = *store.at(0).groups();
-            const auto answer = store.done(driver.propose(
-              {must(store.at(0).log()->group({raft::group_kind::vnode, 2})),
-               raft::testing::bytes_of(wire)},
-              raft::journal_lane::ordinary));
-            BOOST_REQUIRE(answer);
-            BOOST_CHECK(
-              answer->first
-              == std::unexpected(
-                known ? errc::malformed_data : errc::unsupported_format));
+            const auto held = must(store.at(0).log()->group(vnode(2)));
+            const auto index = held->last_index().value() + 1;
+            write_past(store, vnode(2), wire);
             store.end();
+            const auto writes = device_changes(with.files);
             refused(
               store.read(0),
-              known ? content : newer,
-              {"vnode 2 holds a command at index 3",
-               known ? "no broker proposes" : "does not know"});
-        });
+              verdict,
+              {"vnode 2 holds a command at index " + std::to_string(index) + " "
+               + said});
+            store.end();
+            // Another build finds it whole, and the journal sound.
+            raft::testing::table_machine other;
+            BOOST_CHECK(
+              store.read_into(0, other).verdict
+              == raft::journal_verdict::sound);
+            BOOST_CHECK(other.tables[vnode(2)].values.contains(
+              raft::testing::number_at(wire, 0)));
+            BOOST_CHECK_EQUAL(device_changes(with.files), writes);
+            // For the next of them.
+            for (const auto& name : store.names(0))
+                must(store.done(with.files.remove_file(
+                  storage::local_child_path(
+                    store.directory(0), must(runtime::file_name::make(name)))
+                    .value())));
+        }
+    });
 }
 
 // Damage is refused only as a second read finds it: one that a read met and
@@ -609,7 +910,7 @@ SEASTAR_TEST_CASE(shard_metadata_start_meets_a_failing_device) {
               metadata_store store{with, 1, 4};
               store.make();
               store.accept(store.read(0));
-              const auto ended = store.done(store.at(0).serve());
+              const auto ended = store.done(store.at(0).serve(store.found()));
               refused(
                 ended,
                 {start_action::end_device, start_reason::device},
@@ -763,7 +1064,7 @@ SEASTAR_TEST_CASE(shard_metadata_files_that_find_no_room) {
           rest.drop();
           const journal_simulation::ballast again{with, 0};
           metadata_store::accept(store.read(0));
-          const auto refused = store.done(store.at(0).serve());
+          const auto refused = store.done(store.at(0).serve(store.found()));
           BOOST_REQUIRE(refused);
           BOOST_TEST_MESSAGE(refused->text);
           BOOST_CHECK(refused->verdict.reason == start_reason::space);
@@ -863,6 +1164,82 @@ SEASTAR_TEST_CASE(shard_metadata_start_says_what_it_met) {
       std::move(options));
 }
 
+// Where a vnode of the ring is held by two of the shards, or by none, nothing
+// can be routed: the start is refused before any shard takes a command.
+SEASTAR_TEST_CASE(shard_metadata_holds_each_vnode_once) {
+    return simulate([](const simulated& with) {
+        metadata_store store{with, 2, 4};
+        store.make();
+        static_cast<void>(store.read(0));
+        static_cast<void>(store.read(1));
+        const auto whole = store.found();
+        const auto refused = [&](const std::vector<broker::metadata_read>& of) {
+            const auto told = store.done(store.at(0).serve(of));
+            return told && told->verdict == groups
+                   && store.at(0).requests() == nullptr;
+        };
+        auto twice = whole;
+        twice[1].vnodes.push_back(twice[0].vnodes.front());
+        BOOST_CHECK(refused(twice));
+        auto missing = whole;
+        missing[1].vnodes.pop_back();
+        BOOST_CHECK(refused(missing));
+        BOOST_CHECK(refused({whole.front()}));
+        store.end();
+        store.serve();
+        BOOST_CHECK(store.at(0).requests() != nullptr);
+    });
+}
+
+namespace {
+// Gives vnode 2 commands until its journal has no room for one of the lane, on
+// a device that has none for a snapshot. What waits is answered once there is
+// some.
+std::deque<seastar::future<driver::answer>> to_the_ceiling(
+  metadata_store& store,
+  raft::journal_lane lane = raft::journal_lane::ordinary) {
+    // As many at once as are taken, so that the group's log is too long to be
+    // carried.
+    std::deque<seastar::future<driver::answer>> answers;
+    while (store.ceilings.empty()) {
+        while (answers.size() != store.config.pending_proposals)
+            answers.push_back(propose(store.at(0), vnode(2), tick(), lane));
+        BOOST_REQUIRE(store.with.drive.step().get());
+        while (!answers.empty() && answers.front().available()) {
+            BOOST_REQUIRE(applied(answers.front().get()));
+            answers.pop_front();
+        }
+    }
+    return answers;
+}
+} // namespace
+
+// Commands wait for room for a minute, and none is there as the shard stops:
+// the time that it served is kept all the same.
+SEASTAR_TEST_CASE(shard_metadata_keeps_its_time_at_the_ceiling) {
+    fixture::environment_options options{.long_run = true};
+    options.capacity = byte_count{6_MiB};
+    return simulate(
+      [](const simulated& with) {
+          metadata_store store{with, 1, 4};
+          store.make();
+          store.serve();
+          journal_simulation::ballast other{with, unit};
+          auto answers = to_the_ceiling(store);
+          journal_simulation::pass(with, std::chrono::minutes{1});
+          BOOST_REQUIRE_GT(store.at(0).waiting(), 0U);
+          const auto served = store.at(0).machine().served();
+          must(store.close(0));
+          for (auto& answer : answers)
+              static_cast<void>(store.done(std::move(answer)));
+          store.end();
+          other.drop();
+          store.serve();
+          BOOST_CHECK(store.at(0).machine().served() >= served);
+      },
+      std::move(options));
+}
+
 // Where the device has no room for the snapshot that would give a file back,
 // that is said once, and the ceiling's line says which bound was met, who holds
 // the oldest file, and what refused whose snapshot. Room ends all of it.
@@ -879,25 +1256,9 @@ SEASTAR_TEST_CASE(shard_metadata_full_device_is_explained) {
           const broker::testing::log_capture logged;
           const auto group = must(
             one.log()->group({raft::group_kind::vnode, 2}));
-          // Of a kind that the machine does not know, which it passes over.
-          auto wire = vnode_command(store, 2, 5);
-          wire[0] = 9;
-          wire.resize(60'000, 'x');
-          std::optional<
-            seastar::future<metadata_store::metadata_type::driver::answer>>
-            answer;
-          while (store.ceilings.empty()) {
-              if (!answer)
-                  answer.emplace(one.groups()->propose(
-                    {group, raft::testing::bytes_of(wire)},
-                    raft::journal_lane::ordinary));
-              BOOST_REQUIRE(with.drive.step().get());
-              if (answer->available()) {
-                  BOOST_REQUIRE(answer->get());
-                  answer.reset();
-              }
-          }
-          BOOST_REQUIRE(answer);
+          auto answers = to_the_ceiling(store);
+          const auto held_back = one.waiting();
+          BOOST_CHECK_GT(held_back, 0U);
           // It is asked for again each second, and told once.
           const auto refusals = one.snapshots()->statistics().refused;
           raft::testing::journal_simulation::pass(
@@ -914,9 +1275,10 @@ SEASTAR_TEST_CASE(shard_metadata_full_device_is_explained) {
               "oldest_file_held_by=\"vnode 2\" snapshot_refused=\"vnode 2: "
               "space\": "),
             1U);
-          BOOST_CHECK_EQUAL(one.waiting(), 1U);
+          BOOST_CHECK_EQUAL(one.waiting(), held_back);
           other.drop();
-          BOOST_CHECK(store.done(std::move(*answer)));
+          for (auto& answer : answers)
+              BOOST_CHECK(ends_applied(store, answer));
           BOOST_CHECK_EQUAL(
             logged.count("metadata_snapshot shard=0 group=\"vnode 2\""), 1U);
           BOOST_CHECK(!one.snapshots()->refusal());
@@ -977,10 +1339,7 @@ SEASTAR_TEST_CASE(shard_metadata_closes_with_a_snapshot_on_its_way) {
             store.serve();
             auto& one = store.at(0);
             one.request_abort();
-            BOOST_REQUIRE(store.done(one.groups()->propose(
-              {must(one.log()->group({raft::group_kind::vnode, 2})),
-               raft::testing::bytes_of(vnode_command(store, 2, 5))},
-              raft::journal_lane::ordinary)));
+            BOOST_REQUIRE(applied(store.done(propose(one, vnode(2), tick()))));
             auto writing = one.snapshots()->write(
               must(one.log()->group({raft::group_kind::vnode, 0})));
             for (std::uint64_t i = 0; i != steps && !writing.available(); ++i)
@@ -1007,25 +1366,303 @@ SEASTAR_TEST_CASE(shard_metadata_waiting_commands_are_counted) {
         store.serve();
         auto& one = store.at(0);
         const auto most = store.config.pending_proposals;
-        const auto wire = vnode_command(store, 2, 5);
-        const auto group = must(one.log()->group({raft::group_kind::vnode, 2}));
-        std::vector<
-          seastar::future<metadata_store::metadata_type::driver::answer>>
-          answers;
+        const auto group = must(one.log()->group(vnode(2)));
+        std::vector<seastar::future<driver::answer>> answers;
         for (std::uint32_t i = 0; i != most + 7; ++i)
-            answers.push_back(one.groups()->propose(
-              {group, raft::testing::bytes_of(wire)},
-              raft::journal_lane::ordinary));
+            answers.push_back(propose(one, vnode(2), tick()));
         raft::testing::journal_simulation::settle();
         const auto taken = group->accepted_index().value() - 2;
         BOOST_CHECK_LE(taken, most);
         BOOST_CHECK_EQUAL(one.waiting(), answers.size() - taken);
         for (auto& answer : answers) {
-            const auto told = store.done(std::move(answer));
-            BOOST_CHECK(told);
+            BOOST_CHECK(ends_applied(store, answer));
         }
         BOOST_CHECK_EQUAL(one.waiting(), 0U);
         BOOST_CHECK_LT(one.metrics().writes, most);
+    });
+}
+
+// However a life of the process ends, the next goes on from the newest stamp
+// that is durable: an idle shard keeps its time by a command of its own every
+// few minutes, and one as it stops, so none that was served is lost but the
+// last of a life that was cut, and lives too short for much else keep theirs.
+// What passes between two lives is never counted, whatever the date does then
+// or in them.
+SEASTAR_TEST_CASE(shard_metadata_time_is_what_was_served) {
+    using std::chrono::minutes;
+    using std::chrono::seconds;
+    struct lives final {
+        bool cut;
+        unsigned count;
+        minutes each;
+    };
+    const auto of = [](const metadata_store::metadata_type& one) {
+        return seconds{one.machine().served().nanoseconds() / 1'000'000'000};
+    };
+    for (const auto& [cut, count, each] :
+         {lives{true, 20, minutes{52}}, lives{false, 4, minutes{332}}})
+        co_await simulate([&](const simulated& with) {
+            metadata_store store{with, 1, 4};
+            store.make();
+            const auto ticks = each / broker::tick_after;
+            seconds kept{0};
+            for (unsigned life = 0; life != count; ++life) {
+                journal_simulation::pass(with, std::chrono::hours{8});
+                metadata_store::clock = runtime::wall_time{
+                  life % 2 == 0 ? -1 : 4'102'444'800'000'000'000};
+                store.serve();
+                BOOST_CHECK_LE((of(store.at(0)) - kept).count(), 1);
+                BOOST_CHECK_GE((of(store.at(0)) - kept).count(), -1);
+                const auto own = must(store.at(0).log()->group(catalog(0)));
+                const auto first = own->last_index().value();
+                journal_simulation::pass(with, each / 2);
+                metadata_store::clock = runtime::wall_time{
+                  life % 3 == 0 ? 1 : 1'000'000'000'000'000'000};
+                journal_simulation::pass(with, each - each / 2);
+                BOOST_CHECK_EQUAL(
+                  own->last_index().value() - first,
+                  static_cast<std::uint64_t>(ticks));
+                if (cut) {
+                    kept += ticks * broker::tick_after;
+                    // One that is accepted as the power goes, whose stamp is
+                    // then given again.
+                    auto late = propose(store.at(0), catalog(0), tick());
+                    store.lose_power();
+                    BOOST_CHECK(!ends_applied(store, late));
+                } else {
+                    kept = of(store.at(0));
+                    must(store.close(0));
+                    store.end();
+                }
+            }
+            store.serve();
+            BOOST_TEST_MESSAGE("kept " << of(store.at(0)).count() << " s");
+            const seconds all = count * each;
+            BOOST_CHECK_LE(of(store.at(0)).count(), (all + seconds{8}).count());
+            BOOST_CHECK_GE(
+              of(store.at(0)).count(),
+              (all - (cut ? count * (each % broker::tick_after) : minutes{0})
+               - seconds{20})
+                .count());
+        });
+    metadata_store::clock = runtime::wall_time{1'767'225'600'000'000'001};
+}
+
+// A shard that is given commands needs none of its own, and one that is stopped
+// at once writes nothing for the moment that it served.
+SEASTAR_TEST_CASE(shard_metadata_ticks_only_where_nothing_else_is_said) {
+    return simulate([](const simulated& with) {
+        using std::chrono::minutes;
+        metadata_store store{with, 1, 4};
+        store.make();
+        store.serve();
+        must(store.close(0));
+        store.end();
+        store.serve();
+        auto& one = store.at(0);
+        const auto own = must(one.log()->group(catalog(0)));
+        BOOST_CHECK_EQUAL(own->last_index().value(), 2U);
+        for (unsigned i = 0; i != 6; ++i) {
+            journal_simulation::pass(with, minutes{4});
+            BOOST_REQUIRE(applied(store.done(propose(one, vnode(1), tick()))));
+        }
+        BOOST_CHECK_EQUAL(own->last_index().value(), 2U);
+        journal_simulation::pass(with, minutes{4});
+        BOOST_CHECK_EQUAL(own->last_index().value(), 2U);
+        journal_simulation::pass(with, minutes{2});
+        BOOST_CHECK_EQUAL(own->last_index().value(), 3U);
+        BOOST_CHECK(
+          one.machine().find(own->id())->last_proposed_at
+          == one.machine().newest());
+    });
+}
+
+// A shard whose journal has no room for its own command either, as it stops or
+// for the time that was over before, stops all the same.
+SEASTAR_TEST_CASE(shard_metadata_stops_with_no_room_for_a_tick) {
+    for (const auto waited : {std::chrono::minutes{2}, std::chrono::minutes{7}})
+        co_await [waited] {
+            fixture::environment_options options{.long_run = true};
+            options.capacity = byte_count{6_MiB};
+            return simulate(
+              [waited](const simulated& with) {
+                  metadata_store store{with, 1, 4};
+                  store.make();
+                  store.serve();
+                  journal_simulation::ballast other{with, unit};
+                  auto answers = to_the_ceiling(
+                    store, raft::journal_lane::freeing);
+                  auto& one = store.at(0);
+                  const auto waiting = one.waiting();
+                  BOOST_REQUIRE_GT(waiting, 0U);
+                  journal_simulation::pass(with, waited);
+                  // The one that was due waits with the others.
+                  BOOST_CHECK_EQUAL(
+                    one.waiting(),
+                    waiting + (waited > broker::tick_after ? 1U : 0U));
+                  const auto newest = one.machine().newest();
+                  BOOST_REQUIRE_GT(
+                    one.machine().served().nanoseconds() - newest.nanoseconds(),
+                    60'000'000'000U);
+                  must(store.close(0));
+                  // Those that waited, and no other.
+                  std::uint64_t refused = 0;
+                  for (auto& answer : answers)
+                      refused += ends_applied(store, answer) ? 0U : 1U;
+                  BOOST_CHECK_EQUAL(refused, waiting);
+                  store.end();
+                  other.drop();
+                  store.serve();
+                  BOOST_CHECK(store.at(0).machine().served() >= newest);
+              },
+              std::move(options));
+        }();
+}
+
+// Stamps follow the order that commands take in their group's log, not the one
+// they were offered in.
+SEASTAR_TEST_CASE(shard_metadata_stamp_follows_index) {
+    return simulate([](const simulated& with) {
+        metadata_store store{with, 1, 4};
+        store.make();
+        store.serve();
+        auto& one = store.at(0);
+        const auto group = must(one.log()->group(vnode(2)));
+        std::vector<seastar::future<driver::answer>> told;
+        // As many as are taken at once, two that wait, and one of the other
+        // lane that passes them.
+        const auto most = store.config.pending_proposals;
+        for (std::uint32_t i = 0; i != most + 2; ++i)
+            told.push_back(propose(one, vnode(2), tick(2)));
+        journal_simulation::settle();
+        const auto before = group->accepted_index();
+        told.push_back(
+          propose(one, vnode(2), tick(3), raft::journal_lane::freeing));
+        journal_simulation::settle();
+        BOOST_CHECK_EQUAL(group->accepted_index().value(), before.value() + 1);
+        BOOST_CHECK_GE(one.waiting(), 2U);
+        for (auto& one_told : told)
+            BOOST_CHECK(ends_applied(store, one_told));
+        // Read back, each is above the one before it.
+        store.end();
+        store.accept(store.read(0));
+        BOOST_CHECK(!store.at(0).machine().refused());
+    });
+}
+
+namespace {
+// Of what a snapshot of the state would hold.
+std::uint64_t digest_of(raft::snapshot_source& state) {
+    std::string all;
+    while (const auto page = state.next())
+        all += std::to_string(static_cast<unsigned>(page->objects)) + ' '
+               + std::to_string(page->first) + ' '
+               + raft::testing::text_of(page->encoded);
+    return codec::xxh3_64(all.data(), all.size());
+}
+using digests
+  = std::map<std::pair<raft::group_id, std::uint64_t>, std::uint64_t>;
+
+// The broker's machine, looked at after each command that a read gives it.
+class watched_machine final {
+public:
+    using result_type = metadata::group_machine::result_type;
+    using grant_type = metadata::group_machine::grant_type;
+
+    void stamp(const raft::log_command&) noexcept {}
+    result_type apply(const raft::log_command& of) noexcept {
+        const auto told = machine_.apply(of);
+        seen.emplace(
+          std::pair{of.group, of.at.index.value()},
+          digest_of(*machine_.walk(of.group)));
+        return told;
+    }
+    std::unique_ptr<raft::snapshot_source> walk(raft::group_id group) {
+        return machine_.walk(group);
+    }
+    byte_count state_bytes(raft::group_id group) const noexcept {
+        return machine_.state_bytes(group);
+    }
+    seastar::future<runtime::result<void>>
+    restore(raft::group_id group, raft::snapshot_pages& pages) {
+        return machine_.restore(group, pages);
+    }
+
+    digests seen;
+
+private:
+    metadata::group_machine machine_{
+      []() noexcept { return runtime::monotonic_time{}; }, byte_count{1_MiB}};
+};
+} // namespace
+
+// The state of a group after each of its commands is the same whether they
+// were applied as they were committed, read back from the log, or read back
+// from a snapshot and the log after it.
+SEASTAR_TEST_CASE(shard_metadata_replay_equals_live) {
+    return simulate([](const simulated& with) {
+        metadata_store store{with, 1, 4};
+        store.make();
+        journal_simulation::numbers draw{11};
+        const auto groups = broker::groups_of(
+          {.cluster = {},
+           .broker = {},
+           .shard = 0,
+           .shards = 1,
+           .ring_size = 4});
+        digests live;
+        const auto look = [&] {
+            for (const auto& id : groups) {
+                const auto group = must(store.at(0).log()->group(id));
+                seastar::abort_source never;
+                const auto now = must(store.done(store.at(0).groups()->take(
+                  group,
+                  raft::log_index{group->applied().value() - 1},
+                  never)));
+                live.emplace(
+                  std::pair{id, group->applied().value()},
+                  digest_of(*now.state));
+            }
+        };
+        std::uint64_t snapshots = 0, compared = 0;
+        for (unsigned life = 0; life != 12; ++life) {
+            watched_machine read;
+            BOOST_REQUIRE(
+              store.read_into(0, read).verdict == raft::journal_verdict::sound);
+            for (const auto& [at, digest] : read.seen)
+                if (const auto held = live.find(at); held != live.end()) {
+                    ++compared;
+                    BOOST_REQUIRE_MESSAGE(
+                      held->second == digest,
+                      "group " << at.first.number << " at " << at.second);
+                }
+            store.serve();
+            look();
+            for (unsigned i = 0; i != 20; ++i) {
+                const auto id = groups[draw.below(groups.size())];
+                if (draw.below(8) == 0) {
+                    const auto ended = store.done(
+                      store.at(0).snapshots()->write(
+                        must(store.at(0).log()->group(id))));
+                    snapshots += ended == raft::snapshot_end::marked ? 1U : 0U;
+                } else {
+                    journal_simulation::pass(
+                      with, std::chrono::milliseconds{1 + draw.below(5000)});
+                    BOOST_REQUIRE(
+                      applied(store.done(propose(store.at(0), id, tick()))));
+                }
+                look();
+            }
+            if (draw.below(2) == 0)
+                store.lose_power();
+            else
+                store.end();
+        }
+        BOOST_TEST_MESSAGE(
+          compared << " of the states read were seen live, " << snapshots
+                   << " snapshots");
+        BOOST_CHECK_GT(snapshots, 10U);
+        BOOST_CHECK_GT(compared, 300U);
     });
 }
 
@@ -1038,6 +1675,32 @@ SEASTAR_TEST_CASE(shard_metadata_allocation_failures) {
         using runtime::testing::allocation_window;
         const auto sample = std::getenv("KWAQUE_FULL_SWEEPS") != nullptr ? 0U
                                                                          : 60U;
+        // And as it stops, with a command of its own to make.
+        const auto stopped = runtime::testing::sweep_allocation_failures(
+          sample, [](allocation_window& window) {
+              simulate([&window](const simulated& with) {
+                  metadata_store store{with, 1, 4};
+                  store.make();
+                  store.serve();
+                  journal_simulation::pass(with, std::chrono::minutes{2});
+                  auto& one = store.at(0);
+                  const auto newest = one.machine().newest();
+                  runtime::testing::grow_task_queue(
+                    seastar::current_scheduling_group())
+                    .get();
+                  window.open();
+                  static_cast<void>(store.done(one.close()));
+                  window.close();
+                  store.end();
+                  BOOST_CHECK_EQUAL(
+                    fake_file_test_access::open_handles(with.files), 0U);
+                  store.serve();
+                  BOOST_CHECK(store.at(0).machine().newest() >= newest);
+              }).get();
+          });
+        runtime::testing::print_sweep("a stop of a journal", stopped);
+        BOOST_CHECK_GT(stopped.failed, 0U);
+        BOOST_CHECK_EQUAL(stopped.leaks, 0U);
         for (const bool making : {true, false}) {
             const auto swept = runtime::testing::sweep_allocation_failures(
               sample, [making](allocation_window& window) {
@@ -1057,7 +1720,11 @@ SEASTAR_TEST_CASE(shard_metadata_allocation_failures) {
                               refusal = store.done(one.create());
                           } else {
                               refusal = store.done(one.read());
-                              if (!refusal) refusal = store.done(one.serve());
+                              if (!refusal) {
+                                  store.note(0);
+                                  refusal = store.done(
+                                    one.serve(store.found()));
+                              }
                           }
                       } catch (const std::bad_alloc&) {
                           threw = true;
@@ -1089,16 +1756,50 @@ SEASTAR_TEST_CASE(shard_metadata_allocation_failures) {
 }
 #endif
 
+// A command that is refused for want of memory is told, one in ten seconds,
+// with what it was, what it did not fit, and how many were not told since.
+SEASTAR_TEST_CASE(shard_metadata_want_of_memory_is_told) {
+    return simulate([](const simulated& with) {
+        metadata_store store{with, 1, 4};
+        store.make();
+        store.serve();
+        const broker::testing::log_capture logged;
+        const auto refuse = [&](metadata::short_of what) {
+            store.at(0).proposes()->told(
+              metadata::command_kind::begin_roll,
+              metadata::command_answer::exhausted(
+                byte_count{700}, byte_count{30}),
+              with.deadlines.now(),
+              what);
+        };
+        refuse(metadata::short_of::reservations);
+        refuse(metadata::short_of::state);
+        refuse(metadata::short_of::state);
+        BOOST_CHECK_EQUAL(
+          logged.count(
+            "metadata command refused for want of memory shard=0 "
+            "command=begin_roll short_of=reservations needed=700 "
+            "left=30 "),
+          1U);
+        BOOST_CHECK_EQUAL(logged.count("refused for want of memory"), 1U);
+        journal_simulation::pass(with, std::chrono::seconds{11});
+        refuse(metadata::short_of::state);
+        BOOST_CHECK_EQUAL(logged.count("refused for want of memory"), 2U);
+        BOOST_CHECK_EQUAL(logged.count(" short_of=state "), 1U);
+        BOOST_CHECK_EQUAL(logged.count("suppressed=2"), 1U);
+        BOOST_CHECK_EQUAL(store.at(0).metrics().commands_exhausted, 4U);
+        must(store.close(0));
+    });
+}
+
 // A write that takes longer than a second is told, one in ten seconds, with how
 // many were not since.
 SEASTAR_TEST_CASE(shard_metadata_slow_writes_are_told) {
     std::optional<std::uint64_t> object;
     std::uint64_t first = 0;
     const auto propose = [](metadata_store& store, std::uint8_t id) {
-        BOOST_REQUIRE(store.done(store.at(0).groups()->propose(
-          {must(store.at(0).log()->group({raft::group_kind::vnode, 2})),
-           raft::testing::bytes_of(vnode_command(store, 2, id))},
-          raft::journal_lane::ordinary)));
+        BOOST_REQUIRE(
+          applied(store.done(::propose(store.at(0), vnode(2), tick(id)))));
     };
     co_await simulate([&](const simulated& with) {
         metadata_store store{with, 1, 4};

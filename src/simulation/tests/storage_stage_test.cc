@@ -63,6 +63,7 @@ struct fake_context final {
     using clock_type = simulation::monotonic_clock;
     using timer_type = simulation::environment::timer_type;
     using deadlines_type = simulation::environment::deadlines_type;
+    using shard_set_type = simulation::environment::shard_set_type;
     using wall_clock_type = simulation::environment::wall_clock;
     using identity_entropy_type
       = simulation::environment::identity_entropy_type;
@@ -74,11 +75,15 @@ struct fake_context final {
     owner_type& ownership() { return *owner; }
     timer_type& timer() { return simulated->timer(); }
     deadlines_type& deadlines() { return simulated->deadlines(); }
+    shard_set_type& shards() { return simulated->shards(); }
     identity_entropy_type& identity_entropy() {
         return simulated->identity_entropy();
     }
     resource::workload_handle workload(resource::workload_class of) {
         return simulated->resource_manager().acquire_workload(of);
+    }
+    seastar::smp_service_group service_group(resource::service_lane of) {
+        return simulated->resource_manager().service_group(of);
     }
     broker::shard_budgets
     cut_budgets(const broker::shard_budget_limits& limits) {
