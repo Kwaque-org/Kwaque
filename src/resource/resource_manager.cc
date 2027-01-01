@@ -315,4 +315,10 @@ resource_manager::acquire_workload(workload_class classification) {
       std::move(*lifetime)};
 }
 
+seastar::smp_service_group
+resource_manager::service_group(service_lane lane) const {
+    assert_ready();
+    return handles_.lane_groups_.at(static_cast<std::size_t>(lane));
+}
+
 } // namespace kwaque::resource

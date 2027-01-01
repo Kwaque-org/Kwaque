@@ -105,6 +105,9 @@ public:
     memory_available(workload_class classification) const;
     [[nodiscard]] workload_handle
     acquire_workload(workload_class classification);
+    // For as long as its caller has a lease of the metadata class.
+    [[nodiscard]] seastar::smp_service_group
+    service_group(service_lane lane) const;
 
 private:
     friend class resource_manager_test_access;

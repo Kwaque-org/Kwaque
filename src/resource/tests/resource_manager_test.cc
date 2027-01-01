@@ -26,6 +26,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -407,6 +408,34 @@ SEASTAR_TEST_CASE(resource_managers_observe_one_local_owner_per_shard) {
         co_await managers.stop();
         co_await registry.stop();
     }
+}
+
+// No two kinds of calls that may wait for each other share their units, nor any
+// of them those of a workload.
+SEASTAR_TEST_CASE(service_lanes_have_groups_of_their_own) {
+    resource_registry registry;
+    co_await registry.start(test_config());
+    resource_manager manager{registry.handles()};
+    co_await manager.start();
+    {
+        std::set<unsigned> groups;
+        for (const auto of : all_workload_classes)
+            groups.insert(
+              seastar::internal::smp_service_group_id(
+                manager.acquire_workload(of).smp_service_group()));
+        for (const auto lane :
+             {service_lane::metadata_growth,
+              service_lane::metadata_step_growth,
+              service_lane::metadata_step,
+              service_lane::metadata_install})
+            groups.insert(
+              seastar::internal::smp_service_group_id(
+                manager.service_group(lane)));
+        BOOST_CHECK_EQUAL(
+          groups.size(), workload_class_count + service_lane_count);
+    }
+    co_await manager.stop();
+    co_await registry.stop();
 }
 
 SEASTAR_TEST_CASE(workload_smp_group_backpressures_nonlocal_execution) {

@@ -8,6 +8,28 @@
 
 namespace kwaque::resource {
 
+// Calls between shards that a call of the metadata class waits for, each kind
+// in a service group of its own: no call may wait for one of its own group. In
+// the order in which one's handler may wait for the next.
+enum class service_lane : std::uint8_t {
+    // What a client asks for that adds to the metadata.
+    metadata_growth,
+    // A command that the broker takes by itself and that adds to the metadata,
+    // and any other.
+    metadata_step_growth,
+    metadata_step,
+    // What a request needs done on other shards.
+    metadata_install,
+};
+inline constexpr std::size_t service_lane_count = 4;
+// Of each, for all of a shard's peers: as many for what clients ask as their
+// other requests have, and more for the broker's own, since hundreds of ranges
+// of one shard may have something to say at once.
+[[nodiscard]] constexpr unsigned
+service_lane_requests(service_lane of) noexcept {
+    return of == service_lane::metadata_growth ? 512 : 5'000;
+}
+
 enum class workload_class : std::uint8_t {
     foreground_protocol,
     consensus_critical,

@@ -138,6 +138,9 @@ public:
         return arm_(deadlines_, entry, deadline, kind);
     }
     [[nodiscard]] monotonic_time now() const noexcept { return now_(); }
+    // The clock they are of, for who counts by it and arms nothing.
+    using clock = monotonic_time (*)() noexcept;
+    [[nodiscard]] clock source() const noexcept { return now_; }
 
 private:
     using arm_fn = deadline_wheel::insertion (*)(
@@ -159,7 +162,7 @@ private:
 
     void* deadlines_;
     arm_fn arm_;
-    monotonic_time (*now_)() noexcept;
+    clock now_;
 };
 
 } // namespace kwaque::runtime
