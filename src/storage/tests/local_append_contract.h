@@ -154,8 +154,9 @@ inline model::range_logical_end segment_origin() {
 
 // A child of several KiB takes larger fragments, so its WAL copy stays
 // within the WAL's child metadata.
+// Refused where the budget has no room for it beside those in flight.
 template<typename Budget>
-seastar::future<local_append_request> request(
+seastar::future<runtime::result<local_append_request>> offer(
   std::string wire,
   Budget& resources,
   codec::cooperative_work& work,
@@ -164,14 +165,24 @@ seastar::future<local_append_request> request(
     auto batch = co_await validate_encoded_assigned_batch(
       std::move(raw), batch_expected(), budget(), work);
     require(batch.has_value(), "independent request child rejected");
-    auto backing = take(resources.try_reserve_buffer(batch->bytes()));
+    auto backing = resources.try_reserve_buffer(batch->bytes());
+    if (!backing) co_return runtime::failure(backing.error());
     co_return local_append_request{
       std::move(*batch),
-      std::move(backing),
+      std::move(*backing),
       batch_expected(),
       routing(),
       request_time,
       {}};
+}
+
+template<typename Budget>
+seastar::future<local_append_request> request(
+  std::string wire,
+  Budget& resources,
+  codec::cooperative_work& work,
+  std::size_t width = 67) {
+    co_return take(co_await offer(std::move(wire), resources, work, width));
 }
 
 // A request validated under looser limits than `policy`, so its preparation

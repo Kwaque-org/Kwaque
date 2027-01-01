@@ -14562,7 +14562,8 @@ struct catalog_bound final {
 // given: it succeeds, and its lease's peak is at most what the engine says such
 // a start holds (lease_charge()), within the lease. With a failure `watch` gave
 // it, the start may fail; either way its lease holds nothing once it returns,
-// the stop that follows succeeds, and no budget holds anything after it. The
+// the stop that follows succeeds unless the shard told that one of its logs
+// failed since, and no budget holds anything after it. The
 // fake device keeps every file in memory, so no file is preallocated and WAL
 // files are 8 MiB.
 template<
@@ -14684,11 +14685,20 @@ seastar::future<> start_at_catalog(
     lifecycle::told heard;
     auto engine = make();
     runtime::first_failure failed;
+    bool lost = false;
     try {
         const auto catalog = listing(catalogued);
         watch.opened(files, *engine, catalogued);
         const auto began = co_await drive.lifecycle(engine.start(
-          timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+          timer,
+          timer.deadlines(),
+          catalog,
+          {heard.sink(),
+           [&lost](const local_storage_failure& failure) noexcept {
+               lost = lost || is_shard_log(failure.path);
+           },
+           {}},
+          0));
         watch.closed();
         const auto lease = engine.lease().snapshot();
         if (watch.failed()) {
@@ -14730,7 +14740,8 @@ seastar::future<> start_at_catalog(
         watch.closed();
         failed.observe(std::current_exception());
     }
-    failed.observe(co_await drive.lifecycle(engine->stop()));
+    const auto stopped = co_await drive.lifecycle(engine->stop());
+    if (!watch.failed() || !lost) failed.observe(stopped);
     take(failed.outcome());
     budgets.require_released();
 }
