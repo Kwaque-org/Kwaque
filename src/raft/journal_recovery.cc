@@ -342,6 +342,11 @@ private:
     // Everything but the files outside the run.
     seastar::future<runtime::result<void>> look();
     seastar::future<runtime::result<void>> look_at_files();
+    // What lies behind a file's first block: the same use of it goes on, that
+    // of another header or nothing does, or what does not say.
+    enum class behind : std::uint8_t { same, other, unknown };
+    seastar::future<runtime::result<behind>> behind_first_block(std::uint32_t);
+    seastar::future<runtime::result<void>> tell_copies();
     void judge_without_a_head();
     seastar::future<runtime::result<bool>> find_head();
     seastar::future<runtime::result<bool>> read_head(std::uint32_t file);
@@ -546,22 +551,95 @@ seastar::future<runtime::result<void>> journal_reader::look_at_files() {
             foreign_ = true;
             note(journal_damage_kind::foreign_file, 0, file, 0, unit_);
         }
-        // Each use of a file has an incarnation of its own. Which of two is the
-        // journal's, and which was copied, nothing here says.
-        if (
-          now.as == begins::named
-          && std::ranges::count(seen_, now.incarnation, &seen_file::incarnation)
-               > 1) {
-            unusable_ = true;
-            note(
-              journal_damage_kind::copied_file,
-              now.header.sequence,
-              file,
-              0,
-              unit_);
+    }
+    co_return co_await tell_copies();
+}
+
+// Each use of a file has an incarnation of its own, and two files that begin
+// with one are a file and a copy of it or of its header: a write that went to
+// another place. The header is the file's own where the same use goes on behind
+// it. In each other one it is damage to that file alone, if what lies there
+// surely is not of that use; else nothing says which one the journal wrote.
+seastar::future<runtime::result<void>> journal_reader::tell_copies() {
+    for (std::uint32_t first = 0; first != files().size(); ++first) {
+        std::vector<std::uint32_t> copies;
+        for (std::uint32_t file = first; file != files().size(); ++file)
+            if (
+              seen_[first].as == begins::named
+              && seen_[file].as == begins::named
+              && seen_[file].incarnation == seen_[first].incarnation)
+                copies.push_back(file);
+        if (copies.size() < 2) continue;
+        std::optional<std::uint32_t> own;
+        bool told = true;
+        for (const auto file : copies) {
+            at_ = file;
+            const auto next = co_await behind_first_block(file);
+            if (!next) co_return runtime::failure(next.error());
+            told = told && *next != behind::unknown
+                   && (*next != behind::same || !own);
+            if (*next == behind::same) own = file;
         }
+        for (const auto file : copies) {
+            if (told && own) {
+                if (file != *own) seen_[file] = {};
+                continue;
+            }
+            unusable_ = true;
+            if (file != first)
+                note(
+                  journal_damage_kind::copied_file,
+                  seen_[file].header.sequence,
+                  file,
+                  0,
+                  unit_);
+        }
+        if (unusable_) co_return runtime::result<void>{};
     }
     co_return runtime::result<void>{};
+}
+
+// The first sound record past the header's block tells, since a block is what
+// goes astray, with whatever was written in it behind the header.
+seastar::future<runtime::result<journal_reader::behind>>
+journal_reader::behind_first_block(std::uint32_t file) {
+    std::optional<behind> found;
+    bool doubt = false;
+    const auto read = co_await over_file(
+      files()[file].file,
+      budget_,
+      0,
+      records_end(file),
+      windows_of(piece_),
+      [&](this auto, scan_reader& reader)
+        -> seastar::future<runtime::result<void>> {
+          while (!found) {
+              const auto slot = co_await reader.next(work_);
+              if (!slot) co_return runtime::failure(slot.error());
+              if (slot->kind == scan_slot_kind::end) break;
+              const bool past = slot->position.value() >= unit_;
+              if (past && slot->kind == scan_slot_kind::zero) break;
+              if (past && slot->kind == scan_slot_kind::object) {
+                  const auto object = co_await read_object(
+                    reader, *slot, how_, seen_[file].incarnation, work_);
+                  if (!object) co_return runtime::failure(object.error());
+                  if (object->record)
+                      found = behind::same;
+                  else if (object->cause->code() == errc::wrong_context)
+                      found = behind::other;
+              }
+              doubt = doubt || (past && !found);
+              if (
+                auto moved = reader.skip_to(after(*slot, reader.end())); !moved)
+                  co_return moved;
+          }
+          co_return runtime::result<void>{};
+      });
+    if (!read) {
+        if (!spares(read.error())) co_return runtime::failure(read.error());
+        doubt = true;
+    }
+    co_return found.value_or(doubt ? behind::unknown : behind::other);
 }
 
 seastar::future<runtime::result<journal_reader::seen_file>>
