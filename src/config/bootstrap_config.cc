@@ -425,7 +425,7 @@ validation_result read_integer_key(
     return {};
 }
 
-// A configured value, null for unbounded, or with no key the default.
+// A configured value, `unlimited` for a null, or with no key the default.
 validation_result read_nullable_key(
   const YAML::Node& mapping,
   std::string_view key,
@@ -434,7 +434,7 @@ validation_result read_nullable_key(
   std::optional<std::uint64_t>& target) {
     const YAML::Node node = mapping[std::string(key)];
     if (node && node.IsNull()) {
-        target.reset();
+        target = unlimited;
         return {};
     }
     return read_integer_key(mapping, key, group, bounds, target);
@@ -467,6 +467,16 @@ decode_storage(const YAML::Node& settings, bool developer_mode) {
         return std::unexpected(group.error());
     }
     storage_config storage;
+    if (
+      auto read = read_integer_key(
+        *group,
+        "maximum_batch_bytes",
+        "kwaque.storage",
+        {.minimum = 4_KiB, .maximum = batch_bytes_max},
+        storage.maximum_batch_bytes);
+      !read) {
+        return std::unexpected(read.error());
+    }
     if (
       auto read = read_integer_key(
         *group,
@@ -670,56 +680,29 @@ decode_topic_defaults(const YAML::Node& settings) {
     }
     const std::string field = "kwaque.topic_defaults";
     const integer_bounds positive{.minimum = 1, .maximum = unbounded};
-    const std::array keys{
-      std::tuple{
-        "maximum_record_bytes", positive, &defaults.maximum_record_bytes},
-      std::tuple{
-        "maximum_batch_bytes", positive, &defaults.maximum_batch_bytes},
-      std::tuple{"segment_bytes", positive, &defaults.segment_bytes},
-      std::tuple{
-        "segment_lifetime_ms",
-        integer_bounds{.minimum = 60'000, .maximum = 31'536'000'000},
-        &defaults.segment_lifetime_ms},
-      std::tuple{
-        "retry_window_ms",
-        integer_bounds{.minimum = 60'000, .maximum = unbounded},
-        &defaults.retry_window_ms},
-      std::tuple{
-        "retry_depth",
-        integer_bounds{.minimum = 1, .maximum = 32},
-        &defaults.retry_depth},
-      std::tuple{
-        "active_leaf_cap",
-        integer_bounds{.minimum = 1, .maximum = 4'096},
-        &defaults.active_leaf_cap},
-    };
-    for (const auto& [key, bounds, target] : keys) {
+    for (const auto& [key, target] : std::array{
+           std::pair{"maximum_record_bytes", &defaults.maximum_record_bytes},
+           std::pair{"maximum_batch_bytes", &defaults.maximum_batch_bytes},
+           std::pair{"segment_bytes", &defaults.segment_bytes},
+           std::pair{"segment_lifetime_ms", &defaults.segment_lifetime_ms},
+           std::pair{"retry_window_ms", &defaults.retry_window_ms},
+           std::pair{"retry_depth", &defaults.retry_depth},
+         }) {
         if (
-          auto read = read_integer_key(*group, key, field, bounds, *target);
+          auto read = read_integer_key(*group, key, field, positive, *target);
           !read) {
             return std::unexpected(read.error());
         }
     }
-    if (
-      auto read = read_nullable_key(
-        *group, "retention_ms", field, positive, defaults.retention_ms);
-      !read) {
-        return std::unexpected(read.error());
-    }
-    if (
-      auto read = read_integer_key(
-        *group, "retention_bytes", field, positive, defaults.retention_bytes);
-      !read) {
-        return std::unexpected(read.error());
-    }
-    // A retried batch must still be held when its retry arrives.
-    if (
-      defaults.retention_ms
-      && defaults.retry_window_ms > *defaults.retention_ms) {
-        return std::unexpected(make_error(
-          config_errc::invalid_value,
-          field + ".retry_window_ms",
-          "must not exceed retention_ms"));
+    for (const auto& [key, target] : std::array{
+           std::pair{"retention_ms", &defaults.retention_ms},
+           std::pair{"retention_bytes", &defaults.retention_bytes},
+         }) {
+        if (
+          auto read = read_nullable_key(*group, key, field, positive, *target);
+          !read) {
+            return std::unexpected(read.error());
+        }
     }
     return defaults;
 }
@@ -1160,6 +1143,9 @@ std::string render_config(const bootstrap_config& configuration) {
         add(prefix + "mount_marker", device.mount_marker.value_or(""));
     }
     add(
+      "storage.maximum_batch_bytes",
+      number(configuration.storage.maximum_batch_bytes));
+    add(
       "storage.metadata_alignment_bytes",
       number(configuration.storage.metadata_alignment_bytes));
     add("storage.wal_file_bytes", number(configuration.storage.wal_file_bytes));
@@ -1180,26 +1166,26 @@ std::string render_config(const bootstrap_config& configuration) {
     add(
       "metadata.producer_expiration_ms",
       number(metadata.producer_expiration_ms));
+    const auto stated = [](const std::optional<std::uint64_t>& value) {
+        return !value                ? std::string{"derived"}
+               : *value == unlimited ? std::string{"null"}
+                                     : std::to_string(*value);
+    };
     const auto& defaults = configuration.topic_defaults;
     add(
       "topic_defaults.maximum_record_bytes",
-      number(defaults.maximum_record_bytes));
+      stated(defaults.maximum_record_bytes));
     add(
       "topic_defaults.maximum_batch_bytes",
-      number(defaults.maximum_batch_bytes));
-    add("topic_defaults.segment_bytes", number(defaults.segment_bytes));
+      stated(defaults.maximum_batch_bytes));
+    add("topic_defaults.segment_bytes", stated(defaults.segment_bytes));
     add(
       "topic_defaults.segment_lifetime_ms",
-      number(defaults.segment_lifetime_ms));
-    add(
-      "topic_defaults.retention_ms",
-      defaults.retention_ms ? number(*defaults.retention_ms) : "null");
-    add(
-      "topic_defaults.retention_bytes",
-      defaults.retention_bytes ? number(*defaults.retention_bytes) : "derived");
-    add("topic_defaults.retry_window_ms", number(defaults.retry_window_ms));
-    add("topic_defaults.retry_depth", number(defaults.retry_depth));
-    add("topic_defaults.active_leaf_cap", number(defaults.active_leaf_cap));
+      stated(defaults.segment_lifetime_ms));
+    add("topic_defaults.retention_ms", stated(defaults.retention_ms));
+    add("topic_defaults.retention_bytes", stated(defaults.retention_bytes));
+    add("topic_defaults.retry_window_ms", stated(defaults.retry_window_ms));
+    add("topic_defaults.retry_depth", stated(defaults.retry_depth));
     const auto& range = configuration.range;
     add("range.stop_deadline_ms", number(range.stop_deadline_ms));
     add("range.unsealed_bytes", number(range.unsealed_bytes));

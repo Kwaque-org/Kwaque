@@ -9,6 +9,7 @@ kwaque:
   crash_loop_limit: ~
   diagnostic_memory_per_shard_bytes: 134217728
   storage:
+    maximum_batch_bytes: 1052672
     metadata_alignment_bytes: 4096
     wal_file_bytes: 134217728
     wal_retained_files: 8
@@ -34,7 +35,6 @@ kwaque:
     retention_bytes: 4000000000
     retry_window_ms: 86400000
     retry_depth: 8
-    active_leaf_cap: 4096
   range:
     stop_deadline_ms: 20000
     unsealed_bytes: 10737418240

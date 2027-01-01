@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -27,6 +28,12 @@ inline constexpr std::size_t max_bootstrap_config_depth = 8;
 inline constexpr std::size_t max_rendered_config_value_bytes = 256;
 // The most that metadata.journal_file_bytes may say.
 inline constexpr std::uint64_t journal_file_bytes_max = 256_MiB;
+// The most that storage.maximum_batch_bytes may say: 8 MiB of records and the
+// 200 bytes around them.
+inline constexpr std::uint64_t batch_bytes_max = 8_MiB + 200;
+// What a null, for no limit, is read as: no number in a file is this large.
+inline constexpr std::uint64_t unlimited
+  = std::numeric_limits<std::uint64_t>::max();
 
 inline constexpr std::array<std::string_view, 11> bootstrap_config_keys{
   "schema_version",
@@ -42,8 +49,9 @@ inline constexpr std::array<std::string_view, 11> bootstrap_config_keys{
   "range"};
 inline constexpr std::array<std::string_view, 2> bootstrap_admin_keys{
   "address", "port"};
-inline constexpr std::array<std::string_view, 4> bootstrap_storage_keys{
+inline constexpr std::array<std::string_view, 5> bootstrap_storage_keys{
   "devices",
+  "maximum_batch_bytes",
   "metadata_alignment_bytes",
   "wal_file_bytes",
   "wal_retained_files"};
@@ -60,7 +68,7 @@ inline constexpr std::array<std::string_view, 7> bootstrap_metadata_keys{
   "pending_proposal_bytes",
   "cohort_bytes",
   "producer_expiration_ms"};
-inline constexpr std::array<std::string_view, 9> bootstrap_topic_default_keys{
+inline constexpr std::array<std::string_view, 8> bootstrap_topic_default_keys{
   "maximum_record_bytes",
   "maximum_batch_bytes",
   "segment_bytes",
@@ -68,8 +76,7 @@ inline constexpr std::array<std::string_view, 9> bootstrap_topic_default_keys{
   "retention_ms",
   "retention_bytes",
   "retry_window_ms",
-  "retry_depth",
-  "active_leaf_cap"};
+  "retry_depth"};
 inline constexpr std::array<std::string_view, 16> bootstrap_range_keys{
   "stop_deadline_ms",
   "unsealed_bytes",
@@ -101,6 +108,9 @@ struct device_config final {
 
 struct storage_config final {
     std::vector<device_config> devices;
+    // The largest batch that any topic may be given, which every shard's
+    // engine is sized for.
+    std::uint64_t maximum_batch_bytes{1'052'672};
     std::uint64_t metadata_alignment_bytes{4096};
     // The size of each of a shard's WAL files, and how many it holds on its
     // device from its first start.
@@ -122,20 +132,19 @@ struct metadata_config final {
     bool operator==(const metadata_config&) const = default;
 };
 
-// Topic defaults. Each count is positive; the topic policy table's bounds are
-// not checked yet.
+// What the file says of a new topic's settings, each a positive number and
+// nothing where it says nothing. What they are together, with their bounds, is
+// the topic policy's to answer.
 struct topic_defaults_config final {
-    std::uint64_t maximum_record_bytes{1'048'576};
-    std::uint64_t maximum_batch_bytes{1'052'672};
-    std::uint64_t segment_bytes{1'000'000'000};
-    std::uint64_t segment_lifetime_ms{3'600'000};
-    // No value means unbounded.
-    std::optional<std::uint64_t> retention_ms{604'800'000};
-    // No value means derived from the segment size.
+    std::optional<std::uint64_t> maximum_record_bytes;
+    std::optional<std::uint64_t> maximum_batch_bytes;
+    std::optional<std::uint64_t> segment_bytes;
+    std::optional<std::uint64_t> segment_lifetime_ms;
+    // Either may be `unlimited`.
+    std::optional<std::uint64_t> retention_ms;
     std::optional<std::uint64_t> retention_bytes;
-    std::uint64_t retry_window_ms{86'400'000};
-    std::uint64_t retry_depth{8};
-    std::uint64_t active_leaf_cap{4096};
+    std::optional<std::uint64_t> retry_window_ms;
+    std::optional<std::uint64_t> retry_depth;
 
     bool operator==(const topic_defaults_config&) const = default;
 };
