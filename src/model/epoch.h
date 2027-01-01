@@ -4,6 +4,7 @@
 #include "src/base/result.h"
 #include "src/base/units.h"
 
+#include <algorithm>
 #include <compare>
 #include <cstdint>
 #include <utility>
@@ -66,6 +67,10 @@ struct range_routing_epoch_tag;
 struct lease_epoch_tag;
 struct producer_epoch_tag;
 struct range_manifest_generation_tag;
+struct range_generation_tag;
+struct topic_epoch_tag;
+struct range_epoch_tag;
+struct policy_version_tag;
 
 } // namespace detail
 
@@ -84,5 +89,30 @@ using producer_epoch = detail::positive_counter<detail::producer_epoch_tag>;
 // Publication sequence of immutable manifests for one topic/range.
 using range_manifest_generation
   = detail::positive_counter<detail::range_manifest_generation_tag>;
+// A range's place in the history of its topic's splits and merges, fixed when
+// the range is made. A topic's first range is of the first generation.
+using range_generation = detail::positive_counter<detail::range_generation_tag>;
+// Rises with a topic's state. What changes that state compares it; what changes
+// its policy compares the policy's version.
+using topic_epoch = detail::positive_counter<detail::topic_epoch_tag>;
+// Rises with a range's state, routing and lineage.
+using range_epoch = detail::positive_counter<detail::range_epoch_tag>;
+// Counts the policies that a topic had. A range holds its topic's or an earlier
+// one.
+using policy_version = detail::positive_counter<detail::policy_version_tag>;
+
+// Of both ranges that a split makes, and of the one that a merge makes: later
+// than every range whose keys it takes.
+[[nodiscard]] inline result<range_generation>
+split_child(range_generation parent) noexcept {
+    return parent.checked_successor();
+}
+[[nodiscard]] inline result<range_generation>
+merge_child(range_generation left, range_generation right) noexcept {
+    if (!left.is_valid() || !right.is_valid()) {
+        return failure(errc::invalid_argument);
+    }
+    return std::max(left, right).checked_successor();
+}
 
 } // namespace kwaque::model

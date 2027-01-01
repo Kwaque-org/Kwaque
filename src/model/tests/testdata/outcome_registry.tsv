@@ -8,8 +8,8 @@
 # final: every metadata, proposer and append outcome is yes; a resolve
 # answer's "Final" and a read stop's "Terminal" column otherwise.
 # retry: "-" none, "no" never, "yes" later, "after re-read" after_reread,
-# "after a seal or delete" after_seal_or_delete, "after retention"
-# after_retention, "after resend" after_resend, "resend on the successor"
+# "after a delete or purge" after_delete, "after retention" after_retention,
+# "after resend" after_resend, "resend on the successor"
 # and a sealed range's successors on_successor, "resolve, then the
 # successor" resolve_then_successor,
 # "resend correctly routed" reroute, "re-initialize" reinitialize, "resolve"
@@ -23,10 +23,10 @@
 2	stale_epoch	refused	yes	after_reread	current_version
 3	illegal_transition	refused	yes	never	current_state
 4	name_taken	refused	yes	never	none
-5	name_being_released	refused	yes	later	none
+5	would_expire_data	refused	yes	never	policy_field
 6	not_found	refused	yes	never	none
-7	active_ranges_exhausted	refused	yes	after_seal_or_delete	limit
-8	descriptors_exhausted	refused	yes	later	limit
+7	metadata_exhausted	refused	yes	after_delete	needed_and_left
+8	outcome_unknown	indefinite	yes	after_reread	current_version
 9	manifest_full	refused	yes	after_retention	none
 10	out_of_range	refused	yes	never	bound
 11	invalid_policy	refused	yes	never	policy_field

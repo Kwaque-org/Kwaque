@@ -16,10 +16,14 @@
 namespace {
 
 using kwaque::model::lease_epoch;
+using kwaque::model::policy_version;
 using kwaque::model::producer_epoch;
+using kwaque::model::range_epoch;
+using kwaque::model::range_generation;
 using kwaque::model::range_manifest_generation;
 using kwaque::model::range_routing_epoch;
 using kwaque::model::segment_generation;
+using kwaque::model::topic_epoch;
 
 constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
 
@@ -51,7 +55,11 @@ using epoch_types = ::testing::Types<
   range_routing_epoch,
   lease_epoch,
   producer_epoch,
-  range_manifest_generation>;
+  range_manifest_generation,
+  range_generation,
+  topic_epoch,
+  range_epoch,
+  policy_version>;
 TYPED_TEST_SUITE(EpochTest, epoch_types);
 
 TYPED_TEST(EpochTest, DistinguishesUninitializedFromPublishedValues) {

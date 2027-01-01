@@ -1,9 +1,15 @@
 #pragma once
 
+#include "src/base/units.h"
+
 #include <compare>
 #include <cstdint>
 
 namespace kwaque::model {
+namespace detail {
+struct log_index_tag;
+struct log_term_tag;
+} // namespace detail
 
 // The most vnodes a cluster's ring has.
 inline constexpr std::uint32_t ring_size_max = 4096;
@@ -22,5 +28,10 @@ struct group_id final {
              ? group.number < ring_size_max
              : group.kind == group_kind::shard_catalog;
 }
+
+// The entries of a group's log count from index 1 in terms from 1; index 0
+// stands before the first.
+using log_index = kwaque::detail::strong_count<detail::log_index_tag>;
+using log_term = kwaque::detail::strong_count<detail::log_term_tag>;
 
 } // namespace kwaque::model
