@@ -98,19 +98,19 @@ inline std::string valued_wire(
     return child;
 }
 
-// child_wire with `count` records of `value` bytes each, at most 128.
+// child_wire with a record of each of `values` bytes, at most 128 of them.
 inline std::string records_wire(
   std::uint64_t logical,
-  std::uint32_t count,
-  std::size_t value,
+  std::span<const std::size_t> values,
   std::uint64_t generation = 1) {
+    const auto count = static_cast<std::uint32_t>(values.size());
     auto child = child_wire(logical, generation);
     put(child, 32 + 144, count, 4);
     put(child, 32 + 148, count, 4);
     put(child, 32 + 176, logical + count, 8);
     std::string records;
     for (std::uint32_t i = 0; i != count; ++i) {
-        auto record = valued_record(value);
+        auto record = valued_record(values[i]);
         // Its offset delta, the third byte of its body, after a length prefix
         // whose last byte is the first with no continuation bit.
         const auto body = 1
@@ -128,6 +128,14 @@ inline std::string records_wire(
     }
     replace_records(child, records);
     return child;
+}
+inline std::string records_wire(
+  std::uint64_t logical,
+  std::uint32_t count,
+  std::size_t value,
+  std::uint64_t generation = 1) {
+    return records_wire(
+      logical, std::vector<std::size_t>(count, value), generation);
 }
 
 inline segment_context context(std::uint64_t generation) {
@@ -238,26 +246,30 @@ inline constexpr std::size_t large_value = 40'000;
 // Fragments for a large request's child.
 inline constexpr std::size_t large_width = 4096;
 
-// A request larger than a metadata fixture may be, in large-width fragments.
-template<typename Budget>
-seastar::future<local_append_request> large_request(
-  std::string wire, Budget& resources, codec::cooperative_work& work) {
-    const auto count = (wire.size() + large_width - 1U) / large_width;
+// A child larger than a metadata fixture may be, in fragments of `width`.
+inline seastar::future<bytes::fragmented_buffer>
+large_child(std::string wire, std::size_t width = large_width) {
+    const auto count = (wire.size() + width - 1U) / width;
     bytes::fragmented_buffer_builder builder{
-      {.initial_fragment_bytes = byte_count{large_width},
-       .max_fragment_bytes = byte_count{large_width},
+      {.initial_fragment_bytes = byte_count{width},
+       .max_fragment_bytes = byte_count{width},
        .max_total_bytes = byte_count{wire.size()},
-       .max_retained_bytes = byte_count{count * large_width},
+       .max_retained_bytes = byte_count{count * width},
        .max_fragments = count}};
     builder.reserve_fragments(item_count{count}).value();
     for (std::string_view value{wire}; !value.empty();) {
-        const auto size = std::min(value.size(), large_width);
+        const auto size = std::min(value.size(), width);
         builder.append(std::span{value.data(), size}).value();
         value.remove_prefix(size);
         co_await seastar::coroutine::maybe_yield();
     }
+    co_return builder.finish().value();
+}
+template<typename Budget>
+seastar::future<local_append_request> large_request(
+  std::string wire, Budget& resources, codec::cooperative_work& work) {
     auto batch = co_await validate_encoded_assigned_batch(
-      builder.finish().value(), batch_expected(), budget(), work);
+      co_await large_child(std::move(wire)), batch_expected(), budget(), work);
     require(batch.has_value(), "independent request child rejected");
     auto backing = take(resources.try_reserve_buffer(batch->bytes()));
     co_return local_append_request{
@@ -5315,8 +5327,7 @@ inline seastar::future<model::verified_submitted_envelope> verified_submission(
   const std::string& assigned,
   codec::cooperative_work& work,
   std::size_t width = 67) {
-    auto raw = co_await installation::buffer_async(
-      submitted_of(assigned), width);
+    auto raw = co_await large_child(submitted_of(assigned), width);
     auto verified = co_await model::verify_submitted_envelope(
       std::move(raw), batch_expected(), budget(), work);
     require(verified.has_value(), "a fixture submission was not verified");

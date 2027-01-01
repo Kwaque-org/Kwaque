@@ -183,7 +183,9 @@ enum class engine_need : std::uint8_t {
     read,
     // The shard's metadata journal beside what the engine holds of the
     // metadata.
-    journal
+    journal,
+    // What a store's metadata holds in memory beside both.
+    state
 };
 enum class engine_unit : std::uint8_t { bytes, tasks, handles };
 // No configuration the fitting derives fits: the least of them `needed` this

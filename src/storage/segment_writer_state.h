@@ -17,6 +17,7 @@
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/util/noncopyable_function.hh>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -260,6 +261,14 @@ struct segment_admission_limits final {
     byte_count working_bytes{8_MiB};
     byte_count execution_bytes{64_KiB};
     [[nodiscard]] runtime::result<void> validate() const noexcept;
+    // These for a writer whose metadata operations take no more than
+    // `metadata`.
+    [[nodiscard]] constexpr segment_admission_limits
+    within(byte_count metadata) const noexcept {
+        auto limits = *this;
+        limits.metadata_bytes = std::min(limits.metadata_bytes, metadata);
+        return limits;
+    }
 };
 enum class segment_capacity_decision : std::uint8_t {
     fits,

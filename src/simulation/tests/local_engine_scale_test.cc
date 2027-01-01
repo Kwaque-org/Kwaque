@@ -216,11 +216,14 @@ SEASTAR_THREAD_TEST_CASE(local_engine_fake_start_at_catalog_allocations) {
     BOOST_CHECK_EQUAL(swept.leaks, 0U);
 }
 
-// A shard on the budgets its broker plans for it, at the least memory whose
-// plan holds and at 1 GiB, reads its sealed segments back.
-seastar::future<> read_on_the_plan(std::optional<std::uint64_t> memory) {
+// Runs `body` on the budgets that a broker plans for a shard of `memory` bytes,
+// or of the least whose plan holds, whose topics may be given batches of
+// `batch` bytes.
+template<typename Body>
+seastar::future<>
+on_the_plan(std::optional<std::uint64_t> memory, byte_count batch, Body body) {
     co_await with_store_classes(
-      [memory](
+      [memory, batch, &body](
         auto& files,
         auto& owner,
         auto& spec,
@@ -236,10 +239,12 @@ seastar::future<> read_on_the_plan(std::optional<std::uint64_t> memory) {
           const auto cut = storage::testing::manager_cut(manager);
           auto asked = contract::production_configuration({});
           // The fake device keeps every file in memory.
-          asked.wal.capacity_bytes = byte_count{8_MiB};
+          asked.wal.capacity_bytes = byte_count{
+            batch.value() < 4_MiB ? 8_MiB : 32_MiB};
           asked.wal.preallocation_bytes = {};
           asked.writer.preallocation_bytes = {};
           asked.writer.preallocation_extension_bytes = {};
+          asked.maximum_batch_bytes = batch;
           const auto journal = take(
             broker::journal_configuration(config::bootstrap_config{}, 1));
           auto total = memory;
@@ -263,7 +268,7 @@ seastar::future<> read_on_the_plan(std::optional<std::uint64_t> memory) {
           if (!plan)
               throw std::runtime_error(broker::describe_refusal(plan.error()));
           std::printf(
-            "reads on the plan of %llu MiB\n",
+            "on the plan of %llu MiB\n",
             static_cast<unsigned long long>(*total / 1_MiB));
           const storage::testing::engine_budgets budgets{
             manager,
@@ -275,10 +280,49 @@ seastar::future<> read_on_the_plan(std::optional<std::uint64_t> memory) {
           const auto streams = cut(
             resource::workload_class::foreground_protocol,
             {.tasks = 65536, .bytes = plan->later_users, .handles = 1});
-          co_await contract::reads_on_the_plan<simulation::monotonic_clock>(
+          co_await body(
             files, owner, spec, budgets, *streams, plan->asked, drive, timer);
       },
       catalog_scale_options());
+}
+
+// A shard on the budgets its broker plans for it, at the least memory whose
+// plan holds and at 1 GiB, reads its sealed segments back.
+seastar::future<> read_on_the_plan(std::optional<std::uint64_t> memory) {
+    return on_the_plan(
+      memory, storage::default_shard_batch_bytes, [](auto&&... shared) {
+          return contract::reads_on_the_plan<simulation::monotonic_clock>(
+            shared...);
+      });
+}
+
+// The largest batch there is, on the least shard that a broker plans for it.
+SEASTAR_TEST_CASE(local_engine_fake_largest_batch_on_the_least_plan) {
+    for (const bool in_wal : {true, false})
+        co_await on_the_plan(
+          std::nullopt,
+          byte_count{8'388'808},
+          [in_wal](
+            auto& files,
+            auto& owner,
+            auto& spec,
+            auto& budgets,
+            auto& streams,
+            auto& asked,
+            auto drive,
+            auto& timer) {
+              return contract::largest_batch_round_trip<
+                simulation::monotonic_clock>(
+                files,
+                owner,
+                spec,
+                budgets,
+                streams,
+                asked,
+                drive,
+                timer,
+                in_wal);
+          });
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_reads_on_the_least_plan) {

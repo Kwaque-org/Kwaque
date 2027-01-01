@@ -340,6 +340,7 @@ kwaque_cc_library(
     visibility = [
         "//src/broker:__pkg__",
         "//src/raft:__pkg__",
+        "//src/simulation/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
     deps = [
@@ -1340,13 +1341,16 @@ kwaque_cc_library(
 kwaque_cc_library(
     name = "retention",
     hdrs = ["retention.h"],
-    visibility = ["//src/storage/tests:__pkg__"],
+    visibility = [
+        "//src/simulation/tests:__pkg__",
+        "//src/storage/tests:__pkg__",
+    ],
     deps = [
         ":format_context",
         ":segment_immutable",
         "//src/base",
         "//src/model:position",
-        "//src/runtime:time",
+        "//src/model:served_time",
     ],
 )
 
@@ -1731,7 +1735,10 @@ kwaque_cc_library(
     name = "segment_writer_state",
     srcs = ["segment_writer_state.cc"],
     hdrs = ["segment_writer_state.h"],
-    visibility = ["//src/storage/tests:__pkg__"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/storage/tests:__pkg__",
+    ],
     deps = [
         ":completed_retry",
         ":encoded_batch",
