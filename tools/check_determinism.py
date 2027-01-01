@@ -113,6 +113,10 @@ RULES = (
 PURE_SOURCE = re.compile(
     r"src/metadata/(?:objects|apply|commands)(?:_[a-z0-9_]+)?\.(?:h|cc)"
 )
+POINTER_KEY = (
+    r"(?:[^,<>;]*(?:<[^<>;]*>)?[^,<>;]*\*(?:\s*const)?|"
+    r"(?:\w+\s*::\s*)*(?:unique|shared|lw_shared|foreign|weak|observer)_ptr\s*<[^<>;]*>)"
+)
 PURE_RULES = (
     Rule(
         "pure-time",
@@ -125,7 +129,7 @@ PURE_RULES = (
     Rule(
         "pure-random",
         re.compile(
-            r"\b(?:random_source|identity_entropy\w*|object_id_entropy|mint_object_id|"
+            r"\b(?:random_source|identity_entropy\w*|object_id_entropy|(?:mint|draw)_object_id\w*|"
             r"fill_bytes|uniform_u64|chance|next_u64|probability_ratio|"
             r"deterministic_random|sequential_random_source)\b"
         ),
@@ -147,6 +151,54 @@ PURE_RULES = (
         "pure-config",
         re.compile(r"\bconfig\s*::"),
         "pure metadata code reads no configuration; the proposer resolves it into the command",
+    ),
+    Rule(
+        # A product and a sum of one statement are fused into one rounding where
+        # the processor can, and are not where it cannot.
+        "pure-float",
+        re.compile(
+            r"\b(?:float|double)\b|(?<![\w.])\d+(?:\.|[eE][+-]?\d)|"
+            r"(?<![\w.)\]])\.\d|"
+            r"\bstd\s*::\s*(?:sqrt|cbrt|pow|exp2?|log(?:2|10|1p)?|floor|ceil|round|trunc|"
+            r"fmod|fma|ldexp|lerp)\s*\("
+        ),
+        "pure metadata code counts in integers; processors round floating point differently",
+    ),
+    Rule(
+        # The containers themselves are unordered-state's, which nothing allows
+        # here.
+        "pure-hash",
+        re.compile(
+            r"\b(?:std|absl)\s*::\s*(?:hash|Hash|HashOf)\b|\bAbslHashValue\b|"
+            r"\bhash_(?:combine|range|value)\b"
+        ),
+        "a library's hash differs between builds and processes; use a stated one over canonical bytes",
+    ),
+    Rule(
+        "pure-unstable-sort",
+        re.compile(
+            r"\b(?:std\s*::\s*(?:ranges\s*::\s*)?(?:sort|partial_sort(?:_copy)?|"
+            r"nth_element|partition|(?:make|push|pop|sort)_heap)|"
+            r"absl\s*::\s*c_(?:sort|partial_sort(?:_copy)?|nth_element|partition))\s*\(|"
+            r"\bpriority_queue\s*<"
+        ),
+        "equal elements end in any order; use std::stable_sort or an ordered container",
+    ),
+    Rule(
+        "pure-address-order",
+        re.compile(
+            # An ordered container that nothing but its key's address orders: a
+            # pointer, plain or owning, and no comparator beside it.
+            r"\b(?:btree_|flat_)?(?:multi)?(?:set\s*<\s*" + POINTER_KEY + r"\s*>|"
+            r"map\s*<\s*"
+            + POINTER_KEY
+            + r"\s*,\s*[^,<>;]*(?:<[^<>;]*(?:<[^<>;]*>)?[^<>;]*>)?[^,<>;]*>)|"
+            r"\b(?:less|less_equal|greater|greater_equal|compare_three_way)\s*<"
+            r"[^<>;]*\*\s*>|"
+            r"(?<![\w)\]&])&\s*\w[\w.]*\s*(?:<=>|<=|>=|<(?!<)|>(?!>))\s*&\s*\w|"
+            r"\baddressof\s*\([^()]*\)\s*(?:<=>|<=|>=|<|>)"
+        ),
+        "addresses differ between processes; order by an identity",
     ),
     Rule(
         "pure-mutable-static",
@@ -178,7 +230,7 @@ PURE_NAMESPACE_STATE_REMEDIATION = (
 PURE_INCLUDE = re.compile(
     r"^[ \t]*#[ \t]*include[ \t]*[\"<](?:src/(?:"
     r"(?:config|storage|raft|range|broker|simulation|resource|observability)/|"
-    r"runtime/(?!(?:time|error)\.h[\">]))|"
+    r"model/identity_mint\.h|runtime/(?!(?:time|error)\.h[\">]))|"
     r"seastar/(?:coroutine/|core/(?:future|coroutine|sleep|smp|thread|gate|"
     r"semaphore|when_all|loop|do_with|sharded|timer|lowres_clock)\b))"
 )

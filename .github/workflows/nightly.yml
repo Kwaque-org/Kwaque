@@ -162,6 +162,11 @@ jobs:
           //src/storage/suites:storage_scale_tests
           //src/broker:storage_plan_test
           //src/simulation/tests:journal_trace_test
+          //src/simulation/tests:metadata_proposer_test
+          //src/simulation/tests:metadata_service_test
+          //src/metadata/tests:state_history_test
+          //src/metadata/tests:state_space_test
+          //src/metadata/tests:workflow_orders_test
       # New runs of the metadata journal each night, which its model must allow.
       # The job above built the binary that writes them.
       - name: Set up Java
