@@ -12,14 +12,14 @@
 
 namespace kwaque::metadata {
 
-void journal_metrics::start() {
+void shard_metrics::start() {
     assert_current();
     if (metrics_)
         throw std::logic_error("metadata metrics are already registered");
     namespace metrics = seastar::metrics;
     const std::vector<metrics::label> aggregate{metrics::shard_label};
     std::vector<metrics::metric_definition> definitions;
-    definitions.reserve(9);
+    definitions.reserve(23);
     const auto add = [&](metric_id id, auto value) {
         const auto& descriptor = *descriptor_for(id);
         const seastar::sstring name{descriptor.name};
@@ -34,7 +34,7 @@ void journal_metrics::start() {
               metrics::make_gauge(name, std::move(value), help)
                 .aggregate(aggregate));
     };
-    using of = journal_metric_values;
+    using of = metric_values;
     const auto read = [this](std::uint64_t of::* value) {
         return [this, value] { return read_().*value; };
     };
@@ -49,6 +49,20 @@ void journal_metrics::start() {
     add(metadata_journal_damaged_spans, read(&of::damaged_spans));
     add(metadata_snapshots_total, read(&of::snapshots));
     add(metadata_snapshot_bytes_total, read(&of::snapshot_bytes));
+    add(metadata_served_seconds, read(&of::served_seconds));
+    add(metadata_commands_total, read(&of::commands));
+    add(metadata_commands_refused_total, read(&of::commands_refused));
+    add(metadata_commands_exhausted_total, read(&of::commands_exhausted));
+    add(metadata_command_microseconds_total, read(&of::command_microseconds));
+    add(metadata_topics, read(&of::topics));
+    add(metadata_ranges, read(&of::ranges));
+    add(metadata_segments, read(&of::segments));
+    add(metadata_producers, read(&of::producers));
+    add(metadata_state_bytes, read(&of::state_bytes));
+    add(metadata_state_limit_bytes, read(&of::state_limit_bytes));
+    add(metadata_state_reserved_bytes, read(&of::state_reserved_bytes));
+    add(metadata_state_unreserved_bytes, read(&of::state_unreserved_bytes));
+    add(metadata_commands_timed_out_total, read(&of::commands_timed_out));
     metrics_.emplace();
     metrics_->add_group(
       seastar::sstring{descriptor_for(metadata_journal_writes_total)->group},

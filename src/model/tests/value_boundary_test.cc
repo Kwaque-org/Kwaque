@@ -8,8 +8,13 @@
 #include "src/model/identity.h"
 #include "src/model/keyspace.h"
 #include "src/model/position.h"
+#include "src/model/producer_record.h"
+#include "src/model/range_descriptor.h"
 #include "src/model/segment_state.h"
+#include "src/model/served_time.h"
+#include "src/model/topic_name.h"
 #include "src/model/topic_policy.h"
+#include "src/model/topic_state.h"
 #include "src/model/transport_identity.h"
 #include "src/runtime/cross_shard.h"
 #include "src/runtime/error.h"
@@ -60,6 +65,10 @@ using model_values = std::tuple<
   model::lease_epoch,
   model::producer_epoch,
   model::range_manifest_generation,
+  model::range_generation,
+  model::topic_epoch,
+  model::range_epoch,
+  model::policy_version,
   model::producer_stream_id,
   model::batch_sequence,
   model::transport_stream_id,
@@ -88,6 +97,16 @@ using model_values = std::tuple<
   model::completion_state,
   model::segment_completion_facts,
   model::topic_policy,
+  model::topic_policy_values,
+  model::policy_refusal,
+  model::topic_name,
+  model::topic_state,
+  model::range_state,
+  model::served_time,
+  model::producer_record,
+  model::range_place,
+  model::range_descriptor,
+  model::range_version,
   model::submitted_batch_context,
   model::assigned_batch_context,
   kwaque::codec::limits_config,

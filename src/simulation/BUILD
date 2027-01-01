@@ -411,6 +411,7 @@ kwaque_cc_library(
         ":fault_schedule",
         ":scheduler",
         ":storage_fault_key",
+        ":virtual_shard",
         "//src/base",
         "//src/base:invariant",
         "//src/codec:sha256",

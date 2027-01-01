@@ -25,6 +25,7 @@ using kwaque::config::load_bootstrap_config;
 using kwaque::config::parse_bootstrap_config;
 using kwaque::config::render_config;
 using kwaque::config::render_config_error;
+using kwaque::config::topic_defaults_config;
 
 std::filesystem::path example_config_path() {
     const char* test_srcdir = std::getenv("TEST_SRCDIR");
@@ -581,6 +582,8 @@ constexpr std::uint64_t no_maximum = 9'223'372'036'854'775'807;
 // Every integer key with its default and bounds, as the configuration
 // contract lists them.
 constexpr std::array frozen_bounds{
+  key_bounds{
+    "storage", "maximum_batch_bytes", 1'052'672, 4'096, 8'388'808, false},
   key_bounds{"storage", "metadata_alignment_bytes", 4'096, 4'096, 65'536, true},
   key_bounds{
     "storage",
@@ -612,6 +615,7 @@ constexpr std::array frozen_bounds{
     60'000,
     no_maximum,
     false},
+  // The topic policy's table bounds these further.
   key_bounds{
     "topic_defaults", "maximum_record_bytes", 1'048'576, 1, no_maximum, false},
   key_bounds{
@@ -619,14 +623,14 @@ constexpr std::array frozen_bounds{
   key_bounds{
     "topic_defaults", "segment_bytes", 1'000'000'000, 1, no_maximum, false},
   key_bounds{
-    "topic_defaults",
-    "segment_lifetime_ms",
-    3'600'000,
-    60'000,
-    31'536'000'000,
-    false},
-  key_bounds{"topic_defaults", "retry_depth", 8, 1, 32, false},
-  key_bounds{"topic_defaults", "active_leaf_cap", 4'096, 1, 4'096, false},
+    "topic_defaults", "segment_lifetime_ms", 3'600'000, 1, no_maximum, false},
+  key_bounds{
+    "topic_defaults", "retention_ms", 604'800'000, 1, no_maximum, false},
+  key_bounds{
+    "topic_defaults", "retention_bytes", 4'000'000'000, 1, no_maximum, false},
+  key_bounds{
+    "topic_defaults", "retry_window_ms", 86'400'000, 1, no_maximum, false},
+  key_bounds{"topic_defaults", "retry_depth", 8, 1, no_maximum, false},
   key_bounds{"range", "stop_deadline_ms", 20'000, 1'000, 840'000, false},
   key_bounds{
     "range",
@@ -759,37 +763,48 @@ TEST(BootstrapConfigBoundsTest, WalKeysLandInTheirOwnFields) {
     EXPECT_EQ(retained->storage.wal_file_bytes, 128 * mebi);
 }
 
-TEST(BootstrapConfigBoundsTest, NullMeansUnboundedAndAbsenceMeansDerived) {
+TEST(BootstrapConfigBoundsTest, NullMeansNoLimitAndAbsenceMeansDerived) {
     const auto defaults = parse_with_device(
       "kwaque: {schema_version: 1, data_directory: /var/lib/kwaque}");
     ASSERT_TRUE(defaults);
-    EXPECT_EQ(defaults->topic_defaults.retention_ms, 604'800'000U);
+    EXPECT_EQ(defaults->topic_defaults, topic_defaults_config{});
+    EXPECT_FALSE(defaults->topic_defaults.retention_ms);
     EXPECT_FALSE(defaults->topic_defaults.retention_bytes);
     EXPECT_FALSE(defaults->range.maximum_consume_streams);
-    const auto unbounded = parse_bootstrap_config(
-      one_key("topic_defaults", "retention_ms", "null"));
-    ASSERT_TRUE(unbounded) << unbounded.error().message;
-    EXPECT_FALSE(unbounded->topic_defaults.retention_ms);
-    EXPECT_NE(
-      render_config(*unbounded).find("topic_defaults.retention_ms=null"),
-      std::string::npos);
-    const auto refused = parse_bootstrap_config(
-      one_key("range", "stop_deadline_ms", "null"));
-    ASSERT_FALSE(refused);
-    EXPECT_EQ(refused.error().code, config_errc::invalid_type);
+    for (const std::string key : {"retention_ms", "retention_bytes"}) {
+        const auto unbounded = parse_bootstrap_config(
+          one_key("topic_defaults", key, "null"));
+        ASSERT_TRUE(unbounded) << unbounded.error().message;
+        const auto& read = unbounded->topic_defaults;
+        EXPECT_EQ(
+          key == "retention_ms" ? read.retention_ms : read.retention_bytes,
+          kwaque::config::unlimited);
+        EXPECT_NE(
+          render_config(*unbounded).find("topic_defaults." + key + "=null"),
+          std::string::npos);
+    }
+    for (const auto& [group, key] : std::array{
+           std::pair{"range", "stop_deadline_ms"},
+           std::pair{"topic_defaults", "retry_window_ms"},
+           std::pair{"storage", "maximum_batch_bytes"}}) {
+        const auto refused = parse_bootstrap_config(
+          one_key(group, key, "null"));
+        ASSERT_FALSE(refused) << key;
+        EXPECT_EQ(refused.error().code, config_errc::invalid_type) << key;
+    }
 }
 
-TEST(BootstrapConfigBoundsTest, ARetryWindowLongerThanRetentionIsRefused) {
-    const auto refused = parse_with_device(
+// The parser keeps what the file says of a topic's defaults and nothing it
+// does not, so that whoever makes the policy knows what somebody wrote.
+TEST(BootstrapConfigBoundsTest, TopicDefaultsAreWhatTheFileSays) {
+    const auto parsed = parse_with_device(
       "kwaque: {schema_version: 1, data_directory: /var/lib/kwaque, "
       "topic_defaults: {retention_ms: 60000, retry_window_ms: 120000}}");
-    ASSERT_FALSE(refused);
-    EXPECT_EQ(refused.error().code, config_errc::invalid_value);
-    EXPECT_EQ(refused.error().field, "kwaque.topic_defaults.retry_window_ms");
-    const auto equal = parse_with_device(
-      "kwaque: {schema_version: 1, data_directory: /var/lib/kwaque, "
-      "topic_defaults: {retention_ms: 120000, retry_window_ms: 120000}}");
-    ASSERT_TRUE(equal) << equal.error().message;
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    topic_defaults_config expected;
+    expected.retention_ms = 60'000;
+    expected.retry_window_ms = 120'000;
+    EXPECT_EQ(parsed->topic_defaults, expected);
 }
 
 TEST(BootstrapConfigBoundsTest, TheDeviceListKeepsItsRules) {
@@ -899,6 +914,9 @@ TEST(BootstrapConfigBoundsTest, UnknownAndDuplicateKeysAreRefusedAtEveryLevel) {
           "data\n",
           "kwaque:\n  schema_version: 1\n  data_directory: /x\n  metadata:\n"
           "    ring_size: 4\n    ring_size: 8\n",
+          "kwaque:\n  schema_version: 1\n  data_directory: /x\n  "
+          "topic_defaults:\n"
+          "    retry_depth: 4\n    retry_depth: 8\n",
           "kwaque:\n  schema_version: 1\n  data_directory: /x\n  range:\n"
           "    queue_requests: 4\n    queue_requests: 8\n"}) {
         SCOPED_TRACE(yaml);
@@ -909,73 +927,6 @@ TEST(BootstrapConfigBoundsTest, UnknownAndDuplicateKeysAreRefusedAtEveryLevel) {
         ASSERT_FALSE(parsed);
         EXPECT_EQ(parsed.error().code, config_errc::duplicate_key);
     }
-}
-
-// Retention and the retry window are bounded together, since a window may not
-// exceed retention.
-TEST(
-  BootstrapConfigBoundsTest, RetentionAndTheRetryWindowRefusePastTheirBounds) {
-    const auto parse = [](std::string_view keys) {
-        return parse_bootstrap_config(with_device(
-          "kwaque:\n  schema_version: 1\n  data_directory: /var/lib/kwaque\n"
-          "  topic_defaults:\n"
-          + std::string{keys}));
-    };
-    for (const auto* accepted :
-         {"    retention_ms: 60000\n    retry_window_ms: 60000\n",
-          "    retention_ms: ~\n    retry_window_ms: 9000000000000\n",
-          "    retention_bytes: 1\n"}) {
-        SCOPED_TRACE(accepted);
-        const auto parsed = parse(accepted);
-        EXPECT_TRUE(parsed) << parsed.error().message;
-    }
-    struct refusal final {
-        const char* keys;
-        config_errc code;
-        const char* field;
-    };
-    for (const auto& [keys, code, field] : std::array{
-           refusal{
-             "    retention_ms: 0\n",
-             config_errc::out_of_range,
-             "kwaque.topic_defaults.retention_ms"},
-           refusal{
-             "    retention_ms: \"86400000\"\n",
-             config_errc::invalid_type,
-             "kwaque.topic_defaults.retention_ms"},
-           refusal{
-             "    retention_bytes: 0\n",
-             config_errc::out_of_range,
-             "kwaque.topic_defaults.retention_bytes"},
-           refusal{
-             "    retention_bytes: 1.5\n",
-             config_errc::invalid_type,
-             "kwaque.topic_defaults.retention_bytes"},
-           refusal{
-             "    retry_window_ms: 59999\n",
-             config_errc::out_of_range,
-             "kwaque.topic_defaults.retry_window_ms"},
-           refusal{
-             "    retry_window_ms: 60s\n",
-             config_errc::invalid_type,
-             "kwaque.topic_defaults.retry_window_ms"},
-           refusal{
-             "    retention_ms: 60000\n    retry_window_ms: 60001\n",
-             config_errc::invalid_value,
-             "kwaque.topic_defaults.retry_window_ms"},
-           refusal{
-             "    retry_depth: 4\n    retry_depth: 8\n",
-             config_errc::duplicate_key,
-             "kwaque.topic_defaults.retry_depth"},
-         }) {
-        SCOPED_TRACE(keys);
-        const auto parsed = parse(keys);
-        ASSERT_FALSE(parsed);
-        EXPECT_EQ(parsed.error().code, code);
-        EXPECT_EQ(parsed.error().field, field);
-    }
-    // A null byte bound is refused: only the time bound may be unbounded.
-    EXPECT_FALSE(parse("    retention_bytes: ~\n"));
 }
 
 TEST(BootstrapConfigBoundsTest, ANewerVersionIsRefusedBeforeItsKeys) {
@@ -1066,14 +1017,11 @@ TEST(BootstrapConfigTest, TheGuideStatesTheParsersBounds) {
         return parse_with_device(
                  "kwaque:\n  schema_version: 1\n  developer_mode: true\n  "
                  + name.substr(0, dot) + ":\n    " + name.substr(dot + 1) + ": "
-                 + std::to_string(value)
-                 + "\n"
-                 // Which bounds it from below.
-                 + (name == "topic_defaults.retention_ms" ? "    retry_window_ms: 60000\n" : ""))
+                 + std::to_string(value) + "\n")
           .has_value();
     };
     const std::regex row{
-      R"(^\| `((?:metadata|topic_defaults|range)\.[a-z_]+)` \| [^|]* \| ([^|]*) \|$)"};
+      R"(^\| `((?:metadata|range)\.[a-z_]+)` \| [^|]* \| ([^|]*) \|$)"};
     const std::regex between{
       R"(^([\d,]+(?: [KMG]iB)?) to ([\d,]+(?: [KMG]iB)?))"};
     const std::regex least{R"(^at least ([\d,]+))"};
@@ -1100,5 +1048,5 @@ TEST(BootstrapConfigTest, TheGuideStatesTheParsersBounds) {
         // A larger one that every multiple and power of two allows.
         EXPECT_FALSE(accepted(name, 2 * high));
     }
-    EXPECT_EQ(rows, 32U);
+    EXPECT_EQ(rows, 23U);
 }

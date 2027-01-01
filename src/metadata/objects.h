@@ -5,7 +5,7 @@
 #include "src/codec/error.h"
 #include "src/model/identity.h"
 #include "src/model/metadata_group.h"
-#include "src/runtime/time.h"
+#include "src/model/served_time.h"
 
 #include <compare>
 #include <cstdint>
@@ -36,8 +36,8 @@ is_valid(const model::group_id&, const group_identity& identity) noexcept;
 // A group's own state, beside the objects it holds.
 struct group_state final {
     group_identity identity;
-    // Of the group's newest command.
-    runtime::wall_time last_proposed_at;
+    // Of the group's newest command, whatever it was answered.
+    model::served_time last_proposed_at;
     bool operator==(const group_state&) const = default;
 };
 

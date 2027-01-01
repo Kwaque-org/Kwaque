@@ -94,10 +94,15 @@ enum class start_reason : std::uint8_t {
     catalog,
     // What a shard's metadata journal says, or that there is none: the
     // initialization that makes it did not end; the ring it was made for is not
-    // the one configured; its groups are not those of its shard.
+    // the one configured; its groups are not those of its shard; it holds a
+    // command, or a snapshot, that this build refuses, whose bytes are the
+    // committed ones, so that another build may take it and no restart of this
+    // one does.
     unfinished_initialization,
     ring_size,
     groups,
+    refused_command,
+    refused_snapshot,
     // No more than that the start failed.
     start,
 };
@@ -143,6 +148,10 @@ enum class start_reason : std::uint8_t {
         return "ring size";
     case start_reason::groups:
         return "groups";
+    case start_reason::refused_command:
+        return "refused command";
+    case start_reason::refused_snapshot:
+        return "refused snapshot";
     case start_reason::start:
         return "start";
     }

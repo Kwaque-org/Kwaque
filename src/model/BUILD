@@ -22,7 +22,9 @@ kwaque_cc_library(
     ],
     deps = [
         ":identity",
+        ":vnode",
         "//src/base:invariant",
+        "@seastar",
     ],
 )
 
@@ -32,6 +34,7 @@ kwaque_cc_library(
     name = "outcome",
     hdrs = ["outcome.h"],
     visibility = [
+        "//src/broker:__pkg__",
         "//src/metadata:__pkg__",
         "//src/metadata/tests:__pkg__",
         "//src/model/tests:__pkg__",
@@ -52,9 +55,14 @@ kwaque_cc_library(
     name = "metadata_group",
     hdrs = ["metadata_group.h"],
     visibility = [
+        "//src/broker:__pkg__",
         "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
+        "//src/model/tests:__pkg__",
         "//src/raft:__pkg__",
+        "//src/simulation/tests:__pkg__",
     ],
+    deps = ["//src/base"],
 )
 
 kwaque_cc_library(
@@ -86,9 +94,15 @@ kwaque_cc_library(
     name = "epoch",
     hdrs = ["epoch.h"],
     visibility = [
+        "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol:__pkg__",
         "//src/protocol/tests:__pkg__",
+        "//src/range:__pkg__",
+        "//src/range/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
         "//src/storage:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
@@ -130,10 +144,16 @@ kwaque_cc_library(
     name = "position",
     hdrs = ["position.h"],
     visibility = [
+        "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol:__pkg__",
         "//src/protocol/tests:__pkg__",
         "//src/raft:__pkg__",
+        "//src/range:__pkg__",
+        "//src/range/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
         "//src/storage:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
@@ -152,9 +172,14 @@ kwaque_cc_library(
     srcs = ["keyspace.cc"],
     hdrs = ["keyspace.h"],
     visibility = [
+        "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/model/tests:__pkg__",
         "//src/protocol:__pkg__",
         "//src/protocol/tests:__pkg__",
+        "//src/range:__pkg__",
+        "//src/range/tests:__pkg__",
         "//src/storage:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
@@ -182,18 +207,135 @@ kwaque_cc_library(
 
 kwaque_cc_library(
     name = "topic_policy",
+    srcs = ["topic_policy.cc"],
     hdrs = ["topic_policy.h"],
     visibility = [
+        "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/model/tests:__pkg__",
-        "//src/protocol:__pkg__",
-        "//src/protocol/tests:__pkg__",
-        "//src/storage:__pkg__",
+        "//src/range:__pkg__",
+        "//src/range/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],
     deps = [
         "//src/base",
-        "//src/base:error",
         "//src/runtime:time",
+        "@abseil-cpp//absl/functional:function_ref",
+    ],
+)
+
+kwaque_cc_library(
+    name = "topic_name",
+    srcs = ["topic_name.cc"],
+    hdrs = ["topic_name.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
+        "//src/model/tests:__pkg__",
+        "//src/range:__pkg__",
+        "//src/range/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
+    ],
+    deps = [
+        ":identity",
+        "//src/base",
+        "//src/base:error",
+    ],
+)
+
+kwaque_cc_library(
+    name = "vnode",
+    srcs = ["vnode.cc"],
+    hdrs = ["vnode.h"],
+    implementation_deps = ["//src/codec:xxh3"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
+        "//src/model/tests:__pkg__",
+        "//src/range:__pkg__",
+        "//src/range/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
+    ],
+    deps = [
+        ":identity",
+        ":metadata_group",
+        ":topic_name",
+    ],
+)
+
+kwaque_cc_library(
+    name = "topic_state",
+    hdrs = ["topic_state.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
+        "//src/model/tests:__pkg__",
+        "//src/range:__pkg__",
+        "//src/range/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
+    ],
+)
+
+kwaque_cc_library(
+    name = "served_time",
+    hdrs = ["served_time.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
+        "//src/model/tests:__pkg__",
+        "//src/range:__pkg__",
+        "//src/range/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
+        "//src/storage:__pkg__",
+        "//src/storage/tests:__pkg__",
+    ],
+    deps = ["//src/runtime:time"],
+)
+
+kwaque_cc_library(
+    name = "producer_record",
+    hdrs = ["producer_record.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
+        "//src/model/tests:__pkg__",
+        "//src/range:__pkg__",
+        "//src/range/tests:__pkg__",
+    ],
+    deps = [
+        ":epoch",
+        ":identity",
+        ":served_time",
+    ],
+)
+
+kwaque_cc_library(
+    name = "range_descriptor",
+    srcs = ["range_descriptor.cc"],
+    hdrs = ["range_descriptor.h"],
+    visibility = [
+        "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
+        "//src/model/tests:__pkg__",
+        "//src/range:__pkg__",
+        "//src/range/tests:__pkg__",
+    ],
+    deps = [
+        ":epoch",
+        ":identity",
+        ":keyspace",
+        ":position",
+        ":served_time",
+        ":topic_state",
+        "//src/base:error",
     ],
 )
 

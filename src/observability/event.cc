@@ -66,6 +66,16 @@ constexpr std::array descriptors{
     .name = "device_state_changed",
     .allowed_fields = allowed_event_fields(event_kind::device_state_changed),
   },
+  event_descriptor{
+    .kind = event_kind::metadata_decision,
+    .name = "metadata_decision",
+    .allowed_fields = allowed_event_fields(event_kind::metadata_decision),
+  },
+  event_descriptor{
+    .kind = event_kind::metadata_command,
+    .name = "metadata_command",
+    .allowed_fields = allowed_event_fields(event_kind::metadata_command),
+  },
 };
 
 constexpr std::array field_descriptors{
@@ -162,6 +172,11 @@ constexpr std::array field_descriptors{
   event_field_descriptor{
     .key = event_field_key::device,
     .name = "device",
+    .type = event_field_type::unsigned_integer,
+  },
+  event_field_descriptor{
+    .key = event_field_key::vnode,
+    .name = "vnode",
     .type = event_field_type::unsigned_integer,
   },
 };
@@ -575,6 +590,122 @@ constexpr std::array text_descriptors{
     .id = event_public_text::reason_permission,
     .role = event_field_key::reason,
     .value = "permission"},
+  event_text_descriptor{
+    .id = event_public_text::operation_expire_segments,
+    .role = event_field_key::operation,
+    .value = "expire_segments"},
+  event_text_descriptor{
+    .id = event_public_text::operation_trim_range,
+    .role = event_field_key::operation,
+    .value = "trim_range"},
+  event_text_descriptor{
+    .id = event_public_text::operation_declare_lost,
+    .role = event_field_key::operation,
+    .value = "declare_lost"},
+  event_text_descriptor{
+    .id = event_public_text::operation_expire_producers,
+    .role = event_field_key::operation,
+    .value = "expire_producers"},
+  event_text_descriptor{
+    .id = event_public_text::operation_begin_roll,
+    .role = event_field_key::operation,
+    .value = "begin_roll"},
+  event_text_descriptor{
+    .id = event_public_text::reason_retention_time,
+    .role = event_field_key::reason,
+    .value = "retention_time"},
+  event_text_descriptor{
+    .id = event_public_text::reason_retention_bytes,
+    .role = event_field_key::reason,
+    .value = "retention_bytes"},
+  event_text_descriptor{
+    .id = event_public_text::reason_retention_time_and_bytes,
+    .role = event_field_key::reason,
+    .value = "retention_time_and_bytes"},
+  event_text_descriptor{
+    .id = event_public_text::reason_operator_request,
+    .role = event_field_key::reason,
+    .value = "operator_request"},
+  event_text_descriptor{
+    .id = event_public_text::reason_idle,
+    .role = event_field_key::reason,
+    .value = "idle"},
+  event_text_descriptor{
+    .id = event_public_text::reason_memory,
+    .role = event_field_key::reason,
+    .value = "memory"},
+  event_text_descriptor{
+    .id = event_public_text::reason_idle_age,
+    .role = event_field_key::reason,
+    .value = "idle_age"},
+  event_text_descriptor{
+    .id = event_public_text::reason_admin,
+    .role = event_field_key::reason,
+    .value = "admin"},
+  event_text_descriptor{
+    .id = event_public_text::reason_policy,
+    .role = event_field_key::reason,
+    .value = "policy"},
+  event_text_descriptor{
+    .id = event_public_text::reason_device_low,
+    .role = event_field_key::reason,
+    .value = "device_low"},
+  event_text_descriptor{
+    .id = event_public_text::reason_device_stalled,
+    .role = event_field_key::reason,
+    .value = "device_stalled"},
+  event_text_descriptor{
+    .id = event_public_text::operation_create_topic,
+    .role = event_field_key::operation,
+    .value = "create_topic"},
+  event_text_descriptor{
+    .id = event_public_text::operation_seal_topic,
+    .role = event_field_key::operation,
+    .value = "seal_topic"},
+  event_text_descriptor{
+    .id = event_public_text::operation_topic_sealed,
+    .role = event_field_key::operation,
+    .value = "topic_sealed"},
+  event_text_descriptor{
+    .id = event_public_text::operation_delete_topic,
+    .role = event_field_key::operation,
+    .value = "delete_topic"},
+  event_text_descriptor{
+    .id = event_public_text::operation_purge_topic,
+    .role = event_field_key::operation,
+    .value = "purge_topic"},
+  event_text_descriptor{
+    .id = event_public_text::operation_alter_topic_policy,
+    .role = event_field_key::operation,
+    .value = "alter_topic_policy"},
+  event_text_descriptor{
+    .id = event_public_text::operation_seal_range,
+    .role = event_field_key::operation,
+    .value = "seal_range"},
+  event_text_descriptor{
+    .id = event_public_text::operation_delete_range,
+    .role = event_field_key::operation,
+    .value = "delete_range"},
+  event_text_descriptor{
+    .id = event_public_text::operation_update_range_policy,
+    .role = event_field_key::operation,
+    .value = "update_range_policy"},
+  event_text_descriptor{
+    .id = event_public_text::outcome_stale_epoch,
+    .role = event_field_key::outcome,
+    .value = "stale_epoch"},
+  event_text_descriptor{
+    .id = event_public_text::outcome_illegal_transition,
+    .role = event_field_key::outcome,
+    .value = "illegal_transition"},
+  event_text_descriptor{
+    .id = event_public_text::outcome_name_taken,
+    .role = event_field_key::outcome,
+    .value = "name_taken"},
+  event_text_descriptor{
+    .id = event_public_text::outcome_outcome_unknown,
+    .role = event_field_key::outcome,
+    .value = "outcome_unknown"},
 };
 
 constexpr std::array forbidden_text_fragments{

@@ -229,7 +229,7 @@ SEASTAR_TEST_CASE(a_carry_is_one_batch) {
               auto log = made(*shard, 0);
               std::vector<stated_entry> small;
               for (std::uint64_t i = 0; i != 1'299; ++i)
-                  small.push_back(command(1, i, 32));
+                  small.push_back(command(1, i, 40));
               log->append(2, small);
               const auto before = shard->scan(0).size();
               auto moves = carried(*log);

@@ -41,7 +41,7 @@ constexpr byte_count open_file_bytes{4_KiB};
 // A batch of entries for two groups leaves its driver room in its slot.
 static_assert(
   sizeof(journal_batch) + 2 * sizeof(journal_change)
-  <= proposal_slot_bytes.value() - 256);
+  <= proposal_slot_bytes.value() - driver_slot_bytes.value());
 
 // Unhurried batches start a write of their own past this.
 constexpr std::uint64_t unhurried_bytes_max = 64_KiB;
@@ -153,6 +153,15 @@ static_assert(
       * journal_entries_record_bytes
     + 256
   <= carried_overhead);
+
+byte_count journal::most_history(const journal_config& config) noexcept {
+    constexpr auto smallest = journal_entries_record_bytes
+                              + journal_entry_bytes(
+                                journal_command_bytes_min.value());
+    return byte_count{
+      config.files * (config.file_bytes.value() / smallest)
+      * record_place_charge.value()};
+}
 
 byte_count journal::least_file_bytes(const journal_config& config) noexcept {
     const auto unit = config.alignment.bytes().value();

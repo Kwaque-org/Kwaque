@@ -2,8 +2,8 @@
 #include "src/codec/digest.h"
 #include "src/model/identity.h"
 #include "src/model/position.h"
+#include "src/model/served_time.h"
 #include "src/runtime/file_position.h"
-#include "src/runtime/time.h"
 #include "src/storage/format_context.h"
 #include "src/storage/retention.h"
 
@@ -39,17 +39,17 @@ struct range final {
             segments.push_back(
               {segment(i + 1),
                model::range_logical_end{10 * (i + 1)},
-               runtime::wall_time{static_cast<std::int64_t>(1'000 * (i + 1))}});
+               model::served_time{1'000 * (i + 1)}});
             local.push_back({byte_count{100}, retention_need::none});
         }
     }
     [[nodiscard]] retention_candidates select(
-      std::optional<std::int64_t> cutoff,
+      std::optional<std::uint64_t> cutoff,
       std::optional<std::uint64_t> target,
       std::uint64_t bound = 100) const {
         return select_retention(
           {segments,
-           cutoff ? std::optional{runtime::wall_time{*cutoff}} : std::nullopt,
+           cutoff ? std::optional{model::served_time{*cutoff}} : std::nullopt,
            target ? std::optional{byte_count{*target}} : std::nullopt,
            model::range_logical_end{bound}},
           local);
@@ -93,7 +93,7 @@ TEST(RetentionTest, ByAgeTheWalkStopsAtTheFirstSegmentThatIsNotOldEnough) {
       ten.select(std::nullopt, std::nullopt),
       (retention_candidates{0, {}, retention_stop::kept}));
     range gap;
-    gap.segments[2].sealed = runtime::wall_time{50'000};
+    gap.segments[2].sealed = model::served_time{50'000};
     EXPECT_EQ(gap.select(9'000, std::nullopt).count, 2U);
 }
 

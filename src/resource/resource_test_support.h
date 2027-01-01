@@ -13,8 +13,8 @@ namespace kwaque::resource {
 
 class resource_registry_test_access final {
 public:
-    static constexpr std::size_t creation_point_count = workload_class_count
-                                                        * 2;
+    static constexpr std::size_t creation_point_count = 2 * workload_class_count
+                                                        + service_lane_count;
 
     [[nodiscard]] static seastar::future<> fail_before_creation(
       resource_registry& registry, resource_config config, std::size_t point) {

@@ -92,6 +92,9 @@ std::string_view need_name(engine_need need) noexcept {
         return "one read of a sealed segment beside the page cache";
     case engine_need::journal:
         return "the metadata journal beside the storage engine";
+    case engine_need::state:
+        return "the store's metadata in memory beside its journal and the "
+               "storage engine";
     }
     return "unknown";
 }
@@ -117,6 +120,15 @@ runtime::operation_error plan_error(errc code) noexcept {
 }
 runtime::operation_error plan_error(const std::error_code& code) noexcept {
     return plan_error(to_errc(code).value_or(errc::invalid_argument));
+}
+
+runtime::result<byte_count>
+state_need(const storage::workload_budget& budget, byte_count held) {
+    const auto reservation = storage::reservation_cost(budget, byte_count{});
+    if (!reservation) return runtime::failure(reservation.error());
+    const auto need = held.checked_add(byte_count{2 * reservation->value()});
+    if (!need) return runtime::failure(plan_error(errc::out_of_range));
+    return *need;
 }
 
 runtime::result<bool> plan_holds(const plan_result& plan) {
@@ -152,10 +164,7 @@ engine_configuration(const config::bootstrap_config& loaded, unsigned shards) {
     if (loaded.range.maximum_consume_streams)
         config.consume_streams = static_cast<std::uint32_t>(
           *loaded.range.maximum_consume_streams);
-    // The largest batch a topic on the shard admits; one past the codec's
-    // ceiling sizes objects at that ceiling (largest_store_object()).
-    config.maximum_batch_bytes = byte_count{
-      loaded.topic_defaults.maximum_batch_bytes};
+    config.maximum_batch_bytes = byte_count{loaded.storage.maximum_batch_bytes};
     return config;
 }
 
@@ -374,6 +383,18 @@ std::string describe_start_refusal(
     return line;
 }
 
+plan_refusal
+state_refusal(const storage_plan& plan, byte_count held, byte_count most) {
+    const auto class_bytes
+      = plan.classes[resource::workload_index(workload_class::metadata)];
+    return plan_shortfall{
+      engine_budget::metadata,
+      engine_need::state,
+      engine_unit::bytes,
+      class_bytes.value() + held.value() - most.value(),
+      class_bytes.value()};
+}
+
 std::string render_storage_plan(const storage_plan& plan) {
     using config::config_value;
     using enum config::config_visibility;
@@ -432,7 +453,7 @@ std::string render_storage_plan(const storage_plan& plan) {
     add("metadata_held_handles", plan.metadata_held.handles);
     add("journal_groups", plan.journal.groups);
     add("journal_history_bytes", plan.journal.history_bytes.value());
-    add("metadata_state_bytes", plan.metadata_state.value());
+    add_budget("metadata_state", plan.limits.state);
     add("cache_capacity_bytes", configuration.cache.capacity.value());
     add("cache_load_slots", configuration.cache.load_slots);
     add("open_sealed_segments", configuration.table.maximum_open_sealed);
@@ -477,6 +498,7 @@ cut_shard_budgets(const budget_cut& cut, const shard_budget_limits& limits) {
       cut(workload_class::foreground_protocol, limits.readers),
       cut(workload_class::metadata, limits.metadata),
       cut(workload_class::metadata, limits.journal),
+      cut(workload_class::metadata, limits.state),
       cut(workload_class::maintenance, limits.maintenance),
       cut(workload_class::foreground_protocol, limits.lease)};
 }

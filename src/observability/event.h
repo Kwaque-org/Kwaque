@@ -45,6 +45,12 @@ enum class event_kind : std::uint16_t {
     append_refused = 10,
     // A state change, never dropped: a storage device's broker-wide state.
     device_state_changed = 11,
+    // The metadata took something away, or ended what could have gone on: never
+    // dropped.
+    metadata_decision = 12,
+    // A client changed a topic, or the broker took a step of what that asked
+    // for: never dropped.
+    metadata_command = 13,
 };
 
 [[nodiscard]] constexpr bool
@@ -53,7 +59,7 @@ event_kind_is_rate_bounded(event_kind kind) noexcept {
 }
 
 // The highest event kind; kinds are numbered from 1 with no gap.
-inline constexpr std::uint16_t event_kind_count{11};
+inline constexpr std::uint16_t event_kind_count{13};
 
 // Each rate-bounded kind's place among them, in kind order.
 [[nodiscard]] constexpr std::size_t
@@ -112,6 +118,8 @@ enum class event_field_key : std::uint16_t {
     reasons = 18,
     // A storage device, by its index in the configured device list.
     device = 19,
+    // A metadata group, by the vnode's number.
+    vnode = 20,
 };
 
 [[nodiscard]] constexpr std::optional<event_field_type>
@@ -132,6 +140,7 @@ event_field_type_for(event_field_key key) noexcept {
     case event_field_key::suppressed:
     case event_field_key::reasons:
     case event_field_key::device:
+    case event_field_key::vnode:
         return event_field_type::unsigned_integer;
     case event_field_key::stable_id:
         return event_field_type::stable_id;
@@ -241,6 +250,32 @@ allowed_event_fields(event_kind kind) noexcept {
           event_field_key::state,
           event_field_key::reason,
           event_field_key::device);
+    case event_kind::metadata_decision:
+        // The offsets that it was about are from `expected` to `actual`: for
+        // what raises a range's start, that start before it and after it. The
+        // occurrence is its command's place in its group's log.
+        return event_field_mask_of(
+          event_field_key::operation,
+          event_field_key::reason,
+          event_field_key::range_id,
+          event_field_key::items,
+          event_field_key::bytes,
+          event_field_key::expected,
+          event_field_key::actual,
+          event_field_key::occurrence);
+    case event_kind::metadata_command:
+        // The occurrence is the command's place in its group's log. One that
+        // compared something that had changed says what it expected and what
+        // was there.
+        return event_field_mask_of(
+          event_field_key::operation,
+          event_field_key::outcome,
+          event_field_key::topic_id,
+          event_field_key::range_id,
+          event_field_key::vnode,
+          event_field_key::occurrence,
+          event_field_key::expected,
+          event_field_key::actual);
     }
     return 0;
 }
@@ -357,6 +392,37 @@ enum class event_public_text : std::uint16_t {
     reason_read_only = 100,
     reason_gone = 101,
     reason_permission = 102,
+    // What the metadata decided, and why.
+    operation_expire_segments = 103,
+    operation_trim_range = 104,
+    operation_declare_lost = 105,
+    operation_expire_producers = 106,
+    operation_begin_roll = 107,
+    reason_retention_time = 108,
+    reason_retention_bytes = 109,
+    reason_retention_time_and_bytes = 110,
+    reason_operator_request = 111,
+    reason_idle = 112,
+    reason_memory = 113,
+    reason_idle_age = 114,
+    reason_admin = 115,
+    reason_policy = 116,
+    reason_device_low = 117,
+    reason_device_stalled = 118,
+    // What a command did to a topic, or was answered.
+    operation_create_topic = 119,
+    operation_seal_topic = 120,
+    operation_topic_sealed = 121,
+    operation_delete_topic = 122,
+    operation_purge_topic = 123,
+    operation_alter_topic_policy = 124,
+    operation_seal_range = 125,
+    operation_delete_range = 126,
+    operation_update_range_policy = 127,
+    outcome_stale_epoch = 128,
+    outcome_illegal_transition = 129,
+    outcome_name_taken = 130,
+    outcome_outcome_unknown = 131,
 };
 
 struct event_text_descriptor final {

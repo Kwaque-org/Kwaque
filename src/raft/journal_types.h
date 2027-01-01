@@ -19,8 +19,6 @@ namespace detail {
 struct replica_incarnation_id_tag;
 struct journal_incarnation_id_tag;
 struct operator_request_id_tag;
-struct log_index_tag;
-struct log_term_tag;
 struct entry_chain_tag;
 } // namespace detail
 
@@ -34,9 +32,8 @@ using journal_incarnation_id
 using operator_request_id
   = model::detail::object_id<detail::operator_request_id_tag>;
 
-// Entries count from index 1 in terms from 1; index 0 stands before the first.
-using log_index = kwaque::detail::strong_count<detail::log_index_tag>;
-using log_term = kwaque::detail::strong_count<detail::log_term_tag>;
+using model::log_index;
+using model::log_term;
 [[nodiscard]] constexpr log_index next(log_index index) noexcept {
     return log_index{index.value() + 1};
 }

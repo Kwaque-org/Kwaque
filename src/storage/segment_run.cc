@@ -514,9 +514,11 @@ runtime::result<std::unique_ptr<segment_runs>> segment_runs::make(
       || config.limits.run_bytes.value() % history.alignment.bytes().value()
            != 0)
         return runtime::failure(run_error(errc::invalid_argument));
+    const auto piece = largest_chargeable(budget, byte_count{4_KiB});
+    if (!piece) return runtime::failure(piece.error());
     try {
         std::unique_ptr<segment_runs> made{
-          new segment_runs{cache, budget, history, std::move(config)}};
+          new segment_runs{cache, budget, history, std::move(config), *piece}};
         // Sized once, so that the writer's path never allocates for them.
         made->waiting_.reserve(maximum_fed_groups);
         made->pending_.reserve(maximum_fed_runs);
@@ -534,11 +536,13 @@ segment_runs::segment_runs(
   page_cache& cache,
   workload_budget& budget,
   segment_history_context history,
-  segment_runs_config config) noexcept
+  segment_runs_config config,
+  byte_count piece) noexcept
   : cache_(cache)
   , budget_(budget)
   , history_(history)
-  , config_(std::move(config)) {}
+  , config_(std::move(config))
+  , piece_(piece) {}
 
 segment_runs::~segment_runs() {
     assert_current();
@@ -622,11 +626,8 @@ segment_runs::estimate(std::uint64_t length) const noexcept {
     const auto extra = budget_.allocation_charge(byte_count{1_KiB});
     if (!extra) return runtime::failure(extra.error());
     auto total = extra->value();
-    if (const auto chunks = length / maximum_contiguous_allocation_bytes) {
-        // A charge profile that cannot price a whole one refuses here, as
-        // it would refuse the buffer.
-        const auto whole = budget_.allocation_charge(
-          byte_count{maximum_contiguous_allocation_bytes});
+    if (const auto chunks = length / piece_.value()) {
+        const auto whole = budget_.allocation_charge(piece_);
         if (!whole) return runtime::failure(whole.error());
         if (
           chunks > (std::numeric_limits<std::uint64_t>::max() - total)
@@ -634,12 +635,39 @@ segment_runs::estimate(std::uint64_t length) const noexcept {
             return runtime::failure(run_error(errc::out_of_range));
         total += chunks * whole->value();
     }
-    if (const auto rest = length % maximum_contiguous_allocation_bytes) {
+    if (const auto rest = length % piece_.value()) {
         const auto last = budget_.allocation_charge(byte_count{rest});
         if (!last) return runtime::failure(last.error());
         total += last->value();
     }
     return byte_count{total};
+}
+
+seastar::future<runtime::result<bytes::fragmented_buffer>> segment_runs::read(
+  const segment_data_source& source,
+  runtime::file_position position,
+  byte_count length,
+  runtime::file_position bound) const {
+    // The file splits a longer read into the largest allocations itself.
+    if (
+      piece_.value() == maximum_contiguous_allocation_bytes
+      || enclosing(position, length.value()) <= piece_.value())
+        co_return co_await source.read(position, length, bound);
+    bytes::fragmented_buffer_builder joined;
+    const auto end = position.value() + length.value();
+    for (auto at = position.value(); at != end;) {
+        const auto next = std::min(
+          end, at - at % piece_.value() + piece_.value());
+        auto part = co_await source.read(
+          runtime::file_position{at}, byte_count{next - at}, bound);
+        if (!part) co_return runtime::failure(part.error());
+        if (!joined.append_buffer(std::move(*part)))
+            co_return runtime::failure(run_error(errc::resource_exhausted));
+        at = next;
+    }
+    auto whole = joined.finish();
+    if (!whole) co_return runtime::failure(run_error(errc::resource_exhausted));
+    co_return std::move(*whole);
 }
 
 seastar::future<runtime::result<segment_run>> segment_runs::load(
@@ -657,11 +685,14 @@ seastar::future<runtime::result<segment_run>> segment_runs::load(
     const auto working = budget_.try_reserve(checking_bytes(limits));
     if (!working) co_return output{runtime::failure(working.error())};
     device_read(start.position);
-    auto read = co_await source.read(
-      start.position, byte_count{end.value() - start.position.value()}, bound);
-    if (!read) co_return output{runtime::failure(read.error())};
+    auto bytes = co_await read(
+      source,
+      start.position,
+      byte_count{end.value() - start.position.value()},
+      bound);
+    if (!bytes) co_return output{runtime::failure(bytes.error())};
     auto checked = co_await check_segment_run(
-      std::move(*read), history_, start, true, limits, budget_, work);
+      std::move(*bytes), history_, start, true, limits, budget_, work);
     if (!checked) co_return output{runtime::failure(checked.error())};
     co_return output{std::move(checked->run)};
 }
@@ -778,14 +809,14 @@ segment_runs::read_alone(
         auto led = place.lead(cache_, *admitted, std::move(*kept));
         if (!led) co_return output{runtime::failure(led.error())};
         device_read(start.position);
-        auto read = co_await source.read(
-          start.position, byte_count{wanted}, bound);
-        if (!read) {
-            std::move(*led).fail(read.error());
-            co_return output{runtime::failure(read.error())};
+        auto bytes = co_await read(
+          source, start.position, byte_count{wanted}, bound);
+        if (!bytes) {
+            std::move(*led).fail(bytes.error());
+            co_return output{runtime::failure(bytes.error())};
         }
         auto checked = co_await check_segment_run(
-          std::move(*read), history_, start, false, limits, budget, work);
+          std::move(*bytes), history_, start, false, limits, budget, work);
         if (!checked) {
             std::move(*led).fail(checked.error());
             co_return output{runtime::failure(checked.error())};

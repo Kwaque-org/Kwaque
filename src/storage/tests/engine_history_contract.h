@@ -837,6 +837,21 @@ private:
         return nullptr;
     }
 
+    // Waits for the oldest request in flight and tells the ledger its answer;
+    // false when this life's cut comes first.
+    seastar::future<bool> settle_oldest() {
+        auto& request = outstanding_.front();
+        if (
+          !co_await reach(request.accepted) || !co_await reach(request.result))
+            co_return false;
+        const auto decided = co_await std::move(request.accepted);
+        const bool durable = answered(
+          request, decided.accepted(), co_await std::move(request.result));
+        outstanding_.pop_front();
+        if (durable && hooks_.acknowledged) co_await hooks_.acknowledged();
+        co_return true;
+    }
+
     seastar::future<bool> apply(history_operation operation) {
         auto* table = engine_->table();
         fits_the_device();
@@ -860,16 +875,27 @@ private:
                 // each has its own, borrowed until its acceptance is ready.
                 auto work = std::make_unique<codec::cooperative_work>(
                   codec::limits::defaults(), abort_);
+                // Without room for one more in the appends' budget, its caller
+                // waits for those in flight.
+                auto offered = co_await appends::offer(
+                  wire,
+                  budgets_.appends,
+                  *work,
+                  large ? appends::large_width : std::size_t{67});
+                while (!offered && !outstanding_.empty()) {
+                    if (!co_await settle_oldest()) co_return false;
+                    offered = co_await appends::offer(
+                      wire,
+                      budgets_.appends,
+                      *work,
+                      large ? appends::large_width : std::size_t{67});
+                }
+                // Writing the segment may have failed meanwhile.
+                if (!segment->target || (segment->writable == stale)) break;
                 const auto id = ledger_.offer(
                   segment->generation, segment->next_logical++, wire);
                 auto stages = engine_->append()->append(
-                  *segment->target,
-                  co_await appends::request(
-                    wire,
-                    budgets_.appends,
-                    *work,
-                    large ? appends::large_width : std::size_t{67}),
-                  *work);
+                  *segment->target, take(std::move(offered)), *work);
                 auto accepted = std::move(stages.accepted)
                                   .finally(
                                     [kept = std::move(work)] noexcept {});
@@ -888,21 +914,8 @@ private:
             co_return true;
         }
         case history_op::settle: {
-            while (!outstanding_.empty()) {
-                auto& request = outstanding_.front();
-                if (
-                  !co_await reach(request.accepted)
-                  || !co_await reach(request.result))
-                    co_return false;
-                const auto decided = co_await std::move(request.accepted);
-                const bool durable = answered(
-                  request,
-                  decided.accepted(),
-                  co_await std::move(request.result));
-                outstanding_.pop_front();
-                if (durable && hooks_.acknowledged)
-                    co_await hooks_.acknowledged();
-            }
+            while (!outstanding_.empty())
+                if (!co_await settle_oldest()) co_return false;
             co_return true;
         }
         case history_op::read: {
@@ -1038,6 +1051,9 @@ private:
             auto* segment = choose(
               operation.a, [](const held& one) { return !one.gone; });
             if (!segment) co_return true;
+            // Its caller was not told yet that writing it has failed.
+            if (table->life(segment->context) == segment_life::failed)
+                segment->writable = false;
             if (segment->writable) {
                 // A segment that is still written is not removed.
                 const auto refused = co_await drive_.lifecycle(

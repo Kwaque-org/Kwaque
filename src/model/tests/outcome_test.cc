@@ -42,12 +42,11 @@ static_assert(
   frozen(metadata_result::illegal_transition, 3, "illegal_transition"));
 static_assert(frozen(metadata_result::name_taken, 4, "name_taken"));
 static_assert(
-  frozen(metadata_result::name_being_released, 5, "name_being_released"));
+  frozen(metadata_result::would_expire_data, 5, "would_expire_data"));
 static_assert(frozen(metadata_result::not_found, 6, "not_found"));
-static_assert(frozen(
-  metadata_result::active_ranges_exhausted, 7, "active_ranges_exhausted"));
 static_assert(
-  frozen(metadata_result::descriptors_exhausted, 8, "descriptors_exhausted"));
+  frozen(metadata_result::metadata_exhausted, 7, "metadata_exhausted"));
+static_assert(frozen(metadata_result::outcome_unknown, 8, "outcome_unknown"));
 static_assert(frozen(metadata_result::manifest_full, 9, "manifest_full"));
 static_assert(frozen(metadata_result::out_of_range, 10, "out_of_range"));
 static_assert(frozen(metadata_result::invalid_policy, 11, "invalid_policy"));
@@ -178,8 +177,8 @@ std::string_view text(outcome_retry retry) {
         return "later";
     case outcome_retry::after_reread:
         return "after_reread";
-    case outcome_retry::after_seal_or_delete:
-        return "after_seal_or_delete";
+    case outcome_retry::after_delete:
+        return "after_delete";
     case outcome_retry::after_retention:
         return "after_retention";
     case outcome_retry::after_resend:
@@ -216,8 +215,8 @@ std::string_view text(outcome_payload payload) {
         return "current_version";
     case outcome_payload::current_state:
         return "current_state";
-    case outcome_payload::limit:
-        return "limit";
+    case outcome_payload::needed_and_left:
+        return "needed_and_left";
     case outcome_payload::bound:
         return "bound";
     case outcome_payload::policy_field:
@@ -367,7 +366,9 @@ TEST(OutcomeRegistryTest, AValueOutsideItsDomainHasNoName) {
     EXPECT_EQ(model::find_outcome(static_cast<metadata_result>(0)), nullptr);
 }
 
-TEST(OutcomeRegistryTest, OnlyAnswersAfterAcceptanceAreIndefinite) {
+// What a caller has to resolve: a request that may still be applied, and one
+// whose earlier copy may have been.
+TEST(OutcomeRegistryTest, OnlyWhatMayHaveHappenedIsIndefinite) {
     std::set<std::uint16_t> indefinite;
     for (const auto& entry : model::outcome_registry) {
         if (entry.effect == outcome_effect::indefinite) {
@@ -375,14 +376,9 @@ TEST(OutcomeRegistryTest, OnlyAnswersAfterAcceptanceAreIndefinite) {
         }
     }
     EXPECT_EQ(
-      indefinite, (std::set<std::uint16_t>{104, 105, 106, 230, 231, 232}));
-    for (const auto& entry : model::outcome_registry) {
-        if (model::domain_of(entry) == model::outcome_domain::metadata) {
-            EXPECT_TRUE(
-              model::is_definite(static_cast<metadata_result>(entry.code)))
-              << entry.name;
-        }
-    }
+      indefinite, (std::set<std::uint16_t>{8, 104, 105, 106, 230, 231, 232}));
+    EXPECT_FALSE(model::is_definite(metadata_result::outcome_unknown));
+    EXPECT_TRUE(model::is_definite(metadata_result::stale_epoch));
     EXPECT_FALSE(model::is_definite(append_outcome::storage_uncertain));
     EXPECT_TRUE(model::is_definite(append_outcome::closed));
 }

@@ -2,6 +2,7 @@
 #include "src/base/units.h"
 #include "src/bytes/allocation_profile.h"
 #include "src/codec/limits.h"
+#include "src/model/topic_policy.h"
 #include "src/resource/resource_registry.h"
 #include "src/runtime/waiting.h"
 #include "src/storage/format_context.h"
@@ -209,6 +210,16 @@ SEASTAR_TEST_CASE(sparse_index_capacity_follows_the_stride_and_the_blocks) {
 }
 
 // A block past its chunks without that admission is passed over.
+// A segment of the most bytes that a topic may ask for has an anchor for each
+// of its strides: past that a lookup would scan more than one.
+SEASTAR_TEST_CASE(sparse_index_keeps_its_stride_over_the_largest_segment) {
+    const auto most = model::bounds_of(model::policy_field::segment_bytes).most;
+    BOOST_CHECK_LT(
+      sparse_index_capacity({}, byte_count{most}, maximum_object_entries),
+      maximum_object_entries);
+    return seastar::make_ready_future<>();
+}
+
 SEASTAR_TEST_CASE(sparse_index_admits_a_chunk_with_the_group_that_needs_it) {
     co_await with_budget([](workload_budget& budget) {
         const auto zero = active_sparse_index::make({}, 0, budget);

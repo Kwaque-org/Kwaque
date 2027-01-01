@@ -6,6 +6,10 @@
 #include "src/broker/log_capture_test_support.h"
 #include "src/broker/notify_socket_test_support.h"
 #include "src/broker/startup_policy.h"
+#include "src/metadata/apply.h"
+#include "src/metadata/commands.h"
+#include "src/metadata/group_machine.h"
+#include "src/raft/journal_types.h"
 #include "src/runtime/cross_shard.h"
 #include "src/runtime/production/environment.h"
 #include "src/runtime/testing/test_directory.h"
@@ -227,6 +231,67 @@ seastar::future<bool> admission_closed_everywhere(app_type& app) {
     co_return true;
 }
 } // namespace
+
+namespace {
+std::atomic<std::uint64_t> events_told{0};
+seastar::future<> count_events(backend& here) {
+    events_told += here.event_sink().last_sequence();
+    return seastar::make_ready_future<>();
+}
+} // namespace
+
+// What a shard's metadata decided is one event of that shard.
+SEASTAR_TEST_CASE(broker_tells_of_decisions_where_they_are_made) {
+    seastar::tmp_dir root;
+    co_await root.create(runtime::testing::test_directory_template());
+    std::exception_ptr failure;
+    try {
+        const auto config = stored(root.get_path());
+        co_await initialize(config);
+        app_type app;
+        access::configure(app, config);
+        app.construct_services(false);
+        co_await app.start_services();
+        BOOST_REQUIRE(co_await storage_ready(app));
+        const auto* setup = access::storage_setup(app);
+        BOOST_REQUIRE(setup != nullptr && setup->decisions && setup->commands);
+        BOOST_CHECK(
+          setup->producer_expiration
+          == runtime::duration_of(std::chrono::hours{24}));
+        co_await access::on_environments(app, count_events);
+        const auto before = events_told.exchange(0);
+        co_await seastar::smp::invoke_on_all([setup] {
+            setup->decisions(
+              {},
+              {.kind = metadata::command_kind::expire_producers,
+               .reason = metadata::decision_reason::idle,
+               .range = {},
+               .items = 3,
+               .bytes = {},
+               .from = {},
+               .to = {}});
+            // And of a command.
+            const metadata::command what{
+              .id = {}, .proposed_at = {}, .wall_at = {}, .body = {}};
+            setup->commands(
+              {.group = {raft::group_kind::vnode, 0},
+               .at = raft::log_index{1},
+               .what = what,
+               .answer = {},
+               .topic = {},
+               .name = {}});
+        });
+        co_await access::on_environments(app, count_events);
+        BOOST_CHECK_GE(
+          events_told.exchange(0),
+          before + 2 * seastar::this_smp_shard_count());
+        co_await app.shutdown();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await root.remove();
+    if (failure) std::rethrow_exception(failure);
+}
 
 // The stop's early notification closes admission on every shard before any
 // step runs: with readiness held, no step can begin, and every shard's append

@@ -468,7 +468,7 @@ void carried_logs(Shard& shard) {
     log.compact(log.model.last());
     std::vector<stated_entry> many;
     for (std::uint64_t i = 0; i != 1300; ++i)
-        many.push_back(command(7, i, 32 + i % 9));
+        many.push_back(command(7, i, 40 + i % 9));
     log.append(log.model.last() + 1, many);
     log.carry();
     BOOST_CHECK_EQUAL(records(), 2U);
@@ -604,7 +604,7 @@ void many_entries(Shard& shard) {
     std::vector<stated_entry> entries{configured(1, voters({7}))};
     while (entries.size() != 2500)
         entries.push_back(command(
-          1 + entries.size() / 900, entries.size(), 32 + entries.size() % 40));
+          1 + entries.size() / 900, entries.size(), 40 + entries.size() % 40));
     log.create(20, entries);
     std::size_t records = 0;
     for (const auto* at = log.group->records().at_or_before(
@@ -696,7 +696,7 @@ void random_logs(
                         : command(
                             term,
                             step * 1000 + entries.size(),
-                            32 + draw(largest - 32)));
+                            40 + draw(largest - 40)));
                 ++term;
             }
             log.append(at, entries);

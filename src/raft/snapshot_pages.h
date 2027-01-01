@@ -26,7 +26,8 @@ using journal_opener = seastar::noncopyable_function<
   seastar::future<runtime::result<runtime::file>>(runtime::file_name)>;
 
 // What whoever writes a snapshot holds while a file of it is published: a
-// page's objects, the page itself, the root's table of files and its page.
+// page's objects and where they were put together, the page itself, the root's
+// table of files and its page.
 inline constexpr byte_count snapshot_working_bytes{256_KiB};
 
 // Where a snapshot is not what its marker names.

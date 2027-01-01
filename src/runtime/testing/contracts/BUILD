@@ -157,6 +157,7 @@ kwaque_cc_library(
     visibility = [
         "//src/admin:__pkg__",
         "//src/broker:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/runtime/tests:__pkg__",
         "//src/storage/tests:__pkg__",
     ],

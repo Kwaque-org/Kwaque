@@ -42,6 +42,7 @@ kwaque_cc_library(
     testonly = True,
     srcs = ["lineage_model.cc"],
     hdrs = ["lineage_model.h"],
+    visibility = ["//src/metadata/tests:__pkg__"],
     deps = [
         "//src/base",
         "//src/base:error",
@@ -632,9 +633,52 @@ kwaque_cc_test(
     srcs = ["topic_policy_test.cc"],
     deps = [
         "//src/base",
-        "//src/base:error",
+        "//src/codec:envelope",
+        "//src/codec:limits",
+        "//src/model:batch_codec",
+        "//src/model:served_time",
         "//src/model:topic_policy",
         "//src/runtime:time",
+    ],
+)
+
+kwaque_cc_seastar_gtest(
+    name = "vnode_test",
+    srcs = ["vnode_test.cc"],
+    data = ["testdata/vnode_vectors.tsv"],
+    memory = "256MiB",
+    deps = [
+        "//src/model:identity",
+        "//src/model:identity_mint",
+        "//src/model:metadata_group",
+        "//src/model:topic_name",
+        "//src/model:vnode",
+    ],
+)
+
+kwaque_cc_test(
+    name = "topic_name_test",
+    srcs = ["topic_name_test.cc"],
+    deps = [
+        "//src/base:error",
+        "//src/model:identity",
+        "//src/model:topic_name",
+    ],
+)
+
+kwaque_cc_test(
+    name = "range_descriptor_test",
+    srcs = ["range_descriptor_test.cc"],
+    deps = [
+        "//src/base:error",
+        "//src/model:epoch",
+        "//src/model:identity",
+        "//src/model:keyspace",
+        "//src/model:position",
+        "//src/model:producer_record",
+        "//src/model:range_descriptor",
+        "//src/model:served_time",
+        "//src/model:topic_state",
     ],
 )
 
@@ -684,8 +728,13 @@ kwaque_cc_test(
         "//src/model:identity",
         "//src/model:keyspace",
         "//src/model:position",
+        "//src/model:producer_record",
+        "//src/model:range_descriptor",
         "//src/model:segment_state",
+        "//src/model:served_time",
+        "//src/model:topic_name",
         "//src/model:topic_policy",
+        "//src/model:topic_state",
         "//src/model:transport_identity",
         "//src/runtime:cross_shard",
         "//src/runtime:error",
@@ -736,10 +785,12 @@ test_suite(
         ":position_test",
         ":producer_stream_binding_test",
         ":range_context_test",
+        ":range_descriptor_test",
         ":record_identity_test",
         ":segment_state_test",
         ":segment_state_validation_test",
         ":timestamp_test",
+        ":topic_name_test",
         ":topic_policy_test",
         ":transport_identity_test",
         ":uuid_dependency_compatibility_test",

@@ -47,7 +47,9 @@ private:
       std::array<seastar::scheduling_group, workload_class_count>
         scheduling_groups,
       std::array<seastar::smp_service_group, workload_class_count>
-        smp_service_groups) noexcept;
+        smp_service_groups,
+      std::array<seastar::smp_service_group, service_lane_count>
+        lane_groups) noexcept;
 
     [[nodiscard]] bool try_acquire_manager_lease() const noexcept;
     void release_manager_lease() const noexcept;
@@ -58,6 +60,7 @@ private:
       scheduling_groups_;
     std::array<seastar::smp_service_group, workload_class_count>
       smp_service_groups_;
+    std::array<seastar::smp_service_group, service_lane_count> lane_groups_;
 };
 
 enum class resource_registry_state {
@@ -96,6 +99,7 @@ private:
     create_scheduling_group(workload_class classification);
     [[nodiscard]] seastar::future<>
     create_smp_service_group(workload_class classification);
+    [[nodiscard]] seastar::future<> create_lane_group(service_lane lane);
     [[nodiscard]] seastar::future<> rollback_start() noexcept;
     void finish_start();
     [[nodiscard]] seastar::future<> destroy_created_groups();
@@ -105,6 +109,8 @@ private:
       scheduling_groups_;
     std::array<std::optional<seastar::smp_service_group>, workload_class_count>
       smp_service_groups_;
+    std::array<std::optional<seastar::smp_service_group>, service_lane_count>
+      lane_groups_;
     std::optional<resource_config> config_;
     seastar::shared_promise<> stop_done_;
     resource_registry_state state_{resource_registry_state::constructed};
@@ -124,6 +130,10 @@ resource_registry::start_with(resource_config config, Checkpoint checkpoint) {
             co_await create_scheduling_group(classification);
             co_await seastar::futurize_invoke(checkpoint, point++);
             co_await create_smp_service_group(classification);
+        }
+        for (std::size_t i = 0; i != service_lane_count; ++i) {
+            co_await seastar::futurize_invoke(checkpoint, point++);
+            co_await create_lane_group(static_cast<service_lane>(i));
         }
     } catch (...) {
         startup_failure = std::current_exception();

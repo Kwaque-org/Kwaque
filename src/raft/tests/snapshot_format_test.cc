@@ -143,9 +143,9 @@ TEST(SnapshotFormatTest, APagesBoundsAreRefused) {
     };
     check(
       "snapshot_manifest",
-      {0, 1},
+      {0, 4},
       {{0, 0, 2, malformed},
-       {0, 11, 2, errc::unsupported_format},
+       {0, 9, 2, errc::unsupported_format},
        // The root's class, in an ordinary page's place.
        {0, 1, 2, errc::wrong_context},
        // A group's state stands first, alone.
@@ -157,11 +157,11 @@ TEST(SnapshotFormatTest, APagesBoundsAreRefused) {
        {6, 1, 1, malformed},
        {8, 4096, 4, malformed},
        {8, 1, 4, errc::wrong_context},
-       {12, 3655, 4, malformed},
+       {12, 3815, 4, malformed},
        {12, 4096, 4, malformed},
        // Where each object states its own length, only their owner can tell
        // that the last ends before the padding begins.
-       {12, 3648, 4, errc::success},
+       {12, 3808, 4, errc::success},
        {16, 0, 8, errc::wrong_context},
        {32, 1, 1, malformed},
        {47, 1, 1, malformed},
@@ -174,9 +174,9 @@ TEST(SnapshotFormatTest, APagesBoundsAreRefused) {
        {68, 256, 4, malformed},
        {68, 2, 4, errc::wrong_context},
        {72, 0, 4, malformed},
-       {72, 41, 4, malformed},
-       {76, 319, 4, malformed},
-       {76, 320, 4, errc::success},
+       {72, 21, 4, malformed},
+       {76, 159, 4, malformed},
+       {76, 160, 4, errc::success},
        {80, std::numeric_limits<std::uint64_t>::max(), 8, malformed}});
     check(
       "snapshot_group_state",
@@ -192,9 +192,9 @@ TEST(SnapshotFormatTest, APagesBoundsAreRefused) {
     const auto resized = [&](std::size_t bytes) {
         auto body = fixture("snapshot_manifest").substr(32);
         body.resize(bytes - 32, '\0');
-        storage::testing::put(body, 12, bytes - 32 - 88 - 320, 4);
+        storage::testing::put(body, 12, bytes - 32 - 88 - 160, 4);
         return code_of(
-          read_page(storage::testing::frame(std::move(body), 13), {0, 1}));
+          read_page(storage::testing::frame(std::move(body), 13), {0, 4}));
     };
     EXPECT_EQ(resized(4096), errc::success);
     EXPECT_EQ(resized(4088), malformed);
@@ -203,7 +203,7 @@ TEST(SnapshotFormatTest, APagesBoundsAreRefused) {
     auto dirty = fixture("snapshot_manifest");
     dirty.back() = '\1';
     repair(dirty);
-    EXPECT_EQ(code_of(read_page(dirty, {0, 1})), malformed);
+    EXPECT_EQ(code_of(read_page(dirty, {0, 4})), malformed);
 }
 
 TEST(SnapshotFormatTest, ARootsBoundsAreRefused) {
@@ -238,10 +238,10 @@ TEST(SnapshotFormatTest, ARootsBoundsAreRefused) {
       {file + 4, 0, 4, malformed},
       {file + 4, 2, 4, malformed},
       {file + 4, 257, 4, malformed},
-      {file + 8, 12287, 8, malformed},
-      {file + 8, 8192, 8, malformed},
+      {file + 8, 24575, 8, malformed},
+      {file + 8, 20480, 8, malformed},
       // A sound root, of a longer file than the one asked for.
-      {file + 8, 16384, 8, errc::wrong_context},
+      {file + 8, 28672, 8, errc::wrong_context},
       {file + 32, 1, 1, malformed},
       {file + 47, 1, 1, malformed}};
     for (const auto& one : changes) {
@@ -285,13 +285,13 @@ TEST(SnapshotFormatTest, ARootIsReadOnlyAsItsReferenceNamesIt) {
     EXPECT_EQ(code_of(read_root(wire, reference)), errc::wrong_context);
     reference = snapshot_at_six();
     reference.file_count = 2;
-    reference.state_bytes = byte_count{16384};
+    reference.state_bytes = byte_count{28672};
     EXPECT_EQ(code_of(read_root(wire, reference)), errc::wrong_context);
     reference = snapshot_at_six();
     reference.last_term = {};
     EXPECT_EQ(code_of(read_root(wire, reference)), errc::invalid_argument);
     // Neither page reads as the other.
-    EXPECT_EQ(code_of(read_page(wire, {0, 2})), errc::wrong_context);
+    EXPECT_EQ(code_of(read_page(wire, {0, 5})), errc::wrong_context);
     const auto page = fixture("snapshot_manifest");
     EXPECT_EQ(code_of(read_root(page, naming(page))), errc::wrong_context);
 }
@@ -333,7 +333,7 @@ TEST(SnapshotFormatTest, ALargestRootAndPageRoundTrip) {
 
     const std::string objects(snapshot_page_entries_max.value(), 'o');
     snapshot_page_head head{
-      snapshot_class::names,
+      snapshot_class::topics,
       {1023, 255},
       static_cast<std::uint32_t>(objects.size() / 8),
       8,
@@ -374,7 +374,7 @@ TEST(SnapshotFormatTest, WhatCannotBeReadIsNotWritten) {
     constexpr auto invalid = errc::invalid_argument;
     EXPECT_EQ(page([](auto&) {}), errc::success);
     EXPECT_EQ(page([](auto& h) { h.objects = snapshot_class::root; }), invalid);
-    EXPECT_EQ(page([](auto& h) { h.objects = snapshot_class{11}; }), invalid);
+    EXPECT_EQ(page([](auto& h) { h.objects = snapshot_class{9}; }), invalid);
     EXPECT_EQ(page([](auto& h) { h.place = {0, 0}; }), invalid);
     EXPECT_EQ(
       page([](auto& h) { h.objects = snapshot_class::group_state; }), invalid);
@@ -488,7 +488,7 @@ TEST(SnapshotFormatTest, WhatCannotBeReadIsNotWritten) {
                     .get()),
           invalid);
         EXPECT_EQ(
-          code_of(read_page(fixture("snapshot_manifest"), {0, 1}, wrong)),
+          code_of(read_page(fixture("snapshot_manifest"), {0, 4}, wrong)),
           invalid);
     }
     EXPECT_EQ(root([](auto& r) { r.files.clear(); }), invalid);
@@ -499,10 +499,10 @@ TEST(SnapshotFormatTest, WhatCannotBeReadIsNotWritten) {
       }),
       invalid);
     EXPECT_EQ(root([](auto& r) { r.files[0].pages = 0; }), invalid);
-    EXPECT_EQ(root([](auto& r) { r.files[0].pages = 4; }), invalid);
+    EXPECT_EQ(root([](auto& r) { r.files[0].pages = 7; }), invalid);
     EXPECT_EQ(root([](auto& r) { r.files[0].pages = 1; }), invalid);
     EXPECT_EQ(
-      root([](auto& r) { r.files[0].bytes = byte_count{12289}; }), invalid);
+      root([](auto& r) { r.files[0].bytes = byte_count{24577}; }), invalid);
 
     // Nothing is made that the operation has no room for.
     EXPECT_EQ(

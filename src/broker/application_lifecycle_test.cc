@@ -99,14 +99,14 @@ using production_fitting = kwaque::storage::local_engine_fitting<
   kwaque::runtime::production::monotonic_clock>;
 
 // A start with one device whose plan cannot give one seal of a failed
-// segment: batches of the codec's largest size need more of the appends than
-// a shard of 512 MiB has.
+// segment: the largest batches there are need more of the appends than a shard
+// of 384 MiB has.
 kwaque::config::bootstrap_config
 refused_configuration(const std::filesystem::path& data_directory) {
     auto configuration = application_config(
       data_directory, lease_loopback_endpoint());
-    configuration.diagnostic_memory_per_shard_bytes = 512_MiB;
-    configuration.topic_defaults.maximum_batch_bytes = 16_MiB + 32;
+    configuration.diagnostic_memory_per_shard_bytes = 384_MiB;
+    configuration.storage.maximum_batch_bytes = kwaque::config::batch_bytes_max;
     configuration.storage.devices = {
       {.path = data_directory, .role = kwaque::config::device_role::all}};
     return configuration;
@@ -464,6 +464,65 @@ SEASTAR_TEST_CASE(start_plans_storage_for_its_devices) {
     co_await target.shutdown();
     co_await root.remove();
     if (failure) std::rethrow_exception(failure);
+}
+
+// A start that meets more metadata than its memory has room for names the least
+// shard memory whose plan has it, which is more than the next there is.
+SEASTAR_TEST_CASE(start_names_the_memory_that_the_metadata_needs) {
+    using kwaque::broker::detail::application_state;
+    using kwaque::broker::detail::application_test_access;
+    using kwaque::config::device_role;
+    seastar::tmp_dir root;
+    co_await root.create(
+      std::filesystem::temp_directory_path()
+      / "kwaque-application-state-XXXXXX");
+    const auto data_directory = root.get_path() / "data";
+    auto configuration = application_config(
+      data_directory, lease_loopback_endpoint());
+    configuration.diagnostic_memory_per_shard_bytes = 384_MiB;
+    configuration.storage.devices = {
+      {.path = data_directory, .role = device_role::all}};
+    configuration.storage.wal_file_bytes = 16_MiB;
+    configuration.metadata.ring_size = 4;
+    configuration.metadata.journal_file_bytes = 5_MiB;
+    configuration.metadata.journal_retained_files = 4;
+    std::exception_ptr failure;
+    std::optional<std::string> refusal;
+    enum class life { makes, fills, meets };
+    for (const auto as : {life::makes, life::fills, life::meets}) {
+        application_state target;
+        application_test_access::configure(target, configuration);
+        if (as == life::makes)
+            application_test_access::select_mode(
+              target, kwaque::broker::detail::operator_mode{});
+        target.construct_services(false);
+        try {
+            co_await application_test_access::start_with(
+              target, [](std::size_t) {});
+            BOOST_CHECK(as != life::meets);
+            if (as == life::fills)
+                co_await application_test_access::outgrow_plan(target);
+        } catch (const kwaque::broker::detail::configuration_error& refused) {
+            BOOST_CHECK(as == life::meets);
+            refusal = refused.what();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await target.shutdown();
+        if (failure) break;
+    }
+    co_await root.remove();
+    if (failure) std::rethrow_exception(failure);
+    BOOST_REQUIRE(refusal);
+    BOOST_TEST_MESSAGE(*refusal);
+    BOOST_CHECK(
+      refusal->find("cannot give the store's metadata in memory")
+      != std::string::npos);
+    const auto named = named_memory_of(*refusal);
+    BOOST_REQUIRE_MESSAGE(
+      named.has_value(), "no memory is named: " << *refusal);
+    BOOST_CHECK_GT(named->required, named->shard + 2_MiB);
+    BOOST_CHECK_EQUAL(named->required % 2_MiB, 0U);
 }
 
 // A plan that cannot give one seal of a failed segment refuses the start as

@@ -20,6 +20,10 @@ kwaque:
   # operator creates it on the mounted filesystem; nothing in Kwaque does.
   storage_strict_data_init: true
   storage:
+    # The largest batch any topic may be given; a larger one takes more memory
+    # of every shard.
+    # maximum_batch_bytes: 1052672
+    #
     # One to eight absolute device paths; exactly one holds the WAL and
     # control records (role wal_control or all), the rest hold data (role
     # data). A device may be the data directory itself. A device on a file

@@ -479,6 +479,13 @@ codec::result<byte_count> snapshot_root_bytes(
           codec::detail::allocation_cost_error(layout.error(), c, c.origin));
     return layout->encoded_bytes();
 }
+byte_count snapshot_root_bytes_max(std::uint64_t files) noexcept {
+    constexpr auto unit = snapshot_page_unit.value();
+    const auto whole = snapshot_page_overhead.value() + configuration_head_bytes
+                       + detail::configuration_members_max * voter_bytes
+                       + files * reference_bytes;
+    return byte_count{(whole + unit - 1) / unit * unit};
+}
 
 seastar::future<codec::result<encoded_snapshot_root>> encode_snapshot_root(
   snapshot_identity snapshot,

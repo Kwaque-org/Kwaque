@@ -344,7 +344,7 @@ SEASTAR_TEST_CASE(journal_applies_an_entry_once) {
         auto log = made(*shard, 1);
         std::vector<stated_entry> entries;
         for (std::uint64_t i = 0; i != 1300; ++i)
-            entries.push_back(command(1, i, 32));
+            entries.push_back(command(1, i, 40));
         log->append(2, entries);
         // At a snapshot inside a record: what it holds is not applied again.
         log->snapshot_laid(500);
@@ -801,6 +801,60 @@ SEASTAR_TEST_CASE(journal_beside_a_copy_of_its_own_file) {
         BOOST_REQUIRE_EQUAL(told.damage.size(), 1U);
         BOOST_CHECK(told.damage[0].kind == journal_damage_kind::copied_file);
         BOOST_CHECK(told.damage[0].file == 2U);
+    });
+}
+
+// The header of one file over that of another, as a write leaves it that went
+// to the wrong place, is damage to that other one alone: a start goes on with
+// what it can do without, and refuses where it refuses a header that does not
+// read.
+SEASTAR_TEST_CASE(journal_with_a_header_over_another) {
+    return simulate([](const simulated& with) {
+        auto shard = with.journal(short_files(5), all_files(4));
+        auto rests = made(*shard, 1);
+        auto log = made(*shard, 0);
+        for (int files = 0; files != 2; ++files) {
+            fill(*log);
+            fill_file(*shard, *log);
+        }
+        fill(*log);
+        cut_off(*shard);
+        BOOST_REQUIRE_EQUAL(judged(with, *shard).files.size(), 3U);
+        const auto verdict = [&](
+                               std::uint32_t file, const std::string& header) {
+            const auto was = shard->bytes(file, 0, header.size());
+            shard->put(file, 0, header);
+            const auto told = judged(with, *shard);
+            shard->put(file, 0, was);
+            return std::pair{told.verdict, told.files.size()};
+        };
+        const auto torn = std::string(unit, 'x');
+        std::uint32_t served = 0;
+        for (std::uint32_t from = 0; from != 3; ++from)
+            for (std::uint32_t to = 0; to != 5; ++to) {
+                if (from == to) continue;
+                const auto told = verdict(to, shard->bytes(from, 0, unit));
+                BOOST_CHECK_MESSAGE(
+                  told == verdict(to, torn), from << " over " << to);
+                served += told.first == journal_verdict::sound ? 1 : 0;
+            }
+        // Over each file but the head.
+        BOOST_CHECK_EQUAL(served, 10U);
+
+        // Where nothing behind the file's own header reads either, nothing
+        // says whose that is, and least of all a copy that is whole.
+        const auto whole = shard->bytes(2, 0, 1_MiB);
+        for (std::uint64_t at = unit; at != 1_MiB; at += unit)
+            if (whole.find_first_not_of('\0', at) < at + unit)
+                shard->put(2, at, torn);
+        for (const auto& copy : {whole.substr(0, unit), whole}) {
+            shard->put(3, 0, copy);
+            const auto told = judged(with, *shard);
+            BOOST_CHECK(told.verdict == journal_verdict::lost);
+            BOOST_REQUIRE_EQUAL(told.damage.size(), 1U);
+            BOOST_CHECK(
+              told.damage[0].kind == journal_damage_kind::copied_file);
+        }
     });
 }
 

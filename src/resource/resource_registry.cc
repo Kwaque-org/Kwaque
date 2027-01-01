@@ -46,11 +46,14 @@ resource_handle_set::resource_handle_set(
   std::uint64_t generation,
   std::array<seastar::scheduling_group, workload_class_count> scheduling_groups,
   std::array<seastar::smp_service_group, workload_class_count>
-    smp_service_groups) noexcept
+    smp_service_groups,
+  std::array<seastar::smp_service_group, service_lane_count>
+    lane_groups) noexcept
   : config_(config)
   , generation_(generation)
   , scheduling_groups_(scheduling_groups)
-  , smp_service_groups_(smp_service_groups) {}
+  , smp_service_groups_(smp_service_groups)
+  , lane_groups_(lane_groups) {}
 
 bool resource_handle_set::valid() const noexcept {
     return active_generation.load(std::memory_order_acquire) == generation_;
@@ -162,6 +165,19 @@ resource_registry::create_smp_service_group(workload_class classification) {
       std::move(smp_config));
 }
 
+seastar::future<> resource_registry::create_lane_group(service_lane lane) {
+    seastar::smp_service_group_config config;
+    config.max_nonlocal_requests = service_lane_requests(lane);
+    constexpr std::array<const char*, service_lane_count> names{
+      "metadata_growth",
+      "metadata_step_growth",
+      "metadata_step",
+      "metadata_install"};
+    config.group_name = names.at(static_cast<std::size_t>(lane));
+    lane_groups_.at(static_cast<std::size_t>(lane))
+      = co_await seastar::create_smp_service_group(std::move(config));
+}
+
 seastar::future<> resource_registry::rollback_start() noexcept {
     bool cleanup_failed = false;
     try {
@@ -191,6 +207,15 @@ void resource_registry::finish_start() {
 
 seastar::future<> resource_registry::destroy_created_groups() {
     std::exception_ptr first_failure;
+    for (auto& group : lane_groups_) {
+        if (!group) continue;
+        try {
+            co_await seastar::destroy_smp_service_group(*group);
+            group.reset();
+        } catch (...) {
+            if (!first_failure) first_failure = std::current_exception();
+        }
+    }
     for (std::size_t offset = 0; offset < workload_class_count; ++offset) {
         const auto index = workload_class_count - offset - 1;
         if (!smp_service_groups_[index]) {
@@ -346,8 +371,16 @@ resource_handle_set resource_registry::handles() const {
         scheduling_groups[index] = *scheduling_groups_[index];
         smp_service_groups[index] = *smp_service_groups_[index];
     }
+    auto lane_groups = default_smp_groups(
+      std::make_index_sequence<service_lane_count>{});
+    for (std::size_t i = 0; i != service_lane_count; ++i)
+        lane_groups[i] = lane_groups_[i].value();
     return resource_handle_set{
-      *config_, generation_, scheduling_groups, smp_service_groups};
+      *config_,
+      generation_,
+      scheduling_groups,
+      smp_service_groups,
+      lane_groups};
 }
 
 } // namespace kwaque::resource

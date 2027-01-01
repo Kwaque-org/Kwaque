@@ -27,13 +27,14 @@ top-level `kwaque` mapping.
 | `devices[].path` | required | | The device's root directory; absolute unless `developer_mode` is true, never starting with `~`, and no two the same |
 | `devices[].role` | required | `data`, `wal_control`, `all` | What the device holds: segments, the WAL and control records, or both |
 | `devices[].mount_marker` | unset | one file name | A file the operator makes at the root of the device's mounted file system; a start refuses with status 6 when it is missing, and `--initialize-store` makes no root where one is configured |
+| `maximum_batch_bytes` | `1052672` | 4,096 to 8,388,808 | The largest batch any topic of the broker may be given, which every shard's memory is planned for; a topic is refused a larger one. A start is refused while the store has a topic that was ever allowed a larger one |
 | `metadata_alignment_bytes` | `4096` | 4,096 to 65,536, a power of two | The alignment of the WAL's, the control records' and the metadata journals' writes |
 | `wal_file_bytes` | `134217728` (128 MiB) | 16 MiB to 1 GiB, a multiple of 1 MiB | The size of each of a shard's WAL files |
 | `wal_retained_files` | `8` | 2 to 64 | The WAL files a shard holds on its device from its first start |
 
 `metadata` sizes each shard's metadata journal, the log that every metadata
-command is made durable in before it counts. It is read whole but for
-`metadata.producer_expiration_ms`:
+command is made durable in before it counts, and says how long an idle producer
+is kept:
 
 - `ring_size` is the number of vnodes the cluster's metadata is divided among,
   spread over the shards. It is fixed when the store is made: a start with
@@ -46,14 +47,32 @@ command is made durable in before it counts. It is read whole but for
 - `cohort_bytes` is the most one write of the journal holds;
   `pending_proposals` and `pending_proposal_bytes` are the commands a shard takes
   before others wait.
+- `producer_expiration_ms` is how long a producer is kept that nobody uses,
+  counted as every age is in the time that the broker serves. One goes sooner
+  where producers fill three quarters of their part of a shard's metadata memory,
+  which is an eighth of it, or that memory is seven eighths full: those that were
+  idle the longest first, and none that was used in the last minute. A crash may
+  forget uses of up to three quarters of that time; a stop writes them down.
 
 The `topic_defaults` and `range` groups are optional too, and each key is checked
 against its bounds, so a file written for the components that will read them is
-accepted now. This broker reads three of their keys, for its storage budget plan:
-`topic_defaults.maximum_batch_bytes`, the largest batch a shard admits;
+accepted now. This broker reads two keys of `range`, for its storage budget plan:
 `range.unsealed_bytes`, divided among the shards as the bytes each keeps in
 unsealed segments; and `range.maximum_consume_streams`, the most consume streams
 a shard serves, with no value the most its readers' budget serves.
+
+`topic_defaults` are the settings of a topic whose creator names none. A start
+refuses, with status 6 and the key's name, defaults that make no policy
+together. A key that the file leaves out takes the default below, or less where
+the keys it does set and `storage.maximum_batch_bytes` leave less: with
+`retention_ms: 60000` alone, a segment's lifetime and the retry window are a
+minute too. The startup policy record prints what they come to. A changed
+default changes no topic that exists. Lifetimes, retention and the retry window
+count the time the broker serves, not the date, so nothing ages while it is down
+and a clock that is set wrong deletes nothing: a broker that was away for a week,
+or a store brought back from a copy, has as much of each left as when it stopped.
+A crash loses about the last five minutes of that time at the most.
+`retention_bytes` is a whole topic's, all its ranges together.
 
 | Key | Default | Bounds |
 |---|---|---|
@@ -64,15 +83,14 @@ a shard serves, with no value the most its readers' budget serves.
 | `metadata.pending_proposal_bytes` | 4 MiB | 1 MiB to 64 MiB |
 | `metadata.cohort_bytes` | 1 MiB | 256 KiB to 1 MiB, a multiple of 64 KiB |
 | `metadata.producer_expiration_ms` | `86400000` | at least 60,000 |
-| `topic_defaults.maximum_record_bytes` | `1048576` | at least 1 |
-| `topic_defaults.maximum_batch_bytes` | `1052672` | at least 1 |
-| `topic_defaults.segment_bytes` | `1000000000` | at least 1 |
-| `topic_defaults.segment_lifetime_ms` | `3600000` | 60,000 to 31,536,000,000 |
-| `topic_defaults.retention_ms` | `604800000` | at least 60,000, and no less than `retry_window_ms`; `null` for no limit |
-| `topic_defaults.retention_bytes` | unset | at least 1 |
-| `topic_defaults.retry_window_ms` | `86400000` | at least 60,000, and no more than `retention_ms` |
+| `topic_defaults.maximum_record_bytes` | `1048576` | 1 to 1,048,576, and no more than `maximum_batch_bytes` less 200 |
+| `topic_defaults.maximum_batch_bytes` | `1052672` | 201 to 8,388,808, and no more than `storage.maximum_batch_bytes` nor than an empty segment of `segment_bytes` takes |
+| `topic_defaults.segment_bytes` | `1000000000` | 1,048,576 to 2,000,000,000, and no more than `retention_bytes` |
+| `topic_defaults.segment_lifetime_ms` | `3600000` | 60,000 to 31,536,000,000, and no more than `retention_ms` |
+| `topic_defaults.retention_ms` | `604800000` | 60,000 to 3,153,600,000,000; `null` for no limit |
+| `topic_defaults.retention_bytes` | `null` | 1,048,576 to 124,518,000,000,000, no less than `segment_bytes` and no more than 62,259 times it; `null` for no limit |
+| `topic_defaults.retry_window_ms` | `86400000` | 60,000 to 31,536,000,000, and no more than `retention_ms` |
 | `topic_defaults.retry_depth` | `8` | 1 to 32 |
-| `topic_defaults.active_leaf_cap` | `4096` | 1 to 4,096 |
 | `range.stop_deadline_ms` | `20000` | 1,000 to 840,000 |
 | `range.unsealed_bytes` | 10 GiB | 128 MiB to 1,024 GiB |
 | `range.retention_sweep_interval_ms` | `300000` | 1,000 to 3,600,000 |

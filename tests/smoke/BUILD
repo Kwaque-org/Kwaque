@@ -61,7 +61,6 @@ kwaque_py_native_test(
     )
     for test_name in [
         "broker_smoke_test",
-        "damage_marker_smoke_test",
         "pid_file_smoke_test",
         "service_manager_smoke_test",
         "sigint_smoke_test",
@@ -70,6 +69,18 @@ kwaque_py_native_test(
         "storage_plan_smoke_test",
     ]
 ]
+
+# A store made for each case, each started again after it was damaged.
+kwaque_py_native_test(
+    name = "damage_marker_smoke_test",
+    timeout = "moderate",
+    srcs = ["damage_marker_smoke_test.py"],
+    args = _COMMON_ARGS,
+    data = _COMMON_DATA,
+    main = "damage_marker_smoke_test.py",
+    tags = _COMMON_TAGS,
+    deps = [":broker_test_support"],
+)
 
 # Some forty starts and commands over stores of two to four devices.
 kwaque_py_native_test(

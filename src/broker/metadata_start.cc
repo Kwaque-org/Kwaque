@@ -2,8 +2,13 @@
 
 #include "src/base/error.h"
 #include "src/broker/start_verdict.h"
+#include "src/metadata/apply.h"
 #include "src/metadata/group_machine.h"
 #include "src/metadata/objects.h"
+#include "src/metadata/objects_held.h"
+#include "src/metadata/objects_topic.h"
+#include "src/metadata/state_load.h"
+#include "src/model/identity.h"
 #include "src/raft/journal_files.h"
 #include "src/raft/journal_recovery.h"
 #include "src/raft/journal_types.h"
@@ -16,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -97,6 +103,21 @@ std::vector<raft::group_id> groups_of(const metadata_shard& of) {
     return groups;
 }
 
+namespace {
+// As an operator is shown it, and gives it.
+std::string uuid_text(const model::topic_id& of) {
+    std::string text;
+    for (const auto octet : of.bytes()) {
+        if (
+          text.size() == 8 || text.size() == 13 || text.size() == 18
+          || text.size() == 23)
+            text += '-';
+        text += fmt::format("{:02x}", octet);
+    }
+    return text;
+}
+} // namespace
+
 std::string to_text(const raft::group_id& group) {
     return fmt::format(
       "{} {}",
@@ -117,6 +138,26 @@ std::string to_text(const raft::journal_damage& damage) {
       damage.position.value(),
       damage.bytes.value(),
       words(damage.kind));
+}
+
+std::optional<std::uint32_t>
+fullest_that_does_not_fit(std::span<const metadata_read> read) noexcept {
+    const auto fullest = std::ranges::max_element(
+      read, {}, [](const metadata_read& of) { return of.memory.held; });
+    if (fullest == read.end() || fullest->memory.fits()) return std::nullopt;
+    return static_cast<std::uint32_t>(fullest - read.begin());
+}
+
+std::string
+metadata_memory_text(std::uint32_t shard, const metadata_memory& of) {
+    return fmt::format(
+      "shard={} reason={}: the shard's metadata holds {} bytes in memory, and "
+      "with the memory that the shard is given now it may start with {} at the "
+      "most",
+      shard,
+      to_string(start_reason::budget),
+      of.held.value(),
+      of.most.value());
 }
 
 std::string place_text(const runtime::operation_error& why) {
@@ -159,6 +200,30 @@ std::optional<metadata_refusal> judge_metadata(
           return refused_metadata(of, {action, reason}, directory, why);
       };
     using enum start_action;
+    const auto refused_state = [&](const metadata::refused_state& what) {
+        const auto* command = std::get_if<metadata::command_defect>(&what.why);
+        const auto* snapshot = std::get_if<metadata::snapshot_defect>(
+          &what.why);
+        const bool unknown = command
+                               ? *command == metadata::command_defect::unknown
+                               : *snapshot
+                                   == metadata::snapshot_defect::unknown_class;
+        return refused(
+          not_configured,
+          unknown   ? start_reason::unsupported_format
+          : command ? start_reason::refused_command
+                    : start_reason::refused_snapshot,
+          command ? fmt::format(
+                      "{} holds a command at index {} that {}",
+                      to_text(what.group),
+                      what.at.value(),
+                      metadata::to_string(*command))
+                  : fmt::format(
+                      "{} has a snapshot at index {} that {}",
+                      to_text(what.group),
+                      what.at.value(),
+                      metadata::to_string(*snapshot)));
+    };
     const auto& report = found.report();
     const auto& held = found.state().groups;
     // What is said of the ring comes before what is lost: the damage of a
@@ -196,18 +261,7 @@ std::optional<metadata_refusal> judge_metadata(
             ? start_reason::missing
             : start_reason::store_content,
           lost_text(found));
-    if (const auto& command = machine.refused()) {
-        const bool newer = command->reason == errc::unsupported_format;
-        return refused(
-          newer ? not_configured : damage,
-          newer ? start_reason::unsupported_format
-                : start_reason::store_content,
-          fmt::format(
-            "{} holds a command at index {} that {}",
-            to_text(command->group),
-            command->at.value(),
-            newer ? "this build does not know" : "no broker proposes"));
-    }
+    if (const auto& what = machine.refused()) return refused_state(*what);
     const auto expected = groups_of(of);
     for (const auto& id : expected)
         if (!held.contains(id) || !machine.find(id))
@@ -226,6 +280,31 @@ std::optional<metadata_refusal> judge_metadata(
               not_configured,
               start_reason::unsupported_format,
               to_text(id) + " has members that this build does not run with");
+    }
+    // A topic keeps the largest batch that it was ever allowed, and its
+    // segments may hold one: no shard's storage may be made for less.
+    for (const auto& id : expected) {
+        const metadata::topic* larger = nullptr;
+        machine.objects(id)->topics.each(
+          std::nullopt,
+          [&](const model::topic_id&, const metadata::topic& one) {
+              if (
+                one.largest_batch
+                > (larger ? larger->largest_batch : of.maximum_batch))
+                  larger = &one;
+              return true;
+          });
+        if (larger)
+            return refused(
+              not_configured,
+              start_reason::configuration,
+              fmt::format(
+                "topic {} ({}) was allowed batches of up to {} bytes, and "
+                "storage.maximum_batch_bytes is {}",
+                larger->name.text(),
+                uuid_text(larger->id),
+                larger->largest_batch.value(),
+                of.maximum_batch.value()));
     }
     return std::nullopt;
 }

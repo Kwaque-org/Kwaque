@@ -35,6 +35,7 @@ struct semantic_batch_digest_tag;
 struct checkpoint_digest_tag;
 struct immutable_object_digest_tag;
 struct extent_digest_tag;
+struct segment_content_digest_tag;
 
 } // namespace detail
 
@@ -45,6 +46,9 @@ using checkpoint_digest = detail::digest_value<detail::checkpoint_digest_tag>;
 using immutable_object_digest
   = detail::digest_value<detail::immutable_object_digest_tag>;
 using extent_digest = detail::digest_value<detail::extent_digest_tag>;
+// Of a segment's batches one after another, wherever a copy of it lies.
+using segment_content_digest
+  = detail::digest_value<detail::segment_content_digest_tag>;
 
 // These arrays contain exactly one terminating zero byte, which is included in
 // the semantic projection.

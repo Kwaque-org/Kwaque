@@ -24,7 +24,7 @@ class FormatFixtureTest(unittest.TestCase):
 
     def test_all_checked_in_shapes_and_projections(self):
         self.assertEqual(verifier.verify(verifier.DEFAULT_MANIFEST), 31)
-        self.assertEqual(verifier.verify(verifier.JOURNAL_MANIFEST), 21)
+        self.assertEqual(verifier.verify(verifier.JOURNAL_MANIFEST), 45)
         self.assertEqual(
             verifier.MANIFESTS, (verifier.DEFAULT_MANIFEST, verifier.JOURNAL_MANIFEST)
         )

@@ -97,7 +97,7 @@ private:
             if (shard_) shard_->end();
         } catch (...) {
             for (auto& one : calls_)
-                static_cast<void>(one.release());
+                static_cast<void>(new std::shared_ptr<call>{std::move(one)});
             static_cast<void>(shard_.release());
         }
     }
@@ -412,14 +412,16 @@ private:
     void send(
       std::unique_ptr<call> made,
       std::optional<journal_lane> lane = std::nullopt) {
-        auto& of = *made;
+        // A look takes one away that was refused, or answered already.
+        const std::shared_ptr<call> held{std::move(made)};
+        auto& of = *held;
         of.run = this;
         of.staged.batch.on_accept(&on_accepted, &of);
         of.reported.emplace(of.staged.batch.reported());
         for (const auto& one : calls_)
             for (const auto& [group, change] : of.changes)
                 of.late = of.late || (of.on_durable && one->on(group));
-        calls_.push_back(std::move(made));
+        calls_.push_back(held);
         of.proposed = lane.has_value();
         of.taken.emplace(on_journal([&] {
             auto taken = lane ? shard_->log->propose(of.staged.batch, *lane)
@@ -692,7 +694,9 @@ private:
     void install(std::uint32_t group, std::uint8_t pick) {
         const auto& now = accepted()[group];
         if (!now || busy(group) || !roomy()) return;
-        const auto low = std::max(snapshot_end(now), now->first() - 1) + 1;
+        // Never below the commit: what is committed a log does not give up.
+        const auto low = std::max(
+          {snapshot_end(now) + 1, now->first(), now->state()->commit.value()});
         const auto last = now->last();
         auto index = last + 1 + pick / 3U % 3U;
         if (pick % 3U == 1 && last >= low) index = last;
@@ -1082,7 +1086,13 @@ private:
                 (*now)[group] = *at;
             }
         }
-        if (!damaged_ && history_.header.kept() && shard_->report.damages != 0)
+        // What an earlier start served with is there still, and is told again.
+        const auto before = std::exchange(served_with_, shard_->report.damage);
+        const bool told_before = std::ranges::all_of(
+          shard_->report.damage, [&before](const auto& one) {
+              return std::ranges::contains(before, one);
+          });
+        if (!damaged_ && history_.header.kept() && !told_before)
             throw broken{
               "differs",
               "damage told of a sound journal: " + rendered(shard_->report)};
@@ -1187,7 +1197,7 @@ private:
     // Destroyed after the calls, whose batches give their units back to it.
     std::unique_ptr<fake_shard> shard_;
     // The accepted ones first, in their order.
-    std::deque<std::unique_ptr<call>> calls_;
+    std::deque<std::shared_ptr<call>> calls_;
     std::size_t in_order_{0};
     // Accepted, and not yet in the model.
     std::vector<call*> taken_;
@@ -1205,6 +1215,8 @@ private:
     std::uint64_t started_at_{0};
     bool after_crash_{false}, damaged_{false}, restarted_{false};
     std::vector<flipped> flips_;
+    // The damage that the last start told of and served with.
+    std::vector<journal_damage> served_with_;
     std::uint32_t crashes_{0};
     bool again_{false};
     std::uint64_t served_number_{0};

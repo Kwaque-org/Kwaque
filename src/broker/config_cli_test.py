@@ -19,7 +19,7 @@ from tests.smoke.broker_test_support import (
     EXIT_STORE_DAMAGED,
     EXIT_SUCCESS,
     EXIT_USAGE,
-    REACTOR_BACKEND,
+    PRODUCTION_REACTOR_BACKEND,
     STOP_SECONDS,
     BrokerProcess,
     Endpoint,
@@ -38,9 +38,10 @@ from tests.smoke.broker_test_support import (
     write_config,
 )
 
-# Each shard has the memory its storage budget plan needs.
+# Each shard has the memory its storage budget plan needs. Some of these starts
+# are of a production configuration.
 REACTOR_ARGUMENTS = (
-    f"--reactor-backend={REACTOR_BACKEND}",
+    f"--reactor-backend={PRODUCTION_REACTOR_BACKEND}",
     "--max-networking-io-control-blocks=1000",
     "--smp=2",
     "--memory=1G",
@@ -432,6 +433,30 @@ def verify_configuration_rejections(
             environment=environment,
         )
 
+    # What a file says of a topic's defaults makes no policy, which is told
+    # before anything of the data directory is made.
+    config = directory / "topic-defaults.yaml"
+    config.write_text(
+        "kwaque:\n  schema_version: 1\n  data_directory: ./refused-defaults\n"
+        "  developer_mode: true\n  diagnostic_memory_per_shard_bytes: 536870912\n"
+        "  storage: {devices: [{path: ./refused-defaults, role: all}]}\n"
+        "  topic_defaults: {retention_ms: 60000, segment_lifetime_ms: 60001}\n",
+        encoding="utf-8",
+    )
+    assert_startup_rejected(
+        binary,
+        directory,
+        "--config",
+        str(config),
+        expected=(
+            "kwaque.topic_defaults.segment_lifetime_ms is 60001 and has to be "
+            "from 60000 to 60000 beside retention_ms 60000",
+        ),
+        environment=environment,
+        after_configuration=True,
+        after_memory_observation=True,
+    )
+
     config = directory / "missing-file.yaml"
     for arguments, expected in (
         (("--config", str(config), "--config", str(config)), "--config"),
@@ -580,6 +605,9 @@ def verify_startup_policy(output: str, config: Path, profile: str) -> dict[str, 
         "storage_stall_threshold_ms",
         "storage_stall_period_ms",
         "storage_placement_stall_ms",
+        # What a topic takes where its creator names nothing.
+        "topic_defaults_segment_bytes",
+        "topic_defaults_retention_ms",
     ):
         if key not in fields:
             raise AssertionError(f"startup policy omitted {key}: {policies[0]}")

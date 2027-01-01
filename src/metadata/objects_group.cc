@@ -7,7 +7,7 @@
 #include "src/codec/wire.h"
 #include "src/metadata/objects.h"
 #include "src/model/identity.h"
-#include "src/runtime/time.h"
+#include "src/model/served_time.h"
 
 #include <array>
 #include <bit>
@@ -51,9 +51,7 @@ bool is_valid(
 
 codec::result<bytes::fragmented_buffer>
 encode_group_state(const model::group_id& group, const group_state& state) {
-    if (
-      !is_valid(group, state.identity)
-      || state.last_proposed_at.unix_nanoseconds() < 1)
+    if (!is_valid(group, state.identity) || !state.last_proposed_at.is_valid())
         return codec::failure(at(errc::invalid_argument));
     std::array<char, group_state_bytes.value()> raw;
     codec::wire_writer out{raw};
@@ -72,7 +70,7 @@ encode_group_state(const model::group_id& group, const group_state& state) {
                 .number(of.shard_count);
       },
       state.identity);
-    out.number(state.last_proposed_at.unix_nanoseconds());
+    out.number(state.last_proposed_at.nanoseconds());
     auto encoded = bytes::fragmented_buffer::copy_of(
       std::span<const char>{raw});
     if (!encoded)
@@ -93,8 +91,8 @@ codec::result<group_state> decode_group_state(
     const auto tenant = in.maybe<model::tenant_id>();
     const auto ring_size = in.number<std::uint32_t>();
     const auto shard_count = in.number<std::uint32_t>();
-    const runtime::wall_time proposed{in.number<std::int64_t>()};
-    in.require(proposed.unix_nanoseconds() >= 1, sizeof(std::int64_t));
+    const model::served_time proposed{in.number<std::uint64_t>()};
+    in.require(proposed.is_valid(), sizeof(std::uint64_t));
     const bool vnode = group.kind == model::group_kind::vnode;
     in.require(
       vnode ? !broker && shard_count == 0 : !tenant && ring_size == 0,

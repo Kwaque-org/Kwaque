@@ -17,6 +17,7 @@
 #include "src/codec/cooperative.h"
 #include "src/config/bootstrap_config.h"
 #include "src/model/identity.h"
+#include "src/model/topic_policy.h"
 #include "src/observability/event.h"
 #include "src/observability/event_identity.h"
 #include "src/resource/resource_config.h"
@@ -104,6 +105,7 @@ struct production_storage_context final {
     using clock_type = runtime::production::environment::monotonic_clock;
     using timer_type = runtime::production::environment::timer_type;
     using deadlines_type = runtime::production::environment::deadlines_type;
+    using shard_set_type = runtime::production::environment::shard_set_type;
     using wall_clock_type = runtime::production::environment::wall_clock;
     using identity_entropy_type
       = runtime::production::environment::identity_entropy_type;
@@ -119,12 +121,15 @@ struct production_storage_context final {
     [[nodiscard]] deadlines_type& deadlines() {
         return environment->deadlines();
     }
+    [[nodiscard]] shard_set_type& shards() { return environment->shards(); }
     [[nodiscard]] identity_entropy_type& identity_entropy() {
         return environment->identity_entropy();
     }
     // The shard's budgets, cut from its own manager's classes.
     [[nodiscard]] shard_budgets cut_budgets(const shard_budget_limits& limits);
     [[nodiscard]] resource::workload_handle workload(resource::workload_class);
+    [[nodiscard]] seastar::smp_service_group
+      service_group(resource::service_lane);
 };
 using production_storage_shard = storage_shard<production_storage_context>;
 using production_storage_setup
@@ -428,6 +433,8 @@ private:
     // its first use and refused with status 6.
     [[nodiscard]] const storage::local_engine_config&
     storage_engine_configuration();
+    // What a topic takes where its creator names nothing, the same way.
+    [[nodiscard]] const model::topic_policy& default_topic_policy();
     // Emits one event through shard 0's sink, in the maintenance class; one
     // that cannot be recorded is logged as `what`.
     void emit_event(
@@ -515,6 +522,7 @@ private:
     // start, or a command that was refused, leaves none that is empty.
     std::vector<std::filesystem::path> made_directories_;
     std::unique_ptr<storage::local_engine_config> engine_configuration_;
+    std::optional<model::topic_policy> default_topic_policy_;
     // Every storage device's lock, from the store step until its rollback;
     // the data directory's PID lock is borrowed.
     std::unique_ptr<storage_directories> storage_directories_;
@@ -588,6 +596,8 @@ seastar::future<> application_state::start_services_with(
             }
         }();
         const auto admin_memory = resources.admin_memory_reservation();
+        // Refuses topic defaults that make no policy before anything is made.
+        static_cast<void>(default_topic_policy());
         if (runtime_options != nullptr) {
             // The caller keeps native options alive until startup finishes.
             freeze_startup_policy(*runtime_options, resources);

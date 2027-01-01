@@ -12,6 +12,7 @@
 #include "src/broker/exit_code.h"
 #include "src/broker/host_checks.h"
 #include "src/broker/identity_text.h"
+#include "src/broker/metadata_event.h"
 #include "src/broker/service_manager.h"
 #include "src/broker/start_verdict.h"
 #include "src/broker/storage_actions.h"
@@ -19,8 +20,11 @@
 #include "src/broker/storage_plan.h"
 #include "src/broker/storage_sampling.h"
 #include "src/broker/storage_stage.h"
+#include "src/broker/topic_defaults.h"
+#include "src/metadata/apply.h"
 #include "src/observability/event.h"
 #include "src/observability/event_identity.h"
+#include "src/raft/journal_types.h"
 #include "src/resource/resource_config.h"
 #include "src/resource/resource_manager.h"
 #include "src/resource/resource_registry.h"
@@ -55,6 +59,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -78,6 +83,9 @@ struct storage_refusal final {
     byte_count memory;
     std::uint64_t soft_limit{0};
     std::uint64_t descriptors{0};
+    // What the metadata of the shard with the most of it holds in memory, where
+    // that is what the plan was refused for.
+    byte_count state_held;
 };
 
 namespace {
@@ -95,6 +103,14 @@ budget_cut manager_cut(resource::resource_manager& manager) {
         resource::workload_class of, storage::workload_budget_limits limits) {
           return storage::cut_budget(manager.acquire_workload(of), limits);
       };
+}
+
+std::uint64_t open_file_soft_limit() noexcept {
+    struct ::rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) return 0;
+    return limit.rlim_cur == RLIM_INFINITY
+             ? std::numeric_limits<std::uint64_t>::max()
+             : static_cast<std::uint64_t>(limit.rlim_cur);
 }
 
 // Why a search did not end, as a refusal names it.
@@ -380,6 +396,14 @@ application_state::storage_engine_configuration() {
     return *engine_configuration_;
 }
 
+const model::topic_policy& application_state::default_topic_policy() {
+    if (!default_topic_policy_) {
+        default_topic_policy_ = topic_defaults(
+          *configuration_, storage_engine_configuration());
+    }
+    return *default_topic_policy_;
+}
+
 seastar::future<> application_state::plan_storage() {
     stop_signal_->abort_source().check();
     if (configuration_->storage.devices.empty()) {
@@ -393,11 +417,7 @@ seastar::future<> application_state::plan_storage() {
     const auto classes = resource_registry_->handles().config();
     const auto memory = classes.total_memory();
     const auto cut = manager_cut(environments_->local().resource_manager());
-    struct ::rlimit limit{};
-    const std::uint64_t soft = ::getrlimit(RLIMIT_NOFILE, &limit) != 0 ? 0
-                               : limit.rlim_cur == RLIM_INFINITY
-                                 ? std::numeric_limits<std::uint64_t>::max()
-                                 : static_cast<std::uint64_t>(limit.rlim_cur);
+    const auto soft = open_file_soft_limit();
     const auto reserved = reserved_descriptors(
       shards, configuration_->storage.devices.size());
     if (!reserved) {
@@ -505,7 +525,8 @@ seastar::future<std::string> application_state::describe_storage_refusal(
           refused->journal,
           refused->descriptors,
           byte_count{refused->memory.value() + 1},
-          bound);
+          bound,
+          refused->state_held);
         if (!least) {
             searched.failure = error_text(least.error());
         } else if (*least) {
@@ -684,6 +705,11 @@ production_storage_context::workload(resource::workload_class of) {
     return environment->resource_manager().acquire_workload(of);
 }
 
+seastar::smp_service_group
+production_storage_context::service_group(resource::service_lane of) {
+    return environment->resource_manager().service_group(of);
+}
+
 seastar::future<> application_state::start_journal() {
     stop_signal_->abort_source().check();
     if (configuration_->storage.devices.empty()) {
@@ -741,6 +767,43 @@ seastar::future<> forward_storage_stop(
     if (co_await latch.asked()) co_await owners.request_abort();
 }
 
+// One event through a shard's own sink, on that shard, in the maintenance
+// class; one that cannot be recorded is logged as `what`.
+void emit_from(
+  runtime::production::environment& here,
+  observability::event_kind kind,
+  observability::event_severity severity,
+  std::span<const observability::event_field> fields,
+  std::string_view what) noexcept {
+    const auto not_recorded =
+      [what](const runtime::operation_error& error) noexcept {
+          try {
+              log::broker().warn(
+                "{} event not recorded: {}", what, error_text(error));
+          } catch (...) {
+          }
+      };
+    const auto request = observability::event_request::make(
+      observability::event_request_context{
+        .kind = kind,
+        .severity = severity,
+        .monotonic = runtime::production::environment::monotonic_clock::now(),
+        .wall = runtime::production::environment::wall_clock::now(),
+        .workload = resource::workload_class::maintenance,
+      },
+      fields);
+    if (!request) {
+        not_recorded(request.error());
+        return;
+    }
+    try {
+        if (auto emitted = here.event_sink().emit(*request); !emitted)
+            not_recorded(emitted.error());
+    } catch (...) {
+        // The environment has stopped; what the event tells is unaffected.
+    }
+}
+
 } // namespace
 
 seastar::future<> application_state::make_storage_owners() {
@@ -780,6 +843,31 @@ seastar::future<> application_state::make_storage_owners() {
     setup->unread = store_unread_;
     setup->configuration = storage_plan_->asked;
     setup->journal = storage_plan_->journal;
+    setup->topic_defaults = default_topic_policy();
+    setup->producer_expiration = runtime::duration_of(
+      std::chrono::milliseconds{
+        configuration_->metadata.producer_expiration_ms});
+    setup->decisions = [contexts = &parts.contexts](
+                         raft::log_index at,
+                         const metadata::decision& what) noexcept {
+        const auto event = event_of(at, what);
+        emit_from(
+          *(*contexts)[seastar::this_shard_id()].environment,
+          observability::event_kind::metadata_decision,
+          event.severity,
+          event.fields(),
+          "metadata decision");
+    };
+    setup->commands = [contexts = &parts.contexts](
+                        const metadata::applied_command& what) noexcept {
+        const auto event = event_of(what);
+        emit_from(
+          *(*contexts)[seastar::this_shard_id()].environment,
+          observability::event_kind::metadata_command,
+          event.severity,
+          event.fields(),
+          "metadata command");
+    };
     setup->limits = storage_plan_->limits;
     setup->shared = storage_plan_->shared;
     setup->period = storage_stall_judge.period;
@@ -879,6 +967,17 @@ seastar::future<> application_state::over_storage_owners(
               refused.what(),
               "the restart's verdict, which a second reading gives again");
         case start_action::not_configured:
+            if (const auto& metadata = refused.metadata())
+                storage_refusal_ = std::make_unique<storage_refusal>(
+                  storage_refusal{
+                    .refusal = state_refusal(
+                      *storage_plan_, metadata->held, metadata->most),
+                    .configured = storage_plan_->asked,
+                    .journal = storage_plan_->journal,
+                    .memory = storage_plan_->memory,
+                    .soft_limit = open_file_soft_limit(),
+                    .descriptors = storage_plan_->descriptors,
+                    .state_held = metadata->held});
             throw configuration_error(
               std::string{
                 mode_ ? "the store was not initialized: "
@@ -972,33 +1071,8 @@ void application_state::emit_event(
   observability::event_severity severity,
   std::span<const observability::event_field> fields,
   std::string_view what) noexcept {
-    const auto not_recorded =
-      [what](const runtime::operation_error& error) noexcept {
-          try {
-              log::broker().warn(
-                "{} event not recorded: {}", what, error_text(error));
-          } catch (...) {
-          }
-      };
-    auto request = observability::event_request::make(
-      observability::event_request_context{
-        .kind = kind,
-        .severity = severity,
-        .monotonic = runtime::production::environment::monotonic_clock::now(),
-        .wall = runtime::production::environment::wall_clock::now(),
-        .workload = resource::workload_class::maintenance,
-      },
-      fields);
-    if (!request) {
-        not_recorded(request.error());
-        return;
-    }
     try {
-        if (
-          auto emitted = environments_->local().event_sink().emit(*request);
-          !emitted) {
-            not_recorded(emitted.error());
-        }
+        emit_from(environments_->local(), kind, severity, fields, what);
     } catch (...) {
         // The environment has stopped; what the event tells is unaffected.
     }
@@ -1083,8 +1157,11 @@ void application_state::freeze_startup_policy(
           "startup policy requires one loaded configuration");
     }
     // Owned here; the rendered values borrow them.
-    const auto mapped = mapped_values(
+    auto mapped = mapped_values(
       *configuration_, storage_engine_configuration());
+    std::ranges::move(
+      default_policy_values(default_topic_policy()),
+      std::back_inserter(mapped));
     std::vector<config::config_value> storage;
     storage.reserve(mapped.size());
     for (const auto& [name, value] : mapped) {

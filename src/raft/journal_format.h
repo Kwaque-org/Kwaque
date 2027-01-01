@@ -42,7 +42,7 @@ struct journal_entries_access;
 
 inline constexpr byte_count journal_payload_bytes_max{1_MiB};
 inline constexpr std::uint32_t journal_record_entries_max = 1024;
-inline constexpr byte_count journal_command_bytes_min{32};
+inline constexpr byte_count journal_command_bytes_min{40};
 inline constexpr byte_count journal_command_bytes_max{64_KiB};
 // What frames a record: its envelope and the header every record has.
 inline constexpr byte_count journal_record_overhead{112};

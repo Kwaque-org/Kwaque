@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 namespace kwaque::raft::testing {
 
@@ -54,6 +55,7 @@ struct table final {
 class table_machine final {
 public:
     using result_type = std::uint64_t;
+    using grant_type = std::monostate;
 
     // A command that sets `key`, of at least forty bytes.
     [[nodiscard]] static std::string

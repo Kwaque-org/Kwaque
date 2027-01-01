@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from tests.smoke.broker_test_support import (
-    REACTOR_BACKEND,
+    PRODUCTION_REACTOR_BACKEND,
     BrokerProcess,
     assert_clean_shutdown,
     lease_loopback_endpoint,
@@ -20,7 +20,7 @@ from tests.smoke.broker_test_support import (
 # The production profile needs the native allocator and, per shard, at least
 # the memory its storage budget plan needs.
 PRODUCTION_ARGUMENTS = (
-    f"--reactor-backend={REACTOR_BACKEND}",
+    f"--reactor-backend={PRODUCTION_REACTOR_BACKEND}",
     "--max-networking-io-control-blocks=1000",
     "--smp=2",
     "--memory=1G",

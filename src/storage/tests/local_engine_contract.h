@@ -13681,11 +13681,16 @@ seastar::future<> maximal_prepare_at_floors(
       made.merge.wal.reader.window_bytes.value(),
       made.merge.cursors,
       made.table.maximum_restart_catalog);
+    // Where the allocator serves a window with more than its bytes, reading the
+    // object takes more than it, by the window.
+    const auto as_held = [&](const auto& limits) {
+        const auto least = fitting::read_back_floor(made, limits);
+        return limits.working_bytes == std::max(held, least)
+               && (least <= held || !bytes::native_charge_profile);
+    };
     require(
-      made.merge.wal.working_bytes == held
-        && made.merge.segment.working_bytes == held
-        && made.table.wal_scan.working_bytes == held
-        && made.table.scan.working_bytes == held
+      as_held(made.merge.wal) && as_held(made.merge.segment)
+        && as_held(made.table.wal_scan) && as_held(made.table.scan)
         && held.value() * 4 < policy.config().max_expanded_batch_bytes.value(),
       "the read-back sets are not at the largest object the store holds, or "
       "it is not well below the policy's expansion bound");
@@ -13774,6 +13779,173 @@ inline local_engine_config production_configuration(byte_count cache) {
     config.consume_streams = 1024;
     return config;
 }
+// The largest batch a topic may be given: 8 MiB of records that nobody
+// compressed, 200 bytes around them as it was submitted and 16 more once its
+// place was assigned. An engine on the budgets that its broker plans takes one,
+// in the WAL first or straight into its segment, and after a restart reads it
+// back whole and seals what holds it. The codec refuses a larger one.
+template<
+  runtime::monotonic_clock Clock,
+  typename Backend,
+  typename Owner,
+  typename Driver,
+  typename Timer>
+seastar::future<> largest_batch_round_trip(
+  Backend& files,
+  Owner& owner,
+  const local_device_spec& spec,
+  const engine_budgets& budgets,
+  workload_budget& streams,
+  local_engine_config config,
+  Driver drive,
+  Timer& timer,
+  bool in_wal) {
+    constexpr std::uint64_t largest = 8'388'808;
+    constexpr std::uint32_t records = 8;
+    seastar::abort_source abort;
+    codec::cooperative_work work{config.policy, abort};
+    co_await installation_contract::bootstrap(
+      files, owner, spec, budgets.metadata, work, drive);
+    const std::array devices{spec};
+    require(
+      config.maximum_batch_bytes.value() == largest,
+      "the engine is not sized for the largest batch");
+    if (in_wal)
+        config.append.segment_placement_bytes = runtime::maximum_file_io_bytes;
+
+    // Records whose whole encodings take these bytes, each near a MiB.
+    const auto wire_of = [](std::vector<std::size_t> encoded) {
+        for (auto& bytes : encoded)
+            bytes -= valued_record(bytes - 64).size() - (bytes - 64);
+        return appends::records_wire(100, encoded);
+    };
+    const auto wire = wire_of(std::vector<std::size_t>(records, 1_MiB));
+    require(
+      wire.size() == largest + 16,
+      "the batch is not the largest one, assigned");
+    // A ninth record is within the bound on all of them, and one byte is not.
+    std::vector<std::size_t> nine(9, 932'068);
+    for (const std::size_t over : {0U, 1U}) {
+        nine.back() = 932'064 + over;
+        const auto checked = co_await validate_encoded_assigned_batch(
+          co_await appends::large_child(wire_of(nine), 64_KiB),
+          batch_expected(),
+          budget(),
+          work);
+        require(
+          over == 0
+            ? checked.has_value()
+            : !checked && checked.error().code() == errc::resource_exhausted,
+          "the codec's bound on a batch is not where the largest one ends");
+    }
+    // Whether these are its bytes, however they are cut.
+    const auto same = [&wire](const bytes::fragmented_buffer& bytes) {
+        std::string_view rest{wire};
+        for (const auto fragment : bytes) {
+            const std::string_view piece{fragment.data(), fragment.size()};
+            if (!rest.starts_with(piece)) return false;
+            rest.remove_prefix(piece.size());
+        }
+        return rest.empty();
+    };
+    const auto returned = [&](segment_reader& session) -> seastar::future<> {
+        const auto read = co_await lifecycle::read_from(
+          session,
+          {model::range_logical_end{100}, std::nullopt},
+          byte_count{1_MiB},
+          drive);
+        require(
+          read.batches.size() == 1 && same(read.batches[0].bytes),
+          "a read did not return the largest batch as it was written");
+    };
+
+    const auto make = [&] {
+        return take(
+          engine_on<Clock>(files, owner, devices, spec, budgets, config));
+    };
+    {
+        lifecycle::told heard;
+        auto engine = make();
+        runtime::first_failure failed;
+        try {
+            const auto began = co_await drive.lifecycle(engine.start(
+              timer, timer.deadlines(), {}, {heard.sink(), {}, {}}, 0));
+            take(began.failure.outcome());
+            shared_out<Clock>(*engine);
+            const auto target = take(
+              co_await drive.lifecycle(
+                engine->table()->create(lifecycle::creation(spec, 1), work)));
+            // Submitted, and given its place as acceptance gives it.
+            auto assigned = co_await appends::assigned_twin(wire, work, 64_KiB);
+            require(
+              same(assigned.bytes()),
+              "the largest batch was not assigned as its bytes have it");
+            auto backing = take(
+              budgets.appends.try_reserve_buffer(assigned.bytes()));
+            const auto outcome = co_await appends::settle(
+              engine->append()->append(
+                target,
+                {std::move(assigned),
+                 std::move(backing),
+                 batch_expected(),
+                 appends::routing(),
+                 appends::request_time,
+                 {}},
+                work),
+              drive);
+            require(
+              appends::durable(outcome).placement
+                == (in_wal ? local_append_placement::wal : local_append_placement::segment),
+              "the largest batch was not placed where it was to be");
+            auto session = take(
+              co_await drive.lifecycle(engine->table()->open_session(
+                appends::context(1), lifecycle::sight(200), streams, work)));
+            co_await returned(session);
+            if (in_wal) engine->checkpoint()->keep_cutoff();
+        } catch (...) {
+            failed.observe(std::current_exception());
+        }
+        failed.observe(co_await drive.lifecycle(engine->stop()));
+        take(failed.outcome());
+    }
+    lifecycle::told heard;
+    auto engine = make();
+    runtime::first_failure failed;
+    try {
+        const std::array catalog{listed(1)};
+        const auto began = co_await drive.lifecycle(engine.start(
+          timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+        take(began.failure.outcome());
+        auto& table = *engine->table();
+        const auto boundary = table.recovered_boundary(appends::context(1));
+        require(
+          began.state == engine_state::ready && began.recovered == 1 && boundary
+            && boundary->logical_end.value() == 100 + records,
+          "a restart did not find the largest batch");
+        const auto sealed = co_await drive.lifecycle(
+          table.seal_recovered(appends::context(1), boundary->file_end, 1));
+        lifecycle::succeeded(
+          "a seal over the largest batch", sealed.failure.outcome());
+        require(
+          sealed.sealed && sealed.expected
+            && sealed.expected->extent.coverage.logical().end().value()
+                 == 100 + records,
+          "a segment holding the largest batch was not sealed at its end");
+        auto session = take(
+          co_await drive.lifecycle(table.open_session(
+            appends::context(1),
+            lifecycle::sight(200),
+            streams,
+            work,
+            sealed.expected.get())));
+        co_await returned(session);
+    } catch (...) {
+        failed.observe(std::current_exception());
+    }
+    failed.observe(co_await drive.lifecycle(engine->stop()));
+    take(failed.outcome());
+}
+
 // One fitting of the engine at a scale point.
 struct scale_row final {
     std::uint64_t total{0};
@@ -14562,7 +14734,8 @@ struct catalog_bound final {
 // given: it succeeds, and its lease's peak is at most what the engine says such
 // a start holds (lease_charge()), within the lease. With a failure `watch` gave
 // it, the start may fail; either way its lease holds nothing once it returns,
-// the stop that follows succeeds, and no budget holds anything after it. The
+// the stop that follows succeeds unless the shard told that one of its logs
+// failed since, and no budget holds anything after it. The
 // fake device keeps every file in memory, so no file is preallocated and WAL
 // files are 8 MiB.
 template<
@@ -14684,11 +14857,20 @@ seastar::future<> start_at_catalog(
     lifecycle::told heard;
     auto engine = make();
     runtime::first_failure failed;
+    bool lost = false;
     try {
         const auto catalog = listing(catalogued);
         watch.opened(files, *engine, catalogued);
         const auto began = co_await drive.lifecycle(engine.start(
-          timer, timer.deadlines(), catalog, {heard.sink(), {}, {}}, 0));
+          timer,
+          timer.deadlines(),
+          catalog,
+          {heard.sink(),
+           [&lost](const local_storage_failure& failure) noexcept {
+               lost = lost || is_shard_log(failure.path);
+           },
+           {}},
+          0));
         watch.closed();
         const auto lease = engine.lease().snapshot();
         if (watch.failed()) {
@@ -14730,7 +14912,8 @@ seastar::future<> start_at_catalog(
         watch.closed();
         failed.observe(std::current_exception());
     }
-    failed.observe(co_await drive.lifecycle(engine->stop()));
+    const auto stopped = co_await drive.lifecycle(engine->stop());
+    if (!watch.failed() || !lost) failed.observe(stopped);
     take(failed.outcome());
     budgets.require_released();
 }

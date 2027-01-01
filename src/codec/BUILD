@@ -199,6 +199,7 @@ kwaque_cc_library(
     hdrs = ["wire.h"],
     visibility = [
         "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/raft:__pkg__",
     ],
     deps = [

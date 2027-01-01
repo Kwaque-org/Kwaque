@@ -4548,10 +4548,7 @@ private:
     // metadata than the writer's metadata operations take.
     [[nodiscard]] static segment_admission_limits
     planning_limits(const segment_writer_config& config) noexcept {
-        auto limits = config.admission;
-        limits.metadata_bytes = std::min(
-          limits.metadata_bytes, config.metadata.metadata_bytes);
-        return limits;
+        return config.admission.within(config.metadata.metadata_bytes);
     }
     // Fixed once the data start is known, so their part of every group's plan
     // is computed once.

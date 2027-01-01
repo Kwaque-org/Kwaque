@@ -725,6 +725,9 @@ private:
         try_emplace(std::uint64_t key, prepared_operation operation);
         [[nodiscard]] pending_operation& at(std::uint64_t key) noexcept;
         [[nodiscard]] pending_operation* find(std::uint64_t key) noexcept;
+        // Whichever shard asked for it: for what the device does to all that
+        // is on its way.
+        [[nodiscard]] pending_operation* find_any(std::uint64_t key) noexcept;
         [[nodiscard]] bool erase(std::uint64_t key) noexcept;
         void copy_keys(std::vector<std::uint64_t>& output) const noexcept;
 

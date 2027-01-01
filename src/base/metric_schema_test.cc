@@ -36,9 +36,9 @@ std::uint64_t schema_fingerprint() {
     return value;
 }
 
-static_assert(kwaque::metric_inventory_size == 91U);
+static_assert(kwaque::metric_inventory_size == 105U);
 static_assert(kwaque::metric_workload_values == 8U);
-static_assert(kwaque::metric_series_per_shard == 147U);
+static_assert(kwaque::metric_series_per_shard == 161U);
 
 TEST(MetricSchemaTest, InventoryIsPinnedBoundedAndLowCardinality) {
     const auto descriptors = kwaque::metric_descriptors();
@@ -72,8 +72,8 @@ TEST(MetricSchemaTest, InventoryIsPinnedBoundedAndLowCardinality) {
         }
     }
     EXPECT_EQ(series, kwaque::metric_series_per_shard);
-    EXPECT_EQ(series, 147U);
-    EXPECT_EQ(schema_fingerprint(), UINT64_C(14814126795396286821));
+    EXPECT_EQ(series, 161U);
+    EXPECT_EQ(schema_fingerprint(), UINT64_C(14304285808793110848));
     EXPECT_EQ(
       kwaque::metric_series_count(kwaque::metric_label_domain::none), 1U);
     EXPECT_EQ(
@@ -187,11 +187,11 @@ TEST(MetricSchemaTest, StorageSpaceFamiliesFitTheRebalancedBudgets) {
         families += budget.families;
         series += budget.series;
         if (budget.group == "storage") {
-            EXPECT_EQ(budget.families, 50U);
+            EXPECT_EQ(budget.families, 36U);
             EXPECT_EQ(budget.series, 113U);
         }
         if (budget.group == "metadata") {
-            EXPECT_EQ(budget.families, 14U);
+            EXPECT_EQ(budget.families, 28U);
             EXPECT_EQ(budget.series, 64U);
         }
         if (budget.group == "range") {

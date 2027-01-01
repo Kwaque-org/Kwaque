@@ -24,16 +24,18 @@ enum class outcome_domain : std::uint8_t {
     read_stop = 4,
 };
 
-// The answer to a metadata command, kept in the group's result window.
+// The answer to a metadata command, the same on every replica and at a replay.
 enum class metadata_result : std::uint16_t {
     applied = 1,
     stale_epoch = 2,
     illegal_transition = 3,
     name_taken = 4,
-    name_being_released = 5,
+    would_expire_data = 5,
     not_found = 6,
-    active_ranges_exhausted = 7,
-    descriptors_exhausted = 8,
+    metadata_exhausted = 7,
+    // This copy of the request did nothing, and whether an earlier one did is
+    // no longer known.
+    outcome_unknown = 8,
     manifest_full = 9,
     out_of_range = 10,
     invalid_policy = 11,
@@ -48,7 +50,9 @@ inline constexpr metadata_result metadata_result_last
 
 // The proposer's own answers, never persisted. Acceptance is the hand-off of
 // the command to the journal's writer: a proposal that ends after it may
-// still be applied, so its caller resolves it by the request's identity.
+// still be applied, so its caller resolves it by the request's identity. Those
+// before it are of this copy of a request alone: one whose earlier copy ended
+// after its acceptance stays open until a copy is answered with a result.
 enum class proposer_outcome : std::uint16_t {
     concurrent_init = 100,
     timed_out_before_acceptance = 101,
@@ -130,7 +134,8 @@ enum class outcome_effect : std::uint8_t {
     happened,
     // Definite: the effect did not happen and never will.
     refused,
-    // The effect may still happen; the request's identity resolves it.
+    // The effect may have happened, or may still: the request's identity
+    // resolves it, or a look at what it was asked of.
     indefinite,
     // A resolve answer or a read stop, which answer no request with an
     // effect.
@@ -147,7 +152,7 @@ enum class outcome_retry : std::uint8_t {
     later,
     // After reading the current epoch or version.
     after_reread,
-    after_seal_or_delete,
+    after_delete,
     after_retention,
     after_resend,
     // Continue on the successor: an append resends on the successor stream,
@@ -174,7 +179,8 @@ enum class outcome_payload : std::uint8_t {
     // The object's current epoch or version.
     current_version,
     current_state,
-    limit,
+    // The bytes that the request needed and those that were left.
+    needed_and_left,
     bound,
     // The ordinal of the refused policy field.
     policy_field,
@@ -267,14 +273,12 @@ happened(std::uint16_t code, std::string_view name, outcome_payload payload) {
       refused(2, "stale_epoch", retry::after_reread, carries::current_version),
       refused(3, "illegal_transition", retry::never, carries::current_state),
       refused(4, "name_taken", retry::never),
-      refused(5, "name_being_released", retry::later),
+      refused(5, "would_expire_data", retry::never, carries::policy_field),
       refused(6, "not_found", retry::never),
       refused(
-        7,
-        "active_ranges_exhausted",
-        retry::after_seal_or_delete,
-        carries::limit),
-      refused(8, "descriptors_exhausted", retry::later, carries::limit),
+        7, "metadata_exhausted", retry::after_delete, carries::needed_and_left),
+      indefinite(
+        8, "outcome_unknown", retry::after_reread, carries::current_version),
       refused(9, "manifest_full", retry::after_retention),
       refused(10, "out_of_range", retry::never, carries::bound),
       refused(11, "invalid_policy", retry::never, carries::policy_field),

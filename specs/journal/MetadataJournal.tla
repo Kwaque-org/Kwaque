@@ -574,9 +574,14 @@ FooterDone ==
 (* Reclamation. From half the files in use the groups that hold up the      *)
 (* oldest are carried forward or snapshotted; then it is freed and zeroed.  *)
 
-Holds(f, g, v) == disk[f][0].k = "first" /\ \E b \in Log :
+\* A file in use as the journal knows it: one whose first block was damaged
+\* before the start is known by its seal, and holds what it held.
+Known(f) == LET row == disk[f] seals == {b \in Log : row[b].k = "seal"}
+            IN IF row[0].k = "first" \/ seals = {} THEN row
+               ELSE [row EXCEPT ![0] = [k |-> "lost", id |-> row[Greatest(seals)].id]]
+Holds(f, g, v) == Known(f)[0].k \in {"first", "lost"} /\ \E b \in Log :
     LET x == disk[f][b]
-    IN /\ x.k = "record" /\ Of(disk[f], x)
+    IN /\ x.k = "record" /\ Of(Known(f), x)
        /\ x.v = v \/ (all[x.v].k = "carry" /\ all[x.v].g = g /\ v \in Range(all[x.v].c))
 \* A group's entry that no file but the oldest holds.
 HoldsUp(s, g) == \E v \in Range(s.ids) : \A j \in 2..Len(run) : ~Holds(run[j], g, v)

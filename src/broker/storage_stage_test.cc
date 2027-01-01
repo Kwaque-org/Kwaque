@@ -2,6 +2,13 @@
 #include "src/base/metric_schema.h"
 #include "src/broker/storage_sampling.h"
 #include "src/broker/storage_stage_test_support.h"
+#include "src/metadata/group_machine.h"
+#include "src/metadata/proposer.h"
+#include "src/metadata/service.h"
+#include "src/model/identity.h"
+#include "src/model/outcome.h"
+#include "src/model/topic_name.h"
+#include "src/raft/journal.h"
 #include "src/runtime/production/clocks.h"
 #include "src/runtime/production/stall_judge.h"
 #include "src/runtime/stall_watch.h"
@@ -17,6 +24,8 @@
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1004,6 +1013,198 @@ SEASTAR_TEST_CASE(storage_stage_owes_what_a_metadata_snapshot_takes) {
                 });
             });
           if (ended) std::rethrow_exception(ended);
+      });
+}
+
+// Each shard's, by its number: what it was given, and what its groups
+// record.
+std::vector<model::tenant_id> tenants_of_shards;
+std::vector<std::optional<model::tenant_id>> tenants_recorded;
+
+// The tenant that vnode 0's shard has recorded is every shard's before any of
+// them serves.
+SEASTAR_TEST_CASE(storage_stage_gives_every_shard_the_default_tenant) {
+    BOOST_REQUIRE_GE(seastar::this_smp_shard_count(), 2U);
+    co_await with_stage(
+      [](
+        setup_type& setup,
+        std::vector<test_context>& contexts) -> seastar::future<> {
+          setup.journal = small_journal(seastar::this_smp_shard_count());
+          tenants_of_shards.assign(seastar::this_smp_shard_count(), {});
+          tenants_recorded.assign(seastar::this_smp_shard_count(), {});
+          const auto ended = co_await run_stage(
+            setup,
+            contexts,
+            [](storage_owner&) { return seastar::make_ready_future<>(); },
+            false,
+            [](storage_owner& owners) -> seastar::future<> {
+                co_await owners.invoke_on_all([](stage_type& shard) {
+                    const auto at = seastar::this_shard_id();
+                    tenants_of_shards[at] = shard.metadata()->default_tenant();
+                    tenants_recorded[at] = shard.metadata()->recorded_tenant();
+                });
+            });
+          if (ended) std::rethrow_exception(ended);
+          BOOST_REQUIRE(tenants_recorded.front());
+          BOOST_CHECK(!tenants_recorded.front()->is_nil());
+          for (const auto& each : tenants_of_shards)
+              BOOST_CHECK(each == *tenants_recorded.front());
+          BOOST_CHECK_EQUAL(
+            std::ranges::count_if(
+              tenants_recorded, [](const auto& of) { return of.has_value(); }),
+            1);
+      });
+}
+
+// Of each shard, by its number: the calls that it made and has no answer to.
+std::vector<std::vector<seastar::future<metadata::command_outcome>>>
+  requests_left;
+metadata::topic_creation topic_asked(std::uint32_t by, std::uint32_t number) {
+    std::array<std::uint8_t, model::command_id::width> octets{};
+    octets[0] = static_cast<std::uint8_t>(by + 1);
+    octets[1] = static_cast<std::uint8_t>(number);
+    octets[2] = static_cast<std::uint8_t>(number >> 8U);
+    return {
+      .request = model::command_id::make(octets).value(),
+      .name = model::topic_name::make(
+                "t" + std::to_string(by) + "-" + std::to_string(number))
+                .value()};
+}
+
+// Every shard takes requests for every topic while the shards serve, and a stop
+// answers those that are on their way between them.
+SEASTAR_TEST_CASE(storage_stage_takes_requests_on_any_shard) {
+    BOOST_REQUIRE_GE(seastar::this_smp_shard_count(), 2U);
+    constexpr std::uint32_t topics = 12;
+    co_await with_stage(
+      [](
+        setup_type& setup,
+        std::vector<test_context>& contexts) -> seastar::future<> {
+          setup.journal = small_journal(seastar::this_smp_shard_count());
+          requests_left.clear();
+          requests_left.resize(seastar::this_smp_shard_count());
+          const auto ended = co_await run_stage(
+            setup,
+            contexts,
+            [](storage_owner&) { return seastar::make_ready_future<>(); },
+            false,
+            [](storage_owner& owners) -> seastar::future<> {
+                co_await owners.invoke_on_all(
+                  [](stage_type& shard) -> seastar::future<> {
+                      const auto here = seastar::this_shard_id();
+                      auto& asks = *shard.metadata()->requests();
+                      for (std::uint32_t i = 0; i != topics; ++i) {
+                          const auto told = co_await asks.create(
+                            topic_asked(here, i));
+                          BOOST_REQUIRE(told);
+                          BOOST_CHECK(
+                            told->result == model::metadata_result::applied);
+                      }
+                  });
+                // Each finds what all of them made.
+                co_await owners.invoke_on_all(
+                  [](stage_type& shard) -> seastar::future<> {
+                      auto& asks = *shard.metadata()->requests();
+                      for (unsigned by = 0;
+                           by != seastar::this_smp_shard_count();
+                           ++by)
+                          for (std::uint32_t i = 0; i != topics; ++i) {
+                              const auto what = topic_asked(by, i);
+                              const auto found = co_await asks.find(
+                                std::nullopt, what.name);
+                              BOOST_REQUIRE(found && *found);
+                              const auto again = co_await asks.create(what);
+                              BOOST_REQUIRE(again);
+                              BOOST_CHECK(
+                                again->result
+                                == model::metadata_result::same_request);
+                              BOOST_CHECK(again->topic() == (*found)->id);
+                          }
+                  });
+                co_await owners.invoke_on_all([](stage_type& shard) {
+                    const auto here = seastar::this_shard_id();
+                    for (std::uint32_t i = 0; i != 400; ++i)
+                        requests_left[here].push_back(
+                          shard.metadata()->requests()->create(
+                            topic_asked(here, topics + i)));
+                });
+            });
+          if (ended) std::rethrow_exception(ended);
+          std::atomic<unsigned> answered{0};
+          static std::atomic<unsigned>* counts;
+          counts = &answered;
+          co_await seastar::smp::invoke_on_all([]() -> seastar::future<> {
+              for (auto& one : requests_left[seastar::this_shard_id()]) {
+                  BOOST_CHECK(one.available());
+                  const auto told = co_await std::move(one);
+                  if (!told)
+                      BOOST_CHECK(
+                        told.error()
+                        == model::proposer_outcome::closed_before_acceptance);
+                  ++*counts;
+              }
+              requests_left[seastar::this_shard_id()].clear();
+          });
+          BOOST_CHECK_EQUAL(
+            answered.load(), 400 * seastar::this_smp_shard_count());
+      });
+}
+
+// Of several shards whose metadata does not fit the one with the most is
+// named.
+SEASTAR_TEST_CASE(metadata_that_does_not_fit_is_the_fullest_shards) {
+    const auto read = [](std::uint64_t held, std::uint64_t most) {
+        return broker::metadata_read{{byte_count{held}, byte_count{most}}};
+    };
+    using reads = std::vector<broker::metadata_read>;
+    BOOST_CHECK(
+      broker::fullest_that_does_not_fit(
+        reads{read(11, 10), read(9, 10), read(30, 10), read(20, 10)})
+      == 2U);
+    BOOST_CHECK(
+      !broker::fullest_that_does_not_fit(reads{read(10, 10), read(0, 10)}));
+    BOOST_CHECK(!broker::fullest_that_does_not_fit(reads{}));
+    co_return;
+}
+
+// A store whose metadata does not fit is refused once every shard was read,
+// with what the shard that is named holds.
+SEASTAR_TEST_CASE(storage_stage_refuses_metadata_that_does_not_fit) {
+    co_await with_stage(
+      [](
+        setup_type& setup,
+        std::vector<test_context>& contexts) -> seastar::future<> {
+          const auto shards = seastar::this_smp_shard_count();
+          setup.journal = small_journal(shards);
+          setup.journal->history_bytes = raft::journal::least_history(
+            *setup.journal);
+          // Little more than the reservation itself costs.
+          setup.limits.state.bytes = byte_count{1'100};
+          const auto ended = co_await run_stage(
+            setup,
+            contexts,
+            [](storage_owner&) { return seastar::make_ready_future<>(); },
+            false);
+          BOOST_REQUIRE(ended);
+          try {
+              std::rethrow_exception(ended);
+          } catch (const broker::storage_start_refused& refused) {
+              BOOST_TEST_MESSAGE(refused.what());
+              BOOST_CHECK(
+                refused.verdict().action
+                == broker::start_action::not_configured);
+              BOOST_CHECK(
+                refused.verdict().reason == broker::start_reason::budget);
+              BOOST_REQUIRE(refused.metadata());
+              // The shard's share of the ring, rounded up, and its catalog.
+              BOOST_CHECK(
+                refused.metadata()->held
+                == metadata::group_machine::at_rest(setup.journal->groups));
+              BOOST_CHECK(!refused.metadata()->fits());
+              BOOST_CHECK(
+                std::string_view{refused.what()}.find("shard=0 reason=budget")
+                != std::string_view::npos);
+          }
       });
 }
 

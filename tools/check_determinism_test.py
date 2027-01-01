@@ -260,7 +260,6 @@ class DeterminismSourceTest(unittest.TestCase):
     def test_pure_sources_refuse_time_draws_suspension_configuration_and_state(
         self,
     ) -> None:
-        path = "src/metadata/apply.cc"
         for code, rule in (
             ("void f() { auto at = env.clock().now(); }", "pure-time"),
             ("void f() { auto at = wall_clock::now(); }", "pure-time"),
@@ -291,18 +290,66 @@ class DeterminismSourceTest(unittest.TestCase):
             ("#include <seastar/core/future.hh>", "pure-include"),
             ("#include <seastar/coroutine/maybe_yield.hh>", "pure-include"),
             ("struct s { std::unordered_map<int, int> topics; };", "unordered-state"),
+            (
+                "void f() { auto id = model::mint_object_id_near<topic_id>(e, n); }",
+                "pure-random",
+            ),
+            ("double share(std::uint64_t part);", "pure-float"),
+            ("void f() { float total{0}; }", "pure-float"),
+            ("void f(std::uint64_t n) { use(n * 0.75); }", "pure-float"),
+            ("void f(std::uint64_t n) { use(n / 1e9); }", "pure-float"),
+            ("void f(std::uint64_t n) { use(n * .5); }", "pure-float"),
+            ("void f(std::uint64_t n) { use(n * 1.f); }", "pure-float"),
+            ("void f(std::uint64_t n) { auto x = std::sqrt(n); }", "pure-float"),
+            ("void f(topic_id t) { use(std::hash<topic_id>{}(t)); }", "pure-hash"),
+            ("void f(topic_id t) { use(absl::HashOf(t)); }", "pure-hash"),
+            (
+                "void f(rows& r) { std::sort(r.begin(), r.end()); }",
+                "pure-unstable-sort",
+            ),
+            ("void f(rows& r) { std::ranges::sort(r); }", "pure-unstable-sort"),
+            ("void f(rows& r) { absl::c_sort(r); }", "pure-unstable-sort"),
+            (
+                "void f(rows& r, it n) { std::nth_element(r.begin(), n, r.end()); }",
+                "pure-unstable-sort",
+            ),
+            ("struct s { std::priority_queue<row> next; };", "pure-unstable-sort"),
+            ("struct s { std::set<const topic*> changed; };", "pure-address-order"),
+            (
+                "struct s { absl::btree_map<range*, rows> open; };",
+                "pure-address-order",
+            ),
+            (
+                "struct s { std::set<std::unique_ptr<topic>> held; };",
+                "pure-address-order",
+            ),
+            (
+                "struct s { std::set<int, std::less<topic*>> by; };",
+                "pure-address-order",
+            ),
+            (
+                "bool f(const topic& a, const topic& b) { return &a < &b; }",
+                "pure-address-order",
+            ),
+            ('#include "src/model/identity_mint.h"', "pure-include"),
             ('#include "src/runtime/random.h"', "pure-include"),
             ('#include "src/storage/local_engine.h"', "pure-include"),
             ('#include "src/config/bootstrap_config.h"', "pure-include"),
             ("#include <src/simulation/environment.h>", "pure-include"),
         ):
-            with self.subTest(code=code):
-                self.write(code + "\n", path)
-                failures = self.scan()
-                self.assertTrue(failures, code)
-                self.assertTrue(
-                    all(f"{rule}:" in failure for failure in failures), failures
-                )
+            for path in (
+                "src/metadata/objects_table.h",
+                "src/metadata/apply.cc",
+                "src/metadata/commands.cc",
+            ):
+                with self.subTest(code=code, path=path):
+                    self.write(code + "\n", path)
+                    failures = self.scan()
+                    self.assertTrue(failures, code)
+                    self.assertTrue(
+                        all(f"{rule}:" in failure for failure in failures), failures
+                    )
+                    self.write("", path)
 
     def test_pure_sources_accept_value_types_and_constants(self) -> None:
         self.write(
@@ -323,6 +370,16 @@ class DeterminismSourceTest(unittest.TestCase):
             "static auto lookup(const state& s) -> int;\n"
             "using topics_type = absl::btree_map<topic_id, topic>;\n"
             "enum class kind : std::uint8_t { a, b };\n"
+            "absl::btree_map<topic_id, std::unique_ptr<topic>> owned();\n"
+            "void order(rows& all) { std::stable_sort(all.begin(), all.end()); }\n"
+            "absl::btree_set<topic*, by_id> changed_by_id();\n"
+            "std::set<std::unique_ptr<topic>, by_id> owned_by_id();\n"
+            "std::map<topic*, std::uint64_t, by_id> counted_by_id();\n"
+            "std::uint64_t field(const state& s) { return s.topics.size(); }\n"
+            "bool before(const topic& a, const topic& b) { return a.id < b.id; }\n"
+            "std::uint64_t flags(std::uint64_t a, std::uint64_t b) {"
+            " return (a & b) | 0x1e5U | a << 3U; }\n"
+            "void each(state& s) { for (auto&& one : s.topics) use(&one); }\n"
             "int apply_one(state& s) { int applied = 0; return applied; }\n",
             "src/metadata/objects.h",
         )

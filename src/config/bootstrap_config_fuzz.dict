@@ -33,7 +33,6 @@
 "retention_bytes"
 "retry_window_ms"
 "retry_depth"
-"active_leaf_cap"
 "range"
 "stop_deadline_ms"
 "unsealed_bytes"

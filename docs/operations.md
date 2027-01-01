@@ -131,7 +131,9 @@ the shard holds exactly the groups that are its own. A quiet journal is proven
 within a second, and at a stop. One `metadata_journal_read` line a
 shard gives the files, bytes and records it read, its groups, the snapshots they
 were given back from, the damaged places it passed over and the time, and one
-`metadata_journal_start` line says that it serves. Then:
+`metadata_journal_start` line says that it serves, with a `metadata_state_start`
+line of the topics, ranges, segments and producers it has and the memory they take
+of what there is for them. Then:
 
 - What follows it, which nothing proves was durable, is written over, and one
   warning, `metadata journal tail`, says where it was: `cut short`, as a crash
@@ -147,9 +149,25 @@ were given back from, the damaged places it passed over and the time, and one
   store's, and one of whose files there are two copies.
 - A place that the device does not read is as good as damaged where no group needs
   it. Where one does, the start ends as any failure of the device does.
+- A command that this build does not know, or that no build should have made, is no
+  damage, since its bytes are the ones that were committed: status 6 with nothing
+  written, and a build that takes it starts on the store as it is.
 - A shard without a journal, or with what is left of a header, on whose store no
   start ever ran is an initialization that did not end: status 6, and
   `--initialize-store` finishes it.
+
+A shard holds the state of its groups in memory too, within a bound that the
+startup storage plan gives it: `metadata_state_bytes`, 75 MiB for a shard of 1 GiB
+at the defaults. Above fifteen sixteenths of that, what would make the state grow
+is refused, and what ends or frees something goes on; `metadata state near its
+bound` says when seven eighths are passed, and `metadata state left its bound`
+when that is over. A start does not refuse a store for being above its bound, as
+one is whose shards were given less memory than before: the journal does with less
+for its groups' logs, once it has snapshotted some of them, and `metadata state
+above its bound` says by how much. Where that is not enough either, the start
+changes nothing and ends with status 6, once every shard has read its journal:
+`metadata start refused` names the shard that holds the most and what it holds,
+and the error line the least shard memory with room for it.
 
 A start that makes files of the set says so in `metadata journal files made`, and
 one that has no room for some in `metadata journal files not made`: a later start
@@ -157,16 +175,60 @@ makes them, but with fewer than four none goes on. Files of a snapshot that coul
 not be removed, at a start or behind a newer snapshot, are told by `metadata
 snapshot files not removed` and removed by a later start.
 
+Every age in the metadata is counted in the time its shard has served, which the
+journal keeps: each command holds it, a shard that is given none for five minutes
+makes one of its own, and so does a stop after more than a second without one. The
+date is written beside it for people and decides nothing.
+
+What the metadata takes away it says in one `metadata_decision` event, once the
+command that did it is durable: `expire_segments`, for `retention_time`,
+`retention_bytes` or both; `trim_range` and `declare_lost`, for an
+`operator_request`; and `expire_producers`, once for all that a pass removed
+because they were `idle` or made room for others (`memory`). A segment that was
+ended though it could have gone on is one too, `begin_roll`, with the reason
+`idle_age`, `admin`, `policy`, `device_low` or `device_stalled`. The event names
+the range, how many segments or producers it was, their bytes, the offsets from
+`expected` to `actual` that it was about, and the command's place in its group's
+log; of producers it has their number alone. A crash may lose the event, and
+never what it tells: a range keeps the last four reasons why records left it,
+each with the policy that allowed it or the operator's own words, and no start
+tells one again.
+
+What a client's command does to a topic is one `metadata_command` event, once it
+is durable, and so is each step that the broker then takes: `create_topic`,
+`seal_topic`, `delete_topic` and `alter_topic_policy`, and `seal_range`,
+`delete_range`, `update_range_policy`, `topic_sealed` and `purge_topic`. It names
+the topic, the range where there is one, the vnode and the command's place in its
+log. One that another command overtook in the log has the outcome that refused it,
+such as `stale_epoch` with the version it was made over (`expected`) and the one
+that was there (`actual`). For each of a topic's own there is also a line with the
+topic's name and, of a client's, its request, who asked and why:
+`metadata_topic_made`, `metadata_topic_altered`, `metadata_topic_sealing`,
+`metadata_topic_sealed`, `metadata_topic_deleted` and `metadata_topic_purged`. The
+caller's words are escaped, so a line is one line whatever they hold.
+
+An altered policy is the topic's at once, and each of its ranges goes on by the one
+that it has until it is given the new one. A policy that would keep records for a
+shorter time, or fewer of them, is refused unless the request says that data may
+expire, since a sweep follows and nothing brings the records back. So is a shorter
+retry window of a topic that has a size to keep to, since nothing goes by its size
+before that window is over. A policy that lets a topic hold more is refused where
+the shards have no room for that. `metadata_topic_made` has the fields that the
+topic's creator named, and `metadata_topic_altered` each that became other than it
+was, by its key of `topic_defaults`, as in `retention_ms=604800000(default)->3600000`;
+`(default)` marks one that nobody named.
+
 A stop closes the journals after the storage engines and before the store's locks
 are let go. While a shard's commands have waited for a second for room in its
 journal, readiness is withdrawn with the reason `journal_ceiling`, and one
 `metadata journal ceiling` line says how many of its files are in use, whether
-files or memory are what is short (`short_of`), which group holds the oldest file,
-and which group's snapshot was refused last and for what, if the last one was.
-The first refusal of a snapshot is a `metadata snapshot refused` line of its own. A write of the journal that takes
-longer than a second is told by a `metadata journal write slow` warning, at most
-one in 10 s with the number not told since, and one held for 20 s ends the broker
-as any storage write does.
+files or memory are what is short (`short_of`), and of memory what its groups'
+logs hold and may (`history_bytes`), which group holds the oldest file, and which
+group's snapshot was refused last and for what, if the last one was. The first
+refusal of a snapshot is a `metadata snapshot refused` line of its own. A write of
+the journal that takes longer than a second is told by a `metadata journal write
+slow` warning, at most one in 10 s with the number not told since, and one held
+for 20 s ends the broker as any storage write does.
 
 A store's first start makes each shard's WAL files and control reserve whole,
 `storage.wal_retained_files` files of `storage.wal_file_bytes` and about 1.25
@@ -254,6 +316,25 @@ that begin one are not, but the time that a commit waited for its file is);
 `kwaque_metadata_journal_files` (files in use),
 `kwaque_metadata_journal_damaged_spans` (what the last start passed over),
 `kwaque_metadata_snapshots_total` and `kwaque_metadata_snapshot_bytes_total`.
+
+Of the metadata itself there are fourteen more, none with a name or an identity in
+it: `kwaque_metadata_commands_total` and `kwaque_metadata_commands_refused_total`
+count the commands answered since the start, `kwaque_metadata_commands_exhausted_total`
+those refused for want of metadata memory, and
+`kwaque_metadata_command_microseconds_total`, over the first two together, is how
+long one takes. `kwaque_metadata_commands_timed_out_total` counts those that their
+callers' deadlines ended with no answer; a request that is only to be validated is
+counted by none. `kwaque_metadata_topics`, `kwaque_metadata_ranges` (those not
+sealed), `kwaque_metadata_segments` and `kwaque_metadata_producers` are what there
+is, and `kwaque_metadata_state_bytes` what it takes of
+`kwaque_metadata_state_limit_bytes`. `kwaque_metadata_state_reserved_bytes` is what
+all topics of the broker may come to hold by their policies, and
+`kwaque_metadata_state_unreserved_bytes` what is left for more on the shard that
+has the least, both counted by shard 0: a topic is refused by this, and not by
+what there is.
+`kwaque_metadata_served_seconds` is the time that ages are counted in, as shard 0
+has it. It stands still while the broker is down, which is why a segment of last
+week may still be there.
 
 Of the I/O scheduler's metrics the broker keeps `kwaque_io_queue_total_bytes`
 and `kwaque_io_queue_total_operations`, each by device queue and by the

@@ -2,7 +2,7 @@
 
 #include "src/base/units.h"
 #include "src/model/position.h"
-#include "src/runtime/time.h"
+#include "src/model/served_time.h"
 #include "src/storage/format_context.h"
 #include "src/storage/segment_immutable.h"
 
@@ -22,9 +22,9 @@ struct retention_segment final {
     // may go.
     model::range_logical_end end;
     // When it was sealed, as its owner of segments recorded it once for
-    // every replica. None when no time is known for it: it can then go by
-    // size, and never by age.
-    std::optional<runtime::wall_time> sealed;
+    // every replica, in the time served that the cutoff is of. None when no
+    // time is known for it: it can then go by size, and never by age.
+    std::optional<model::served_time> sealed;
 };
 
 // Whether anything on this shard still needs a segment, which only the
@@ -68,7 +68,7 @@ struct retention_request final {
     // A range's segments, oldest first.
     std::span<const retention_segment> segments;
     // Segments sealed before this may go by age. None: no age rule.
-    std::optional<runtime::wall_time> cutoff;
+    std::optional<model::served_time> cutoff;
     // The bytes the range should hold on this broker. While it holds
     // more, its oldest segments may go, as long as it does not fall below
     // this. None: no size rule.
