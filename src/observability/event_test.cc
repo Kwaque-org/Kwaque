@@ -125,6 +125,8 @@ SEASTAR_TEST_CASE(event_descriptor_registries_are_stable_and_bounded) {
       std::string_view{"readiness_changed"},
       std::string_view{"append_refused"},
       std::string_view{"device_state_changed"},
+      std::string_view{"metadata_decision"},
+      std::string_view{"metadata_command"},
     };
     constexpr std::array expected_event_fields{
       kwaque::observability::event_field_mask_of(
@@ -198,6 +200,24 @@ SEASTAR_TEST_CASE(event_descriptor_registries_are_stable_and_bounded) {
         event_field_key::state,
         event_field_key::reason,
         event_field_key::device),
+      kwaque::observability::event_field_mask_of(
+        event_field_key::operation,
+        event_field_key::reason,
+        event_field_key::range_id,
+        event_field_key::items,
+        event_field_key::bytes,
+        event_field_key::expected,
+        event_field_key::actual,
+        event_field_key::occurrence),
+      kwaque::observability::event_field_mask_of(
+        event_field_key::operation,
+        event_field_key::outcome,
+        event_field_key::topic_id,
+        event_field_key::range_id,
+        event_field_key::vnode,
+        event_field_key::occurrence,
+        event_field_key::expected,
+        event_field_key::actual),
     };
     const auto events = kwaque::observability::event_descriptors();
     BOOST_REQUIRE(events.size() == expected_event_names.size());
@@ -236,7 +256,7 @@ SEASTAR_TEST_CASE(event_descriptor_registries_are_stable_and_bounded) {
       std::string_view{"delta"},       std::string_view{"enabled"},
       std::string_view{"suppressed"},  std::string_view{"topic_id"},
       std::string_view{"range_id"},    std::string_view{"reasons"},
-      std::string_view{"device"},
+      std::string_view{"device"},      std::string_view{"vnode"},
     };
     constexpr std::array expected_field_types{
       event_field_type::bounded_string,   event_field_type::bounded_string,
@@ -248,7 +268,7 @@ SEASTAR_TEST_CASE(event_descriptor_registries_are_stable_and_bounded) {
       event_field_type::signed_integer,   event_field_type::boolean,
       event_field_type::unsigned_integer, event_field_type::object_id,
       event_field_type::object_id,        event_field_type::unsigned_integer,
-      event_field_type::unsigned_integer,
+      event_field_type::unsigned_integer, event_field_type::unsigned_integer,
     };
     const auto fields = kwaque::observability::event_field_descriptors();
     BOOST_REQUIRE(fields.size() == expected_field_names.size());
@@ -293,7 +313,7 @@ SEASTAR_TEST_CASE(event_descriptor_registries_are_stable_and_bounded) {
       long_field_name, event_field_name_bytes_max));
 
     const auto texts = kwaque::observability::event_text_descriptors();
-    BOOST_REQUIRE(texts.size() == 102U);
+    BOOST_REQUIRE(texts.size() == 131U);
     for (std::size_t index = 0; index < texts.size(); ++index) {
         BOOST_CHECK(static_cast<std::uint16_t>(texts[index].id) == index + 1U);
         BOOST_CHECK(
