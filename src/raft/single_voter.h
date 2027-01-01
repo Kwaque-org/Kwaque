@@ -35,7 +35,6 @@
 #include <boost/intrusive/list.hpp>
 
 #include <algorithm>
-#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -64,6 +63,12 @@ concept log_machine = requires(Machine& machine, const log_command& command) {
     typename Machine::result_type;
     requires std::is_nothrow_move_constructible_v<
       typename Machine::result_type>;
+    // What the machine gave a command for what it will do there. It goes with
+    // the command, and is given back once that was applied, or never will be.
+    typename Machine::grant_type;
+    requires std::is_nothrow_move_constructible_v<typename Machine::grant_type>;
+    requires std::is_nothrow_default_constructible_v<
+      typename Machine::grant_type>;
     // As the command is accepted: neither suspends nor allocates.
     { machine.stamp(command) } noexcept -> std::same_as<void>;
     // Once it is committed, each once and in the order of its group's log. An
@@ -133,11 +138,11 @@ sole_member(const group_log& group, const model::broker_id& broker) noexcept {
 // Drives a shard's groups whose only voter is this replica: what is durable is
 // committed. Consensus among several takes its place over the same journal.
 //
-// A proposal is a command, or one for each of two groups that are applied
-// together or not at all. It is accepted in one step, which gives each command
-// its index, its term and its stamp; from then on nothing its caller does
-// changes what happens to it. One fiber applies what is durable, in the
-// journal's order, from the bytes that were proposed.
+// A proposal is one command of one group. It is accepted in one step, which
+// gives the command its index, its term and its stamp; from then on nothing its
+// caller does changes what happens to it. Those accepted in one turn share a
+// write, and no more than that is promised of any two. One fiber applies what
+// is durable, in the journal's order, from the bytes that were proposed.
 template<log_machine Machine>
 class single_voter final : public runtime::shard_affine {
 public:
@@ -145,12 +150,9 @@ public:
     struct command final {
         group_log_ptr group;
         bytes::fragmented_buffer data;
+        [[no_unique_address]] typename Machine::grant_type grant{};
     };
-    struct results final {
-        result_type first;
-        std::optional<result_type> second{};
-    };
-    using answer = std::expected<results, unresolved_proposal>;
+    using answer = std::expected<result_type, unresolved_proposal>;
 
     // The journal's start, whose groups it has applied to `machine` as
     // replaying() does. `apply` is the group that commands are applied in.
@@ -243,20 +245,34 @@ public:
     // Answers what applying the command gave. A deadline or an abort before the
     // proposal is accepted ends it, one after that only the wait.
     [[nodiscard]] seastar::future<answer> propose(
-      command one,
+      command what,
       journal_lane lane,
       seastar::abort_source* abort = nullptr,
       std::optional<runtime::monotonic_time> deadline = std::nullopt) {
-        return drive(std::move(one), std::nullopt, lane, abort, deadline);
-    }
-    // For two different groups of the shard: nothing is applied between them.
-    [[nodiscard]] seastar::future<answer> propose(
-      command one,
-      command other,
-      journal_lane lane,
-      seastar::abort_source* abort = nullptr,
-      std::optional<runtime::monotonic_time> deadline = std::nullopt) {
-        return drive(std::move(one), std::move(other), lane, abort, deadline);
+        assert_current();
+        const auto holder = proposals_.try_hold();
+        if (!holder || closing_ || !started_)
+            co_return unaccepted(errc::closed);
+        caller self;
+        try {
+            self.offered = std::make_unique<slot>(*this, self, std::move(what));
+        } catch (const std::bad_alloc&) {
+            co_return unaccepted(errc::resource_exhausted);
+        }
+        const auto taken = co_await log_->propose(
+          self.offered->batch, lane, abort, deadline);
+        if (!taken)
+            co_return std::unexpected(unresolved_proposal{taken.error()});
+        // It may have been applied before this went on.
+        if (self.told) co_return std::move(*self.told);
+        auto told = co_await self.waits.enlist(
+          waiting_, abort, &log_->deadlines(), deadline);
+        if (told) co_return std::move(*told);
+        // Applied as the wait ended.
+        if (self.told) co_return std::move(*self.told);
+        if (self.accepted) self.accepted->from = nullptr;
+        co_return std::unexpected(
+          unresolved_proposal{told.error(), proposal_end::left});
     }
 
     // The group's state as of an entry above `above`, the last one of its
@@ -322,34 +338,24 @@ private:
     struct slot final
       : boost::intrusive::list_base_hook<
           boost::intrusive::link_mode<boost::intrusive::normal_link>> {
-        slot(
-          single_voter& of,
-          caller& asks,
-          command one,
-          std::optional<command> other)
+        slot(single_voter& of, caller& asks, command proposed)
           : driver(&of)
           , from(&asks)
-          , first(std::move(one))
-          , second(std::move(other)) {
-            append(first, views[0]);
-            if (second) append(*second, views[1]);
+          , what(std::move(proposed))
+          , view{of.term(), entry_kind::command, &what.data} {
+            batch.append(what.group, {&view, 1});
             batch.on_accept(&single_voter::on_accepted, this);
         }
-        void append(command& what, journal_entry_view& view) {
-            view = {driver->term(), entry_kind::command, &what.data};
-            batch.append(what.group, {&view, 1});
-        }
-        [[nodiscard]] log_command placed(command& what, std::size_t i) {
-            return {what.group->id(), {driver->term(), index[i]}, what.data};
+        [[nodiscard]] log_command placed() {
+            return {what.group->id(), {view.term, index}, what.data};
         }
 
         single_voter* driver;
         // None once it no longer waits.
         caller* from;
-        command first;
-        std::optional<command> second;
-        std::array<journal_entry_view, 2> views;
-        std::array<log_index, 2> index;
+        command what;
+        journal_entry_view view;
+        log_index index;
         journal_batch batch;
     };
     // Who waits for a snapshot's point.
@@ -359,56 +365,19 @@ private:
         runtime::waiter<snapshot_point> waits;
     };
     static_assert(
-      sizeof(slot) - sizeof(journal_batch) <= 256
+      sizeof(slot) - sizeof(journal_batch) <= driver_slot_bytes.value()
         && sizeof(slot) <= proposal_slot_bytes.value(),
       "a proposal takes more than the journal reserved for it");
 
     static void on_accepted(journal_batch& batch, void* context) noexcept {
         auto& of = *static_cast<slot*>(context);
-        const auto changes = batch.changes();
-        of.index[0] = changes[0].first;
-        of.driver->machine_->stamp(of.placed(of.first, 0));
-        if (of.second) {
-            of.index[1] = changes[1].first;
-            of.driver->machine_->stamp(of.placed(*of.second, 1));
-        }
+        of.index = batch.changes().front().first;
+        of.driver->machine_->stamp(of.placed());
         of.from->accepted = of.from->offered.release();
         of.driver->accepted_.push_back(of);
         of.driver->changed_.signal();
     }
 
-    seastar::future<answer> drive(
-      command one,
-      std::optional<command> other,
-      journal_lane lane,
-      seastar::abort_source* abort,
-      std::optional<runtime::monotonic_time> deadline) {
-        assert_current();
-        const auto holder = proposals_.try_hold();
-        if (!holder || closing_ || !started_)
-            co_return unaccepted(errc::closed);
-        caller self;
-        try {
-            self.offered = std::make_unique<slot>(
-              *this, self, std::move(one), std::move(other));
-        } catch (const std::bad_alloc&) {
-            co_return unaccepted(errc::resource_exhausted);
-        }
-        const auto taken = co_await log_->propose(
-          self.offered->batch, lane, abort, deadline);
-        if (!taken)
-            co_return std::unexpected(unresolved_proposal{taken.error()});
-        // It may have been applied before this went on.
-        if (self.told) co_return std::move(*self.told);
-        auto told = co_await self.waits.enlist(
-          waiting_, abort, &log_->deadlines(), deadline);
-        if (told) co_return std::move(*told);
-        // Applied as the wait ended.
-        if (self.told) co_return std::move(*self.told);
-        if (self.accepted) self.accepted->from = nullptr;
-        co_return std::unexpected(
-          unresolved_proposal{told.error(), proposal_end::left});
-    }
     [[nodiscard]] static answer unaccepted(errc code) noexcept {
         return std::unexpected(
           unresolved_proposal{raft::refused(code).error()});
@@ -439,14 +408,8 @@ private:
     }
     [[nodiscard]] answer applied(slot& of) noexcept {
         seastar::memory::scoped_critical_alloc_section whole;
-        results given{applied(of, of.first, 0)};
-        if (of.second) given.second.emplace(applied(of, *of.second, 1));
-        return given;
-    }
-    [[nodiscard]] result_type
-    applied(slot& of, command& what, std::size_t i) noexcept {
-        auto given = machine_->apply(of.placed(what, i));
-        what.group->apply(of.index[i]);
+        answer given{machine_->apply(of.placed())};
+        of.what.group->apply(of.index);
         return given;
     }
     // The group's state, if the last entry applied is one to take it at.

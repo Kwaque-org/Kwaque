@@ -75,10 +75,10 @@ inline voter_key self() {
 }
 inline constexpr group_id vnode_zero{group_kind::vnode, 0};
 inline entry_chain chain_at_two() {
-    return digest_of<entry_chain>("c7dfb771c0928b8ee1a38c68e81e086e");
+    return digest_of<entry_chain>("eae4885bd19800743faccc357ae5709e");
 }
 inline entry_chain chain_at_six() {
-    return digest_of<entry_chain>("510114ee84e01ac1badba348f4dec541");
+    return digest_of<entry_chain>("e8e9924e836ec0e9360084c952843f99");
 }
 inline group_configuration one_voter() {
     return group_configuration::make({.voters = {self()}}).value();
@@ -89,10 +89,10 @@ inline snapshot_reference snapshot_at_six() {
       .last_term = log_term{1},
       .file_count = 1,
       .root_bytes = byte_count{4096},
-      .root_position = 8192,
+      .root_position = 20480,
       .root_digest = digest_of<codec::immutable_object_digest>(
-        "1f35cbe2743945776cdf2dbe077cbfc4"),
-      .state_bytes = byte_count{12288}};
+        "126786995077dd5a7a6f482a44d2f189"),
+      .state_bytes = byte_count{24576}};
 }
 
 // A fixed record of the history: its bytes' name, its value, and where it lies.
@@ -202,14 +202,14 @@ inline std::vector<placed_entries> placed_entry_records() {
     return {
       {"journal_entries_bootstrap",
        1,
-       {{log_term{1}, entry_kind::configuration, 48}, command(72)},
+       {{log_term{1}, entry_kind::configuration, 48}, command(80)},
        empty_chain,
        chain_at_two(),
        4280,
        stamped(true, 0)},
       {"journal_entries_create",
        3,
-       {command(176), command(96), command(208), command(56)},
+       {command(216), command(112), command(136), command(176)},
        chain_at_two(),
        chain_at_six(),
        8192,
@@ -251,10 +251,10 @@ inline snapshot_identity snapshot_of_fixture() {
 inline snapshot_root root_of_fixture() {
     return {
       one_voter(),
-      {{3,
-        byte_count{12288},
+      {{6,
+        byte_count{24576},
         digest_of<codec::immutable_object_digest>(
-          "b4c09cd5647e7f65820aeadbfcee2cd7")}}};
+          "796d98ed50b390d9d2122abd8cb41b30")}}};
 }
 struct placed_page final {
     std::string_view name;
@@ -266,6 +266,11 @@ inline std::vector<placed_page> placed_pages() {
       {"snapshot_group_state",
        {snapshot_class::group_state, {0, 0}, 1, 64, 0},
        64},
-      {"snapshot_manifest", {snapshot_class::manifest, {0, 1}, 1, 0, 0}, 320}};
+      {"snapshot_topics", {snapshot_class::topics, {0, 1}, 1, 0, 0}, 184},
+      {"snapshot_topic_ranges",
+       {snapshot_class::topic_ranges, {0, 2}, 1, 112, 0},
+       112},
+      {"snapshot_ranges", {snapshot_class::ranges, {0, 3}, 1, 0, 0}, 344},
+      {"snapshot_manifest", {snapshot_class::manifest, {0, 4}, 1, 0, 0}, 160}};
 }
 } // namespace kwaque::raft::testing

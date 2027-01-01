@@ -32,14 +32,12 @@ inline constexpr byte_count snapshot_page_entries_max{
 enum class snapshot_class : std::uint16_t {
     root = 1,
     group_state = 2,
-    names = 3,
-    topics = 4,
+    topics = 3,
+    topic_ranges = 4,
     ranges = 5,
     manifest = 6,
     producers = 7,
-    results = 8,
-    decisions = 9,
-    catalog_rows = 10
+    catalog_rows = 8
 };
 enum class snapshot_field : std::uint16_t {
     head = 64,
@@ -118,6 +116,8 @@ struct snapshot_root final {
 };
 [[nodiscard]] codec::result<byte_count>
 snapshot_root_bytes(const group_configuration&, std::uint32_t files) noexcept;
+// The most that one of so many files takes, whatever its configuration.
+[[nodiscard]] byte_count snapshot_root_bytes_max(std::uint64_t files) noexcept;
 struct encoded_snapshot_root final {
     bytes::fragmented_buffer bytes;
     // What a marker names the snapshot by.

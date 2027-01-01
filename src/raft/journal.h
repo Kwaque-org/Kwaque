@@ -71,9 +71,11 @@ struct journal_needs final {
 inline constexpr std::uint32_t freeing_proposals = 256;
 inline constexpr byte_count freeing_proposal_bytes{1_MiB};
 // What one accepted proposal may take beside its commands and its places in the
-// histories: its batch, of entries for two groups, and what its driver keeps
-// with it.
+// histories: its batch, of entries for two groups at the most, and what its
+// driver keeps with it.
 inline constexpr byte_count proposal_slot_bytes{1_KiB};
+// The driver's part of it.
+inline constexpr byte_count driver_slot_bytes{288};
 
 // Of what became durable.
 struct journal_statistics final {
@@ -183,6 +185,11 @@ public:
     // a group at rest holds.
     [[nodiscard]] static byte_count
     least_history(const journal_config&) noexcept;
+    // What the places of as many records take as fill every file, a command
+    // in each. More would be left over but for a term or a configuration a
+    // group.
+    [[nodiscard]] static byte_count
+    most_history(const journal_config&) noexcept;
     // The least file_bytes, given the largest write and the groups.
     [[nodiscard]] static byte_count
     least_file_bytes(const journal_config&) noexcept;
@@ -303,9 +310,12 @@ public:
     }
     // Proposals that wait for units, for room or for memory.
     [[nodiscard]] std::size_t waiting() const noexcept;
-    // Of what the groups' histories hold.
+    // What the groups' histories hold, and what they may.
     [[nodiscard]] byte_count history_held() const noexcept {
         return byte_count{history_held_};
+    }
+    [[nodiscard]] byte_count history_limit() const noexcept {
+        return config_.history_bytes;
     }
 
 private:

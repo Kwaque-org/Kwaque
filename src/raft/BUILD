@@ -266,6 +266,7 @@ kwaque_cc_library(
     ],
     visibility = [
         "//src/broker:__pkg__",
+        "//src/metadata:__pkg__",
         "//src/raft/tests:__pkg__",
         "//src/simulation/tests:__pkg__",
     ],
@@ -413,6 +414,7 @@ kwaque_cc_library(
     ],
     visibility = [
         "//src/metadata:__pkg__",
+        "//src/metadata/tests:__pkg__",
         "//src/raft/tests:__pkg__",
         "//src/simulation/tests:__pkg__",
     ],
@@ -469,6 +471,7 @@ kwaque_cc_library(
     visibility = [
         "//src/metadata:__pkg__",
         "//src/raft/tests:__pkg__",
+        "//src/simulation/tests:__pkg__",
     ],
     deps = [
         ":journal_types",

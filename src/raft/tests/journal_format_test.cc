@@ -482,12 +482,12 @@ TEST(JournalFormatTest, PayloadBoundsAreRefused) {
       {"journal_snapshot_marker", header + 28, 0, 4, malformed},
       {"journal_snapshot_marker", header + 28, 4095, 4, malformed},
       {"journal_snapshot_marker", header + 28, 69632, 4, malformed},
-      {"journal_snapshot_marker", header + 32, 8191, 8, malformed},
-      {"journal_snapshot_marker", header + 32, 12288, 8, malformed},
+      {"journal_snapshot_marker", header + 32, 20479, 8, malformed},
+      {"journal_snapshot_marker", header + 32, 24576, 8, malformed},
       {"journal_snapshot_marker", header + 56, 1, 1, malformed},
       {"journal_snapshot_marker", header + 71, 1, 1, malformed},
-      {"journal_snapshot_marker", header + 72, 12289, 8, malformed},
-      {"journal_snapshot_marker", header + 72, 8192, 8, malformed},
+      {"journal_snapshot_marker", header + 72, 24577, 8, malformed},
+      {"journal_snapshot_marker", header + 72, 20480, 8, malformed},
       {"journal_snapshot_marker", header + 80, 0, 2, malformed},
       {"journal_snapshot_marker", header + 80, 3, 2, unsupported},
       {"journal_snapshot_marker", header + 82, 1, 1, malformed},
@@ -529,7 +529,7 @@ TEST(JournalFormatTest, PayloadBoundsAreRefused) {
       {"journal_entries_create", header + 32, 4, 2, unsupported},
       {"journal_entries_create", header + 34, 1, 1, malformed},
       {"journal_entries_create", header + 35, 1, 1, malformed},
-      {"journal_entries_create", header + 36, 31, 4, malformed},
+      {"journal_entries_create", header + 36, 39, 4, malformed},
       {"journal_entries_create", header + 36, 65537, 4, malformed},
       {"journal_entries_create", header + 36, 1024, 4, malformed},
       {"journal_entries_create", header + 32, 3, 2, malformed},
@@ -700,12 +700,12 @@ TEST(JournalFormatTest, PaddingIsZeros) {
     }
     // Between two entries as after the last.
     owned_entries entries;
-    entries.add(log_term{1}, entry_kind::command, std::string(33, 'a'));
-    entries.add(log_term{1}, entry_kind::command, std::string(39, 'b'));
+    entries.add(log_term{1}, entry_kind::command, std::string(41, 'a'));
+    entries.add(log_term{1}, entry_kind::command, std::string(47, 'b'));
     const auto made = encode_entries(
       entries, 3, chain_at_two(), 4096, stamped(true, 0));
     ASSERT_TRUE(made.has_value());
-    const auto first = header + 24 + 16 + 33;
+    const auto first = header + 24 + 16 + 41;
     for (std::size_t i = 0; i != 7; ++i) {
         auto dirty = made->first;
         ASSERT_EQ(dirty[first + i], '\0');
@@ -1044,11 +1044,11 @@ TEST(JournalFormatTest, WhatCannotBeReadIsNotWritten) {
     owned_entries absent;
     absent.views.push_back({log_term{1}, entry_kind::no_op, nullptr});
     EXPECT_EQ(refuse_entries(absent), invalid);
-    EXPECT_EQ(refuse_entries(one({}, entry_kind::command, 32)), invalid);
+    EXPECT_EQ(refuse_entries(one({}, entry_kind::command, 40)), invalid);
     EXPECT_EQ(
-      refuse_entries(one(log_term{1}, entry_kind::command, 31)), invalid);
+      refuse_entries(one(log_term{1}, entry_kind::command, 39)), invalid);
     EXPECT_EQ(
-      refuse_entries(one(log_term{1}, entry_kind::command, 32)), errc::success);
+      refuse_entries(one(log_term{1}, entry_kind::command, 40)), errc::success);
     EXPECT_EQ(
       refuse_entries(one(log_term{1}, entry_kind::command, 65536)),
       errc::success);
