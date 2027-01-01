@@ -5,6 +5,7 @@
 #include "src/runtime/directory_cursor_internal.h"
 #include "src/runtime/file_error_internal.h"
 #include "src/simulation/storage_fault_key.h"
+#include "src/simulation/virtual_shard.h"
 
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/task.hh>
@@ -1090,14 +1091,16 @@ fake_file_system::pending_table::at(std::uint64_t key) noexcept {
 }
 
 fake_file_system::pending_operation*
-fake_file_system::pending_table::find(std::uint64_t key) noexcept {
+fake_file_system::pending_table::find_any(std::uint64_t key) noexcept {
     const auto found = indices_.find(key);
-    if (found == indices_.end()) {
-        return nullptr;
-    }
-    auto& operation = *slot_at(found->second);
-    operation.assert_current();
-    return &operation;
+    return found == indices_.end() ? nullptr : &*slot_at(found->second);
+}
+
+fake_file_system::pending_operation*
+fake_file_system::pending_table::find(std::uint64_t key) noexcept {
+    auto* operation = find_any(key);
+    if (operation != nullptr) operation->assert_current();
+    return operation;
 }
 
 bool fake_file_system::pending_table::erase(std::uint64_t key) noexcept {
@@ -1764,10 +1767,12 @@ seastar::future<runtime::result<void>> fake_file_system::stop() {
     std::ranges::sort(pending_ids_);
     for (const auto value : pending_ids_) {
         if (crash_ && value == crash_->active.value()) continue;
-        auto* operation = pending_.find(value);
+        auto* operation = pending_.find_any(value);
         if (operation == nullptr) {
             continue;
         }
+        // Each ends in a turn of the shard that asked for it.
+        const virtual_shard_turn turn{operation->owner().value()};
         if (auto scheduled = schedule_terminal(*operation); !scheduled) {
             if (!stop_failure_) {
                 stop_failure_.emplace(scheduled.error());
@@ -3421,7 +3426,7 @@ void fake_file_system::copy_covers(
     if (file.uncopied_covers == 0) return;
     pending_.copy_keys(pending_ids_);
     for (const auto value : pending_ids_) {
-        auto* operation = pending_.find(value);
+        auto* operation = pending_.find_any(value);
         if (
           operation == nullptr || operation->kind != pending_kind::flush
           || operation->object != id)
@@ -3443,7 +3448,7 @@ void fake_file_system::copy_sync_covers(
     if (directory.uncopied_covers == 0) return;
     pending_.copy_keys(pending_ids_);
     for (const auto value : pending_ids_) {
-        auto* operation = pending_.find(value);
+        auto* operation = pending_.find_any(value);
         auto* metadata = operation == nullptr ? nullptr
                                               : std::get_if<metadata_operation>(
                                                   &operation->payload);
@@ -3534,7 +3539,7 @@ fake_file_system::prepare_selective_crash(fake_operation_id active) {
     std::uint64_t growth = 0;
     std::uint64_t in_flight_pages = 0;
     for (const auto value : pending_ids_) {
-        auto* operation = pending_.find(value);
+        auto* operation = pending_.find_any(value);
         if (operation == nullptr || operation->kind != pending_kind::write)
             continue;
         const auto action = operation->fault.action();
@@ -4425,10 +4430,12 @@ runtime::result<void> fake_file_system::begin_crash(fake_operation_id active) {
         if (value == active.value()) {
             continue;
         }
-        auto* operation = pending_.find(value);
+        auto* operation = pending_.find_any(value);
         if (operation == nullptr) {
             continue;
         }
+        // Each ends in a turn of the shard that asked for it.
+        const virtual_shard_turn turn{operation->owner().value()};
         if (auto scheduled = schedule_terminal(*operation); !scheduled) {
             crash_.reset();
             return runtime::failure(scheduled.error());
@@ -4621,7 +4628,8 @@ void fake_file_system::discard_remaining(
     std::ranges::sort(pending_ids_);
     for (const auto value : pending_ids_) {
         if (crash_ && value == crash_->active.value()) continue;
-        if (auto* operation = pending_.find(value); operation != nullptr) {
+        if (auto* operation = pending_.find_any(value); operation != nullptr) {
+            const virtual_shard_turn turn{operation->owner().value()};
             discard_operation(*operation, failure);
         }
     }

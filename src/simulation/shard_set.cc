@@ -1,6 +1,7 @@
 #include "src/simulation/shard_set.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace kwaque::simulation {
 
@@ -44,12 +45,13 @@ shard_set::~shard_set() {
 
 shard_set::pair_state&
 shard_set::pair_of(std::uint16_t source, std::uint16_t target, unsigned group) {
-    auto& slot = pairs_[std::tuple{source, target, group}];
-    if (!slot) {
-        // Made as the sender, whose queue it is.
-        slot = std::make_unique<pair_state>(config_.units_per_pair);
-    }
-    return *slot;
+    const std::tuple key{source, target, group};
+    if (const auto held = pairs_.find(key); held != pairs_.end())
+        return *held->second;
+    // Made as the sender, whose queue it is, and before its place: either may
+    // be refused memory.
+    auto made = std::make_unique<pair_state>(config_.units_per_pair);
+    return *pairs_.emplace(key, std::move(made)).first->second;
 }
 
 runtime::monotonic_time shard_set::delivery_time(
