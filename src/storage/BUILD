@@ -1587,12 +1587,14 @@ kwaque_cc_library(
         ":zero_fill",
         "//src/base",
         "//src/base:error",
+        "//src/bytes:fragmented_buffer",
         "//src/codec:limits",
         "//src/model:position",
         "//src/runtime:error",
         "//src/runtime:file",
         "//src/runtime:file_position",
         "//src/runtime:time",
+        "@seastar",
     ],
 )
 

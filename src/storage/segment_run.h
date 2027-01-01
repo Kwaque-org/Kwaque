@@ -507,7 +507,8 @@ private:
       page_cache& cache,
       workload_budget& budget,
       segment_history_context history,
-      segment_runs_config config) noexcept;
+      segment_runs_config config,
+      byte_count piece) noexcept;
 
     // What a run of `length` bytes is admitted for before it is read. It is
     // charged what it holds once it is there.
@@ -522,6 +523,12 @@ private:
         const auto end = position.value() + length;
         return (end + unit - 1) / unit * unit - begin;
     }
+    // A run's bytes, each piece of them one that the budget can price.
+    seastar::future<runtime::result<bytes::fragmented_buffer>> read(
+      const segment_data_source& source,
+      runtime::file_position position,
+      byte_count length,
+      runtime::file_position bound) const;
     seastar::future<runtime::result<segment_run>> load(
       const segment_data_source& source,
       segment_run_start start,
@@ -566,6 +573,7 @@ private:
     workload_budget& budget_;
     segment_history_context history_;
     segment_runs_config config_;
+    byte_count piece_;
     cache_index<model::range_logical_offset, segment_run> runs_;
     seastar::gate loads_;
 

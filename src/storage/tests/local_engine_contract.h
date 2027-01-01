@@ -13681,11 +13681,16 @@ seastar::future<> maximal_prepare_at_floors(
       made.merge.wal.reader.window_bytes.value(),
       made.merge.cursors,
       made.table.maximum_restart_catalog);
+    // Where the allocator serves a window with more than its bytes, reading the
+    // object takes more than it, by the window.
+    const auto as_held = [&](const auto& limits) {
+        const auto least = fitting::read_back_floor(made, limits);
+        return limits.working_bytes == std::max(held, least)
+               && (least <= held || !bytes::native_charge_profile);
+    };
     require(
-      made.merge.wal.working_bytes == held
-        && made.merge.segment.working_bytes == held
-        && made.table.wal_scan.working_bytes == held
-        && made.table.scan.working_bytes == held
+      as_held(made.merge.wal) && as_held(made.merge.segment)
+        && as_held(made.table.wal_scan) && as_held(made.table.scan)
         && held.value() * 4 < policy.config().max_expanded_batch_bytes.value(),
       "the read-back sets are not at the largest object the store holds, or "
       "it is not well below the policy's expansion bound");

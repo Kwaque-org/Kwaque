@@ -220,10 +220,13 @@ SEASTAR_THREAD_TEST_CASE(local_engine_fake_start_at_catalog_allocations) {
 // or of the least whose plan holds, whose topics may be given batches of
 // `batch` bytes.
 template<typename Body>
-seastar::future<>
-on_the_plan(std::optional<std::uint64_t> memory, byte_count batch, Body body) {
+seastar::future<> on_the_plan(
+  std::optional<std::uint64_t> memory,
+  byte_count batch,
+  Body body,
+  bytes::allocation_charge_fn charge = bytes::charge) {
     co_await with_store_classes(
-      [memory, batch, &body](
+      [memory, batch, charge, &body](
         auto& files,
         auto& owner,
         auto& spec,
@@ -236,8 +239,9 @@ on_the_plan(std::optional<std::uint64_t> memory, byte_count batch, Body body) {
             simulation::monotonic_clock>;
           constexpr auto descriptors
             = storage::testing::shipped_shard_descriptors;
-          const auto cut = storage::testing::manager_cut(manager);
+          const auto cut = storage::testing::manager_cut(manager, charge);
           auto asked = contract::production_configuration({});
+          asked.metadata.charge = charge;
           // The fake device keeps every file in memory.
           asked.wal.capacity_bytes = byte_count{
             batch.value() < 4_MiB ? 8_MiB : 32_MiB};
@@ -276,7 +280,8 @@ on_the_plan(std::optional<std::uint64_t> memory, byte_count batch, Body body) {
              .readers = plan->limits.readers,
              .metadata = plan->limits.metadata,
              .maintenance = plan->limits.maintenance,
-             .shared = plan->shared}};
+             .shared = plan->shared},
+            charge};
           const auto streams = cut(
             resource::workload_class::foreground_protocol,
             {.tasks = 65536, .bytes = plan->later_users, .handles = 1});
@@ -296,33 +301,36 @@ seastar::future<> read_on_the_plan(std::optional<std::uint64_t> memory) {
       });
 }
 
-// The largest batch there is, on the least shard that a broker plans for it.
+// The largest batch there is, on the least shard that a broker plans for it,
+// by the prices of this build's allocator and of the system's.
 SEASTAR_TEST_CASE(local_engine_fake_largest_batch_on_the_least_plan) {
-    for (const bool in_wal : {true, false})
-        co_await on_the_plan(
-          std::nullopt,
-          byte_count{8'388'808},
-          [in_wal](
-            auto& files,
-            auto& owner,
-            auto& spec,
-            auto& budgets,
-            auto& streams,
-            auto& asked,
-            auto drive,
-            auto& timer) {
-              return contract::largest_batch_round_trip<
-                simulation::monotonic_clock>(
-                files,
-                owner,
-                spec,
-                budgets,
-                streams,
-                asked,
-                drive,
-                timer,
-                in_wal);
-          });
+    for (const auto charge : {&bytes::charge, &bytes::system_charge})
+        for (const bool in_wal : {true, false})
+            co_await on_the_plan(
+              std::nullopt,
+              byte_count{8'388'808},
+              [in_wal](
+                auto& files,
+                auto& owner,
+                auto& spec,
+                auto& budgets,
+                auto& streams,
+                auto& asked,
+                auto drive,
+                auto& timer) {
+                  return contract::largest_batch_round_trip<
+                    simulation::monotonic_clock>(
+                    files,
+                    owner,
+                    spec,
+                    budgets,
+                    streams,
+                    asked,
+                    drive,
+                    timer,
+                    in_wal);
+              },
+              charge);
 }
 
 SEASTAR_TEST_CASE(local_engine_fake_reads_on_the_least_plan) {

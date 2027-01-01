@@ -2,6 +2,7 @@
 
 #include "src/base/error.h"
 #include "src/base/units.h"
+#include "src/bytes/fragmented_buffer.h"
 #include "src/codec/limits.h"
 #include "src/model/position.h"
 #include "src/runtime/error.h"
@@ -51,6 +52,8 @@
 #include "src/storage/wal_writer.h"
 #include "src/storage/workload_budget.h"
 #include "src/storage/zero_fill.h"
+
+#include <seastar/core/deleter.hh>
 
 #include <algorithm>
 #include <cstddef>
@@ -917,14 +920,16 @@ struct local_engine_fitting final {
         // budget may be charged for, as the codec requires of an object's
         // backing; and its working set is sized at the largest object the store
         // holds, or its windows' slack when that is more
-        // (read_back_working_bytes()).
+        // (read_back_working_bytes()), and never less than reading it takes.
         const auto window = largest_chargeable(appends, minimum_window);
         if (!window) return std::unexpected(window.error());
         const auto capped = [&config, &window](auto& limits) {
             limits.reader.window_bytes = std::min(
               limits.reader.window_bytes, *window);
-            limits.working_bytes = std::min(
-              limits.working_bytes, read_back_working_bytes(config, limits));
+            limits.working_bytes = std::max(
+              std::min(
+                limits.working_bytes, read_back_working_bytes(config, limits)),
+              read_back_floor(config, limits));
         };
         capped(config.merge.wal);
         capped(config.merge.segment);
@@ -1049,15 +1054,42 @@ struct local_engine_fitting final {
       const local_engine_config& config, const Limits& limits) noexcept {
         const auto object = largest_store_object(
           config.maximum_batch_bytes, config.policy, config.wal.alignment);
+        return byte_count{
+          std::max(object.value(), read_back_windows_cost(config, limits))
+          + limits.decode_metadata_bytes.value()};
+    }
+    // The least of it: what the windows cost, and the descriptors of them that
+    // the object, its child, the batch in that and a look at its head take.
+    // Without it the largest object is not read back at all.
+    template<typename Limits>
+    static byte_count read_back_floor(
+      const local_engine_config& config, const Limits& limits) noexcept {
+        const auto object = largest_store_object(
+          config.maximum_batch_bytes, config.policy, config.wal.alignment);
+        const auto windows = object.value() / limits.reader.window_bytes.value()
+                             + 2;
+        const auto charge = [&config](std::uint64_t bytes) {
+            return config.metadata.charge(byte_count{bytes}).value();
+        };
+        const auto described
+          = charge(
+              windows * bytes::fragmented_buffer::fragment_descriptor_size())
+            + windows * charge(sizeof(seastar::free_deleter_impl));
+        return byte_count{
+          read_back_windows_cost(config, limits) + 4 * described};
+    }
+    template<typename Limits>
+    static std::uint64_t read_back_windows_cost(
+      const local_engine_config& config, const Limits& limits) noexcept {
+        const auto object = largest_store_object(
+          config.maximum_batch_bytes, config.policy, config.wal.alignment);
         const auto window = limits.reader.window_bytes.value();
         const auto served
           = config.metadata.charge(limits.reader.window_bytes).value();
         // What the windows the object fills cost beyond its own bytes.
         const auto beyond = (object.value() * (served - window) + window - 1)
                             / window;
-        return byte_count{
-          std::max(object.value(), beyond + 2 * served)
-          + limits.decode_metadata_bytes.value()};
+        return beyond + 2 * served;
     }
     // The least a decode's metadata may be: the codec's ceiling.
     static byte_count metadata_floor(const codec::limits& policy) noexcept {

@@ -27,12 +27,16 @@ inline constexpr bool measured_layout = bytes::native_charge_profile;
 // limit (conf/kwaque.service, LimitNOFILE=800000).
 inline constexpr std::uint64_t shipped_shard_descriptors = 800'000 / 64;
 
-// Cuts budgets from `manager`'s classes as a broker does.
-[[nodiscard]] inline auto manager_cut(resource::resource_manager& manager) {
-    return
-      [&manager](resource::workload_class of, workload_budget_limits limits) {
-          return cut_budget(manager.acquire_workload(of), limits);
-      };
+// Cuts budgets from `manager`'s classes as a broker does, or as one would whose
+// build has another allocator.
+[[nodiscard]] inline auto manager_cut(
+  resource::resource_manager& manager,
+  bytes::allocation_charge_fn charge = bytes::charge) {
+    return [&manager, charge](
+             resource::workload_class of, workload_budget_limits limits) {
+        return std::make_unique<workload_budget>(
+          manager.acquire_workload(of), limits, charge);
+    };
 }
 
 // Throws when `budget` holds a task, a byte or a handle.
@@ -71,9 +75,11 @@ class engine_budgets final {
 public:
     explicit engine_budgets(
       resource::resource_manager& manager,
-      const engine_budget_limits& limits = {})
+      const engine_budget_limits& limits = {},
+      bytes::allocation_charge_fn charge = bytes::charge)
       : manager_(manager)
       , limits_(limits)
+      , charge_(charge)
       , appends_(cut(foreground, limits.appends))
       , readers_(cut(foreground, limits.readers))
       , metadata_(cut(resource::workload_class::metadata, limits.metadata))
@@ -92,7 +98,7 @@ public:
     // Budgets of the same limits that have held nothing, whose peaks are the
     // next life's alone.
     [[nodiscard]] engine_budgets renewed() const {
-        return engine_budgets{manager_, limits_};
+        return engine_budgets{manager_, limits_, charge_};
     }
     // Throws when a role's budget holds anything.
     void require_released() const {
@@ -107,11 +113,12 @@ private:
       = resource::workload_class::foreground_protocol;
     [[nodiscard]] std::unique_ptr<workload_budget>
     cut(resource::workload_class of, workload_budget_limits limits) const {
-        return manager_cut(manager_)(of, limits);
+        return manager_cut(manager_, charge_)(of, limits);
     }
 
     resource::resource_manager& manager_;
     engine_budget_limits limits_;
+    bytes::allocation_charge_fn charge_;
     std::unique_ptr<workload_budget> appends_, readers_, metadata_,
       maintenance_;
 
