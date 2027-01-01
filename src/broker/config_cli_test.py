@@ -19,7 +19,7 @@ from tests.smoke.broker_test_support import (
     EXIT_STORE_DAMAGED,
     EXIT_SUCCESS,
     EXIT_USAGE,
-    REACTOR_BACKEND,
+    PRODUCTION_REACTOR_BACKEND,
     STOP_SECONDS,
     BrokerProcess,
     Endpoint,
@@ -38,9 +38,10 @@ from tests.smoke.broker_test_support import (
     write_config,
 )
 
-# Each shard has the memory its storage budget plan needs.
+# Each shard has the memory its storage budget plan needs. Some of these starts
+# are of a production configuration.
 REACTOR_ARGUMENTS = (
-    f"--reactor-backend={REACTOR_BACKEND}",
+    f"--reactor-backend={PRODUCTION_REACTOR_BACKEND}",
     "--max-networking-io-control-blocks=1000",
     "--smp=2",
     "--memory=1G",

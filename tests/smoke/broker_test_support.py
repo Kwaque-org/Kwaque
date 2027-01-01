@@ -23,6 +23,10 @@ from bazel.native_test_environment import normalized_environment
 # bound a reactor's networking control blocks as these arguments do. A shard
 # with storage devices has the memory its storage budget plan needs.
 REACTOR_BACKEND = os.environ.get("KWAQUE_REACTOR_BACKEND", "epoll")
+# A broker in production takes no io_uring backend.
+PRODUCTION_REACTOR_BACKEND = (
+    "epoll" if REACTOR_BACKEND == "io_uring" else REACTOR_BACKEND
+)
 REACTOR_ARGUMENTS = (
     f"--reactor-backend={REACTOR_BACKEND}",
     "--max-networking-io-control-blocks=1000",

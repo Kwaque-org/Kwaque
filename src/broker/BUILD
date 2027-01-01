@@ -1338,6 +1338,11 @@ kwaque_cc_seastar_test(
     cpu = 2,
     memory = "384MiB",
     tags = ["stress"],
+    # Its starts are those of a production broker, which takes no io_uring.
+    target_compatible_with = select({
+        "//bazel:reactor_backend_io_uring": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":application_internal",
         ":application_test_support",

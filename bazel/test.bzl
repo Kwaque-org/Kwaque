@@ -237,7 +237,8 @@ def kwaque_cc_seastar_test(
         timeout = None,
         tags = [],
         linkopts = [],
-        linkstatic = None):
+        linkstatic = None,
+        target_compatible_with = []):
     """Defines a Seastar asynchronous test using Seastar's test runner.
 
     SEASTAR_TESTING_MAIN applies to every source. Only one translation unit
@@ -262,6 +263,7 @@ def kwaque_cc_seastar_test(
         local_defines = local_defines + ["SEASTAR_TESTING_MAIN"],
         size = size,
         tags = _resource_tags(cpu, memory) + tags,
+        target_compatible_with = target_compatible_with,
         timeout = timeout,
         **linking
     )
