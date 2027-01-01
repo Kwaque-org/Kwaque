@@ -1,11 +1,22 @@
 #pragma once
 
+#include "src/base/units.h"
 #include "src/broker/application_internal.h"
 #include "src/broker/application_storage.h"
+#include "src/broker/storage_plan.h"
+#include "src/metadata/commands.h"
+#include "src/metadata/group_machine.h"
+#include "src/metadata/tests/group_fixture.h"
+#include "src/raft/group_log.h"
+#include "src/raft/journal.h"
+#include "src/raft/journal_types.h"
+#include "src/raft/single_voter.h"
+#include "src/raft/snapshot_source.h"
 #include "src/runtime/stall_watch.h"
 
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/future.hh>
+#include <seastar/coroutine/maybe_yield.hh>
 
 #include <sys/file.h>
 
@@ -120,6 +131,39 @@ public:
     hold_records_of(application_state& target, std::uint32_t shards) {
         for (auto& device : target.store_devices_)
             device.spec.identity.shard_count = shards;
+    }
+
+    // Fills a group of this shard with topics, while the broker serves, until
+    // the metadata holds more than a start with this plan has for it. They go
+    // to the state past the log, and to the device in one snapshot.
+    [[nodiscard]] static seastar::future<>
+    outgrow_plan(application_state& target) {
+        const auto& plan = *target.storage_plan_;
+        const auto enough = plan.limits.state.bytes.value()
+                            + plan.journal.history_bytes.value();
+        auto& of = *target.storage_->owners->local().metadata();
+        auto& machine = const_cast<metadata::group_machine&>(of.machine());
+        metadata::testing::held_group client{
+          1,
+          static_cast<std::uint32_t>(
+            target.configuration_->metadata.ring_size)};
+        const auto id = client.objects.group;
+        const auto group = of.log()->group(id).value();
+        const raft::log_point at{raft::log_term{1}, group->applied()};
+        for (std::uint64_t number = 0; machine.state().held().value() < enough;
+             ++number) {
+            auto name = std::to_string(1'000'000 + number);
+            name.insert(0, 230, 'n');
+            const auto what = client.made(client.topic_of(client.name(name)));
+            auto data = metadata::encode_command(what).value();
+            const raft::log_command placed{id, at, data};
+            machine.stamp(placed);
+            if (!machine.apply(placed))
+                throw std::runtime_error("a topic was not made");
+            co_await seastar::coroutine::maybe_yield();
+        }
+        if (co_await of.snapshots()->write(group) != raft::snapshot_end::marked)
+            throw std::runtime_error("the group was not written");
     }
 
     // A start that fails with `failure` at `failure_point`.

@@ -98,6 +98,23 @@ class Store:
             for path in sorted(self.journal(shard).iterdir())
         }
 
+    def written(self, shard: int, before: dict[str, bytes]) -> list[tuple[str, int]]:
+        """The blocks of its journal that are not as they were; each was zeros."""
+        after = self.bytes(shard)
+        if after.keys() != before.keys():
+            raise AssertionError(f"{sorted(before)} became {sorted(after)}")
+        blocks = []
+        for name, was in before.items():
+            if after[name] == was:
+                continue
+            for at in range(0, len(was), BLOCK):
+                if after[name][at : at + BLOCK] == was[at : at + BLOCK]:
+                    continue
+                if any(was[at : at + BLOCK]):
+                    raise AssertionError(f"{name} was written over at {at}")
+                blocks.append((name, at))
+        return blocks
+
     def flip(self, shard: int, position: int) -> None:
         path = self.journal(shard) / "journal-00"
         with path.open("r+b") as file:
@@ -208,8 +225,11 @@ class MetadataJournalSmokeTest(unittest.TestCase):
                         rf"groups={RING_SIZE // SHARDS + 1} .*"
                         rf"start_number={start + 1} ",
                     )
-                    # Nothing but footers was written.
-                    self.assertEqual(store.bytes(shard), made[shard])
+                    # Beside footers, no more than the shard's own command as it
+                    # stopped, which keeps the time that it served.
+                    self.assertLessEqual(
+                        len(store.written(shard, made[shard])), start + 1
+                    )
                 self.assertRegex(metrics, r"kwaque_metadata_journal_files\S* 2")
                 self.assertRegex(metrics, r"kwaque_metadata_journal_damaged_spans\S* 0")
 
@@ -237,7 +257,7 @@ class MetadataJournalSmokeTest(unittest.TestCase):
             self.assertIn(f"metadata.ring_size is {2 * RING_SIZE}", output)
 
             self.assertIn("store initialized\n", store.initialize())
-            self.assertEqual(store.bytes(0), kept)
+            self.assertEqual(store.written(0, kept), [])
             self.run_and_stop(store)
 
     def test_a_start_with_another_ring_is_refused(self) -> None:

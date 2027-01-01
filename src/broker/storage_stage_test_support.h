@@ -92,6 +92,7 @@ struct test_context final {
     using clock_type = runtime::production::environment::monotonic_clock;
     using timer_type = runtime::production::environment::timer_type;
     using deadlines_type = runtime::production::environment::deadlines_type;
+    using shard_set_type = runtime::production::environment::shard_set_type;
     using wall_clock_type = runtime::production::environment::wall_clock;
     using identity_entropy_type
       = runtime::production::environment::identity_entropy_type;
@@ -103,11 +104,15 @@ struct test_context final {
     owner_type& ownership() { return *owner; }
     timer_type& timer() { return environment->timer(); }
     deadlines_type& deadlines() { return environment->deadlines(); }
+    shard_set_type& shards() { return environment->shards(); }
     identity_entropy_type& identity_entropy() {
         return environment->identity_entropy();
     }
     resource::workload_handle workload(resource::workload_class of) {
         return environment->resource_manager().acquire_workload(of);
+    }
+    seastar::smp_service_group service_group(resource::service_lane of) {
+        return environment->resource_manager().service_group(of);
     }
     broker::shard_budgets
     cut_budgets(const broker::shard_budget_limits& limits) {

@@ -5,6 +5,7 @@
 #include "src/base/units.h"
 #include "src/broker/reactor_headroom.h"
 #include "src/config/bootstrap_config.h"
+#include "src/metadata/group_machine.h"
 #include "src/raft/journal.h"
 #include "src/raft/journal_charge.h"
 #include "src/resource/resource_config.h"
@@ -122,10 +123,11 @@ planned_split(byte_count shared, std::optional<byte_count> need) noexcept {
     return {byte_count{appends}, byte_count{shared.value() - appends - later}};
 }
 
-// The limits of a shard's six budgets, sent to every shard. The metadata's is
-// the storage engine's part of the metadata class, and the journal's another.
+// The limits of a shard's seven budgets, sent to every shard. The metadata's is
+// the storage engine's part of the metadata class, the journal's another, and
+// the state's the rest, which the groups' state in memory is held to.
 struct shard_budget_limits final {
-    storage::workload_budget_limits appends, readers, metadata, journal,
+    storage::workload_budget_limits appends, readers, metadata, journal, state,
       maintenance, lease;
 };
 
@@ -147,8 +149,6 @@ struct storage_plan final {
     storage::local_engine_config asked, configuration;
     // What each shard's metadata journal is made with.
     raft::journal_config journal;
-    // What the metadata class keeps for the metadata held in memory.
-    byte_count metadata_state;
     // The writable segments configured, after the first stage and fitted.
     std::uint32_t writable_ceiling{0}, first_writable{0};
     // What the owners hold of the appends and the readers at the fitted W
@@ -204,6 +204,12 @@ struct least_holding final {
   std::uint64_t soft_limit,
   const std::optional<least_holding>& searched);
 
+// The refusal of a plan that held, for a store whose metadata turned out to
+// hold more in memory than a start goes on with: `most`, where the histories of
+// the journal have their least.
+[[nodiscard]] plan_refusal
+state_refusal(const storage_plan& plan, byte_count held, byte_count most);
+
 // The plan as the startup record renders it: keys and values, one value no
 // longer than config::max_rendered_config_value_bytes.
 [[nodiscard]] std::string render_storage_plan(const storage_plan& plan);
@@ -213,7 +219,7 @@ struct least_holding final {
 // nothing; the engine is destroyed before it, and the journal before its own.
 struct shard_budgets final {
     std::unique_ptr<storage::workload_budget> appends, readers, metadata,
-      journal, maintenance, lease;
+      journal, state, maintenance, lease;
 };
 [[nodiscard]] shard_budgets
 cut_shard_budgets(const budget_cut& cut, const shard_budget_limits& limits);
@@ -239,14 +245,22 @@ inline constexpr std::uint32_t most_units = 65536;
 // one: the plan's handles stay within the shard's descriptors when the appends
 // take every other one.
 inline constexpr std::uint64_t maintenance_descriptors = 1;
-// No budget of a plan with more descriptors holds more handles: the six each
+// And one for the state's budget, which uses none.
+inline constexpr std::uint64_t state_descriptors = 1;
+// No budget of a plan with more descriptors holds more handles: the seven each
 // at their most.
 inline constexpr std::uint64_t most_plan_descriptors
-  = 7 * std::uint64_t{most_units};
+  = 8 * std::uint64_t{most_units};
 
 [[nodiscard]] runtime::operation_error plan_error(errc code) noexcept;
 [[nodiscard]] runtime::operation_error
 plan_error(const std::error_code& code) noexcept;
+
+// What the metadata class has to have for metadata that holds so much in
+// memory: that, the state's reservation, and a second one, by which a start
+// takes what the state's budget lacks from the histories of the journal.
+[[nodiscard]] runtime::result<byte_count>
+state_need(const storage::workload_budget&, byte_count held);
 
 inline std::uint32_t units(std::uint64_t count) noexcept {
     return static_cast<std::uint32_t>(
@@ -262,17 +276,20 @@ pricing(const budget_cut& cut, workload_class of, byte_count bytes) {
 // The plan of a shard whose classes are `classes`, with `descriptors`
 // descriptors and the configurations `asked` for: the foreground class split
 // (planned_split()), the budgets, each cut from its class (the appends,
-// readers and the start's lease from the foreground class, the metadata and
-// the journal from the metadata's, the maintenance from its own), the engine's
+// readers and the start's lease from the foreground class, the metadata, the
+// journal and the state from the metadata's, the maintenance from its own), the
+// engine's
 // configuration fitted to them, and the lease cut as the foreground class less
-// what the owners hold at the fitted W.
+// what the owners hold at the fitted W. A plan for a store whose metadata
+// holds `state_held` in memory holds if a start on it goes on with that.
 template<typename Fitting>
 [[nodiscard]] plan_result plan_shard(
   const budget_cut& cut,
   const resource::resource_config& classes,
   storage::local_engine_config asked,
   raft::journal_config journal,
-  std::uint64_t descriptors) {
+  std::uint64_t descriptors,
+  byte_count state_held = {}) {
     const auto shared = classes.budget(workload_class::foreground_protocol);
     const auto metadata_class = classes.budget(workload_class::metadata);
     const auto maintenance_class = classes.budget(workload_class::maintenance);
@@ -353,42 +370,62 @@ template<typename Fitting>
             engine_unit::bytes,
             metadata_need.bytes.value(),
             metadata_class.value()});
-    // The journal takes its need of what those leave, and for its groups'
-    // histories half of the rest. The other half is for the metadata itself.
-    journal.history_bytes = raft::journal::least_history(journal);
+    // The journal takes its need of what those leave, its groups' histories at
+    // their least, and its groups what they hold in memory with nothing in
+    // them and as much again to begin with. Of all that the
+    // histories have a quarter, or as much as they can use or as the groups'
+    // need leaves if that is less, and the state of the groups the others.
+    const auto least_history = raft::journal::least_history(journal);
+    journal.history_bytes = least_history;
     auto journal_need = raft::journal_charge(*priced_metadata, journal);
     if (!journal_need) return refused(journal_need.error());
-    const auto held_metadata = metadata_need.bytes.value()
-                               + journal_need->bytes.value();
-    if (held_metadata > metadata_class.value())
-        return refused(
-          plan_shortfall{
-            engine_budget::metadata,
-            engine_need::journal,
-            engine_unit::bytes,
-            held_metadata,
-            metadata_class.value()});
-    const auto unclaimed = metadata_class.value() - held_metadata
-                           + journal.history_bytes.value();
+    const auto at_rest = metadata::group_machine::at_rest(journal.groups);
+    const auto need_at_rest = state_need(
+      *priced_metadata, byte_count{2 * at_rest.value()});
+    if (!need_at_rest) return refused(need_at_rest.error());
+    const auto need_held = state_need(
+      *priced_metadata, std::max(at_rest, state_held));
+    if (!need_held) return refused(need_held.error());
+    const auto claimed = metadata_need.bytes.value()
+                         + journal_need->bytes.value();
+    for (const auto& [least, short_of] :
+         {std::pair{*need_at_rest, engine_need::journal},
+          std::pair{*need_held, engine_need::state}})
+        if (claimed + least.value() > metadata_class.value())
+            return refused(
+              plan_shortfall{
+                engine_budget::metadata,
+                short_of,
+                engine_unit::bytes,
+                claimed + least.value(),
+                metadata_class.value()});
+    const auto unclaimed = metadata_class.value() - claimed
+                           + least_history.value();
     journal.history_bytes = std::max(
-      journal.history_bytes, byte_count{unclaimed / 2});
+      least_history,
+      std::min(
+        byte_count{std::min(unclaimed / 4, unclaimed - need_at_rest->value())},
+        raft::journal::most_history(journal)));
     journal_need = raft::journal_charge(*priced_metadata, journal);
     if (!journal_need) return refused(journal_need.error());
+    const byte_count state_bytes{
+      metadata_class.value() - metadata_need.bytes.value()
+      - journal_need->bytes.value()};
     const auto catalog = running->table.maximum_restart_catalog;
     const auto lease_need = Fitting::lease_charge(
       *whole, *running, catalog, std::min(catalog, 2 * first_writable));
     if (!lease_need) return refused(lease_need.error());
 
     // Descriptors are the process's: the shard's are split among its
-    // budgets, metadata's, the journal's, the start's and the fewest the
-    // readers read with first, then the appends', and the rest between the
-    // readers and the maintenance.
+    // budgets, metadata's, the journal's, the state's, the start's and the
+    // fewest the readers read with first, then the appends', and the rest
+    // between the readers and the maintenance.
     const auto least_reads = Fitting::reads_charge(
       *priced_readers, Fitting::least_reads(*running));
     if (!least_reads) return refused(least_reads.error());
     const auto held_back = least_reads->handles + maintenance_descriptors;
     const auto reserved = metadata_need.handles + journal_need->handles
-                          + lease_need->handles + held_back;
+                          + state_descriptors + lease_need->handles + held_back;
     const auto for_appends = descriptors > reserved ? descriptors - reserved
                                                     : 0;
     if (for_appends < appending->one_segment)
@@ -410,6 +447,7 @@ template<typename Fitting>
       = {units(metadata_need.tasks), metadata_need.bytes, units(metadata_need.handles)},
       .journal
       = {units(journal_need->tasks), journal_need->bytes, units(journal_need->handles)},
+      .state = {1, state_bytes, units(state_descriptors)},
       .maintenance
       = {most_units, maintenance_class, units(rest - readers_handles)},
       .lease = {units(lease_need->tasks), shared, units(lease_need->handles)}};
@@ -453,8 +491,6 @@ template<typename Fitting>
       .asked = std::move(asked),
       .configuration = std::move(*fitted),
       .journal = journal,
-      .metadata_state
-      = byte_count{metadata_class.value() - metadata_need.bytes.value() - journal_need->bytes.value()},
       .writable_ceiling = ceiling,
       .first_writable = first_writable,
       .owners_appends = lease->owners.appends,
@@ -492,7 +528,8 @@ least_at_which(std::uint64_t low, std::uint64_t high, Holds holds) {
 // classes are no smaller than another's whose plan holds, and the classes grow
 // with the memory but at a power of two, where the page array doubles: they
 // are smaller there than just below it, so a memory counts only when the next
-// power of two's plan holds too. The memories are halved, not walked.
+// power of two's plan holds too. The memories are halved, not walked. The plans
+// are for a store whose metadata holds `state_held` in memory.
 template<typename Fitting>
 [[nodiscard]] seastar::future<runtime::result<std::optional<byte_count>>>
 least_planned_memory(
@@ -501,13 +538,15 @@ least_planned_memory(
   const raft::journal_config& journal,
   std::uint64_t descriptors,
   byte_count from,
-  byte_count through) {
+  byte_count through,
+  byte_count state_held = {}) {
     using output = runtime::result<std::optional<byte_count>>;
     const auto holds = [&](std::uint64_t memory) -> runtime::result<bool> {
         const auto classes = shard_classes(byte_count{memory});
         if (!classes) return false;
         return plan_holds(
-          plan_shard<Fitting>(cut, *classes, asked, journal, descriptors));
+          plan_shard<Fitting>(
+            cut, *classes, asked, journal, descriptors, state_held));
     };
     const auto steady = [&](std::uint64_t granules) -> runtime::result<bool> {
         const auto memory = granules * shard_memory_granule;
